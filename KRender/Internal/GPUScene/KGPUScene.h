@@ -33,12 +33,88 @@ struct KGPUSceneMeshState
 		INDEX_COUNT_INDEX,
 		VERTEX_COUNT_INDEX,
 		INDEX_BUFFER_OFFSET,
-		VERTEX_BUFFER_OFFSET
+		VERTEX_BUFFER_OFFSET,
+		VERTEX_FORMAT_MASK = VERTEX_BUFFER_OFFSET + VF_SCENE_COUNT
 	};
 	uint32_t miscs[16];
-	static_assert(VERTEX_BUFFER_OFFSET + VF_SCENE_COUNT <= 16, "Must not overflow");
+	static_assert(VERTEX_FORMAT_MASK < 16, "Must not overflow");
 };
 static_assert((sizeof(KGPUSceneMeshState) % 16) == 0, "Size must be a multiple of 16");
+
+enum KGPUSceneMaterialType : uint32_t
+{
+	GPUSCENE_MATERIAL_PBR_METALLIC_ROUGHNESS = 0,
+	GPUSCENE_MATERIAL_PBR_SPECULAR_GLOSSINESS = 1
+};
+
+enum KGPUSceneMaterialFeatureBits : uint32_t
+{
+	GPUSCENE_MAT_FLAG_HAS_TEX0 = 1u << 0,
+	GPUSCENE_MAT_FLAG_HAS_TEX1 = 1u << 1,
+	GPUSCENE_MAT_FLAG_HAS_TEX2 = 1u << 2,
+	GPUSCENE_MAT_FLAG_HAS_TEX3 = 1u << 3,
+	GPUSCENE_MAT_FLAG_HAS_TEX4 = 1u << 4,
+	GPUSCENE_MAT_FLAG_TEX0_SRGB = 1u << 8,
+	GPUSCENE_MAT_FLAG_TEX1_SRGB = 1u << 9,
+	GPUSCENE_MAT_FLAG_TEX2_SRGB = 1u << 10,
+	GPUSCENE_MAT_FLAG_TEX3_SRGB = 1u << 11,
+	GPUSCENE_MAT_FLAG_TEX4_SRGB = 1u << 12,
+	GPUSCENE_MAT_FLAG_SPECULAR_GLOSSINESS = 1u << 16,
+	GPUSCENE_MAT_FLAG_DOUBLE_SIDED = 1u << 17,
+	GPUSCENE_MAT_FLAG_VIRTUAL_TEXTURE = 1u << 18,
+	GPUSCENE_MAT_FLAG_ALPHA_MASK = 1u << 19
+};
+
+struct KGPUSceneMaterialRecord
+{
+	uint32_t materialType = GPUSCENE_MATERIAL_PBR_METALLIC_ROUGHNESS;
+	uint32_t parameterIndex = 0;
+	uint32_t textureBindingIndex = 0;
+	uint32_t featureFlags = 0;
+	uint32_t shaderVariantID = 0;
+	uint32_t reserved[3] = { 0 };
+};
+static_assert(sizeof(KGPUSceneMaterialRecord) == 32, "Must match GLSL MaterialRecordStruct");
+
+struct KGPUScenePBRMaterialParams
+{
+	glm::vec4 baseColorFactor = glm::vec4(1.0f);
+	glm::vec4 emissiveFactor = glm::vec4(0.0f);
+	glm::vec4 specularFactor = glm::vec4(1.0f);
+	float metallicFactor = 0.0f;
+	float roughnessFactor = 1.0f;
+	float alphaMask = 0.0f;
+	float alphaMaskCutoff = 0.5f;
+};
+static_assert(sizeof(KGPUScenePBRMaterialParams) == 64, "Must match GLSL PBRMaterialParamsStruct");
+
+struct KGPUSceneInstanceMetadata
+{
+	uint32_t materialID = UINT32_MAX;
+	uint32_t lod0MeshStateIndex = UINT32_MAX;
+	uint32_t entityIndex = UINT32_MAX;
+	uint32_t subMeshSlot = 0;
+};
+static_assert(sizeof(KGPUSceneInstanceMetadata) == 16, "Must match GLSL InstanceMetadataStruct");
+
+struct KGPUSceneComputeView
+{
+	bool valid = false;
+	uint64_t snapshotRevision = 0;
+	uint32_t instanceCount = 0;
+	uint32_t meshStateCount = 0;
+	uint32_t materialCount = 0;
+	const IKStorageBufferPtr* vertexBuffers = nullptr;
+	IKStorageBufferPtr indexBuffer;
+	IKStorageBufferPtr meshStateBuffer;
+	IKStorageBufferPtr instanceDataBuffer;
+	IKStorageBufferPtr instanceMetadataBuffer;
+	IKStorageBufferPtr materialRecordBuffer;
+	IKStorageBufferPtr materialParamBuffer;
+	IKStorageBufferPtr materialTextureBindingBuffer;
+	const std::vector<IKFrameBufferPtr>* materialTextureImages = nullptr;
+	const std::vector<IKSamplerPtr>* materialTextureSamplers = nullptr;
+};
 
 struct KGPUSceneState
 {
@@ -113,6 +189,7 @@ protected:
 	{
 		KSubMeshPtr subMesh;
 		uint32_t vertexBufferOffset[VF_SCENE_COUNT] = { 0 };
+		uint32_t vertexFormatMask = 0;
 		uint32_t vertexCount = 0;
 		uint32_t indexBufferOffset = 0;
 		uint32_t indexCount = 0;
@@ -152,8 +229,11 @@ protected:
 	std::unordered_map<uint64_t, uint32_t> m_MegaShaderToIndex;
 
 	std::vector<KGPUSceneInstance> m_Instances;
+	std::vector<KGPUSceneInstanceMetadata> m_InstanceMetadatas;
 	std::vector<KGPUSceneMeshState> m_MeshStates;
+	std::vector<KGPUSceneMaterialRecord> m_MaterialRecords;
 	uint64_t m_MegaBufferRebuilds = 0;
+	uint64_t m_SnapshotRevision = 0;
 	bool m_HasBasePassDrawArgs = false;
 
 	// Each view owns its compute outputs until its draws have completed.
@@ -175,6 +255,8 @@ protected:
 		KMaterialSubMeshPtr binding;
 		size_t slot = 0;
 		std::array<uint32_t, KSubMesh::LOD_COUNT> meshIndices{};
+		uint32_t materialIndex = UINT32_MAX;
+		uint32_t instanceIndex = UINT32_MAX;
 		uint32_t megaShaderIndex = 0;
 		uint32_t shaderDrawIndex = 0;
 	};
@@ -201,11 +283,14 @@ protected:
 	} m_MegaBuffer;
 
 	IKStorageBufferPtr m_MaterialTextureBindingBuffer;
+	IKStorageBufferPtr m_MaterialRecordBuffer;
+	IKStorageBufferPtr m_GlobalPBRMaterialParamBuffer;
 	std::vector<IKFrameBufferPtr> m_MaterialTextureImages;
 	std::vector<IKSamplerPtr> m_MaterialTextureSamplers;
 
 	IKStorageBufferPtr m_SceneStateBuffer;
 	IKStorageBufferPtr m_InstanceDataBuffer;
+	IKStorageBufferPtr m_InstanceMetadataBuffer;
 	IKStorageBufferPtr m_GroupDataBuffer;
 	IKStorageBufferPtr m_DispatchArgsBuffer;
 	IKStorageBufferPtr m_InstanceCullResultBuffer;
@@ -281,6 +366,19 @@ public:
 	void PrepareShadowCommands(KRHICommandList& commandList, IKRenderPassPtr renderPass, uint32_t cascadeIndex, bool isStatic,
 		const KGPUSceneShadowCullParameters& parameters, KRenderCommandList& commands);
 	bool ReadShadowPassTriangles(uint32_t cascadeIndex, bool isStatic, uint64_t& triangles) const;
+	struct InstanceLookup
+	{
+		uint32_t gpuSceneInstanceIndex = UINT32_MAX;
+		uint32_t meshStateIndex = UINT32_MAX;
+		uint32_t materialID = UINT32_MAX;
+	};
+
+	bool FindInstance(IKEntity* entity, size_t subMeshSlot, InstanceLookup& outLookup) const;
+	bool FindInstanceBySubMesh(IKEntity* entity, const KSubMeshPtr& subMesh, InstanceLookup& outLookup) const;
+	KGPUSceneComputeView GetComputeResourceView() const;
+	uint64_t GetSnapshotRevision() const { return m_SnapshotRevision; }
+	bool IsActiveForScene(const IKRenderScene* scene) const;
+
 	uint64_t GetMegaBufferRebuilds() const { return m_MegaBufferRebuilds; }
 	bool ReadBasePassTriangles(uint64_t& triangles) const;
 

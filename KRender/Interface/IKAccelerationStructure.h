@@ -10,10 +10,11 @@ struct IKAccelerationStructure
 		IKAccelerationStructurePtr as;
 		glm::mat4 transform;
 		IKMaterialTextureBindingPtr tex;
+		uint32_t customIndex = UINT32_MAX;
 	};
 
 	virtual ~IKAccelerationStructure() {}
-	virtual bool InitBottomUp(VertexFormat format, IKVertexBufferPtr vertexBuffer, IKIndexBufferPtr indexBuffer) = 0;
+	virtual bool InitBottomUp(VertexFormat format, IKVertexBufferPtr vertexBuffer, IKIndexBufferPtr indexBuffer, uint32_t indexStart = 0, uint32_t indexCount = 0) = 0;
 	virtual bool InitTopDown(const std::vector<BottomASTransformTuple>& bottomASs) = 0;
 	virtual bool UpdateTopDown(const std::vector<BottomASTransformTuple>& bottomASs) = 0;
 	virtual bool UnInit() = 0;

@@ -464,9 +464,10 @@ void KGPUScene::RebuildEntityDataIndex()
 				subMesh.meshIndices[level] = lod ? CreateOrGetSubMeshIndex(lod, false) : subMesh.meshIndices[level - 1];
 			}
 			subMesh.megaShaderIndex = CreateOrGetMegaShaderIndex(base, material.Get(), false);
+			subMesh.materialIndex = CreateOrGetMaterialIndex(material.Get(), false);
 			MegaShaderItem& megaShader = m_MegaShaders[subMesh.megaShaderIndex];
 			subMesh.shaderDrawIndex = static_cast<uint32_t>(megaShader.materialIndices.size());
-			megaShader.materialIndices.push_back(CreateOrGetMaterialIndex(material.Get(), false));
+			megaShader.materialIndices.push_back(subMesh.materialIndex);
 		}
 	}
 }
@@ -485,12 +486,21 @@ void KGPUScene::RebuildMegaBuffer()
 	{
 		const KVertexData* vertexData = item.subMesh->GetVertexData();
 		item.vertexCount = vertexData->vertexCount;
+		item.vertexFormatMask = 0;
+		for (uint32_t f = 0; f < VF_SCENE_COUNT; ++f)
+		{
+			item.vertexBufferOffset[f] = 0;
+		}
 		KIndexData indexData;
 		bool indexDraw = false;
 		item.subMesh->GetIndexData(indexData, indexDraw);
 		for (size_t index = 0; index < vertexData->vertexFormats.size(); ++index)
 		{
 			VertexFormat format = vertexData->vertexFormats[index];
+			if (format < VF_SCENE_COUNT)
+			{
+				item.vertexFormatMask |= (1u << format);
+			}
 			IKVertexBufferPtr buffer = vertexData->vertexBuffers[index];
 			const KVertexDefinition::VertexDetail& detail = KVertexDefinition::GetVertexDetail(format);
 			auto inserted = vertexBufferOffsets[format].emplace(buffer, (uint32_t)vertexBufferSizes[format]);
@@ -643,6 +653,7 @@ void KGPUScene::RebuildMeshStateBuffer()
 			const KVertexDefinition::VertexDetail& detail = KVertexDefinition::GetVertexDetail((VertexFormat)i);
 			newMeshState.miscs[KGPUSceneMeshState::VERTEX_BUFFER_OFFSET + i] = subMeshItem.vertexBufferOffset[i] / (uint32_t)detail.vertexSize;
 		}
+		newMeshState.miscs[KGPUSceneMeshState::VERTEX_FORMAT_MASK] = subMeshItem.vertexFormatMask;
 
 		m_MeshStates.push_back(newMeshState);
 	}
@@ -665,20 +676,64 @@ void KGPUScene::RebuildTextureBindings()
 	std::vector<IKFrameBufferPtr> images;
 	std::vector<IKSamplerPtr> samplers;
 	std::vector<KGPUSceneMaterialTextureBinding> materialBindings(m_Materials.size());
+	m_MaterialRecords.clear();
+	m_MaterialRecords.resize(m_Materials.size());
 
 	for (size_t materialIndex = 0; materialIndex < m_Materials.size(); ++materialIndex)
 	{
 		const MaterialItem& materialItem = m_Materials[materialIndex];
 		KGPUSceneMaterialTextureBinding& materialTextureBinding = materialBindings[materialIndex];
+		KGPUSceneMaterialRecord& record = m_MaterialRecords[materialIndex];
+		record.materialType = GPUSCENE_MATERIAL_PBR_METALLIC_ROUGHNESS;
+		record.parameterIndex = static_cast<uint32_t>(materialIndex);
+		record.textureBindingIndex = static_cast<uint32_t>(materialIndex);
+		record.featureFlags = 0;
+		record.shaderVariantID = 0;
 
 		IKMaterialPtr material = materialItem.material;
 		IKMaterialTextureBindingPtr textureBinding = material->GetTextureBinding();
+		if (material->IsDoubleSide())
+		{
+			record.featureFlags |= GPUSCENE_MAT_FLAG_DOUBLE_SIDED;
+		}
+		const IKMaterialParameterPtr parameter = material->GetParameter();
+		if (parameter)
+		{
+			if (parameter->GetValue("diffuseFactor") && parameter->GetValue("specularFactor"))
+			{
+				record.materialType = GPUSCENE_MATERIAL_PBR_SPECULAR_GLOSSINESS;
+				record.featureFlags |= GPUSCENE_MAT_FLAG_SPECULAR_GLOSSINESS;
+			}
+			if (const auto alphaMaskVal = parameter->GetValue("alphaMask"))
+			{
+				if (alphaMaskVal->GetType() == MaterialValueType::FLOAT && alphaMaskVal->GetData() &&
+					*static_cast<const float*>(alphaMaskVal->GetData()) > 0.0f)
+				{
+					record.featureFlags |= GPUSCENE_MAT_FLAG_ALPHA_MASK;
+				}
+			}
+		}
+
 		for (uint32_t slotIndex = 0; slotIndex < MAX_MATERIAL_TEXTURE_BINDING; ++slotIndex)
 		{
 			materialTextureBinding.binding[slotIndex] = UINT32_MAX;
 			IKTexturePtr texture = textureBinding->GetTexture(slotIndex);
 			if (texture)
 			{
+				const bool isVirtual = textureBinding->GetIsVirtualTexture(slotIndex);
+				if (isVirtual)
+				{
+					record.featureFlags |= GPUSCENE_MAT_FLAG_VIRTUAL_TEXTURE;
+				}
+				if (slotIndex < 8)
+				{
+					record.featureFlags |= (1u << slotIndex);
+					texture->WaitForMemory();
+					if (!isVirtual && KPixelFormatHelper::IsSRGBFormat(texture->GetTextureFormat()))
+					{
+						record.featureFlags |= (1u << (8u + slotIndex));
+					}
+				}
 				IKSamplerPtr sampler = textureBinding->GetSampler(slotIndex);
 				auto inserted = textureLocations.emplace(std::make_pair(texture, sampler), (uint32_t)images.size());
 				if (inserted.second)
@@ -707,6 +762,21 @@ void KGPUScene::RebuildTextureBindings()
 	m_MaterialTextureBindingBuffer->InitMemory(bindingBufferSize, materialBindings.empty() ? nullptr : materialBindings.data());
 	m_MaterialTextureBindingBuffer->InitDevice(false, false);
 
+	const uint64_t recordBufferSize = sizeof(KGPUSceneMaterialRecord) * std::max<size_t>(1, m_MaterialRecords.size());
+	m_MaterialRecordBuffer->UnInit();
+	m_MaterialRecordBuffer->InitMemory(recordBufferSize, m_MaterialRecords.empty() ? nullptr : m_MaterialRecords.data());
+	m_MaterialRecordBuffer->InitDevice(false, false);
+	m_MaterialRecordBuffer->SetDebugName("GPUSceneMaterialRecord");
+
+	const uint64_t globalParamBufferSize = sizeof(KGPUScenePBRMaterialParams) * std::max<size_t>(1, m_Materials.size());
+	if (m_GlobalPBRMaterialParamBuffer->GetBufferSize() != globalParamBufferSize)
+	{
+		m_GlobalPBRMaterialParamBuffer->UnInit();
+		m_GlobalPBRMaterialParamBuffer->InitMemory(globalParamBufferSize, nullptr);
+		m_GlobalPBRMaterialParamBuffer->InitDevice(false, false, false);
+		m_GlobalPBRMaterialParamBuffer->SetDebugName("GPUSceneGlobalPBRMaterialParams");
+	}
+
 	for (MegaShaderItem& shader : m_MegaShaders)
 	{
 		shader.fsShader->WaitForDevice();
@@ -734,6 +804,7 @@ void KGPUScene::RebuildTextureBindings()
 void KGPUScene::RebuildInstance()
 {
 	m_Instances.clear();
+	m_InstanceMetadatas.clear();
 
 	for (SceneEntityPtr entity : m_Entities)
 	{
@@ -744,13 +815,22 @@ void KGPUScene::RebuildInstance()
 		newInstance.prevTransform = entity->prevTransform;
 		newInstance.transform = entity->transform;
 	
-		for (const auto& subMesh : entity->subMeshes)
+		for (auto& subMesh : entity->subMeshes)
 		{
+			subMesh.instanceIndex = static_cast<uint32_t>(m_Instances.size());
+
 			newInstance.miscs[KGPUSceneInstance::ENEITY_INDEX] = entity->index;
 			newInstance.miscs[KGPUSceneInstance::SUBMESH_INDEX] = subMesh.meshIndices[0];
 			newInstance.miscs[KGPUSceneInstance::MEGA_SHADER_INDEX] = subMesh.megaShaderIndex;
 			newInstance.miscs[KGPUSceneInstance::SHADER_DRAW_INDEX] = subMesh.shaderDrawIndex;
 			m_Instances.push_back(newInstance);
+
+			KGPUSceneInstanceMetadata metadata;
+			metadata.materialID = subMesh.materialIndex;
+			metadata.lod0MeshStateIndex = subMesh.meshIndices[0];
+			metadata.entityIndex = entity->index;
+			metadata.subMeshSlot = static_cast<uint32_t>(subMesh.slot);
+			m_InstanceMetadatas.push_back(metadata);
 		}
 	}
 
@@ -761,6 +841,18 @@ void KGPUScene::RebuildInstance()
 		m_InstanceDataBuffer->UnInit();
 		m_InstanceDataBuffer->InitMemory(uint64_t(instanceBufferCount) * sizeof(KGPUSceneInstance), nullptr);
 		m_InstanceDataBuffer->InitDevice(false, false, false);
+	}
+
+	if (m_InstanceMetadataBuffer->GetBufferSize() < uint64_t(instanceBufferCount) * sizeof(KGPUSceneInstanceMetadata))
+	{
+		m_InstanceMetadataBuffer->UnInit();
+		m_InstanceMetadataBuffer->InitMemory(uint64_t(instanceBufferCount) * sizeof(KGPUSceneInstanceMetadata), nullptr);
+		m_InstanceMetadataBuffer->InitDevice(false, false);
+		m_InstanceMetadataBuffer->SetDebugName("GPUSceneInstanceMetadata");
+	}
+	if (!m_InstanceMetadatas.empty())
+	{
+		m_InstanceMetadataBuffer->Write(m_InstanceMetadatas.data(), 0, m_InstanceMetadatas.size() * sizeof(KGPUSceneInstanceMetadata));
 	}
 
 	if (m_GroupDataBuffer->GetBufferSize() < uint64_t(instanceBufferCount) * sizeof(uint32_t))
@@ -876,6 +968,11 @@ void KGPUScene::InitializeBuffers()
 	m_InstanceDataBuffer->InitDevice(false, false, false);
 	m_InstanceDataBuffer->SetDebugName("GPUSceneInstanceData");
 
+	KRenderGlobal::RenderDevice->CreateStorageBuffer(m_InstanceMetadataBuffer);
+	m_InstanceMetadataBuffer->InitMemory(sizeof(KGPUSceneInstanceMetadata), nullptr);
+	m_InstanceMetadataBuffer->InitDevice(false, false);
+	m_InstanceMetadataBuffer->SetDebugName("GPUSceneInstanceMetadata");
+
 	KRenderGlobal::RenderDevice->CreateStorageBuffer(m_GroupDataBuffer);
 	m_GroupDataBuffer->InitMemory(sizeof(uint32_t), nullptr);
 	m_GroupDataBuffer->InitDevice(false, false, false);
@@ -919,6 +1016,16 @@ void KGPUScene::InitializeBuffers()
 	m_MaterialTextureBindingBuffer->InitMemory(sizeof(KGPUSceneMaterialTextureBinding), nullptr);
 	m_MaterialTextureBindingBuffer->InitDevice(false, false);
 	m_MaterialTextureBindingBuffer->SetDebugName("GPUSceneMaterialTextureBinding");
+
+	KRenderGlobal::RenderDevice->CreateStorageBuffer(m_MaterialRecordBuffer);
+	m_MaterialRecordBuffer->InitMemory(sizeof(KGPUSceneMaterialRecord), nullptr);
+	m_MaterialRecordBuffer->InitDevice(false, false);
+	m_MaterialRecordBuffer->SetDebugName("GPUSceneMaterialRecord");
+
+	KRenderGlobal::RenderDevice->CreateStorageBuffer(m_GlobalPBRMaterialParamBuffer);
+	m_GlobalPBRMaterialParamBuffer->InitMemory(sizeof(KGPUScenePBRMaterialParams), nullptr);
+	m_GlobalPBRMaterialParamBuffer->InitDevice(false, false, false);
+	m_GlobalPBRMaterialParamBuffer->SetDebugName("GPUSceneGlobalPBRMaterialParams");
 }
 
 void KGPUScene::InitializePipelines()
@@ -1009,10 +1116,13 @@ bool KGPUScene::UnInit()
 	m_EntityMap.clear();
 	m_Entities.clear();
 	m_Instances.clear();
+	m_InstanceMetadatas.clear();
 	m_MeshStates.clear();
+	m_MaterialRecords.clear();
 
 	m_DataDirtyBits = 0;
 	m_MegaBufferRebuilds = 0;
+	m_SnapshotRevision = 0;
 	m_HasBasePassDrawArgs = false;
 
 	for (uint32_t i = 0; i < VF_SCENE_COUNT; ++i)
@@ -1023,9 +1133,12 @@ bool KGPUScene::UnInit()
 	SAFE_UNINIT(m_MegaBuffer.meshStateBuffer);
 
 	SAFE_UNINIT(m_MaterialTextureBindingBuffer);
+	SAFE_UNINIT(m_MaterialRecordBuffer);
+	SAFE_UNINIT(m_GlobalPBRMaterialParamBuffer);
 
 	SAFE_UNINIT(m_SceneStateBuffer);
 	SAFE_UNINIT(m_InstanceDataBuffer);
+	SAFE_UNINIT(m_InstanceMetadataBuffer);
 	SAFE_UNINIT(m_GroupDataBuffer);
 	SAFE_UNINIT(m_DispatchArgsBuffer);
 	SAFE_UNINIT(m_InstanceCullResultBuffer);
@@ -1065,6 +1178,10 @@ void KGPUScene::RebuildDirtyBuffer()
 	{
 		RebuildInstance();
 		RebuildMegaShaderBuffer();
+	}
+	if (m_DataDirtyBits)
+	{
+		++m_SnapshotRevision;
 	}
 	m_DataDirtyBits = 0;
 }
@@ -1235,6 +1352,80 @@ void KGPUScene::UpdateMaterialParameterBuffers(KRHICommandList& commandList)
 			destination = POINTER_OFFSET(destination, megaShader.parameterDataSize);
 		}
 		commandList.UpdateStorageBuffer(megaShader.parametersBuffer, data.data(), 0, static_cast<uint32_t>(data.size()));
+	}
+
+	if (!m_Materials.empty() && m_GlobalPBRMaterialParamBuffer)
+	{
+		auto readFloat = [](const IKMaterialParameterPtr& parameter, const char* name, float defaultValue) -> float
+		{
+			if (!parameter) return defaultValue;
+			const auto value = parameter->GetValue(name);
+			if (!value || value->GetType() != MaterialValueType::FLOAT || !value->GetData()) return defaultValue;
+			return *static_cast<const float*>(value->GetData());
+		};
+		auto readVec4 = [](const IKMaterialParameterPtr& parameter, const char* name, const glm::vec4& defaultValue) -> glm::vec4
+		{
+			if (!parameter) return defaultValue;
+			const auto value = parameter->GetValue(name);
+			if (!value || value->GetType() != MaterialValueType::FLOAT || !value->GetData()) return defaultValue;
+			glm::vec4 result = defaultValue;
+			const uint8_t count = std::min<uint8_t>(value->GetVecSize(), 4);
+			memcpy(&result[0], value->GetData(), sizeof(float) * count);
+			return result;
+		};
+
+		std::vector<KGPUScenePBRMaterialParams> globalParams(m_Materials.size());
+		bool alphaMaskFlagChanged = false;
+		for (size_t i = 0; i < m_Materials.size(); ++i)
+		{
+			const auto material = m_Materials[i].material;
+			const auto parameter = material->GetParameter();
+			KGPUScenePBRMaterialParams& dst = globalParams[i];
+			const bool isSpecGloss = (i < m_MaterialRecords.size()) &&
+				((m_MaterialRecords[i].featureFlags & GPUSCENE_MAT_FLAG_SPECULAR_GLOSSINESS) != 0);
+
+			if (isSpecGloss)
+			{
+				dst.baseColorFactor = readVec4(parameter, "diffuseFactor", glm::vec4(1.0f));
+				dst.specularFactor = readVec4(parameter, "specularFactor", glm::vec4(1.0f));
+			}
+			else
+			{
+				dst.baseColorFactor = readVec4(parameter, "baseColorFactor", glm::vec4(1.0f));
+				dst.specularFactor = glm::vec4(1.0f);
+			}
+			dst.emissiveFactor = readVec4(parameter, "emissiveFactor", glm::vec4(0.0f));
+			dst.metallicFactor = readFloat(parameter, "metallicFactor", 0.0f);
+			dst.roughnessFactor = readFloat(parameter, "roughnessFactor", 1.0f);
+			dst.alphaMask = readFloat(parameter, "alphaMask", 0.0f);
+			dst.alphaMaskCutoff = readFloat(parameter, "alphaMaskCutoff", 0.5f);
+
+			if (i < m_MaterialRecords.size())
+			{
+				const uint32_t prevFlags = m_MaterialRecords[i].featureFlags;
+				if (dst.alphaMask > 0.0f)
+				{
+					m_MaterialRecords[i].featureFlags |= GPUSCENE_MAT_FLAG_ALPHA_MASK;
+				}
+				else
+				{
+					m_MaterialRecords[i].featureFlags &= ~GPUSCENE_MAT_FLAG_ALPHA_MASK;
+				}
+				alphaMaskFlagChanged |= (prevFlags != m_MaterialRecords[i].featureFlags);
+			}
+		}
+
+		const uint64_t requiredBytes = uint64_t(globalParams.size()) * sizeof(KGPUScenePBRMaterialParams);
+		if (m_GlobalPBRMaterialParamBuffer->GetBufferSize() >= requiredBytes)
+		{
+			commandList.UpdateStorageBuffer(m_GlobalPBRMaterialParamBuffer, globalParams.data(), 0, static_cast<uint32_t>(requiredBytes));
+		}
+		if (alphaMaskFlagChanged && m_MaterialRecordBuffer &&
+			m_MaterialRecordBuffer->GetBufferSize() >= uint64_t(m_MaterialRecords.size()) * sizeof(KGPUSceneMaterialRecord))
+		{
+			commandList.UpdateStorageBuffer(m_MaterialRecordBuffer, m_MaterialRecords.data(), 0,
+				static_cast<uint32_t>(m_MaterialRecords.size() * sizeof(KGPUSceneMaterialRecord)));
+		}
 	}
 }
 
@@ -1561,4 +1752,78 @@ void KGPUScene::Reload()
 			pipeline->Reload(false);
 		}
 	}
+}
+
+bool KGPUScene::IsActiveForScene(const IKRenderScene* scene) const
+{
+	return KRenderGlobal::EnableGPUScene && scene != nullptr && scene == m_Scene && !m_SubMeshes.empty();
+}
+
+bool KGPUScene::FindInstance(IKEntity* entity, size_t subMeshSlot, InstanceLookup& outLookup) const
+{
+	outLookup = {};
+	if (!entity) return false;
+	auto it = m_EntityMap.find(entity);
+	if (it == m_EntityMap.end() || !it->second) return false;
+	for (const EntitySubMesh& subMesh : it->second->subMeshes)
+	{
+		if (subMesh.slot == subMeshSlot)
+		{
+			outLookup.gpuSceneInstanceIndex = subMesh.instanceIndex;
+			outLookup.meshStateIndex = subMesh.meshIndices[0];
+			outLookup.materialID = subMesh.materialIndex;
+			return outLookup.gpuSceneInstanceIndex != UINT32_MAX;
+		}
+	}
+	return false;
+}
+
+bool KGPUScene::FindInstanceBySubMesh(IKEntity* entity, const KSubMeshPtr& subMeshPtr, InstanceLookup& outLookup) const
+{
+	outLookup = {};
+	if (!entity || !subMeshPtr) return false;
+	auto it = m_EntityMap.find(entity);
+	if (it == m_EntityMap.end() || !it->second) return false;
+	for (const EntitySubMesh& subMesh : it->second->subMeshes)
+	{
+		if (subMesh.binding && subMesh.binding->GetSubMesh() == subMeshPtr)
+		{
+			outLookup.gpuSceneInstanceIndex = subMesh.instanceIndex;
+			outLookup.meshStateIndex = subMesh.meshIndices[0];
+			outLookup.materialID = subMesh.materialIndex;
+			return outLookup.gpuSceneInstanceIndex != UINT32_MAX;
+		}
+	}
+	return false;
+}
+
+KGPUSceneComputeView KGPUScene::GetComputeResourceView() const
+{
+	KGPUSceneComputeView view;
+	view.valid = KRenderGlobal::EnableGPUScene &&
+		m_Scene != nullptr &&
+		!m_Instances.empty() &&
+		!m_Materials.empty() &&
+		m_MegaBuffer.indexBuffer != nullptr &&
+		m_MegaBuffer.meshStateBuffer != nullptr &&
+		m_InstanceDataBuffer != nullptr &&
+		m_InstanceMetadataBuffer != nullptr &&
+		m_MaterialRecordBuffer != nullptr &&
+		m_GlobalPBRMaterialParamBuffer != nullptr &&
+		m_MaterialTextureBindingBuffer != nullptr;
+	view.snapshotRevision = m_SnapshotRevision;
+	view.instanceCount = static_cast<uint32_t>(m_Instances.size());
+	view.meshStateCount = static_cast<uint32_t>(m_MeshStates.size());
+	view.materialCount = static_cast<uint32_t>(m_Materials.size());
+	view.vertexBuffers = m_MegaBuffer.vertexBuffers;
+	view.indexBuffer = m_MegaBuffer.indexBuffer;
+	view.meshStateBuffer = m_MegaBuffer.meshStateBuffer;
+	view.instanceDataBuffer = m_InstanceDataBuffer;
+	view.instanceMetadataBuffer = m_InstanceMetadataBuffer;
+	view.materialRecordBuffer = m_MaterialRecordBuffer;
+	view.materialParamBuffer = m_GlobalPBRMaterialParamBuffer;
+	view.materialTextureBindingBuffer = m_MaterialTextureBindingBuffer;
+	view.materialTextureImages = &m_MaterialTextureImages;
+	view.materialTextureSamplers = &m_MaterialTextureSamplers;
+	return view;
 }

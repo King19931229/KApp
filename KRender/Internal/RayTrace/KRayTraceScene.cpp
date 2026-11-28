@@ -2,8 +2,9 @@
 #include "KRayTraceManager.h"
 #include "Internal/KRenderGlobal.h"
 #include "Internal/Render/KRenderUtil.h"
-#include "KBase/Interface/Component/IKRenderComponent.h"
-#include "KBase/Interface/Component/IKTransformComponent.h"
+#include "Internal/ECS/Component/KRenderComponent.h"
+#include "Internal/ECS/Component/KTransformComponent.h"
+#include <algorithm>
 
 KRayTraceScene::KRayTraceScene()
 	: m_Scene(nullptr)
@@ -17,6 +18,8 @@ KRayTraceScene::KRayTraceScene()
 	, m_DebugEnable(false)
 	, m_AutoUpdateImageSize(false)
 	, m_bNeedRecreateAS(false)
+	, m_GPUSceneRevision(0)
+	, m_MappingRevision(0)
 {
 	m_OnSceneChangedFunc = std::bind(&KRayTraceScene::OnSceneChanged, this, std::placeholders::_1, std::placeholders::_2);
 	m_OnRenderComponentChangedFunc = std::bind(&KRayTraceScene::OnRenderComponentChanged, this, std::placeholders::_1, std::placeholders::_2);
@@ -29,14 +32,18 @@ KRayTraceScene::~KRayTraceScene()
 	ASSERT_RESULT(m_RaytracePipelineInfos.empty());
 }
 
-uint32_t KRayTraceScene::AddBottomLevelAS(IKAccelerationStructurePtr as, const glm::mat4& transform, IKMaterialTextureBindingPtr textureBinding)
+uint32_t KRayTraceScene::AddBottomLevelAS(IKAccelerationStructurePtr as, const glm::mat4& transform, IKMaterialTextureBindingPtr textureBinding, IKEntity* entity, size_t subMeshSlot, KSubMeshPtr subMesh)
 {
 	uint32_t handle = m_Handles.NewHandle();
-	IKAccelerationStructure::BottomASTransformTuple tuple;
-	tuple.as = as;
-	tuple.transform = transform;
-	tuple.tex = textureBinding;
-	m_BottomASMap[handle] = tuple;
+	BottomASEntry entry;
+	entry.tuple.as = as;
+	entry.tuple.transform = transform;
+	entry.tuple.tex = textureBinding;
+	entry.tuple.customIndex = UINT32_MAX;
+	entry.entity = entity;
+	entry.subMeshSlot = subMeshSlot;
+	entry.subMesh = std::move(subMesh);
+	m_BottomASMap[handle] = std::move(entry);
 	return handle;
 }
 
@@ -56,7 +63,7 @@ bool KRayTraceScene::TransformBottomLevelAS(uint32_t handle, const glm::mat4& tr
 	auto it = m_BottomASMap.find(handle);
 	if (it != m_BottomASMap.end())
 	{
-		it->second.transform = transform;
+		it->second.tuple.transform = transform;
 		return true;
 	}
 	return false;
@@ -65,31 +72,134 @@ bool KRayTraceScene::TransformBottomLevelAS(uint32_t handle, const glm::mat4& tr
 bool KRayTraceScene::ClearBottomLevelAS()
 {
 	m_BottomASMap.clear();
+	m_OrderedHandles.clear();
+	m_InstanceMappings.clear();
 	m_Handles.Clear();
 	return true;
+}
+
+void KRayTraceScene::BuildBottomASListAndMappings(std::vector<IKAccelerationStructure::BottomASTransformTuple>& bottomASs)
+{
+	m_OrderedHandles.clear();
+	m_OrderedHandles.reserve(m_BottomASMap.size());
+	for (const auto& pair : m_BottomASMap)
+	{
+		m_OrderedHandles.push_back(pair.first);
+	}
+	std::sort(m_OrderedHandles.begin(), m_OrderedHandles.end());
+
+	ASSERT_RESULT(m_OrderedHandles.size() < (1u << 24));
+
+	bottomASs.clear();
+	bottomASs.reserve(m_OrderedHandles.size());
+	m_InstanceMappings.clear();
+	m_InstanceMappings.reserve(m_OrderedHandles.size());
+
+	const bool gpuSceneActive = KRenderGlobal::GPUScene.IsActiveForScene(m_Scene);
+	for (uint32_t customIndex = 0; customIndex < static_cast<uint32_t>(m_OrderedHandles.size()); ++customIndex)
+	{
+		const BottomASEntry& entry = m_BottomASMap.at(m_OrderedHandles[customIndex]);
+		IKAccelerationStructure::BottomASTransformTuple tuple = entry.tuple;
+		tuple.customIndex = customIndex;
+		bottomASs.push_back(std::move(tuple));
+
+		KRTInstanceMapping mapping;
+		if (gpuSceneActive && entry.entity)
+		{
+			KGPUScene::InstanceLookup lookup;
+			if (KRenderGlobal::GPUScene.FindInstance(entry.entity, entry.subMeshSlot, lookup) ||
+				(entry.subMesh && KRenderGlobal::GPUScene.FindInstanceBySubMesh(entry.entity, entry.subMesh, lookup)))
+			{
+				mapping.gpuSceneInstanceIndex = lookup.gpuSceneInstanceIndex;
+				mapping.meshStateIndex = lookup.meshStateIndex;
+				mapping.materialID = lookup.materialID;
+				mapping.geometryBase = 0;
+			}
+		}
+		m_InstanceMappings.push_back(mapping);
+	}
+	m_GPUSceneRevision = gpuSceneActive ? KRenderGlobal::GPUScene.GetSnapshotRevision() : 0;
+	++m_MappingRevision;
+}
+
+void KRayTraceScene::UploadInstanceMappingBuffer(KRHICommandList* commandList)
+{
+	if (!m_InstanceMappingBuffer)
+	{
+		KRenderGlobal::RenderDevice->CreateStorageBuffer(m_InstanceMappingBuffer);
+	}
+	const size_t requiredCount = std::max<size_t>(1, m_InstanceMappings.size());
+	const uint64_t requiredBytes = uint64_t(requiredCount) * sizeof(KRTInstanceMapping);
+	const bool needRecreate = m_InstanceMappingBuffer->GetBufferSize() < requiredBytes;
+	if (needRecreate)
+	{
+		if (commandList)
+		{
+			FLUSH_INFLIGHT_RENDER_JOB();
+		}
+		m_InstanceMappingBuffer->UnInit();
+		m_InstanceMappingBuffer->InitMemory(requiredBytes, nullptr);
+		m_InstanceMappingBuffer->InitDevice(false, false);
+		m_InstanceMappingBuffer->SetDebugName(((m_Scene ? m_Scene->GetName() : std::string("RT")) + "_InstanceMapping").c_str());
+	}
+	if (!m_InstanceMappings.empty())
+	{
+		const uint32_t uploadBytes = static_cast<uint32_t>(m_InstanceMappings.size() * sizeof(KRTInstanceMapping));
+		if (commandList && !needRecreate)
+		{
+			commandList->UpdateStorageBuffer(m_InstanceMappingBuffer, m_InstanceMappings.data(), 0, uploadBytes);
+		}
+		else
+		{
+			m_InstanceMappingBuffer->Write(m_InstanceMappings.data(), 0, uploadBytes);
+		}
+	}
+}
+
+void KRayTraceScene::RefreshInstanceMappings(KRHICommandList& commandList)
+{
+	const bool gpuSceneActive = KRenderGlobal::GPUScene.IsActiveForScene(m_Scene);
+	m_InstanceMappings.clear();
+	m_InstanceMappings.reserve(m_OrderedHandles.size());
+	for (uint32_t handle : m_OrderedHandles)
+	{
+		KRTInstanceMapping mapping;
+		auto it = m_BottomASMap.find(handle);
+		if (gpuSceneActive && it != m_BottomASMap.end() && it->second.entity)
+		{
+			const BottomASEntry& entry = it->second;
+			KGPUScene::InstanceLookup lookup;
+			if (KRenderGlobal::GPUScene.FindInstance(entry.entity, entry.subMeshSlot, lookup) ||
+				(entry.subMesh && KRenderGlobal::GPUScene.FindInstanceBySubMesh(entry.entity, entry.subMesh, lookup)))
+			{
+				mapping.gpuSceneInstanceIndex = lookup.gpuSceneInstanceIndex;
+				mapping.meshStateIndex = lookup.meshStateIndex;
+				mapping.materialID = lookup.materialID;
+				mapping.geometryBase = 0;
+			}
+		}
+		m_InstanceMappings.push_back(mapping);
+	}
+	m_GPUSceneRevision = gpuSceneActive ? KRenderGlobal::GPUScene.GetSnapshotRevision() : 0;
+	++m_MappingRevision;
+	UploadInstanceMappingBuffer(&commandList);
 }
 
 void KRayTraceScene::UpdateAccelerationStructure()
 {
 	std::vector<IKAccelerationStructure::BottomASTransformTuple> bottomASs;
-	bottomASs.reserve(m_BottomASMap.size());
-	for (auto it = m_BottomASMap.begin(), itEnd = m_BottomASMap.end(); it != itEnd; ++it)
-	{
-		bottomASs.push_back(it->second);
-	}
+	BuildBottomASListAndMappings(bottomASs);
 	ASSERT_RESULT(m_TopDown->UpdateTopDown(bottomASs));
+	UploadInstanceMappingBuffer(nullptr);
 }
 
 void KRayTraceScene::CreateAccelerationStructure()
 {
 	std::vector<IKAccelerationStructure::BottomASTransformTuple> bottomASs;
-	bottomASs.reserve(m_BottomASMap.size());
-	for (auto it = m_BottomASMap.begin(), itEnd = m_BottomASMap.end(); it != itEnd; ++it)
-	{
-		bottomASs.push_back(it->second);
-	}
+	BuildBottomASListAndMappings(bottomASs);
 	m_TopDown->SetDebugName((m_Scene->GetName() + "_TLAS").c_str());
 	ASSERT_RESULT(m_TopDown->InitTopDown(bottomASs));
+	UploadInstanceMappingBuffer(nullptr);
 }
 
 void KRayTraceScene::DestroyAccelerationStructure()
@@ -145,12 +255,30 @@ void KRayTraceScene::OnSceneChanged(EntitySceneOp op, IKEntity* entity)
 
 		if (op == ESO_ADD)
 		{
-			if (subAS.size() == mtlTex.size())
+			const std::vector<KMaterialSubMeshPtr>& materialSubMeshes = renderComponent->GetMaterialSubMeshs();
+			if (!materialSubMeshes.empty())
+			{
+				for (size_t slot = 0; slot < materialSubMeshes.size(); ++slot)
+				{
+					const KMaterialSubMeshPtr& binding = materialSubMeshes[slot];
+					KSubMeshPtr subMesh = binding ? binding->GetSubMesh() : nullptr;
+					IKAccelerationStructurePtr as = subMesh ? subMesh->GetIKAccelerationStructure() : nullptr;
+					KMaterialRef material = binding ? binding->GetMaterial() : KMaterialRef();
+					IKMaterialTextureBindingPtr tex = material ? material->GetTextureBinding() : nullptr;
+					if (as && tex)
+					{
+						uint32_t handle = AddBottomLevelAS(as, transform, tex, entity, slot, subMesh);
+						m_ASHandles[entity].insert(handle);
+						bottomUpChanged = true;
+					}
+				}
+			}
+			else if (subAS.size() == mtlTex.size() && !subAS.empty())
 			{
 				for (uint32_t idx = 0; idx < subAS.size(); ++idx)
 				{
-						uint32_t handle = AddBottomLevelAS(subAS[idx], transform, mtlTex[idx]);
-						m_ASHandles[entity].insert(handle);					
+					uint32_t handle = AddBottomLevelAS(subAS[idx], transform, mtlTex[idx], entity, idx, nullptr);
+					m_ASHandles[entity].insert(handle);
 				}
 				bottomUpChanged = true;
 			}
@@ -210,22 +338,44 @@ void KRayTraceScene::OnRenderComponentChanged(IKRenderComponent* renderComponent
 		KTransformComponent* transformComponent = nullptr;
 		ASSERT_RESULT(entity->GetComponent(CT_TRANSFORM, &transformComponent));
 
-		std::vector<IKAccelerationStructurePtr> subAS;
-		std::vector<IKMaterialTextureBindingPtr> mtlTex;
-
-		renderComponent->GetAllAccelerationStructure(subAS);
-		renderComponent->GetAllTextrueBinding(mtlTex);
-
+		KRenderComponent* concreteRenderComp = static_cast<KRenderComponent*>(renderComponent);
 		const glm::mat4& transform = transformComponent->GetFinal_RenderThread();
+		const std::vector<KMaterialSubMeshPtr>& materialSubMeshes = concreteRenderComp->GetMaterialSubMeshs();
 
-		if (subAS.size() == mtlTex.size())
+		if (!materialSubMeshes.empty())
 		{
-			for (uint32_t idx = 0; idx < subAS.size(); ++idx)
+			for (size_t slot = 0; slot < materialSubMeshes.size(); ++slot)
 			{
-				uint32_t handle = AddBottomLevelAS(subAS[idx], transform, mtlTex[idx]);
-				m_ASHandles[entity].insert(handle);
+				const KMaterialSubMeshPtr& binding = materialSubMeshes[slot];
+				KSubMeshPtr subMesh = binding ? binding->GetSubMesh() : nullptr;
+				IKAccelerationStructurePtr as = subMesh ? subMesh->GetIKAccelerationStructure() : nullptr;
+				KMaterialRef material = binding ? binding->GetMaterial() : KMaterialRef();
+				IKMaterialTextureBindingPtr tex = material ? material->GetTextureBinding() : nullptr;
+				if (as && tex)
+				{
+					uint32_t handle = AddBottomLevelAS(as, transform, tex, entity, slot, subMesh);
+					m_ASHandles[entity].insert(handle);
+					bottomUpChanged = true;
+				}
 			}
-			bottomUpChanged = true;
+		}
+		else
+		{
+			std::vector<IKAccelerationStructurePtr> subAS;
+			std::vector<IKMaterialTextureBindingPtr> mtlTex;
+
+			renderComponent->GetAllAccelerationStructure(subAS);
+			renderComponent->GetAllTextrueBinding(mtlTex);
+
+			if (subAS.size() == mtlTex.size() && !subAS.empty())
+			{
+				for (uint32_t idx = 0; idx < subAS.size(); ++idx)
+				{
+					uint32_t handle = AddBottomLevelAS(subAS[idx], transform, mtlTex[idx], entity, idx, nullptr);
+					m_ASHandles[entity].insert(handle);
+				}
+				bottomUpChanged = true;
+			}
 		}
 	}
 	else
@@ -354,7 +504,10 @@ bool KRayTraceScene::UnInit()
 	m_RaytracePipelineInfos.clear();
 
 	SAFE_UNINIT(m_CameraBuffer);
+	SAFE_UNINIT(m_InstanceMappingBuffer);
 	SAFE_UNINIT(m_TopDown);
+	m_GPUSceneRevision = 0;
+	m_MappingRevision = 0;
 
 	return true;
 }
@@ -440,6 +593,15 @@ bool KRayTraceScene::Execute(KRHICommandList& commandList)
 		FLUSH_INFLIGHT_RENDER_JOB();
 		RecreateAS();
 	}
+	else if (m_TopDown)
+	{
+		const bool gpuSceneActive = KRenderGlobal::GPUScene.IsActiveForScene(m_Scene);
+		const uint64_t currentGPUSceneRev = gpuSceneActive ? KRenderGlobal::GPUScene.GetSnapshotRevision() : 0;
+		if (m_GPUSceneRevision != currentGPUSceneRev || !m_InstanceMappingBuffer)
+		{
+			RefreshInstanceMappings(commandList);
+		}
+	}
 
 	for (auto it = m_RaytracePipelineInfos.begin(); it != m_RaytracePipelineInfos.end(); ++it)
 	{
@@ -456,4 +618,19 @@ const KCamera* KRayTraceScene::GetCamera()
 IKAccelerationStructurePtr KRayTraceScene::GetTopDownAS()
 {
 	return m_TopDown;
+}
+
+IKStorageBufferPtr KRayTraceScene::GetInstanceMappingBuffer()
+{
+	return m_InstanceMappingBuffer;
+}
+
+uint32_t KRayTraceScene::GetInstanceMappingCount() const
+{
+	return static_cast<uint32_t>(m_InstanceMappings.size());
+}
+
+uint64_t KRayTraceScene::GetMappingRevision() const
+{
+	return m_MappingRevision;
 }

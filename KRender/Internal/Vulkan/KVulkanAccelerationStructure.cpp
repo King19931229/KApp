@@ -21,7 +21,7 @@ KVulkanAccelerationStructure::~KVulkanAccelerationStructure()
 	ASSERT_RESULT(!m_VertexBuffer);
 }
 
-bool KVulkanAccelerationStructure::InitBottomUp(VertexFormat format, IKVertexBufferPtr vertexBuffer, IKIndexBufferPtr indexBuffer)
+bool KVulkanAccelerationStructure::InitBottomUp(VertexFormat format, IKVertexBufferPtr vertexBuffer, IKIndexBufferPtr indexBuffer, uint32_t indexStart, uint32_t indexCount)
 {
 	if (KVulkanGlobal::supportRaytrace)
 	{
@@ -33,14 +33,28 @@ bool KVulkanAccelerationStructure::InitBottomUp(VertexFormat format, IKVertexBuf
 			m_IndexBuffer = vulkanIndexBuffer;
 			m_VertexBuffer = vulkanVertexBuffer;
 
+			const uint32_t totalIndexCount = static_cast<uint32_t>(vulkanIndexBuffer->GetIndexCount());
+			if (indexStart > totalIndexCount)
+			{
+				return false;
+			}
+			const uint32_t effectiveIndexCount = (indexCount == 0) ? (totalIndexCount - indexStart) : indexCount;
+			if (uint64_t(indexStart) + uint64_t(effectiveIndexCount) > totalIndexCount || effectiveIndexCount < 3)
+			{
+				return false;
+			}
+
 			VkDeviceOrHostAddressConstKHR vertexBufferDeviceAddress = {};
 			VkDeviceOrHostAddressConstKHR indexBufferDeviceAddress = {};
 
 			ASSERT_RESULT(KVulkanHelper::GetBufferDeviceAddress(vulkanVertexBuffer->GetVulkanHandle(), vertexBufferDeviceAddress.deviceAddress));
 			ASSERT_RESULT(KVulkanHelper::GetBufferDeviceAddress(vulkanIndexBuffer->GetVulkanHandle(), indexBufferDeviceAddress.deviceAddress));
 
+			const uint32_t indexStride = vulkanIndexBuffer->GetIndexType() == IT_32 ? sizeof(uint32_t) : sizeof(uint16_t);
+			indexBufferDeviceAddress.deviceAddress += static_cast<VkDeviceAddress>(indexStart) * indexStride;
+
 			// Always triangle list for now 
-			uint32_t numTriangles = (uint32_t)vulkanIndexBuffer->GetIndexCount() / 3;
+			uint32_t numTriangles = effectiveIndexCount / 3;
 
 			// Build
 			VkAccelerationStructureGeometryKHR accelerationStructureGeometry = {};
@@ -251,9 +265,12 @@ bool KVulkanAccelerationStructure::BuildTopDown(const std::vector<BottomASTransf
 
 			// https://nvpro-samples.github.io/vk_mini_path_tracer/extras.html#instancesandtransformationmatrices/transformationmatrices
 
+			const uint32_t customIndex = (asTuple.customIndex == UINT32_MAX) ? objIndex : asTuple.customIndex;
+			ASSERT_RESULT(customIndex < (1u << 24));
+
 			VkAccelerationStructureInstanceKHR instance = {};
 			instance.transform = transformMatrix;
-			instance.instanceCustomIndex = (uint32_t)objIndex;
+			instance.instanceCustomIndex = customIndex & 0x00FFFFFFu;
 			instance.mask = 0xFF;
 			instance.instanceShaderBindingTableRecordOffset = 0;
 			instance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;

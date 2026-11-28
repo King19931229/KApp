@@ -19,11 +19,25 @@ KVulkanComputePipeline::KVulkanComputePipeline()
 	, m_DescriptorTicket(nullptr)
 	, m_PipelineLayout(VK_NULL_HANDEL)
 	, m_Pipeline(VK_NULL_HANDEL)
+	, m_LayoutDirty(false)
 {
 }
 
 KVulkanComputePipeline::~KVulkanComputePipeline()
 {
+}
+
+void KVulkanComputePipeline::MarkLayoutDirtyIfChanged(uint32_t location, uint32_t descriptorCount, bool dynamicWrite)
+{
+	if (m_DescriptorLayout == VK_NULL_HANDEL)
+	{
+		return;
+	}
+	auto it = m_LayoutDescriptorCounts.find(location);
+	if (it == m_LayoutDescriptorCounts.end() || it->second != descriptorCount || !dynamicWrite)
+	{
+		m_LayoutDirty = true;
+	}
 }
 
 void KVulkanComputePipeline::BindSampler(uint32_t location, IKFrameBufferPtr target, IKSamplerPtr sampler, bool dynamicWrite)
@@ -37,10 +51,12 @@ void KVulkanComputePipeline::BindSampler(uint32_t location, IKFrameBufferPtr tar
 	newBinding.dynamicWrite = dynamicWrite;
 	newBinding.type = BindingInfo::SAMPLER;
 	m_Bindings[location] = newBinding;
+	MarkLayoutDirtyIfChanged(location, 1, dynamicWrite);
 }
 
 void KVulkanComputePipeline::BindSamplers(uint32_t location, const std::vector<IKFrameBufferPtr>& targets, const std::vector<IKSamplerPtr>& samplers, bool dynamicWrite)
 {
+	ASSERT_RESULT(targets.size() == samplers.size());
 	BindingInfo newBinding;
 	newBinding.image.images = targets;
 	newBinding.image.samplers = samplers;
@@ -50,6 +66,7 @@ void KVulkanComputePipeline::BindSamplers(uint32_t location, const std::vector<I
 	newBinding.dynamicWrite = dynamicWrite;
 	newBinding.type = BindingInfo::SAMPLER;
 	m_Bindings[location] = newBinding;
+	MarkLayoutDirtyIfChanged(location, static_cast<uint32_t>(targets.size()), dynamicWrite);
 }
 
 void KVulkanComputePipeline::BindStorageImage(uint32_t location, IKFrameBufferPtr target, PixelFormat format, ComputeResourceFlags flags, uint32_t mipmap, bool dynamicWrite)
@@ -65,6 +82,7 @@ void KVulkanComputePipeline::BindStorageImage(uint32_t location, IKFrameBufferPt
 	newBinding.dynamicWrite = dynamicWrite;
 	newBinding.type = BindingInfo::IMAGE;
 	m_Bindings[location] = newBinding;
+	MarkLayoutDirtyIfChanged(location, 1, dynamicWrite);
 }
 
 void KVulkanComputePipeline::BindStorageImages(uint32_t location, const std::vector<IKFrameBufferPtr>& targets, PixelFormat format, ComputeResourceFlags flags, uint32_t mipmap, bool dynamicWrite)
@@ -80,6 +98,7 @@ void KVulkanComputePipeline::BindStorageImages(uint32_t location, const std::vec
 	newBinding.dynamicWrite = dynamicWrite;
 	newBinding.type = BindingInfo::IMAGE;
 	m_Bindings[location] = newBinding;
+	MarkLayoutDirtyIfChanged(location, static_cast<uint32_t>(targets.size()), dynamicWrite);
 }
 
 void KVulkanComputePipeline::BindStorageBuffer(uint32_t location, IKStorageBufferPtr buffer, ComputeResourceFlags flags, bool dynamicWrite)
@@ -90,6 +109,7 @@ void KVulkanComputePipeline::BindStorageBuffer(uint32_t location, IKStorageBuffe
 	newBinding.dynamicWrite = dynamicWrite;
 	newBinding.type = BindingInfo::STORAGE_BUFFER;
 	m_Bindings[location] = newBinding;
+	MarkLayoutDirtyIfChanged(location, 1, dynamicWrite);
 }
 
 void KVulkanComputePipeline::BindAccelerationStructure(uint32_t location, IKAccelerationStructurePtr as, bool dynamicWrite)
@@ -99,6 +119,7 @@ void KVulkanComputePipeline::BindAccelerationStructure(uint32_t location, IKAcce
 	newBinding.dynamicWrite = dynamicWrite;
 	newBinding.type = BindingInfo::AS;
 	m_Bindings[location] = newBinding;
+	MarkLayoutDirtyIfChanged(location, 1, dynamicWrite);
 }
 
 void KVulkanComputePipeline::BindUniformBuffer(uint32_t location, IKUniformBufferPtr buffer)
@@ -108,6 +129,7 @@ void KVulkanComputePipeline::BindUniformBuffer(uint32_t location, IKUniformBuffe
 	newBinding.type = BindingInfo::UNIFROM_BUFFER;
 	newBinding.dynamicWrite = true;
 	m_Bindings[location] = newBinding;
+	MarkLayoutDirtyIfChanged(location, 1, true);
 }
 
 void KVulkanComputePipeline::BindDynamicUniformBuffer(uint32_t location)
@@ -116,6 +138,7 @@ void KVulkanComputePipeline::BindDynamicUniformBuffer(uint32_t location)
 	newBinding.type = BindingInfo::DYNAMIC_UNIFROM_BUFFER;
 	newBinding.dynamicWrite = true;
 	m_Bindings[location] = newBinding;
+	MarkLayoutDirtyIfChanged(location, 1, true);
 }
 
 VkWriteDescriptorSet KVulkanComputePipeline::PopulateImageWrite(BindingInfo& binding, VkDescriptorSet dstSet, uint32_t dstBinding)
@@ -213,12 +236,60 @@ VkDescriptorSet KVulkanComputePipeline::Alloc()
 	return set;
 }
 
+bool KVulkanComputePipeline::ValidateDescriptorLimits() const
+{
+	const VkPhysicalDeviceLimits& limits = KVulkanGlobal::deviceProperties.limits;
+	uint64_t samplerCount = 0;
+	uint64_t stageResources = 0;
+	for (const VkDescriptorSetLayoutBinding& layoutBinding : m_LayoutBindings)
+	{
+		stageResources += layoutBinding.descriptorCount;
+		if (layoutBinding.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+		{
+			samplerCount += layoutBinding.descriptorCount;
+		}
+	}
+	bool supported = samplerCount <= limits.maxDescriptorSetSamplers &&
+		samplerCount <= limits.maxDescriptorSetSampledImages &&
+		samplerCount <= limits.maxPerStageDescriptorSamplers &&
+		samplerCount <= limits.maxPerStageDescriptorSampledImages &&
+		stageResources <= limits.maxPerStageResources;
+	if (!supported)
+	{
+		KG_LOGE(LM_RENDER, "Compute pipeline texture descriptor count %llu (total %llu) exceeds device limits",
+			(unsigned long long)samplerCount, (unsigned long long)stageResources);
+	}
+	return supported;
+}
+
+bool KVulkanComputePipeline::CheckRuntimeSamplerBindingsReady() const
+{
+	if (!m_ComputeShader || m_ComputeShader->GetResourceState() != RS_DEVICE_LOADED)
+	{
+		return true;
+	}
+	for (const KShaderInformation::Texture& texture : m_ComputeShader->GetInformation().textures)
+	{
+		if (!texture.runtimeArray)
+		{
+			continue;
+		}
+		auto it = m_Bindings.find(texture.bindingIndex);
+		if (it == m_Bindings.end() || it->second.type != BindingInfo::SAMPLER || it->second.image.images.empty())
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
 bool KVulkanComputePipeline::CreateLayout()
 {
 	uint32_t stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
 
 	m_LayoutBindings.clear();
 	m_StaticWrites.clear();
+	m_LayoutDescriptorCounts.clear();
 
 	m_LayoutBindings.reserve(m_Bindings.size());
 
@@ -232,11 +303,19 @@ bool KVulkanComputePipeline::CreateLayout()
 
 		if (binding.type == BindingInfo::SAMPLER)
 		{
+			if (binding.image.images.empty())
+			{
+				return false;
+			}
 			type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
 			newWrite = PopulateImageWrite(binding, VK_NULL_HANDLE, location);
 		}
 		else if (binding.type == BindingInfo::IMAGE)
 		{
+			if (binding.image.images.empty())
+			{
+				return false;
+			}
 			type = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
 			newWrite = PopulateImageWrite(binding, VK_NULL_HANDLE, location);
 		}
@@ -274,11 +353,20 @@ bool KVulkanComputePipeline::CreateLayout()
 		VkDescriptorSetLayoutBinding newBinding = KVulkanInitializer::CreateDescriptorSetLayoutBinding(type, stageFlags, location, newWrite.descriptorCount);
 
 		m_LayoutBindings.push_back(newBinding);
+		m_LayoutDescriptorCounts[location] = newWrite.descriptorCount;
 
 		if (!binding.dynamicWrite)
 		{
 			m_StaticWrites.push_back(newWrite);
 		}
+	}
+
+	if (!ValidateDescriptorLimits())
+	{
+		m_LayoutBindings.clear();
+		m_StaticWrites.clear();
+		m_LayoutDescriptorCounts.clear();
+		return false;
 	}
 
 	VkDescriptorSetLayoutCreateInfo descriptorSetLayoutCI = {};
@@ -298,7 +386,12 @@ bool KVulkanComputePipeline::CreateLayout()
 
 	if (VK_CHECK_OOM(vkCreatePipelineLayout(KVulkanGlobal::device, &pipelineLayoutCI, nullptr, &m_PipelineLayout)) != VK_SUCCESS) return false;
 	m_DescriptorTicket = static_cast<KVulkanRenderDevice*>(KRenderGlobal::RenderDevice)->GetDescriptorManager().Create(m_DescriptorLayout, m_LayoutBindings, 1, 8, false);
-	return m_DescriptorTicket != nullptr;
+	if (m_DescriptorTicket != nullptr)
+	{
+		m_LayoutDirty = false;
+		return true;
+	}
+	return false;
 }
 
 bool KVulkanComputePipeline::CreatePipeline()
@@ -350,6 +443,10 @@ void KVulkanComputePipeline::DestroyDescriptorSet()
 		vkDestroyPipelineLayout(KVulkanGlobal::device, m_PipelineLayout, nullptr);
 		m_PipelineLayout = VK_NULL_HANDEL;
 	}
+
+	m_LayoutBindings.clear();
+	m_StaticWrites.clear();
+	m_LayoutDescriptorCounts.clear();
 }
 
 void KVulkanComputePipeline::DestroyPipeline()
@@ -364,13 +461,33 @@ void KVulkanComputePipeline::DestroyPipeline()
 bool KVulkanComputePipeline::Init(const char* szShader, const KShaderCompileEnvironment& env, bool async)
 {
 	UnInit();
-	if (KRenderGlobal::ShaderManager.Acquire(ST_COMPUTE, szShader, env, m_ComputeShader, async) && CreateLayout())
+	if (KRenderGlobal::ShaderManager.Acquire(ST_COMPUTE, szShader, env, m_ComputeShader, async))
 	{
-		SetDebugName(m_ComputeShader->GetPath());
-		KRenderGlobal::PipelineManager.AddComputePipeline(this);
-		if (async || EnsurePipeline())
+		bool hasDeferredSamplerArray = false;
+		for (const auto& pair : m_Bindings)
 		{
+			if ((pair.second.type == BindingInfo::SAMPLER || pair.second.type == BindingInfo::IMAGE) &&
+				pair.second.image.images.empty())
+			{
+				hasDeferredSamplerArray = true;
+				break;
+			}
+		}
+		if (hasDeferredSamplerArray)
+		{
+			m_LayoutDirty = true;
+			SetDebugName(m_ComputeShader->GetPath());
+			KRenderGlobal::PipelineManager.AddComputePipeline(this);
 			return true;
+		}
+		if (CreateLayout())
+		{
+			SetDebugName(m_ComputeShader->GetPath());
+			KRenderGlobal::PipelineManager.AddComputePipeline(this);
+			if (async || EnsurePipeline())
+			{
+				return true;
+			}
 		}
 	}
 	UnInit();
@@ -379,16 +496,41 @@ bool KVulkanComputePipeline::Init(const char* szShader, const KShaderCompileEnvi
 
 bool KVulkanComputePipeline::EnsurePipeline()
 {
-	if (m_Pipeline != VK_NULL_HANDLE)
+	if (!m_ComputeShader)
+	{
+		return false;
+	}
+	if (!m_LayoutDirty && m_Pipeline != VK_NULL_HANDLE && m_DescriptorLayout != VK_NULL_HANDEL && m_DescriptorTicket)
 	{
 		return true;
 	}
-	if (m_ComputeShader && m_PipelineLayout != VK_NULL_HANDLE)
+	m_ComputeShader->WaitForDevice();
+	if (m_ComputeShader->GetResourceState() != RS_DEVICE_LOADED)
 	{
-		m_ComputeShader->WaitForDevice();
-		return m_ComputeShader->GetResourceState() == RS_DEVICE_LOADED && CreatePipeline();
+		return false;
 	}
-	return false;
+	if (!CheckRuntimeSamplerBindingsReady())
+	{
+		return false;
+	}
+	if (m_LayoutDirty || m_DescriptorLayout == VK_NULL_HANDEL || m_PipelineLayout == VK_NULL_HANDEL || !m_DescriptorTicket)
+	{
+		if (m_Pipeline != VK_NULL_HANDLE || m_DescriptorLayout != VK_NULL_HANDEL || m_PipelineLayout != VK_NULL_HANDEL)
+		{
+			KVulkanGlobal::DeviceWaitIdle(KVulkanGlobal::device);
+		}
+		DestroyPipeline();
+		DestroyDescriptorSet();
+		if (!CreateLayout())
+		{
+			return false;
+		}
+	}
+	if (m_Pipeline == VK_NULL_HANDLE)
+	{
+		return CreatePipeline();
+	}
+	return true;
 }
 
 bool KVulkanComputePipeline::UnInit()
@@ -396,6 +538,7 @@ bool KVulkanComputePipeline::UnInit()
 	KRenderGlobal::PipelineManager.RemoveComputePipeline(this);
 	DestroyPipeline();
 	DestroyDescriptorSet();
+	m_LayoutDirty = false;
 	m_ComputeShader.Release();
 	return true;
 }
@@ -669,7 +812,10 @@ bool KVulkanComputePipeline::Reload(bool reloadShader)
 			if (!m_ComputeShader->Reload()) return false;
 		}
 		m_ComputeShader->WaitForDevice();
-		return m_ComputeShader->GetResourceState() == RS_DEVICE_LOADED && CreatePipeline();
+		if (m_ComputeShader->GetResourceState() != RS_DEVICE_LOADED) return false;
+		if (!CheckRuntimeSamplerBindingsReady()) return true;
+		DestroyPipeline();
+		return EnsurePipeline();
 	}
 	return false;
 }

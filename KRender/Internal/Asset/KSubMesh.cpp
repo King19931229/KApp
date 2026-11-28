@@ -153,7 +153,7 @@ bool KSubMesh::CreateAccelerationStructure()
 		}
 
 		m_AccelerationStructure->SetDebugName((m_DebugLabel + "_BLAS").c_str());
-		m_AccelerationStructure->InitBottomUp(m_pVertexData->vertexFormats[0], m_pVertexData->vertexBuffers[0], m_IndexData.indexBuffer);
+		m_AccelerationStructure->InitBottomUp(m_pVertexData->vertexFormats[0], m_pVertexData->vertexBuffers[0], m_IndexData.indexBuffer, m_IndexData.indexStart, m_IndexData.indexCount);
 	}
 	else
 	{

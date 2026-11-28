@@ -66,7 +66,7 @@ public:
 	const std::vector<KVulkanRayTraceInstance>& GetInstances() const { return m_Instances; }
 	const std::vector<VkDescriptorImageInfo>& GetTextureDescriptors() const { return m_Textures; }
 
-	virtual bool InitBottomUp(VertexFormat format, IKVertexBufferPtr vertexBuffer, IKIndexBufferPtr indexBuffer);
+	virtual bool InitBottomUp(VertexFormat format, IKVertexBufferPtr vertexBuffer, IKIndexBufferPtr indexBuffer, uint32_t indexStart = 0, uint32_t indexCount = 0);
 	virtual bool InitTopDown(const std::vector<BottomASTransformTuple>& bottomASs);
 	virtual bool UpdateTopDown(const std::vector<BottomASTransformTuple>& bottomASs);
 	virtual bool UnInit();

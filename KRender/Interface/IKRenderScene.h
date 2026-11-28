@@ -37,6 +37,9 @@ struct IKRayTraceScene
 	virtual bool RemoveRaytracePipeline(IKRayTracePipelinePtr& pipeline) = 0;
 	virtual const KCamera* GetCamera() = 0;
 	virtual IKAccelerationStructurePtr GetTopDownAS() = 0;
+	virtual IKStorageBufferPtr GetInstanceMappingBuffer() { return nullptr; }
+	virtual uint32_t GetInstanceMappingCount() const { return 0; }
+	virtual uint64_t GetMappingRevision() const { return 0; }
 };
 typedef std::shared_ptr<IKRayTraceScene> IKRayTraceScenePtr;
 

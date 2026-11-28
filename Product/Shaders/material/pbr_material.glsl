@@ -318,42 +318,24 @@ void WriteVirtualFeedback(vec2 uv, uint binding)
 #endif // VIRTUAL_TEXTURE_FEEDBACK_PASS
 #endif // VIRTUAL_TEXTURE_INPUT
 
-#define MANUAL_SRGB 1
-#define SRGB_FAST_APPROXIMATION 1
+#include "material/material_types.h"
+#include "material/material_evaluate.h"
 
-const float MIN_ROUGHNESS = 0.03;
-const float MIN_REFLECTANCE = 0.04;
-const float EPSILON = 1e-6;
+#define MANUAL_SRGB MATERIAL_MANUAL_SRGB
+#define SRGB_FAST_APPROXIMATION MATERIAL_SRGB_FAST_APPROXIMATION
+
+const float MIN_ROUGHNESS = MATERIAL_MIN_ROUGHNESS;
+const float MIN_REFLECTANCE = MATERIAL_MIN_REFLECTANCE;
+const float EPSILON = MATERIAL_EPSILON;
 
 float ConvertMetallic(vec3 diffuse, vec3 specular, float maxSpecular)
 {
-	float perceivedDiffuse = sqrt(0.299 * diffuse.r * diffuse.r + 0.587 * diffuse.g * diffuse.g + 0.114 * diffuse.b * diffuse.b);
-	float perceivedSpecular = sqrt(0.299 * specular.r * specular.r + 0.587 * specular.g * specular.g + 0.114 * specular.b * specular.b);
-	if (perceivedSpecular < MIN_REFLECTANCE)
-	{
-		return 0.0;
-	}
-	float a = MIN_REFLECTANCE;
-	float b = perceivedDiffuse * (1.0 - maxSpecular) / (1.0 - MIN_REFLECTANCE) + perceivedSpecular - 2.0 * MIN_REFLECTANCE;
-	float c = MIN_REFLECTANCE - perceivedSpecular;
-	float D = max(b * b - 4.0 * a * c, 0.0);
-	return clamp((-b + sqrt(D)) / (2.0 * a), 0.0, 1.0);
+	return MaterialConvertMetallic(diffuse, specular, maxSpecular);
 }
 
 vec4 SRGBtoLINEAR(vec4 srgbIn, bool decoded)
 {
-#if MANUAL_SRGB
-	if (decoded) return srgbIn;
-	#ifdef SRGB_FAST_APPROXIMATION
-	vec3 linOut = pow(srgbIn.xyz,vec3(2.2));
-	#else //SRGB_FAST_APPROXIMATION
-	vec3 bLess = step(vec3(0.04045),srgbIn.xyz);
-	vec3 linOut = mix( srgbIn.xyz/vec3(12.92), pow((srgbIn.xyz+vec3(0.055))/vec3(1.055),vec3(2.4)), bLess );
-	#endif //SRGB_FAST_APPROXIMATION
-	return vec4(linOut,srgbIn.w);
-#else //MANUAL_SRGB
-	return srgbIn;
-#endif //MANUAL_SRGB
+	return MaterialSRGBToLinear(srgbIn, decoded);
 }
 
 MaterialPixelParameters ComputeMaterialPixelParameters(
@@ -427,15 +409,39 @@ MaterialPixelParameters ComputeMaterialPixelParameters(
 	materialParameterReadOffset += 1;
 #endif // GPU_SCENE
 
-	MaterialPixelParameters parameters;
-
+	MaterialPBRParameters pbrParams;
 #if PBR_MATERIAL_SPECULAR_GLOSINESS
-	vec4 baseColorFactor = shading.diffuseFactor;
+	pbrParams.baseColorFactor = shading.diffuseFactor;
+	pbrParams.specularFactor = shading.specularFactor;
+	pbrParams.isSpecularGlossiness = true;
 #else
-	vec4 baseColorFactor = shading.baseColorFactor;
+	pbrParams.baseColorFactor = shading.baseColorFactor;
+	pbrParams.specularFactor = vec4(1.0);
+	pbrParams.isSpecularGlossiness = false;
 #endif
-	vec4 diffuse = vec4(0.0);
+	pbrParams.emissiveFactor = shading.emissiveFactor;
+	pbrParams.metallicFactor = shading.metallicFactor;
+	pbrParams.roughnessFactor = shading.roughnessFactor;
+	pbrParams.alphaMask = shading.alphaMask;
+	pbrParams.alphaMaskCutoff = shading.alphaMaskCutoff;
+
+	MaterialTextureSamples texSamples;
+	texSamples.diffuseSample = vec4(0.0);
+	texSamples.normalSample = vec4(0.5, 0.5, 1.0, 1.0);
+	texSamples.metalRoughnessOrSpecGlossSample = vec4(1.0);
+	texSamples.emissiveSample = vec4(0.0);
+	texSamples.aoSample = vec4(1.0);
+	texSamples.hasDiffuse = false;
+	texSamples.diffuseAlreadyLinear = false;
+	texSamples.hasNormal = false;
+	texSamples.hasMetalRoughnessOrSpecGloss = false;
+	texSamples.specGlossAlreadyLinear = false;
+	texSamples.hasEmissive = false;
+	texSamples.emissiveAlreadyLinear = false;
+	texSamples.hasAO = false;
+
 #if HAS_MATERIAL_TEXTURE0
+	texSamples.hasDiffuse = true;
 #if HAS_VIRTUAL_MATERIAL_TEXTURE0
 	WriteVirtualFeedback(texCoord, 0);
 	float minVirtualMip = round(255.0 * SampleDiffuseLod(texCoord, 0).w);
@@ -444,93 +450,89 @@ MaterialPixelParameters ComputeMaterialPixelParameters(
 	vec4 d0 = SRGBtoLINEAR(SampleFromVirtualTexture(0, texCoord, virtualPageInfo0), false);
 	vec4 virtualPageInfo1 = SampleDiffuseLod(texCoord, ceil(virtualMip));
 	vec4 d1 = SRGBtoLINEAR(SampleFromVirtualTexture(0, texCoord, virtualPageInfo1), false);
-	diffuse = mix(d0, d1, fract(virtualMip));
+	texSamples.diffuseSample = mix(d0, d1, fract(virtualMip));
+	texSamples.diffuseAlreadyLinear = true;
 #else
-	diffuse = SRGBtoLINEAR(SampleDiffuse(texCoord), MATERIAL_TEXTURE0_SRGB != 0);
+	texSamples.diffuseSample = SampleDiffuse(texCoord);
+	texSamples.diffuseAlreadyLinear = (MATERIAL_TEXTURE0_SRGB != 0);
 #endif
-	parameters.baseColor = diffuse.rgb * baseColorFactor.rgb;
-	parameters.opacity = diffuse.a * baseColorFactor.a;
-#else
-	parameters.baseColor = baseColorFactor.rgb;
-	parameters.opacity = baseColorFactor.a;
 #endif
 
-	if (shading.alphaMask > 0 && parameters.opacity < shading.alphaMaskCutoff)
+	float opacity = EvaluatePBRMaterialOpacityCore(pbrParams, texSamples);
+	if (shading.alphaMask > 0 && opacity < shading.alphaMaskCutoff)
 	{
 		discard;
 	}
 
-	parameters.position = worldPos;
-
 #if (TANGENT_BINORMAL_INPUT && HAS_MATERIAL_TEXTURE1)
-	vec3 normalmap = 2.0 * SampleNormal(texCoord).rgb - vec3(1.0);
-	// normalmap.rg = 2.0 * SampleNormal(texCoord).ra - vec2(1.0);
-	// normalmap.b = sqrt(1.0 - dot(normalmap.rg, normalmap.rg));
-	parameters.normal = normalize(worldTangent * normalmap.r
-					  + worldBinormal * normalmap.g
-					  + worldNormal * normalmap.b);
-#else
-	parameters.normal = worldNormal;
+	texSamples.hasNormal = true;
+	texSamples.normalSample = SampleNormal(texCoord);
 #endif
-	parameters.normal *= gl_FrontFacing ? 1.0 : -1.0;
+
+#if PBR_MATERIAL_METAL_ROUGHNESS
+	#if HAS_MATERIAL_TEXTURE2
+	texSamples.hasMetalRoughnessOrSpecGloss = true;
+	texSamples.metalRoughnessOrSpecGlossSample = SampleMetalRoughness(texCoord);
+	#endif
+#endif
+
+#if PBR_MATERIAL_SPECULAR_GLOSINESS
+	#if HAS_MATERIAL_TEXTURE2
+	texSamples.hasMetalRoughnessOrSpecGloss = true;
+	texSamples.metalRoughnessOrSpecGlossSample = SampleSpecularGlosiness(texCoord);
+	texSamples.specGlossAlreadyLinear = (MATERIAL_TEXTURE2_SRGB != 0);
+	#endif
+#endif
+
+#if HAS_MATERIAL_TEXTURE3
+	texSamples.hasEmissive = true;
+	texSamples.emissiveSample = SampleEmissive(texCoord);
+	texSamples.emissiveAlreadyLinear = (MATERIAL_TEXTURE3_SRGB != 0);
+#endif
+
+#if HAS_MATERIAL_TEXTURE4
+	texSamples.hasAO = true;
+	texSamples.aoSample = SampleAO(texCoord);
+#endif
+
+	MaterialEvalInput evalInput;
+	evalInput.worldPos = worldPos;
+	evalInput.geometricNormal = worldNormal;
+	evalInput.shadingNormal = worldNormal;
+#if TANGENT_BINORMAL_INPUT
+	evalInput.tangent = worldTangent;
+	evalInput.bitangent = worldBinormal;
+	evalInput.hasTangentBasis = true;
+#else
+	evalInput.tangent = vec3(0.0);
+	evalInput.bitangent = vec3(0.0);
+	evalInput.hasTangentBasis = false;
+#endif
+	evalInput.uv = texCoord;
+	evalInput.frontFacing = gl_FrontFacing;
+#ifdef GPU_SCENE
+	evalInput.materialID = materialIndex;
+#else
+	evalInput.materialID = 0u;
+#endif
+
+	MaterialSurface surface = EvaluatePBRMaterialCore(evalInput, pbrParams, texSamples);
+
+	MaterialPixelParameters parameters;
+	parameters.position = worldPos;
+	parameters.normal = surface.normal;
+	parameters.baseColor = surface.baseColor;
+	parameters.opacity = surface.opacity;
+	parameters.metal = surface.metallic;
+	parameters.roughness = surface.roughness;
+	parameters.emissive = surface.emissive;
+	parameters.ao = surface.ao;
 
 	vec4 prev = prevWorldToClip * vec4(prevWorldPos, 1.0);
 	vec4 curr = worldToClip * vec4(worldPos, 1.0);
 	vec2 prevUV = 0.5 * (prev.xy / prev.w + vec2(1.0));
 	vec2 currUV = 0.5 * (curr.xy / curr.w + vec2(1.0));
 	parameters.motion = prevUV - currUV;
-
-#if PBR_MATERIAL_METAL_ROUGHNESS
-	parameters.roughness = shading.roughnessFactor;
-	parameters.metal = shading.metallicFactor;
-	#if HAS_MATERIAL_TEXTURE2
-	// Roughness is stored in the 'g' channel, metallic is stored in the 'b' channel.
-	// This layout intentionally reserves the 'r' channel for (optional) occlusion map data
-	vec4 metalRoughness = SampleMetalRoughness(texCoord);
-	parameters.metal *= metalRoughness.b;
-	parameters.roughness *= metalRoughness.g;
-	#else
-	parameters.metal = clamp(parameters.metal, 0.0, 1.0);
-	#endif
-#endif
-
-#if PBR_MATERIAL_SPECULAR_GLOSINESS
-	diffuse = vec4(parameters.baseColor, parameters.opacity);
-	vec3 specular;
-	#if HAS_MATERIAL_TEXTURE2
-	vec4 specularGlosiness = SampleSpecularGlosiness(texCoord);
-	parameters.roughness = 1.0 - specularGlosiness.a * (1.0 - shading.roughnessFactor);
-	specular = SRGBtoLINEAR(specularGlosiness, MATERIAL_TEXTURE2_SRGB != 0).rgb;
-	#else
-	parameters.roughness = shading.roughnessFactor;
-	specular = vec3(1);
-	#endif
-
-	specular *= shading.specularFactor.rgb;
-	float maxSpecular = max(max(specular.r, specular.g), specular.b);
-
-	// Convert metallic value from specular glossiness inputs
-	float metallic = ConvertMetallic(diffuse.rgb, specular, maxSpecular);
-
-	vec3 baseColorDiffusePart = diffuse.rgb * ((1.0 - maxSpecular) / (1 - MIN_REFLECTANCE) / max(1 - metallic, EPSILON));
-	vec3 baseColorSpecularPart = (specular - vec3(MIN_REFLECTANCE) * (1 - metallic)) / max(metallic, EPSILON);
-	
-	parameters.baseColor = vec4(mix(baseColorDiffusePart, baseColorSpecularPart, metallic * metallic), diffuse.a).rgb;
-	parameters.metal = metallic;
-#endif
-	parameters.roughness = clamp(parameters.roughness, MIN_ROUGHNESS, 1.0);
-
-#if HAS_MATERIAL_TEXTURE3
-	parameters.emissive = SRGBtoLINEAR(SampleEmissive(texCoord), MATERIAL_TEXTURE3_SRGB != 0).rgb * shading.emissiveFactor.rgb;
-#else
-	parameters.emissive = shading.emissiveFactor.rgb;
-#endif
-
-#if HAS_MATERIAL_TEXTURE4
-	parameters.ao = SampleAO(texCoord).r;
-#else
-	parameters.ao = 1.0;
-#endif
 
 	return parameters;
 }

@@ -13,6 +13,8 @@ protected:
 
 	std::vector<VkDescriptorSetLayoutBinding> m_LayoutBindings;
 	std::vector<VkWriteDescriptorSet> m_StaticWrites;
+	std::unordered_map<uint32_t, uint32_t> m_LayoutDescriptorCounts;
+	bool m_LayoutDirty;
 
 	VkPipelineLayout m_PipelineLayout;
 	VkPipeline m_Pipeline;
@@ -85,6 +87,9 @@ protected:
 
 	std::string m_Name;
 
+	bool ValidateDescriptorLimits() const;
+	bool CheckRuntimeSamplerBindingsReady() const;
+	void MarkLayoutDirtyIfChanged(uint32_t location, uint32_t descriptorCount, bool dynamicWrite);
 	bool CreateLayout();
 	bool CreatePipeline();
 	bool EnsurePipeline();

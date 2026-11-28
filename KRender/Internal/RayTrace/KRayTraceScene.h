@@ -4,12 +4,30 @@
 #include "Interface/IKRayTracePipeline.h"
 #include "Interface/IKAccelerationStructure.h"
 #include "Internal/Object/KDebugDrawer.h"
+#include "Internal/Asset/KSubMesh.h"
 #include "KBase/Interface/Component/IKRenderComponent.h"
 #include "KBase/Publish/KHandleRetriever.h"
+
+struct KRTInstanceMapping
+{
+	uint32_t gpuSceneInstanceIndex = UINT32_MAX;
+	uint32_t meshStateIndex = UINT32_MAX;
+	uint32_t materialID = UINT32_MAX;
+	uint32_t geometryBase = 0;
+};
+static_assert(sizeof(KRTInstanceMapping) == 16, "Must match GLSL RTInstanceMapping");
 
 class KRayTraceScene : public IKRayTraceScene
 {
 protected:
+	struct BottomASEntry
+	{
+		IKAccelerationStructure::BottomASTransformTuple tuple;
+		IKEntity* entity = nullptr;
+		size_t subMeshSlot = 0;
+		KSubMeshPtr subMesh;
+	};
+
 	IKRenderScene* m_Scene;
 	const KCamera* m_Camera;
 	uint32_t m_Width;
@@ -23,7 +41,12 @@ protected:
 
 	IKAccelerationStructurePtr m_TopDown;
 	KHandleRetriever<uint32_t> m_Handles;
-	std::unordered_map<uint32_t, IKAccelerationStructure::BottomASTransformTuple> m_BottomASMap;
+	std::unordered_map<uint32_t, BottomASEntry> m_BottomASMap;
+	std::vector<uint32_t> m_OrderedHandles;
+	std::vector<KRTInstanceMapping> m_InstanceMappings;
+	IKStorageBufferPtr m_InstanceMappingBuffer;
+	uint64_t m_GPUSceneRevision;
+	uint64_t m_MappingRevision;
 
 	IKUniformBufferPtr m_CameraBuffer;
 
@@ -59,10 +82,14 @@ protected:
 	RenderComponentObserverFunc m_OnRenderComponentChangedFunc;
 	void OnRenderComponentChanged(IKRenderComponent* renderComponent, bool init);
 
-	uint32_t AddBottomLevelAS(IKAccelerationStructurePtr as, const glm::mat4& transform, IKMaterialTextureBindingPtr textureBinding);
+	uint32_t AddBottomLevelAS(IKAccelerationStructurePtr as, const glm::mat4& transform, IKMaterialTextureBindingPtr textureBinding, IKEntity* entity = nullptr, size_t subMeshSlot = 0, KSubMeshPtr subMesh = nullptr);
 	bool RemoveBottomLevelAS(uint32_t handle);
 	bool TransformBottomLevelAS(uint32_t handle, const glm::mat4& transform);
 	bool ClearBottomLevelAS();
+
+	void BuildBottomASListAndMappings(std::vector<IKAccelerationStructure::BottomASTransformTuple>& bottomASs);
+	void UploadInstanceMappingBuffer(KRHICommandList* commandList);
+	void RefreshInstanceMappings(KRHICommandList& commandList);
 
 	void CreateAccelerationStructure();
 	void DestroyAccelerationStructure();
@@ -88,6 +115,9 @@ public:
 
 	virtual const KCamera* GetCamera();
 	virtual IKAccelerationStructurePtr GetTopDownAS();
+	virtual IKStorageBufferPtr GetInstanceMappingBuffer();
+	virtual uint32_t GetInstanceMappingCount() const;
+	virtual uint64_t GetMappingRevision() const;
 
 	void UpdateSize();
 	void Reload();
