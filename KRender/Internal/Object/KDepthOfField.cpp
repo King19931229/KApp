@@ -7,7 +7,7 @@
 #include <limits>
 
 KDepthOfField::KDepthOfField()
-	: m_FStop(1.0f)
+	: m_FStop(15.0f)
 	, m_FocusDistance(200.0f)
 	, m_FocalLength(10.0f)
 	, m_DebugView(DV_FINAL)

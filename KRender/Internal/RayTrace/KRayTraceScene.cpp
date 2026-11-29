@@ -32,7 +32,33 @@ KRayTraceScene::~KRayTraceScene()
 	ASSERT_RESULT(m_RaytracePipelineInfos.empty());
 }
 
-uint32_t KRayTraceScene::AddBottomLevelAS(IKAccelerationStructurePtr as, const glm::mat4& transform, IKMaterialTextureBindingPtr textureBinding, IKEntity* entity, size_t subMeshSlot, KSubMeshPtr subMesh)
+namespace
+{
+	uint32_t ComputeRTInstanceMask(const KMaterialRef& material, const KSubMeshPtr& subMesh)
+	{
+		if (!material || material->GetShadingMode() != MSM_OPAQUE)
+		{
+			return 0x02u;
+		}
+		if (subMesh)
+		{
+			const KVertexData* vertexData = subMesh->GetVertexData();
+			if (vertexData)
+			{
+				for (VertexFormat vf : vertexData->vertexFormats)
+				{
+					if (vf == VF_BLEND_WEIGHTS_INDICES)
+					{
+						return 0x02u;
+					}
+				}
+			}
+		}
+		return 0x01u;
+	}
+}
+
+uint32_t KRayTraceScene::AddBottomLevelAS(IKAccelerationStructurePtr as, const glm::mat4& transform, IKMaterialTextureBindingPtr textureBinding, IKEntity* entity, size_t subMeshSlot, KSubMeshPtr subMesh, uint32_t instanceMask)
 {
 	uint32_t handle = m_Handles.NewHandle();
 	BottomASEntry entry;
@@ -40,6 +66,7 @@ uint32_t KRayTraceScene::AddBottomLevelAS(IKAccelerationStructurePtr as, const g
 	entry.tuple.transform = transform;
 	entry.tuple.tex = textureBinding;
 	entry.tuple.customIndex = UINT32_MAX;
+	entry.tuple.mask = instanceMask;
 	entry.entity = entity;
 	entry.subMeshSlot = subMeshSlot;
 	entry.subMesh = std::move(subMesh);
@@ -267,7 +294,7 @@ void KRayTraceScene::OnSceneChanged(EntitySceneOp op, IKEntity* entity)
 					IKMaterialTextureBindingPtr tex = material ? material->GetTextureBinding() : nullptr;
 					if (as && tex)
 					{
-						uint32_t handle = AddBottomLevelAS(as, transform, tex, entity, slot, subMesh);
+						uint32_t handle = AddBottomLevelAS(as, transform, tex, entity, slot, subMesh, ComputeRTInstanceMask(material, subMesh));
 						m_ASHandles[entity].insert(handle);
 						bottomUpChanged = true;
 					}
@@ -353,7 +380,7 @@ void KRayTraceScene::OnRenderComponentChanged(IKRenderComponent* renderComponent
 				IKMaterialTextureBindingPtr tex = material ? material->GetTextureBinding() : nullptr;
 				if (as && tex)
 				{
-					uint32_t handle = AddBottomLevelAS(as, transform, tex, entity, slot, subMesh);
+					uint32_t handle = AddBottomLevelAS(as, transform, tex, entity, slot, subMesh, ComputeRTInstanceMask(material, subMesh));
 					m_ASHandles[entity].insert(handle);
 					bottomUpChanged = true;
 				}

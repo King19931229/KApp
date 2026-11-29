@@ -1,0 +1,330 @@
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+#define BINDING_RT_INSTANCE_MAPPING              4
+#define BINDING_RT_INSTANCE_DATA                 5
+#define BINDING_RT_MESH_STATE                    6
+#define BINDING_RT_INDEX_DATA                    7
+#define BINDING_RT_POINT_NORMAL_UV               8
+#define BINDING_RT_TANGENT_BINORMAL              9
+
+#define BINDING_GLOBAL_MATERIAL_RECORD           10
+#define BINDING_GLOBAL_MATERIAL_PARAMS           11
+#define BINDING_GLOBAL_MATERIAL_TEXTURE_BINDING  12
+#define BINDING_GLOBAL_MATERIAL_TEXTURES         13
+
+#include "reflection/reflection_common.h"
+#include "material/material_access.h"
+#include "material/material_evaluate.h"
+#include "reflection/rt_surface.h"
+#include "shading/lighting_evaluate.h"
+
+layout(binding = 0) uniform accelerationStructureEXT TopLevelAS;
+
+layout(std430, binding = 1) readonly buffer ReflectionRayBuffer
+{
+	ReflectionRay Rays[];
+};
+
+layout(std430, binding = 2) readonly buffer TraceRayListBuffer
+{
+	uint listRayCount;
+	uint listRayIndices[];
+};
+
+layout(std430, binding = 3) readonly buffer RTIntersectionBuffer
+{
+	RTIntersection Intersections[];
+};
+
+layout(binding = 14) uniform samplerCube DiffuseIrradianceMap;
+layout(binding = 15) uniform samplerCube SpecularIrradianceMap;
+layout(binding = 16) uniform sampler2D IntegrateBRDFMap;
+layout(binding = 17) uniform samplerCube SkyEnvironmentMap;
+
+layout(std430, binding = 18) writeonly buffer ReflectionSampleBuffer
+{
+	ReflectionSample Samples[];
+};
+
+layout(std140, binding = 19) uniform RTShadeParams
+{
+	vec4 sunLightDirAndMaxPBRLod;  // xyz = sun light travel dir (matches GlobalInfo), w = maxPBRLod
+	vec4 sunRadianceAndShadowMaxT; // xyz = sun radiance (default vec3(1.0)), w = shadow ray maxT
+	uvec4 countsAndFlags;          // x = rayCount, y = useRayIndexList, z = shadeFlags, w = debugMode
+	vec4 lodAndIBLParams;          // x = explicitLodOverride (<0 uses ray cone), y = iblDiffuseFactor, z = envMipScale, w = instanceMappingCount
+} shadeParams;
+
+vec3 SanitizeRadiance(vec3 c)
+{
+	if (any(isnan(c)) || any(isinf(c)))
+	{
+		return vec3(0.0);
+	}
+	return max(c, vec3(0.0));
+}
+
+float TraceSpecularSkyVisibility(vec3 worldPos, vec3 geometricNormal, vec3 dir)
+{
+	if (dot(geometricNormal, dir) <= 0.0)
+	{
+		return 0.0;
+	}
+
+	vec3 origin = ComputeAdaptiveOriginOffset(worldPos, geometricNormal, dir);
+	float maxT = max(shadeParams.sunRadianceAndShadowMaxT.w, 1.0);
+
+	rayQueryEXT specRQ;
+	rayQueryInitializeEXT(
+		specRQ,
+		TopLevelAS,
+		gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+		0x01u,
+		origin,
+		1e-4,
+		dir,
+		maxT);
+
+	while (rayQueryProceedEXT(specRQ))
+	{
+	}
+
+	return (rayQueryGetIntersectionTypeEXT(specRQ, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.0;
+}
+
+float TraceSunVisibilityRayQuery(vec3 worldPos, vec3 geometricNormal, vec3 sunDir)
+{
+	if ((shadeParams.countsAndFlags.z & RT_SHADE_FLAG_UNSHADOWED) != 0u)
+	{
+		return 1.0;
+	}
+	if (dot(geometricNormal, sunDir) <= 0.0)
+	{
+		return 0.0;
+	}
+
+	vec3 shadowOrigin = ComputeAdaptiveOriginOffset(worldPos, geometricNormal, sunDir);
+	float shadowMaxT = max(shadeParams.sunRadianceAndShadowMaxT.w, 1.0);
+
+	rayQueryEXT shadowRQ;
+	rayQueryInitializeEXT(
+		shadowRQ,
+		TopLevelAS,
+		gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+		0x01u,
+		shadowOrigin,
+		1e-4,
+		sunDir,
+		shadowMaxT);
+
+	while (rayQueryProceedEXT(shadowRQ))
+	{
+	}
+
+	return (rayQueryGetIntersectionTypeEXT(shadowRQ, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.0;
+}
+
+ivec2 ResolveMaterialPrimaryTextureSize(uint materialID)
+{
+	if (materialID == REFLECTION_INVALID_ID)
+	{
+		return ivec2(1);
+	}
+	MaterialRecordStruct record = GlobalMaterialRecords[materialID];
+	uint flags = record.featureFlags;
+	if ((flags & GPUSCENE_MAT_FLAG_HAS_TEX0) != 0u) return MaterialAccessGetTextureSize(materialID, 0u, 0);
+	if ((flags & GPUSCENE_MAT_FLAG_HAS_TEX1) != 0u) return MaterialAccessGetTextureSize(materialID, 1u, 0);
+	if ((flags & GPUSCENE_MAT_FLAG_HAS_TEX2) != 0u) return MaterialAccessGetTextureSize(materialID, 2u, 0);
+	if ((flags & GPUSCENE_MAT_FLAG_HAS_TEX3) != 0u) return MaterialAccessGetTextureSize(materialID, 3u, 0);
+	if ((flags & GPUSCENE_MAT_FLAG_HAS_TEX4) != 0u) return MaterialAccessGetTextureSize(materialID, 4u, 0);
+	return ivec2(1);
+}
+
+vec3 SampleEnvironmentRadiance(vec3 rayDir, float coneSpreadAngle)
+{
+	float envMipScale = max(shadeParams.lodAndIBLParams.z, 0.0);
+	float envMip = 0.0;
+	if (envMipScale > 0.0 && coneSpreadAngle > 0.0)
+	{
+		ivec2 envSize = textureSize(SkyEnvironmentMap, 0);
+		float baseRes = max(float(max(envSize.x, envSize.y)), 1.0);
+		float maxMip = floor(log2(baseRes));
+		// Convert cone solid spread angle to cubemap texel footprint (unfiltered sky mip only).
+		float texelsPerRad = baseRes / (0.5 * PI);
+		envMip = clamp(log2(max(coneSpreadAngle * envMipScale * texelsPerRad, 1.0)), 0.0, maxMip);
+	}
+	return SanitizeRadiance(textureLod(SkyEnvironmentMap, CUBEMAP_UVW(rayDir), envMip).rgb);
+}
+
+vec3 HashPrimitiveColor(uint primitiveID)
+{
+	uint h = primitiveID * 747796405u + 2891336453u;
+	h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
+	h = (h >> 22u) ^ h;
+	return vec3(
+		float((h >> 0u) & 0xFFu),
+		float((h >> 8u) & 0xFFu),
+		float((h >> 16u) & 0xFFu)) / 255.0;
+}
+
+void StoreInvalidSample(uint rayIndex)
+{
+	ReflectionSample s;
+	s.Li = vec3(0.0);
+	s.confidence = 0.0;
+	s.hitPosition = vec3(0.0);
+	s.hitT = 0.0;
+	s.hitNormal = vec3(0.0);
+	s.state = PackReflectionState(REFLECTION_STATE_INVALID_RAY, REFLECTION_BACKEND_NONE);
+	Samples[rayIndex] = s;
+}
+
+void main()
+{
+	uint tid = gl_GlobalInvocationID.x;
+	uint maxRays = shadeParams.countsAndFlags.x;
+	bool useList = (shadeParams.countsAndFlags.y != 0u);
+	uint activeCount = useList ? min(listRayCount, maxRays) : maxRays;
+	if (tid >= activeCount)
+	{
+		return;
+	}
+
+	uint rayIndex = useList ? listRayIndices[tid] : tid;
+	if (rayIndex >= maxRays)
+	{
+		return;
+	}
+
+	ReflectionRay ray = Rays[rayIndex];
+	RTIntersection hit = Intersections[rayIndex];
+	uint debugMode = shadeParams.countsAndFlags.w;
+
+	if ((hit.flags & RT_INTERSECTION_FLAG_HIT) != 0u)
+	{
+		uint mappingCount = uint(max(shadeParams.lodAndIBLParams.w, 0.0));
+		ReconstructedRTSurface recon = ReconstructRTSurface(ray, hit, mappingCount);
+		if (!recon.valid)
+		{
+			StoreInvalidSample(rayIndex);
+			return;
+		}
+
+		vec3 rayDir = RTSafeNormalize(ray.direction, vec3(0.0, 0.0, -1.0));
+		float texLod = shadeParams.lodAndIBLParams.x;
+		if (texLod < 0.0)
+		{
+			ivec2 texSize = ResolveMaterialPrimaryTextureSize(recon.materialInput.materialID);
+			texLod = ComputeRayConeTextureLOD(
+				rayDir,
+				recon.materialInput.geometricNormal,
+				ray.coneSpreadAngle,
+				hit.hitT,
+				recon.triangleLODConstant,
+				texSize);
+		}
+
+		MaterialSampleContext sampleCtx = MakeExplicitLodSampleContext(texLod);
+		MaterialSurface material = EvaluateMaterial(recon.materialInput, sampleCtx);
+
+		// View vector at hit point Q is toward the reflection ray origin (-ray.direction), never the camera.
+		vec3 V_hit = -rayDir;
+		vec3 N_hit = RTSafeNormalize(material.normal, recon.materialInput.geometricNormal);
+		material.normal = N_hit;
+
+		vec3 sunDir = RTSafeNormalize(-shadeParams.sunLightDirAndMaxPBRLod.xyz, vec3(0.0, 1.0, 0.0));
+		float sunVisibility = TraceSunVisibilityRayQuery(
+			recon.materialInput.worldPos,
+			recon.materialInput.geometricNormal,
+			sunDir);
+
+		float NdotV = clamp(dot(N_hit, V_hit), 0.0, 1.0);
+		vec3 R_hit = normalize(reflect(-V_hit, N_hit));
+		float maxPBRLod = shadeParams.sunLightDirAndMaxPBRLod.w;
+
+		LightingInputs lighting;
+		lighting.sunDirection = sunDir;
+		lighting.sunRadiance = shadeParams.sunRadianceAndShadowMaxT.xyz;
+		lighting.sunVisibility = sunVisibility;
+		lighting.diffuseIrradiance = TextureCubeFixedLod(DiffuseIrradianceMap, CUBEMAP_UVW(N_hit), 0.0).rgb;
+		// Convolve 2nd-bounce specular IBL roughness with incoming ray cone (path-space regularization)
+		// and test 2nd-bounce sky visibility so enclosed interiors do not leak unoccluded HDR skybox peaks.
+		float coneRoughness = sqrt(clamp(ray.coneSpreadAngle * 2.0, 0.0, 1.0));
+		float specIBLRoughness = clamp(sqrt(material.roughness * material.roughness + coneRoughness * coneRoughness), material.roughness, 1.0);
+		float specSkyVis = TraceSpecularSkyVisibility(recon.materialInput.worldPos, recon.materialInput.geometricNormal, R_hit);
+		vec3 openSpecIBL = textureLod(SpecularIrradianceMap, CUBEMAP_UVW(R_hit), specIBLRoughness * maxPBRLod).rgb;
+		vec3 occludedSpecIBL = textureLod(SpecularIrradianceMap, CUBEMAP_UVW(R_hit), maxPBRLod).rgb * 0.45;
+		lighting.prefilteredRadiance = mix(occludedSpecIBL, openSpecIBL, specSkyVis);
+		lighting.integratedBRDF = textureLod(IntegrateBRDFMap, vec2(NdotV, material.roughness), 0.0).rg;
+		lighting.indirectGI = vec3(0.0);
+		lighting.ao = material.ao;
+		lighting.iblDiffuseFactor = shadeParams.lodAndIBLParams.y;
+
+		vec3 outLi = SanitizeRadiance(EvaluateSurfaceLighting(material, V_hit, lighting));
+
+		switch (debugMode)
+		{
+			case RT_SHADE_DEBUG_NONE:
+				break;
+			case RT_SHADE_DEBUG_BASE_COLOR:
+				outLi = material.baseColor;
+				break;
+			case RT_SHADE_DEBUG_SHADING_NORMAL:
+				outLi = N_hit * 0.5 + 0.5;
+				break;
+			case RT_SHADE_DEBUG_GEOMETRIC_NORMAL:
+				outLi = recon.materialInput.geometricNormal * 0.5 + 0.5;
+				break;
+			case RT_SHADE_DEBUG_UV:
+				outLi = vec3(fract(recon.materialInput.uv), 0.0);
+				break;
+			case RT_SHADE_DEBUG_METAL_ROUGHNESS:
+				outLi = vec3(material.metallic, material.roughness, 0.0);
+				break;
+			case RT_SHADE_DEBUG_EMISSIVE:
+				outLi = material.emissive;
+				break;
+			case RT_SHADE_DEBUG_SUN_VISIBILITY:
+				outLi = vec3(sunVisibility);
+				break;
+			case RT_SHADE_DEBUG_TEX_LOD:
+				outLi = vec3(texLod);
+				break;
+			case RT_SHADE_DEBUG_POS_ERROR:
+				outLi = vec3(recon.positionError);
+				break;
+			case RT_SHADE_DEBUG_PRIMITIVE_ID:
+				outLi = HashPrimitiveColor(hit.primitiveID);
+				break;
+		}
+
+		ReflectionSample s;
+		s.Li = outLi;
+		s.confidence = 1.0;
+		s.hitPosition = recon.materialInput.worldPos;
+		s.hitT = hit.hitT;
+		s.hitNormal = recon.materialInput.geometricNormal;
+		s.state = PackReflectionState(REFLECTION_STATE_SURFACE_HIT, REFLECTION_BACKEND_RT);
+		Samples[rayIndex] = s;
+	}
+	else if ((hit.flags & RT_INTERSECTION_FLAG_MISS) != 0u)
+	{
+		vec3 rayDir = RTSafeNormalize(ray.direction, vec3(0.0, 1.0, 0.0));
+		ReflectionSample s;
+		s.Li = (debugMode == RT_SHADE_DEBUG_NONE)
+			? SampleEnvironmentRadiance(rayDir, ray.coneSpreadAngle)
+			: vec3(0.0);
+		s.confidence = 1.0;
+		s.hitPosition = vec3(0.0);
+		s.hitT = ray.tMax;
+		s.hitNormal = -rayDir;
+		s.state = PackReflectionState(REFLECTION_STATE_ENVIRONMENT_HIT, REFLECTION_BACKEND_RT);
+		Samples[rayIndex] = s;
+	}
+	else
+	{
+		StoreInvalidSample(rayIndex);
+	}
+}

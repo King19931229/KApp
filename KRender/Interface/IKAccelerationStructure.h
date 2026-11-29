@@ -11,6 +11,7 @@ struct IKAccelerationStructure
 		glm::mat4 transform;
 		IKMaterialTextureBindingPtr tex;
 		uint32_t customIndex = UINT32_MAX;
+		uint32_t mask = 0xFFu;
 	};
 
 	virtual ~IKAccelerationStructure() {}

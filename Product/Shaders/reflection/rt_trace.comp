@@ -1,0 +1,106 @@
+#extension GL_EXT_ray_query : require
+
+#include "reflection/reflection_common.h"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(binding = 0) uniform accelerationStructureEXT TopLevelAS;
+
+layout(std430, binding = 1) readonly buffer ReflectionRayBuffer
+{
+	ReflectionRay Rays[];
+};
+
+// Optional compacted ray index list for GPU-driven indirect dispatch (Stage 9).
+// When useRayIndexList == 0, rays are indexed linearly by gl_GlobalInvocationID.x.
+layout(std430, binding = 2) readonly buffer TraceRayListBuffer
+{
+	uint listRayCount;
+	uint listRayIndices[];
+};
+
+layout(std430, binding = 3) writeonly buffer RTIntersectionBuffer
+{
+	RTIntersection Intersections[];
+};
+
+layout(std140, binding = 4) uniform RTTraceParams
+{
+	uint rayCount;         // Total ray buffer capacity / linear ray count
+	uint useRayIndexList;  // 0 = linear [0..rayCount), non-zero = indirect list [0..min(listRayCount, rayCount))
+	uint extraRayFlags;    // Additional gl_RayFlags* OR'd with gl_RayFlagsOpaqueEXT
+	uint cullMask;         // TLAS instance cull mask (typically 0xFFu)
+} traceParams;
+
+void StoreEmptyIntersection(uint rayIndex, uint flags, float hitT)
+{
+	RTIntersection emptyHit;
+	emptyHit.instanceCustomIndex = REFLECTION_INVALID_ID;
+	emptyHit.geometryIndex = 0u;
+	emptyHit.primitiveID = 0u;
+	emptyHit.flags = flags;
+	emptyHit.barycentrics = vec2(0.0);
+	emptyHit.hitT = hitT;
+	emptyHit.padding = 0u;
+	Intersections[rayIndex] = emptyHit;
+}
+
+void main()
+{
+	uint tid = gl_GlobalInvocationID.x;
+	uint activeCount = (traceParams.useRayIndexList != 0u)
+		? min(listRayCount, traceParams.rayCount)
+		: traceParams.rayCount;
+	if (tid >= activeCount)
+	{
+		return;
+	}
+
+	uint rayIndex = (traceParams.useRayIndexList != 0u) ? listRayIndices[tid] : tid;
+	if (rayIndex >= traceParams.rayCount)
+	{
+		return;
+	}
+
+	ReflectionRay ray = Rays[rayIndex];
+	float dirLenSq = dot(ray.direction, ray.direction);
+	bool validRay = ((ray.flags & REFLECTION_RAY_FLAG_VALID) != 0u) &&
+		(ray.tMax > ray.tMin) &&
+		(dirLenSq > 1e-8) &&
+		!any(isnan(ray.origin)) && !any(isinf(ray.origin)) &&
+		!any(isnan(ray.direction)) && !any(isinf(ray.direction));
+
+	if (!validRay)
+	{
+		StoreEmptyIntersection(rayIndex, 0u, 0.0);
+		return;
+	}
+
+	vec3 rayDir = ray.direction * inversesqrt(dirLenSq);
+	uint rayFlags = gl_RayFlagsOpaqueEXT | traceParams.extraRayFlags;
+	uint cullMask = (traceParams.cullMask != 0u) ? traceParams.cullMask : 0xFFu;
+
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(rq, TopLevelAS, rayFlags, cullMask, ray.origin, max(ray.tMin, 0.0), rayDir, ray.tMax);
+	while (rayQueryProceedEXT(rq))
+	{
+	}
+
+	if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT)
+	{
+		RTIntersection hit;
+		hit.instanceCustomIndex = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true));
+		hit.geometryIndex = uint(rayQueryGetIntersectionGeometryIndexEXT(rq, true));
+		hit.primitiveID = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
+		hit.flags = RT_INTERSECTION_FLAG_HIT |
+			(rayQueryGetIntersectionFrontFaceEXT(rq, true) ? RT_INTERSECTION_FLAG_FRONT_FACE : 0u);
+		hit.barycentrics = rayQueryGetIntersectionBarycentricsEXT(rq, true);
+		hit.hitT = rayQueryGetIntersectionTEXT(rq, true);
+		hit.padding = 0u;
+		Intersections[rayIndex] = hit;
+	}
+	else
+	{
+		StoreEmptyIntersection(rayIndex, RT_INTERSECTION_FLAG_MISS, ray.tMax);
+	}
+}

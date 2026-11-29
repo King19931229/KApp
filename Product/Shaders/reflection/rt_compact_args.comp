@@ -1,0 +1,212 @@
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "reflection/reflection_common.h"
+
+layout(std430, binding = 0) readonly buffer ReflectionSampleBuffer
+{
+	ReflectionSample Samples[];
+};
+
+layout(std430, binding = 1) buffer TraceRayListBuffer
+{
+	uint listRayCount;
+	uint listRayIndices[];
+};
+
+layout(std430, binding = 2) buffer DispatchIndirectArgsBuffer
+{
+	uint groupCountX;
+	uint groupCountY;
+	uint groupCountZ;
+	uint padding;
+};
+
+layout(std430, binding = 3) buffer DiagnosticsBuffer
+{
+	ReflectionDiagnostics diag;
+};
+
+layout(std140, binding = 4) uniform CompactParams
+{
+	uint rayWidth;
+	uint rayHeight;
+	uint phase;       // 0 = reset, 1 = 2D 8x8 tile compact unresolved, 2 = build DispatchIndirect args, 3 = post-RT stats
+	uint enableDiag;  // 0 = skip diagnostic atomics for peak perf, 1 = populate DiagnosticsBuffer
+} compactParams;
+
+shared uint s_UnresolvedCount;
+shared uint s_GlobalBase;
+shared uint s_SkipCount;
+shared uint s_InvalidCount;
+shared uint s_SSRAcceptedCount;
+shared uint s_RTSurfCount;
+shared uint s_RTEnvCount;
+shared uint s_StillUnresolvedCount;
+
+void main()
+{
+	uint rayCount = compactParams.rayWidth * compactParams.rayHeight;
+	uint localIdx = gl_LocalInvocationIndex;
+
+	if (compactParams.phase == 0u)
+	{
+		if (gl_GlobalInvocationID.x == 0u && gl_GlobalInvocationID.y == 0u)
+		{
+			listRayCount = 0u;
+			groupCountX = 0u;
+			groupCountY = 1u;
+			groupCountZ = 1u;
+			padding = 0u;
+
+			if (compactParams.enableDiag != 0u)
+			{
+				diag.totalRays = rayCount;
+				diag.skippedRoughness = 0u;
+				diag.invalidRays = 0u;
+				diag.ssrAccepted = 0u;
+				diag.rtDispatched = 0u;
+				diag.rtSurfaceHits = 0u;
+				diag.rtEnvHits = 0u;
+				diag.unresolvedAfterAll = 0u;
+			}
+		}
+		return;
+	}
+
+	if (compactParams.phase == 1u)
+	{
+		if (localIdx == 0u)
+		{
+			s_UnresolvedCount = 0u;
+			s_GlobalBase = 0u;
+			s_SkipCount = 0u;
+			s_InvalidCount = 0u;
+			s_SSRAcceptedCount = 0u;
+		}
+		barrier();
+
+		bool inBounds = (gl_GlobalInvocationID.x < compactParams.rayWidth) &&
+		                (gl_GlobalInvocationID.y < compactParams.rayHeight);
+		uint rayIndex = gl_GlobalInvocationID.y * compactParams.rayWidth + gl_GlobalInvocationID.x;
+		bool isUnresolved = false;
+		uint localSlot = 0u;
+
+		if (inBounds)
+		{
+			uint packedState = Samples[rayIndex].state;
+			uint sampleState = UnpackReflectionSampleState(packedState);
+			uint backend = UnpackReflectionBackend(packedState);
+
+			if (sampleState == REFLECTION_STATE_UNRESOLVED)
+			{
+				isUnresolved = true;
+				localSlot = atomicAdd(s_UnresolvedCount, 1u);
+			}
+			else if (compactParams.enableDiag != 0u)
+			{
+				if (sampleState == REFLECTION_STATE_SKIPPED_ROUGHNESS)
+				{
+					atomicAdd(s_SkipCount, 1u);
+				}
+				else if (sampleState == REFLECTION_STATE_INVALID_RAY)
+				{
+					atomicAdd(s_InvalidCount, 1u);
+				}
+				else if (sampleState == REFLECTION_STATE_SURFACE_HIT && backend == REFLECTION_BACKEND_SSR)
+				{
+					atomicAdd(s_SSRAcceptedCount, 1u);
+				}
+			}
+		}
+		barrier();
+
+		// One global atomicAdd per 8x8 tile (64x less contention) + 2D tile-coherent output order for RT warps!
+		if (localIdx == 0u)
+		{
+			if (s_UnresolvedCount > 0u)
+			{
+				s_GlobalBase = atomicAdd(listRayCount, s_UnresolvedCount);
+			}
+			if (compactParams.enableDiag != 0u)
+			{
+				if (s_SkipCount > 0u) atomicAdd(diag.skippedRoughness, s_SkipCount);
+				if (s_InvalidCount > 0u) atomicAdd(diag.invalidRays, s_InvalidCount);
+				if (s_SSRAcceptedCount > 0u) atomicAdd(diag.ssrAccepted, s_SSRAcceptedCount);
+			}
+		}
+		barrier();
+
+		if (isUnresolved)
+		{
+			uint dst = s_GlobalBase + localSlot;
+			if (dst < rayCount)
+			{
+				listRayIndices[dst] = rayIndex;
+			}
+		}
+		return;
+	}
+
+	if (compactParams.phase == 2u)
+	{
+		if (gl_GlobalInvocationID.x == 0u && gl_GlobalInvocationID.y == 0u)
+		{
+			uint clampedCount = min(listRayCount, rayCount);
+			listRayCount = clampedCount;
+			if (compactParams.enableDiag != 0u)
+			{
+				diag.rtDispatched = clampedCount;
+			}
+			// VkDispatchIndirectCommand: groupCountX == 0 safely skips vkCmdDispatchIndirect without CPU readback.
+			groupCountX = (clampedCount + 63u) / 64u;
+			groupCountY = 1u;
+			groupCountZ = 1u;
+			padding = 0u;
+		}
+		return;
+	}
+
+	if (compactParams.phase == 3u)
+	{
+		if (localIdx == 0u)
+		{
+			s_RTSurfCount = 0u;
+			s_RTEnvCount = 0u;
+			s_StillUnresolvedCount = 0u;
+		}
+		barrier();
+
+		if (gl_GlobalInvocationID.x < compactParams.rayWidth &&
+		    gl_GlobalInvocationID.y < compactParams.rayHeight)
+		{
+			uint rayIndex = gl_GlobalInvocationID.y * compactParams.rayWidth + gl_GlobalInvocationID.x;
+			uint packedState = Samples[rayIndex].state;
+			uint sampleState = UnpackReflectionSampleState(packedState);
+			uint backend = UnpackReflectionBackend(packedState);
+
+			if (backend == REFLECTION_BACKEND_RT)
+			{
+				if (sampleState == REFLECTION_STATE_SURFACE_HIT)
+				{
+					atomicAdd(s_RTSurfCount, 1u);
+				}
+				else if (sampleState == REFLECTION_STATE_ENVIRONMENT_HIT)
+				{
+					atomicAdd(s_RTEnvCount, 1u);
+				}
+			}
+			else if (sampleState == REFLECTION_STATE_UNRESOLVED)
+			{
+				atomicAdd(s_StillUnresolvedCount, 1u);
+			}
+		}
+		barrier();
+
+		if (localIdx == 0u)
+		{
+			if (s_RTSurfCount > 0u) atomicAdd(diag.rtSurfaceHits, s_RTSurfCount);
+			if (s_RTEnvCount > 0u) atomicAdd(diag.rtEnvHits, s_RTEnvCount);
+			if (s_StillUnresolvedCount > 0u) atomicAdd(diag.unresolvedAfterAll, s_StillUnresolvedCount);
+		}
+	}
+}

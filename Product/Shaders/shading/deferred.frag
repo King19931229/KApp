@@ -23,7 +23,7 @@ layout(binding = BINDING_TEXTURE12) uniform sampler2D integrateBRDF;
 layout(location = 0) out vec4 outColor;
 
 #include "gbuffer.h"
-#include "pbr.h"
+#include "lighting_evaluate.h"
 
 void DecodeGBuffer(in vec2 uv, out vec3 worldPos, out vec3 worldNormal, out vec2 motion, out vec3 baseColor, out vec3 emissive, out float metal, out float roughness, out float ao)
 {
@@ -76,17 +76,7 @@ void main()
 	vec3 R = normalize(reflect(-V, N));
 	vec3 L = normalize(-global.sunLightDirAndMaxPBRLod.xyz);
 
-	float NdotL = max(dot(N, L), 0.0);
 	float NdotV = max(dot(N, V), 0.0);
-
-	vec3 F0 = vec3(0.04);
-	F0 = mix(F0, albedo, metallic);
-
-	vec3 F = FresnelSchlickRoughness(NdotV, F0, roughness);
-
-	vec3 kS = F;
-	vec3 kD = vec3(1.0) - kS;
-	kD *= 1.0 - metallic;
 
 	// shadow combine
 	float shadow = texture(shadowMask, screenCoord).r;
@@ -94,46 +84,52 @@ void main()
 	// IBL
 	float MAX_REFLECTION_LOD = global.sunLightDirAndMaxPBRLod.w;
 	vec3 irradiance = TextureCubeFixed(diffuseIrradiance, CUBEMAP_UVW(N)).rgb;
-	vec3 diffuseIBL = irradiance * albedo;
 
 	vec3 prefilteredColor = textureLod(specularIrradiance, CUBEMAP_UVW(R), roughness * MAX_REFLECTION_LOD).rgb;   
 	vec4 ssr = texture(ssrMask, screenCoord);
 	prefilteredColor = mix(prefilteredColor, ssr.rgb, ssr.a);
 
 	vec2 envBRDF = texture(integrateBRDF, vec2(NdotV, roughness)).rg;
-	vec3 specularIBL = prefilteredColor * (F * envBRDF.x + envBRDF.y);
 
-	vec3 ambient = (shadow * IBL_FACTOR * kD * diffuseIBL + specularIBL);
+	MaterialSurface surface;
+	surface.baseColor = albedo;
+	surface.normal = N;
+	surface.emissive = emissive;
+	surface.metallic = metallic;
+	surface.roughness = roughness;
+	surface.ao = ao;
+	surface.opacity = 1.0;
 
-	// DirectLight
-	// cook-torrance brdf
-	vec3 H = normalize(V + L);
-	float VdotH = max(dot(V, H), 0.0);
+	LightingInputs lighting;
+	lighting.sunDirection = L;
+	lighting.sunRadiance = vec3(1.0);
+	lighting.sunVisibility = shadow;
+	lighting.diffuseIrradiance = irradiance;
+	lighting.prefilteredRadiance = prefilteredColor;
+	lighting.integratedBRDF = envBRDF;
+	lighting.indirectGI = texture(giMask, screenCoord).rgb;
+	lighting.ao = ao;
+	lighting.iblDiffuseFactor = IBL_FACTOR;
 
-	float NDF = DistributionGGX(N, H, roughness * roughness);
-	float G = GeometrySmithGGXJoint(N, V, L, roughness * roughness); // G = GeometrySmithGGX(N, V, 0.0), roughness);
-	F = FresnelSchlick(VdotH, F0); // F = FresnelSchlick(NdotV, F0);
+	SurfaceLightingResult lightingResult = EvaluateSurfaceLightingDetailed(surface, V, lighting);
 
-	vec3 numerator = NDF * G * F;
-	float denominator = 4.0 * NdotV * NdotL;
-	vec3 diffuseLight = (vec3(1.0) - F) * (1.0 - metallic) * albedo / PI;
-	vec3 specularLight = numerator / max(denominator, 0.001);
+	float NdotL = lightingResult.direct.NdotL;
+	float VdotH = lightingResult.direct.VdotH;
+	float NDF = lightingResult.direct.NDF;
+	float G = lightingResult.direct.G;
+	vec3 F = lightingResult.direct.F;
+	vec3 kS = lightingResult.ibl.kS;
+	vec3 kD = lightingResult.ibl.kD;
+	vec3 diffuseIBL = lightingResult.ibl.diffuseIBL;
+	vec3 specularIBL = lightingResult.ibl.specularIBL;
+	vec3 diffuseLight = lightingResult.direct.diffuse;
+	vec3 specularLight = lightingResult.direct.specular;
+	vec3 Lo = lightingResult.direct.unshadowedLo;
+	vec3 direct = lightingResult.direct.shadowedLo;
+	vec3 ambient = lightingResult.ambientAO;
+	vec3 indirect = lightingResult.indirectAO;
 
-	vec3 Lo = vec3(0.0);
-	vec3 radiance = vec3(1.0);
-	Lo += (diffuseLight + specularLight) * radiance * NdotL;
-	vec3 direct = Lo;
-
-	// calculate per-light radiance
-	// ...
-
-	direct *= shadow;
-	ambient *= ao;
-
-	vec3 indirect = texture(giMask, screenCoord).rgb;
-	indirect *= ao;
-
-	vec3 final = direct + indirect + emissive + ambient;
+	vec3 final = lightingResult.totalRadiance;
 
 	vec4 scattering = texture(scatteringMask, screenCoord);
 	final = final * scattering.a + scattering.rgb;

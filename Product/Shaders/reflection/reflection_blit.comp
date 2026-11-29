@@ -1,0 +1,85 @@
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+// Direct Compute port of ssr_blit.frag with 7x7 OUTLIER_REMOVAL firefly clamping
+// accelerated via 14x14 workgroup shared-memory tile cache (~49x fewer global image loads).
+
+layout(binding = 0) uniform sampler2D GBuffer0;
+layout(binding = 1, rgba16f) uniform readonly image2D InFinalColor;
+layout(binding = 2, rgba16f) uniform readonly image2D InFinalMoments; // rgb = squaredMean, a = tspp / 255
+layout(binding = 3, rgba16f) uniform writeonly image2D OutHistoryColor;
+layout(binding = 4, rgba16f) uniform writeonly image2D OutHistoryMoments;
+layout(binding = 5, rgba16f) uniform writeonly image2D OutHistoryNormalDepth;
+layout(binding = 6, rgba16f) uniform writeonly image2D OutAtrousSeed;
+
+layout(std140, binding = 7) uniform BlitParams
+{
+	uvec4 sizeAndFlags; // x = fullWidth, y = fullHeight, z = enableOutlierRemoval, w = reserved
+} blitParams;
+
+// 8x8 tile + 3-pixel apron on each side = 14x14 = 196 texels loaded by 64 threads (~3 loads/thread).
+shared vec4 s_TileColor[14][14];
+
+void main()
+{
+	ivec2 fullSize = ivec2(int(blitParams.sizeAndFlags.x), int(blitParams.sizeAndFlags.y));
+	ivec2 groupOrigin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(3);
+
+	uint localIdx = gl_LocalInvocationIndex;
+	for (uint idx = localIdx; idx < 196u; idx += 64u)
+	{
+		uint ty = idx / 14u;
+		uint tx = idx - ty * 14u;
+		ivec2 loadCoord = clamp(groupOrigin + ivec2(int(tx), int(ty)), ivec2(0), fullSize - ivec2(1));
+		s_TileColor[ty][tx] = imageLoad(InFinalColor, loadCoord);
+	}
+	barrier();
+
+	if (gl_GlobalInvocationID.x >= blitParams.sizeAndFlags.x || gl_GlobalInvocationID.y >= blitParams.sizeAndFlags.y)
+	{
+		return;
+	}
+
+	ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 localCenter = ivec2(gl_LocalInvocationID.xy) + ivec2(3);
+
+	vec4 rawVal = s_TileColor[localCenter.y][localCenter.x];
+	vec4 finalVal = rawVal;
+	vec4 moments = imageLoad(InFinalMoments, coord);
+	vec3 squaredFinal = max(moments.rgb, vec3(0.0));
+	vec3 variance = max(vec3(0.0), squaredFinal - rawVal.rgb * rawVal.rgb);
+
+	if (blitParams.sizeAndFlags.z != 0u && finalVal.a > 1e-4)
+	{
+		vec4 mean = vec4(0.0);
+		vec4 sqMean = vec4(0.0);
+		const float invN = 1.0 / 49.0;
+		for (int dy = -3; dy <= 3; ++dy)
+		{
+			for (int dx = -3; dx <= 3; ++dx)
+			{
+				vec4 v = s_TileColor[localCenter.y + dy][localCenter.x + dx];
+				mean += v * invN;
+				sqMean += v * v * invN;
+			}
+		}
+		vec4 localVar = max(vec4(0.0), sqMean - mean * mean);
+		vec4 localStd = sqrt(localVar);
+		vec4 minColor = max(mean - localStd, vec4(0.0));
+		vec4 maxColor = mean + localStd;
+		finalVal = clamp(finalVal, minColor, maxColor);
+		// Only clip extreme >1.5 sigma fireflies in history (prevents 7x7 blur feedback while staying firefly-free).
+		rawVal = clamp(rawVal, max(mean - 1.5 * localStd, vec4(0.0)), mean + 1.5 * localStd);
+	}
+
+	vec3 outSquared = variance + rawVal.rgb * rawVal.rgb;
+
+	ivec2 gbSize = textureSize(GBuffer0, 0);
+	vec2 uv = (vec2(coord) + vec2(0.5)) / vec2(fullSize);
+	ivec2 gbPixel = clamp(ivec2(uv * vec2(gbSize)), ivec2(0), gbSize - ivec2(1));
+	vec4 g0 = texelFetch(GBuffer0, gbPixel, 0);
+
+	imageStore(OutHistoryColor, coord, rawVal);
+	imageStore(OutHistoryMoments, coord, vec4(outSquared, moments.a));
+	imageStore(OutHistoryNormalDepth, coord, g0);
+	imageStore(OutAtrousSeed, coord, finalVal);
+}

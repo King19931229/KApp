@@ -477,12 +477,36 @@ void InitQEM(IKEnginePtr engine)
 namespace
 {
 	constexpr char ExampleSceneDirectory[] = "Models/scenes";
+	constexpr char KhronosSampleDirectory[] = "Models/glTF-Sample-Models/2.0";
 	constexpr float ExampleSceneSize = 1000.0f;
 	constexpr int NoScene = -1;
 	constexpr int StartupScene = -2;
 
+	struct ExampleSceneAsset
+	{
+		std::string label;
+		std::string resourcePath;
+	};
+
+	std::string GetExampleSceneLabel(const std::string& resourceDirectory, const std::string& relativePath)
+	{
+		if (resourceDirectory == KhronosSampleDirectory)
+		{
+			const size_t modelEnd = relativePath.find('/');
+			const size_t variantEnd = modelEnd == std::string::npos ? std::string::npos : relativePath.find('/', modelEnd + 1);
+			if (modelEnd != std::string::npos && variantEnd != std::string::npos)
+			{
+				const std::string modelName = relativePath.substr(0, modelEnd);
+				const std::string variant = relativePath.substr(modelEnd + 1, variantEnd - modelEnd - 1);
+				return "glTF 2.0 / " + modelName + " / " + variant;
+			}
+			return "glTF 2.0 / " + relativePath;
+		}
+		return relativePath;
+	}
+
 	void CollectExampleScenes(const std::string& directory, const std::string& relativeDirectory,
-		std::vector<std::string>& scenes)
+		const std::string& resourceDirectory, std::vector<ExampleSceneAsset>& scenes)
 	{
 		auto visit = [&](const char* entryName, bool isDirectory, bool isFile)
 		{
@@ -492,7 +516,7 @@ namespace
 			const std::string relativePath = relativeDirectory.empty() ? name : relativeDirectory + "/" + name;
 			if (isDirectory)
 			{
-				CollectExampleScenes(directory + "/" + name, relativePath, scenes);
+				CollectExampleScenes(directory + "/" + name, relativePath, resourceDirectory, scenes);
 			}
 			else if (isFile)
 			{
@@ -502,7 +526,7 @@ namespace
 				std::string ext = name.substr(dot);
 				std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 				if (ext == ".gltf" || ext == ".glb")
-					scenes.push_back(relativePath);
+					scenes.push_back({ GetExampleSceneLabel(resourceDirectory, relativePath), resourceDirectory + "/" + relativePath });
 			}
 		};
 
@@ -538,9 +562,9 @@ namespace
 #endif
 	}
 
-	std::vector<std::string> FindExampleScenes()
+	std::vector<ExampleSceneAsset> FindExampleScenes()
 	{
-		std::vector<std::string> scenes;
+		std::vector<ExampleSceneAsset> scenes;
 		IKFileSystemPtr resources = KFileSystem::Manager->GetFileSystem(FSD_RESOURCE);
 		KFileSystemPtrList sources;
 		if (resources)
@@ -552,12 +576,27 @@ namespace
 		}
 		for (const IKFileSystemPtr& source : sources)
 		{
-			std::string fullPath;
-			if (source->GetType() == FST_NATIVE && source->FullPath(ExampleSceneDirectory, fullPath))
-				CollectExampleScenes(fullPath, "", scenes);
+			if (source->GetType() != FST_NATIVE)
+				continue;
+
+			const char* directories[] = { ExampleSceneDirectory, KhronosSampleDirectory };
+			for (const char* resourceDirectory : directories)
+			{
+				std::string fullPath;
+				if (source->FullPath(resourceDirectory, fullPath))
+					CollectExampleScenes(fullPath, "", resourceDirectory, scenes);
+			}
 		}
-		std::sort(scenes.begin(), scenes.end());
-		scenes.erase(std::unique(scenes.begin(), scenes.end()), scenes.end());
+		std::sort(scenes.begin(), scenes.end(), [](const ExampleSceneAsset& left, const ExampleSceneAsset& right)
+		{
+			if (left.label != right.label)
+				return left.label < right.label;
+			return left.resourcePath < right.resourcePath;
+		});
+		scenes.erase(std::unique(scenes.begin(), scenes.end(), [](const ExampleSceneAsset& left, const ExampleSceneAsset& right)
+		{
+			return left.resourcePath == right.resourcePath;
+		}), scenes.end());
 		return scenes;
 	}
 
@@ -622,17 +661,17 @@ namespace
 		return GetSceneBound(scene, bound);
 	}
 
-	bool LoadExampleScene(IKEngine& engine, const std::string& relativePath)
+	bool LoadExampleScene(IKEngine& engine, const ExampleSceneAsset& asset)
 	{
 		IKEntityPtr entity = KECS::EntityManager->CreateEntity();
 		IKRenderComponent* render = nullptr;
 		IKTransformComponent* transform = nullptr;
 		KAABBBox bound;
 		if (entity->RegisterComponent(CT_TRANSFORM, &transform) && entity->RegisterComponent(CT_RENDER, &render) &&
-			render->InitAsAsset(std::string(ExampleSceneDirectory) + "/" + relativePath, false) &&
+			render->InitAsAsset(asset.resourcePath, false) &&
 			render->GetLocalBound(bound) && !bound.IsNull())
 		{
-			entity->SetName(relativePath);
+			entity->SetName(asset.label);
 			const glm::vec3 extent = bound.GetExtend();
 			const float longestEdge = std::max({ extent.x, extent.y, extent.z });
 			const float scale = longestEdge > 0.0f ? ExampleSceneSize / longestEdge : 0.0f;
@@ -657,7 +696,7 @@ namespace
 	class ExampleScenePicker
 	{
 		IKEngine& m_Engine;
-		const std::vector<std::string> m_Scenes;
+		const std::vector<ExampleSceneAsset> m_Scenes;
 		int m_CurrentScene;
 		int m_FailedScene = NoScene;
 		float m_SceneScale = 1.0f;
@@ -715,7 +754,7 @@ namespace
 		void Draw()
 		{
 			ImGui::SetNextWindowPos(ImVec2(16, 48), ImGuiCond_FirstUseEver);
-			if (ImGui::Begin("Vulkan Example Scenes", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+			if (ImGui::Begin("Vulkan & glTF Sample Scenes", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
 			{
 				if (m_SwitchPending.load())
 				{
@@ -723,10 +762,10 @@ namespace
 				}
 				else
 				{
-					const char* current = m_CurrentScene >= 0 ? m_Scenes[m_CurrentScene].c_str() :
+					const char* current = m_CurrentScene >= 0 ? m_Scenes[m_CurrentScene].label.c_str() :
 						(m_CurrentScene == StartupScene ? "Startup scene" : "None");
 					int requested = m_CurrentScene;
-					ImGui::SetNextItemWidth(300.0f);
+					ImGui::SetNextItemWidth(440.0f);
 					if (ImGui::BeginCombo("Scene", current, ImGuiComboFlags_HeightLarge))
 					{
 						if (ImGui::Selectable("None", m_CurrentScene == NoScene))
@@ -734,7 +773,7 @@ namespace
 						for (int i = 0; i < static_cast<int>(m_Scenes.size()); ++i)
 						{
 							const bool selected = i == m_CurrentScene;
-							if (ImGui::Selectable(m_Scenes[i].c_str(), selected))
+							if (ImGui::Selectable(m_Scenes[i].label.c_str(), selected))
 								requested = i;
 							if (selected)
 								ImGui::SetItemDefaultFocus();
@@ -742,9 +781,9 @@ namespace
 						ImGui::EndCombo();
 					}
 					if (m_Scenes.empty())
-						ImGui::TextUnformatted("No glTF scenes in Models/scenes.");
+						ImGui::TextUnformatted("No scenes in Models/scenes or Khronos glTF samples.");
 					if (m_FailedScene != NoScene)
-						ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "Could not load %s", m_Scenes[m_FailedScene].c_str());
+						ImGui::TextColored(ImVec4(1.0f, 0.45f, 0.35f, 1.0f), "Could not load %s", m_Scenes[m_FailedScene].label.c_str());
 					float requestedScale = m_SceneScale;
 					bool frameScene = false;
 					if (m_CurrentScene >= 0)

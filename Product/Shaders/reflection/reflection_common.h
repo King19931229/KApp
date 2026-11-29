@@ -15,9 +15,52 @@
 #define REFLECTION_BACKEND_SSR              1u
 #define REFLECTION_BACKEND_RT               2u
 
+// ReflectionMode (must match KScreenSpaceReflection::ReflectionMode)
+#define REFLECTION_MODE_DISABLED            0u
+#define REFLECTION_MODE_SSR                 1u
+#define REFLECTION_MODE_RTR                 2u
+#define REFLECTION_MODE_HYBRID              3u
+
+// Reflection Debug Views (output in Compose/Reuse)
+#define REFLECTION_DEBUG_NONE               0u
+#define REFLECTION_DEBUG_BACKEND            1u
+#define REFLECTION_DEBUG_CONFIDENCE         2u
+#define REFLECTION_DEBUG_HIT_T              3u
+#define REFLECTION_DEBUG_RAY_PDF            4u
+#define REFLECTION_DEBUG_RAW_LI             5u
+#define REFLECTION_DEBUG_RT_SUN_VIS         6u
+
+// ReflectionRay::flags bits
+#define REFLECTION_RAY_FLAG_VALID           (1u << 0u)
+
+// RayGen flags
+#define REFLECTION_RAYGEN_FLAG_USE_VNDF         (1u << 0u)
+#define REFLECTION_RAYGEN_FLAG_ENABLE_JITTER    (1u << 1u)
+
+// SSR flags
+#define REFLECTION_SSR_FLAG_FORCE_MISS      (1u << 0u)
+#define REFLECTION_SSR_FLAG_HYBRID_FAST     (1u << 1u)
+
 // RTIntersection::flags bits
 #define RT_INTERSECTION_FLAG_HIT            (1u << 0u)
 #define RT_INTERSECTION_FLAG_FRONT_FACE     (1u << 1u)
+#define RT_INTERSECTION_FLAG_MISS           (1u << 2u)
+
+// RTShadeParams flags
+#define RT_SHADE_FLAG_UNSHADOWED            (1u << 0u)
+
+// RTShadeParams debug modes
+#define RT_SHADE_DEBUG_NONE                 0u
+#define RT_SHADE_DEBUG_BASE_COLOR           1u
+#define RT_SHADE_DEBUG_SHADING_NORMAL       2u
+#define RT_SHADE_DEBUG_GEOMETRIC_NORMAL     3u
+#define RT_SHADE_DEBUG_UV                   4u
+#define RT_SHADE_DEBUG_METAL_ROUGHNESS      5u
+#define RT_SHADE_DEBUG_EMISSIVE             6u
+#define RT_SHADE_DEBUG_SUN_VISIBILITY       7u
+#define RT_SHADE_DEBUG_TEX_LOD              8u
+#define RT_SHADE_DEBUG_POS_ERROR            9u
+#define RT_SHADE_DEBUG_PRIMITIVE_ID         10u
 
 uint PackReflectionState(uint sampleState, uint backend)
 {
@@ -32,6 +75,23 @@ uint UnpackReflectionSampleState(uint packedState)
 uint UnpackReflectionBackend(uint packedState)
 {
 	return (packedState >> 8u) & 0xFFu;
+}
+
+// Compute ray cone spread angle incorporating origin roughness (for RT texture LOD).
+float ComputeReflectionConeSpreadAngle(float pixelSpreadAngle, float roughness)
+{
+	float r2 = clamp(roughness, 0.0, 1.0);
+	r2 *= r2;
+	return max(pixelSpreadAngle, 1e-4) + r2 * 0.5;
+}
+
+// Adaptive geometric-normal origin offset preventing both near contact leaks and far FP32 self-intersection.
+vec3 ComputeAdaptiveOriginOffset(vec3 worldPos, vec3 geometricNormal, vec3 rayDir)
+{
+	float coordScale = max(max(abs(worldPos.x), abs(worldPos.y)), max(abs(worldPos.z), 1.0));
+	float cosTheta = max(abs(dot(geometricNormal, rayDir)), 0.15);
+	float normalBias = clamp((1e-3 + 2e-4 * coordScale) / cosTheta, 1e-3, 0.25);
+	return worldPos + geometricNormal * normalBias;
 }
 
 // World-space reflection ray shared by SSR and Compute Ray Query backends.
@@ -82,6 +142,19 @@ struct RTInstanceMapping
 	uint meshStateIndex;
 	uint materialID;
 	uint geometryBase;
+};
+
+// GPU diagnostics counters for Hybrid Reflection (std430 size: 32 bytes)
+struct ReflectionDiagnostics
+{
+	uint totalRays;
+	uint skippedRoughness;
+	uint invalidRays;
+	uint ssrAccepted;
+	uint rtDispatched;
+	uint rtSurfaceHits;
+	uint rtEnvHits;
+	uint unresolvedAfterAll;
 };
 
 #endif

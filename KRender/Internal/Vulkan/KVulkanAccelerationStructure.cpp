@@ -271,7 +271,7 @@ bool KVulkanAccelerationStructure::BuildTopDown(const std::vector<BottomASTransf
 			VkAccelerationStructureInstanceKHR instance = {};
 			instance.transform = transformMatrix;
 			instance.instanceCustomIndex = customIndex & 0x00FFFFFFu;
-			instance.mask = 0xFF;
+			instance.mask = asTuple.mask & 0xFFu;
 			instance.instanceShaderBindingTableRecordOffset = 0;
 			instance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
 			instance.accelerationStructureReference = vulkanAS->GetBottomUp().deviceAddress;

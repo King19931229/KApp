@@ -9,7 +9,7 @@ KRenderImGui GRenderImGui;
 const char* KRenderImGui::SettingMenuName[] =
 {
 	"CSM",
-	"SSR",
+	"Reflection",
 	"DOF",
 	"RTAO",
 	"SVOGI",
@@ -52,6 +52,10 @@ void KRenderImGui::Open()
 				if (jsonDoc->HasMember(SettingMenuName[i]))
 				{
 					m_SettingMenuEnable[i] = jsonDoc->GetMember(SettingMenuName[i])->GetBool();
+				}
+				else if (i == SSR && jsonDoc->HasMember("SSR"))
+				{
+					m_SettingMenuEnable[i] = jsonDoc->GetMember("SSR")->GetBool();
 				}
 			}
 
@@ -231,10 +235,32 @@ void KRenderImGui::Run()
 		{
 			ImGui::Begin(SettingMenuName[SSR], nullptr, ImGuiWindowFlags_AlwaysAutoResize);
 
-			ImGui::Checkbox("Enable", &KRenderGlobal::ScreenSpaceReflection.GetEnable());
-			ImGui::Checkbox("DebugDraw", &KRenderGlobal::ScreenSpaceReflection.GetDebugDrawEnable());
-			ImGui::SliderInt("RayReuse", &KRenderGlobal::ScreenSpaceReflection.GetRayReuseCount(), 1, 9);
-			ImGui::SliderInt("Atrous", &KRenderGlobal::ScreenSpaceReflection.GetAtrousLevel(), 0, 5);
+			auto& refl = KRenderGlobal::ScreenSpaceReflection;
+			bool& enable = refl.GetEnable();
+			if (ImGui::Checkbox("Enable Reflection", &enable) && enable &&
+				refl.GetReflectionMode() == KScreenSpaceReflection::REFLECTION_MODE_DISABLED)
+			{
+				refl.GetReflectionMode() = KScreenSpaceReflection::REFLECTION_MODE_HYBRID;
+			}
+
+			int32_t modeIdx = std::max(0, std::min(2, refl.GetReflectionMode() - 1));
+			if (ImGui::Combo("Mode", &modeIdx, "SSR\0RTR\0Hybrid\0"))
+			{
+				refl.GetReflectionMode() = modeIdx + 1;
+			}
+			ImGui::Text("Ray Grid: %u x %u", refl.GetRayWidth(), refl.GetRayHeight());
+			if (!KRenderGlobal::EnableRayTrace || !KRenderGlobal::EnableGPUScene)
+			{
+				ImGui::TextDisabled("RT unavailable (EnableRayTrace/GPUScene off -> SSR fallback)");
+			}
+
+			ImGui::Combo("DebugView", &refl.GetDebugView(), "None\0Backend\0Confidence\0HitT\0RayPDF\0RawLi\0RTSunVis\0");
+			ImGui::Checkbox("DebugDraw", &refl.GetDebugDrawEnable());
+			ImGui::SliderInt("RayReuse", &refl.GetRayReuseCount(), 1, 9);
+			ImGui::SliderInt("Atrous", &refl.GetAtrousLevel(), 0, 5);
+			ImGui::Checkbox("UseVNDF", &refl.GetUseVNDF());
+			ImGui::Checkbox("ForceSSRMiss", &refl.GetForceSSRMiss());
+			ImGui::Checkbox("RTUnshadowed", &refl.GetRTUnshadowed());
 
 			ImGui::End();
 		}

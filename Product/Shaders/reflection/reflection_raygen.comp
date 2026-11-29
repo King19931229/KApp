@@ -1,0 +1,368 @@
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#include "reflection/reflection_common.h"
+
+layout(std140, binding = 0) uniform CameraInfo
+{
+	mat4 view;
+	mat4 proj;
+	mat4 viewInv;
+	mat4 projInv;
+	mat4 viewProj;
+	mat4 prevViewProj;
+	// near, far, fov, aspect
+	vec4 parameters;
+	vec4 frustumPlanes[6];
+} camera;
+
+#ifndef PUBLIC_H
+const float PI = 3.14159265f;
+#endif
+
+#include "shading/gbuffer.h"
+#include "sampling.h"
+#include "pbr.h"
+
+layout(binding = 1) uniform sampler2D GBuffer0;
+layout(binding = 2) uniform sampler2D GBuffer3;
+
+layout(std430, binding = 3) writeonly buffer ReflectionRayBuffer
+{
+	ReflectionRay Rays[];
+};
+
+layout(std430, binding = 4) writeonly buffer ReflectionSampleBuffer
+{
+	ReflectionSample Samples[];
+};
+
+layout(std140, binding = 5) uniform RayGenParams
+{
+	uvec4 sizeFrameFlags;   // x = rayWidth, y = rayHeight, z = frameNum, w = raygenFlags
+	vec4 roughnessParams;   // x = reserved, y = reserved, z = maxRayDistance, w = minRoughness
+} raygenParams;
+
+layout(binding = 6) uniform sampler2D HiZMin;
+
+void StoreEmptyRayAndSample(uint rayIndex, uint sampleState)
+{
+	ReflectionRay r;
+	r.origin = vec3(0.0);
+	r.tMin = 0.0;
+	r.direction = vec3(0.0, 1.0, 0.0);
+	r.tMax = 0.0;
+	r.pdf = 0.0;
+	r.coneSpreadAngle = 0.0;
+	r.pixelIndex = rayIndex;
+	r.flags = 0u;
+	Rays[rayIndex] = r;
+
+	ReflectionSample s;
+	s.Li = vec3(0.0);
+	s.confidence = 0.0;
+	s.hitPosition = vec3(0.0);
+	s.hitT = 0.0;
+	s.hitNormal = vec3(0.0);
+	s.state = PackReflectionState(sampleState, REFLECTION_BACKEND_NONE);
+	Samples[rayIndex] = s;
+}
+
+// Spatiotemporal low-discrepancy R2 sequence with Interleaved Gradient Noise Cranley-Patterson shift.
+// Far cleaner spatial distribution and faster temporal convergence than raw white noise.
+vec2 SpatiotemporalLowDiscrepancy(ivec2 pixel, uint frameNum)
+{
+	// Interleaved Gradient Noise (Jimenez 2014) provides high-frequency blue-like spatial distribution.
+	vec2 p = vec2(pixel);
+	float ign0 = fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+	float ign1 = fract(52.9829189 * fract(dot(p + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));
+
+	// R2 quasirandom golden-ratio temporal offset (repeats cleanly over 64 frames).
+	float f = float(frameNum & 63u);
+	const vec2 r2Alpha = vec2(0.7548776662, 0.5698402910);
+	return fract(vec2(ign0, ign1) + r2Alpha * f);
+}
+
+vec3 DecodeWorldPosFromDepth(ivec2 px, ivec2 depthSize, out float rawDepth)
+{
+	ivec2 clamped = clamp(px, ivec2(0), depthSize - ivec2(1));
+	rawDepth = texelFetch(HiZMin, clamped, 0).r;
+	vec2 uv = (vec2(clamped) + vec2(0.5)) / vec2(depthSize);
+	vec3 ndc = vec3(2.0 * uv - vec2(1.0), rawDepth);
+	vec4 worldPosH = camera.viewInv * camera.projInv * vec4(ndc, 1.0);
+	return worldPosH.xyz / worldPosH.w;
+}
+
+// Edge-aware 4-neighbor full-precision depth reconstruction of geometric normal Ng.
+// Reads R32_FLOAT HiZMin mip 0 (avoiding FP16 GBuffer0.w staircase collapse at 4K / large far plane)
+// with central differencing across smooth surfaces and one-sided fallback at depth silhouettes.
+vec3 ReconstructGeometricNormal(ivec2 depthPixel, ivec2 depthSize, vec3 centerPos, float centerRawDepth, vec3 viewDir, vec3 shadingNormal)
+{
+	vec3 fallbackNormal = (dot(shadingNormal, viewDir) >= 0.0) ? shadingNormal : -shadingNormal;
+
+	float zL, zR, zU, zD;
+	vec3 pL = DecodeWorldPosFromDepth(depthPixel + ivec2(-1, 0), depthSize, zL);
+	vec3 pR = DecodeWorldPosFromDepth(depthPixel + ivec2( 1, 0), depthSize, zR);
+	vec3 pU = DecodeWorldPosFromDepth(depthPixel + ivec2(0, -1), depthSize, zU);
+	vec3 pD = DecodeWorldPosFromDepth(depthPixel + ivec2(0,  1), depthSize, zD);
+
+	bool validL = (depthPixel.x > 0) && (zL > 0.0 && zL < 0.999999);
+	bool validR = (depthPixel.x + 1 < depthSize.x) && (zR > 0.0 && zR < 0.999999);
+	bool validU = (depthPixel.y > 0) && (zU > 0.0 && zU < 0.999999);
+	bool validD = (depthPixel.y + 1 < depthSize.y) && (zD > 0.0 && zD < 0.999999);
+
+	float dzL = centerRawDepth - zL;
+	float dzR = zR - centerRawDepth;
+	float dzU = centerRawDepth - zU;
+	float dzD = zD - centerRawDepth;
+	if (abs(dzL) <= 1e-12 && abs(dzR) <= 1e-12 && abs(dzU) <= 1e-12 && abs(dzD) <= 1e-12)
+	{
+		return fallbackNormal;
+	}
+
+	float depthUlp = max(FloatPrecisionR32(centerRawDepth), 1.0 / 16777216.0);
+
+	vec3 dPdx;
+	if (validR && validL)
+	{
+		float maxDzX = max(abs(dzR), abs(dzL));
+		if (abs(dzR - dzL) <= max(2.5 * depthUlp, 0.25 * maxDzX))
+		{
+			dPdx = 0.5 * (pR - pL);
+		}
+		else
+		{
+			dPdx = (abs(dzR) < abs(dzL)) ? (pR - centerPos) : (centerPos - pL);
+		}
+	}
+	else if (validR)
+		dPdx = pR - centerPos;
+	else if (validL)
+		dPdx = centerPos - pL;
+	else
+		return fallbackNormal;
+
+	vec3 dPdy;
+	if (validD && validU)
+	{
+		float maxDzY = max(abs(dzD), abs(dzU));
+		if (abs(dzD - dzU) <= max(2.5 * depthUlp, 0.25 * maxDzY))
+		{
+			dPdy = 0.5 * (pD - pU);
+		}
+		else
+		{
+			dPdy = (abs(dzD) < abs(dzU)) ? (pD - centerPos) : (centerPos - pU);
+		}
+	}
+	else if (validD)
+		dPdy = pD - centerPos;
+	else if (validU)
+		dPdy = centerPos - pU;
+	else
+		return fallbackNormal;
+
+	vec3 n = cross(dPdx, dPdy);
+	float lenSq = dot(n, n);
+	if (lenSq <= 1e-12 || isnan(lenSq) || isinf(lenSq))
+	{
+		return fallbackNormal;
+	}
+	n *= inversesqrt(lenSq);
+	if (dot(n, viewDir) < 0.0)
+	{
+		n = -n;
+	}
+	if (dot(shadingNormal, viewDir) > 0.05 && dot(n, shadingNormal) < 0.35)
+	{
+		return shadingNormal;
+	}
+	return n;
+}
+
+// Heitz 2018 GGX VNDF importance sampling (returns H in world space and solid-angle PDF p_L wrt reflected ray L).
+vec4 SampleGGXVNDF(vec2 Xi, vec3 N, vec3 V, float roughness)
+{
+	float alpha = max(roughness * roughness, 1e-3);
+
+	vec3 up = abs(N.z) < 0.999 ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+	vec3 T = normalize(cross(up, N));
+	vec3 B = cross(N, T);
+
+	vec3 Ve = vec3(dot(V, T), dot(V, B), max(dot(V, N), 1e-4));
+	vec3 Vh = normalize(vec3(alpha * Ve.x, alpha * Ve.y, Ve.z));
+
+	float lensq = Vh.x * Vh.x + Vh.y * Vh.y;
+	vec3 T1 = lensq > 1e-10 ? vec3(-Vh.y, Vh.x, 0.0) * inversesqrt(lensq) : vec3(1.0, 0.0, 0.0);
+	vec3 T2 = cross(Vh, T1);
+
+	float r = sqrt(clamp(Xi.x, 0.0, 0.999999));
+	float phi = 2.0 * PI * Xi.y;
+	float t1 = r * cos(phi);
+	float t2 = r * sin(phi);
+	float s = 0.5 * (1.0 + Vh.z);
+	t2 = (1.0 - s) * sqrt(max(1.0 - t1 * t1, 0.0)) + s * t2;
+
+	vec3 Nh = t1 * T1 + t2 * T2 + sqrt(max(0.0, 1.0 - t1 * t1 - t2 * t2)) * Vh;
+	vec3 Ne = normalize(vec3(alpha * Nh.x, alpha * Nh.y, max(0.0, Nh.z)));
+	vec3 H = normalize(T * Ne.x + B * Ne.y + N * Ne.z);
+
+	float D = DistributionGGX(N, H, alpha);
+	float G1V = GeometrySmithGGX(N, V, alpha);
+	float NdotV = max(dot(N, V), 1e-4);
+	// Exact VNDF PDF with respect to reflected direction L: p_L = G1(V) * D(H) / (4 * NdotV)
+	float pdfL = max((G1V * D) / (4.0 * NdotV), 1e-5);
+	return vec4(H, pdfL);
+}
+
+void main()
+{
+	uint rayWidth = raygenParams.sizeFrameFlags.x;
+	uint rayHeight = raygenParams.sizeFrameFlags.y;
+	if (gl_GlobalInvocationID.x >= rayWidth || gl_GlobalInvocationID.y >= rayHeight)
+	{
+		return;
+	}
+
+	ivec2 rayCoord = ivec2(gl_GlobalInvocationID.xy);
+	uint rayIndex = uint(rayCoord.y) * rayWidth + uint(rayCoord.x);
+	uint frameNum = raygenParams.sizeFrameFlags.z;
+	uint flags = raygenParams.sizeFrameFlags.w;
+
+	ivec2 gbSize = textureSize(GBuffer0, 0);
+	ivec2 depthSize = textureSize(HiZMin, 0);
+	vec2 Xi = SpatiotemporalLowDiscrepancy(rayCoord, frameNum);
+
+	vec2 rayUV = (vec2(rayCoord) + vec2(0.5)) / vec2(rayWidth, rayHeight);
+	if ((flags & REFLECTION_RAYGEN_FLAG_ENABLE_JITTER) != 0u)
+	{
+		// Low-discrepancy sub-pixel jitter within the ray texel.
+		vec2 jitter = (Xi * 2.0 - vec2(1.0)) * 0.45;
+		rayUV += jitter / vec2(rayWidth, rayHeight);
+	}
+	rayUV = clamp(rayUV, vec2(0.5) / vec2(gbSize), vec2(1.0) - vec2(0.5) / vec2(gbSize));
+
+	ivec2 gbPixel = clamp(ivec2(rayUV * vec2(gbSize)), ivec2(0), gbSize - ivec2(1));
+	vec4 g0 = texelFetch(GBuffer0, gbPixel, 0);
+	float linearDepth = DecodeDepth(g0);
+	float nLenSq = dot(g0.xyz, g0.xyz);
+	if (linearDepth >= 0.9999 || nLenSq <= 1e-6 || isnan(linearDepth) || isinf(linearDepth))
+	{
+		StoreEmptyRayAndSample(rayIndex, REFLECTION_STATE_INVALID_RAY);
+		return;
+	}
+
+	ivec2 depthPixel = (depthSize == gbSize)
+		? gbPixel
+		: clamp(ivec2(rayUV * vec2(depthSize)), ivec2(0), depthSize - ivec2(1));
+	float rawDepth;
+	vec3 worldPos = DecodeWorldPosFromDepth(depthPixel, depthSize, rawDepth);
+	bool hasPreciseDepth = (rawDepth > 0.0 && rawDepth < 0.999999 && !any(isnan(worldPos)) && !any(isinf(worldPos)));
+	if (!hasPreciseDepth)
+	{
+		vec2 gbUV = (vec2(gbPixel) + vec2(0.5)) / vec2(gbSize);
+		worldPos = DecodePosition(g0, gbUV);
+	}
+
+	float minRoughness = max(raygenParams.roughnessParams.w, 0.03);
+	float roughness = clamp(DecodeRoughness(texelFetch(GBuffer3, gbPixel, 0)), minRoughness, 1.0);
+
+	vec3 cameraPos = (camera.viewInv * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+	vec3 toCam = cameraPos - worldPos;
+	float viewDist = length(toCam);
+	if (viewDist <= 1e-5 || isnan(viewDist) || isinf(viewDist))
+	{
+		StoreEmptyRayAndSample(rayIndex, REFLECTION_STATE_INVALID_RAY);
+		return;
+	}
+	vec3 V = toCam / viewDist;
+
+	vec3 N_s = g0.xyz * inversesqrt(nLenSq);
+	vec3 N_g = hasPreciseDepth
+		? ReconstructGeometricNormal(depthPixel, depthSize, worldPos, rawDepth, V, N_s)
+		: ((dot(N_s, V) >= 0.0) ? N_s : -N_s);
+	if (dot(N_s, V) <= 1e-4)
+	{
+		N_s = N_g;
+	}
+
+	// Decorrelate GGX sample pair from sub-pixel jitter.
+	vec2 sampleXi = fract(Xi + vec2(0.3819660113, 0.6180339887));
+
+	vec3 L;
+	float pdfL;
+
+	if (roughness <= 0.04)
+	{
+		L = normalize(reflect(-V, N_s));
+		pdfL = 1.0;
+	}
+	else if ((flags & REFLECTION_RAYGEN_FLAG_USE_VNDF) != 0u)
+	{
+		vec4 vndf = SampleGGXVNDF(sampleXi, N_s, V, roughness);
+		vec3 H = vndf.xyz;
+		L = normalize(reflect(-V, H));
+		pdfL = vndf.w;
+	}
+	else
+	{
+		vec4 isH = ImportanceSampleGGX(sampleXi, N_s, roughness);
+		vec3 H = isH.xyz;
+		L = normalize(reflect(-V, H));
+		float VdotH = max(abs(dot(V, H)), 1e-4);
+		pdfL = max(isH.w / (4.0 * VdotH), 1e-5);
+	}
+
+	// If normal-map perturbation pushed L behind the geometric plane Ng, recover via reflection around Ng
+	// (eliminates black-hole dropouts on bumpy metallic panels while strictly preserving dot(L, Ng) > 0).
+	if (dot(L, N_g) <= 1e-3 || dot(L, N_s) <= 1e-3)
+	{
+		vec3 mirrorL = normalize(reflect(-V, N_g));
+		if (dot(mirrorL, N_g) > 1e-3)
+		{
+			L = mirrorL;
+			pdfL = max(pdfL, 1.0);
+		}
+		else
+		{
+			StoreEmptyRayAndSample(rayIndex, REFLECTION_STATE_INVALID_RAY);
+			return;
+		}
+	}
+
+	if (isnan(pdfL) || isinf(pdfL) || pdfL <= 1e-6)
+	{
+		StoreEmptyRayAndSample(rayIndex, REFLECTION_STATE_INVALID_RAY);
+		return;
+	}
+
+	// Adaptive origin bias along geometric normal Ng + slight pull toward camera V.
+	float coordScale = max(max(abs(worldPos.x), abs(worldPos.y)), max(abs(worldPos.z), 1.0));
+	float cosNgV = max(dot(N_g, V), 0.15);
+	float normalBias = clamp((1e-3 + 2e-4 * coordScale + 5e-4 * viewDist) / cosNgV, 1e-3, 0.25);
+	float viewBias = clamp(2e-4 * viewDist, 1e-4, 0.05);
+	vec3 biasedOrigin = worldPos + N_g * normalBias + V * viewBias;
+
+	float fovY = (camera.parameters.z > 0.01 && camera.parameters.z < 3.1) ? camera.parameters.z : (PI * 0.25);
+	float pixelSpread = atan(2.0 * tan(0.5 * fovY) / max(float(rayHeight), 1.0));
+	float coneSpread = ComputeReflectionConeSpreadAngle(pixelSpread, roughness);
+
+	ReflectionRay ray;
+	ray.origin = biasedOrigin;
+	ray.tMin = 1e-4;
+	ray.direction = L;
+	ray.tMax = max(raygenParams.roughnessParams.z, 1.0);
+	ray.pdf = pdfL;
+	ray.coneSpreadAngle = coneSpread;
+	ray.pixelIndex = uint(gbPixel.y) * uint(gbSize.x) + uint(gbPixel.x);
+	ray.flags = REFLECTION_RAY_FLAG_VALID;
+	Rays[rayIndex] = ray;
+
+	ReflectionSample sampleInit;
+	sampleInit.Li = vec3(0.0);
+	sampleInit.confidence = 0.0;
+	sampleInit.hitPosition = vec3(0.0);
+	sampleInit.hitT = 0.0;
+	sampleInit.hitNormal = vec3(0.0);
+	sampleInit.state = PackReflectionState(REFLECTION_STATE_UNRESOLVED, REFLECTION_BACKEND_NONE);
+	Samples[rayIndex] = sampleInit;
+}
