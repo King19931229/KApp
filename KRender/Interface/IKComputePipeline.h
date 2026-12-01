@@ -29,7 +29,7 @@ struct IKComputePipeline
 	virtual bool Init(const char* szShader, const KShaderCompileEnvironment& env, bool async = false) = 0;
 	virtual bool UnInit() = 0;
 	virtual bool Execute(IKCommandBufferPtr primaryBuffer, uint32_t groupX, uint32_t groupY, uint32_t groupZ, const KDynamicConstantBufferUsage* usage = nullptr) = 0;
-	virtual bool ExecuteIndirect(IKCommandBufferPtr primaryBuffer, IKStorageBufferPtr indirectBuffer, const KDynamicConstantBufferUsage* usage = nullptr) = 0;
+	virtual bool ExecuteIndirect(IKCommandBufferPtr primaryBuffer, IKStorageBufferPtr indirectBuffer, const KDynamicConstantBufferUsage* usage = nullptr, uint64_t offset = 0) = 0;
 	virtual bool Reload(bool reloadShader = true) = 0;
 
 	virtual bool DebugDump() = 0;

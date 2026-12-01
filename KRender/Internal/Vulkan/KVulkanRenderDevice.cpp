@@ -945,6 +945,8 @@ bool KVulkanRenderDevice::CreateLogicalDevice()
 
 		// 记录其它设备属性
 		{
+			m_Properties.maxComputeWorkGroupCountX = m_PhysicalDevice.deviceProperties.limits.maxComputeWorkGroupCount[0];
+			m_Properties.storageBufferMaxRange = m_PhysicalDevice.deviceProperties.limits.maxStorageBufferRange;
 			m_Properties.uniformBufferMaxRange = (uint32_t)m_PhysicalDevice.deviceProperties.limits.maxUniformBufferRange;
 			m_Properties.uniformBufferOffsetAlignment = (uint64_t)m_PhysicalDevice.deviceProperties.limits.minUniformBufferOffsetAlignment;
 			m_Properties.storageBufferOffsetAlignment = (uint64_t)m_PhysicalDevice.deviceProperties.limits.minStorageBufferOffsetAlignment;
@@ -1834,6 +1836,8 @@ bool KVulkanRenderDevice::QueryProperty(KRenderDeviceProperties** ppProperty)
 		// 保留初始化前查询默认能力的接口语义，避免使用尚未有效的物理设备句柄。
 		m_Properties.r16fStorageImageSupport = false;
 		m_Properties.rgba16fStorageImageSupport = false;
+		m_Properties.r32uiStorageImageSupport = false;
+		m_Properties.r32fStorageImageSupport = false;
 		m_Properties.rgba8UnormColorAttachmentSupport = false;
 		m_Properties.maxColorAttachments = 0;
 		m_Properties.maxFragmentOutputAttachments = 0;
@@ -1847,6 +1851,13 @@ bool KVulkanRenderDevice::QueryProperty(KRenderDeviceProperties** ppProperty)
 				KVulkanHelper::IsFormatSupported(KVulkanGlobal::physicalDevice, VK_FORMAT_R16_SFLOAT, VK_IMAGE_TILING_OPTIMAL, requiredR16F);
 			m_Properties.rgba16fStorageImageSupport =
 				KVulkanHelper::IsFormatSupported(KVulkanGlobal::physicalDevice, VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_TILING_OPTIMAL, requiredColorStorage);
+			// InitStorage uses sampled/storage and transfer source/destination, without linear filtering.
+			m_Properties.r32uiStorageImageSupport = KVulkanHelper::IsFormatSupported(KVulkanGlobal::physicalDevice,
+				VK_FORMAT_R32_UINT, VK_IMAGE_TILING_OPTIMAL, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
+				VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT);
+			m_Properties.r32fStorageImageSupport = KVulkanHelper::IsFormatSupported(KVulkanGlobal::physicalDevice,
+				VK_FORMAT_R32_SFLOAT, VK_IMAGE_TILING_OPTIMAL, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
+				VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT);
 			m_Properties.rgba8UnormColorAttachmentSupport =
 				KVulkanHelper::IsFormatSupported(KVulkanGlobal::physicalDevice, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_TILING_OPTIMAL, requiredColorStorage);
 

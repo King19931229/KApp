@@ -1,3 +1,7 @@
+#ifndef WRITE_VARIANCE
+#define WRITE_VARIANCE 1
+#endif
+
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 #include "reflection/reflection_common.h"
@@ -21,14 +25,16 @@ layout(binding = 2) uniform sampler2D GBuffer1;
 layout(binding = 3) uniform sampler2D GBuffer3;
 
 layout(binding = 4, rgba16f) uniform readonly image2D CurrentResolvedColor;
-layout(binding = 5, rgba16f) uniform readonly image2D CurrentResolvedHitInfo;
+layout(binding = 5, REFLECTION_HIT_INFO_FORMAT) uniform readonly REFLECTION_HIT_INFO_IMAGE CurrentResolvedHitInfo;
 layout(binding = 6, rgba16f) uniform readonly image2D PrevHistoryColor;
 layout(binding = 7, rgba16f) uniform readonly image2D PrevHistoryMoments; // rgb = squaredMean, a = tspp / 255
 layout(binding = 8, rgba16f) uniform readonly image2D PrevHistoryNormalDepth;
 
 layout(binding = 9, rgba16f) uniform writeonly image2D OutFinalColor;
 layout(binding = 10, rgba16f) uniform writeonly image2D OutFinalMoments;
+#if WRITE_VARIANCE
 layout(binding = 11, rgba16f) uniform writeonly image2D OutVariance;
+#endif
 
 layout(std140, binding = 12) uniform TemporalParams
 {
@@ -165,7 +171,7 @@ void main()
 	vec2 uv = (vec2(coord) + vec2(0.5)) * invScreenSize;
 
 	vec4 current = imageLoad(CurrentResolvedColor, coord);
-	vec4 hitInfo = imageLoad(CurrentResolvedHitInfo, coord);
+	float hitT = DecodeResolvedHitT(imageLoad(CurrentResolvedHitInfo, coord));
 
 	ivec2 gbSize = textureSize(GBuffer0, 0);
 	ivec2 gbPixel = clamp(ivec2(uv * vec2(gbSize)), ivec2(0), gbSize - ivec2(1));
@@ -174,11 +180,13 @@ void main()
 	float currentDepth = DecodeDepth(currentGeometry);
 	float nLenSq = dot(currentGeometry.xyz, currentGeometry.xyz);
 
-	if (temporalParams.sizeAndFlags.w != 0u || currentDepth >= 0.9999 || nLenSq <= 1e-6)
+	if ((temporalParams.sizeAndFlags.w & 1u) != 0u || currentDepth >= 0.9999 || nLenSq <= 1e-6)
 	{
 		imageStore(OutFinalColor, coord, current);
 		imageStore(OutFinalMoments, coord, vec4(current.rgb * current.rgb, (current.a > 0.0 ? 1.0 : 0.0) / 255.0));
+#if WRITE_VARIANCE
 		imageStore(OutVariance, coord, vec4(0.0));
+#endif
 		return;
 	}
 
@@ -191,9 +199,9 @@ void main()
 	vec3 cameraPos = (camera.viewInv * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
 	vec3 prevCameraPos = temporalParams.prevCameraPos.xyz;
 
-	float roughness = clamp(hitInfo.z, 0.03, 1.0);
-	float hitT = hitInfo.x;
-	bool hasSurfaceHit = (hitInfo.w > 0.5) && (hitT > 1e-3);
+	float roughness = ReflectionRoughness(DecodeRoughness(texelFetch(GBuffer3, gbPixel, 0)),
+		(temporalParams.sizeAndFlags.w & 2u) != 0u, 0.03);
+	bool hasSurfaceHit = hitT > 1e-3;
 
 	// -------------------------------------------------------------------------
 	// Depth threshold & surface curvature at history-buffer texel stride.
@@ -265,10 +273,10 @@ void main()
 			spatialSqMean += v * v * invN9;
 			vec3 vPos = max(v.rgb, vec3(0.0));
 			spatialTmMean += (vPos / (vec3(1.0) + vPos)) * invN9;
-			vec4 nh = imageLoad(CurrentResolvedHitInfo, nc);
-			if (nh.w > 0.5 && nh.x > 1e-3)
+			float nh = DecodeResolvedHitT(imageLoad(CurrentResolvedHitInfo, nc));
+			if (nh > 1e-3)
 			{
-				sumHitT += nh.x;
+				sumHitT += nh;
 				cntHitT += 1.0;
 			}
 		}
@@ -484,9 +492,13 @@ void main()
 	vec4 finalOut = valid ? result : vec4(0.0);
 	vec4 finalSq = valid ? max(outSq, vec4(0.0)) : vec4(0.0);
 	float finalTspp = valid ? (tssp / 255.0) : 0.0;
+#if WRITE_VARIANCE
 	vec4 finalVar = (tssp > 4.0) ? max(vec4(0.0), finalSq - finalOut * finalOut) : spatialVariance;
+#endif
 
 	imageStore(OutFinalColor, coord, finalOut);
 	imageStore(OutFinalMoments, coord, vec4(finalSq.rgb, finalTspp));
+#if WRITE_VARIANCE
 	imageStore(OutVariance, coord, valid ? max(finalVar, vec4(0.0)) : vec4(0.0));
+#endif
 }

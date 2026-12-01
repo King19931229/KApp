@@ -8,11 +8,11 @@ layout(binding = 0) uniform accelerationStructureEXT TopLevelAS;
 
 layout(std430, binding = 1) readonly buffer ReflectionRayBuffer
 {
-	ReflectionRay Rays[];
+	PackedReflectionRay Rays[];
 };
 
 // Optional compacted ray index list for GPU-driven indirect dispatch (Stage 9).
-// When useRayIndexList == 0, rays are indexed linearly by gl_GlobalInvocationID.x.
+// The compact list is global; Intersection storage is batch-local.
 layout(std430, binding = 2) readonly buffer TraceRayListBuffer
 {
 	uint listRayCount;
@@ -21,18 +21,31 @@ layout(std430, binding = 2) readonly buffer TraceRayListBuffer
 
 layout(std430, binding = 3) writeonly buffer RTIntersectionBuffer
 {
-	RTIntersection Intersections[];
+	PackedRTIntersection Intersections[];
 };
 
 layout(std140, binding = 4) uniform RTTraceParams
 {
 	uint rayCount;         // Total ray buffer capacity / linear ray count
-	uint useRayIndexList;  // 0 = linear [0..rayCount), non-zero = indirect list [0..min(listRayCount, rayCount))
+	uint reserved;
 	uint extraRayFlags;    // Additional gl_RayFlags* OR'd with gl_RayFlagsOpaqueEXT
 	uint cullMask;         // TLAS instance cull mask (typically 0xFFu)
+	ReflectionFrameParams frame;
+	uvec4 batchInfo; // compact-list base, intersection capacity, reserved
 } traceParams;
 
-void StoreEmptyIntersection(uint rayIndex, uint flags, float hitT)
+layout(std140, binding = 5) uniform CameraInfo
+{
+	mat4 view; mat4 proj; mat4 viewInv; mat4 projInv;
+	mat4 viewProj; mat4 prevViewProj;
+	vec4 parameters; vec4 frustumPlanes[6];
+} camera;
+layout(binding = 6) uniform sampler2D GBuffer0;
+layout(binding = 7) uniform sampler2D HiZMin;
+
+#include "reflection/reflection_reconstruct.h"
+
+void StoreEmptyIntersection(uint localIndex, uint flags, float hitT)
 {
 	RTIntersection emptyHit;
 	emptyHit.instanceCustomIndex = REFLECTION_INVALID_ID;
@@ -42,27 +55,29 @@ void StoreEmptyIntersection(uint rayIndex, uint flags, float hitT)
 	emptyHit.barycentrics = vec2(0.0);
 	emptyHit.hitT = hitT;
 	emptyHit.padding = 0u;
-	Intersections[rayIndex] = emptyHit;
+	Intersections[localIndex] = EncodeRTIntersection(emptyHit);
 }
 
 void main()
 {
 	uint tid = gl_GlobalInvocationID.x;
-	uint activeCount = (traceParams.useRayIndexList != 0u)
-		? min(listRayCount, traceParams.rayCount)
-		: traceParams.rayCount;
+	uint totalCount = min(listRayCount, traceParams.rayCount);
+	uint activeCount = traceParams.batchInfo.x < totalCount
+		? min(traceParams.batchInfo.y, totalCount - traceParams.batchInfo.x) : 0u;
 	if (tid >= activeCount)
 	{
 		return;
 	}
 
-	uint rayIndex = (traceParams.useRayIndexList != 0u) ? listRayIndices[tid] : tid;
+	uint rayIndex = listRayIndices[traceParams.batchInfo.x + tid];
 	if (rayIndex >= traceParams.rayCount)
 	{
 		return;
 	}
 
-	ReflectionRay ray = Rays[rayIndex];
+	ReflectionRay ray = DecodeSourceReflectionRay(Rays[rayIndex], rayIndex, traceParams.frame);
+	if ((ray.flags & REFLECTION_RAY_FLAG_VALID) != 0u)
+		ray.origin = ReconstructReflectionOrigin(ray, rayIndex, traceParams.frame);
 	float dirLenSq = dot(ray.direction, ray.direction);
 	bool validRay = ((ray.flags & REFLECTION_RAY_FLAG_VALID) != 0u) &&
 		(ray.tMax > ray.tMin) &&
@@ -72,11 +87,11 @@ void main()
 
 	if (!validRay)
 	{
-		StoreEmptyIntersection(rayIndex, 0u, 0.0);
+		StoreEmptyIntersection(tid, 0u, 0.0);
 		return;
 	}
 
-	vec3 rayDir = ray.direction * inversesqrt(dirLenSq);
+	vec3 rayDir = ReflectionTraceDirection(ray);
 	uint rayFlags = gl_RayFlagsOpaqueEXT | traceParams.extraRayFlags;
 	uint cullMask = (traceParams.cullMask != 0u) ? traceParams.cullMask : 0xFFu;
 
@@ -97,10 +112,10 @@ void main()
 		hit.barycentrics = rayQueryGetIntersectionBarycentricsEXT(rq, true);
 		hit.hitT = rayQueryGetIntersectionTEXT(rq, true);
 		hit.padding = 0u;
-		Intersections[rayIndex] = hit;
+		Intersections[tid] = EncodeRTIntersection(hit);
 	}
 	else
 	{
-		StoreEmptyIntersection(rayIndex, RT_INTERSECTION_FLAG_MISS, ray.tMax);
+		StoreEmptyIntersection(tid, RT_INTERSECTION_FLAG_MISS, ray.tMax);
 	}
 }

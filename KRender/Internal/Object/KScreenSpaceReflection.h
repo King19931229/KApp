@@ -5,6 +5,15 @@
 class KCamera;
 class KRayTraceScene;
 struct KGPUSceneComputeView;
+struct KShaderCompileEnvironment;
+
+struct KReflectionFrameParams
+{
+	glm::uvec4 sizeFrameFlags;
+	glm::vec4 roughnessParams;
+	glm::vec4 rayRange;
+};
+static_assert(sizeof(KReflectionFrameParams) == 48 && offsetof(KReflectionFrameParams, rayRange) == 32, "Reflection frame ABI mismatch");
 
 class KScreenSpaceReflection
 {
@@ -41,6 +50,15 @@ public:
 	};
 	static_assert(sizeof(Diagnostics) == 32, "Diagnostics must match GLSL ReflectionDiagnostics");
 
+	struct PackingDiagnostics
+	{
+		uint32_t nonFiniteLi = 0;
+		uint32_t negativeLi = 0;
+		uint32_t saturatedLi = 0;
+		uint32_t invalidHitNormals = 0;
+	};
+	static_assert(sizeof(PackingDiagnostics) == 16, "PackingDiagnostics must match GLSL");
+
 protected:
 	// Shared intermediate buffers (Stages 7-9)
 	IKStorageBufferPtr m_RayBuffer;
@@ -49,29 +67,31 @@ protected:
 	IKStorageBufferPtr m_RTListBuffer;
 	IKStorageBufferPtr m_IndirectArgsBuffer;
 	IKStorageBufferPtr m_DiagnosticsBuffer;
+	IKStorageBufferPtr m_PackingDiagnosticsBuffer;
 
 	// Unified Resolve / Temporal / Blit(7x7 Outlier Removal) / Denoise(5x5 SVGF) storage targets
 	IKRenderTargetPtr m_ResolvedColorTarget;
 	IKRenderTargetPtr m_ResolvedHitInfoTarget;
 	IKRenderTargetPtr m_TempFinalColorTarget;
 	IKRenderTargetPtr m_TempFinalMomentsTarget;
-	IKRenderTargetPtr m_HistoryColorTarget[2];
-	IKRenderTargetPtr m_HistoryMomentsTarget[2];
-	IKRenderTargetPtr m_HistoryNormalDepthTarget[2];
+	IKRenderTargetPtr m_HistoryColorTarget;
+	IKRenderTargetPtr m_HistoryMomentsTarget;
+	IKRenderTargetPtr m_HistoryNormalDepthTarget;
 	IKRenderTargetPtr m_VarianceTarget;
-	IKRenderTargetPtr m_BlurTarget[2];
 	IKRenderTargetPtr m_ComposeTarget;
 
 	// Compute pipelines
 	IKComputePipelinePtr m_RayGenPipeline;
 	IKComputePipelinePtr m_SSRTracePipeline;
 	IKComputePipelinePtr m_RTCompactPipeline;
+	IKComputePipelinePtr m_SSRDiagnosticsPipeline;
+	IKComputePipelinePtr m_ClearComposePipeline;
 	IKComputePipelinePtr m_RTTracePipeline;
 	IKComputePipelinePtr m_RTShadePipeline;
 	IKComputePipelinePtr m_ReusePipeline;
-	IKComputePipelinePtr m_TemporalPipeline[2];
-	IKComputePipelinePtr m_BlitToComposePipeline[2];
-	IKComputePipelinePtr m_BlitToBlur0Pipeline[2];
+	IKComputePipelinePtr m_TemporalPipeline;
+	IKComputePipelinePtr m_BlitToComposePipeline;
+	IKComputePipelinePtr m_BlitToBlur0Pipeline;
 	IKComputePipelinePtr m_AtrousPingPongPipeline[2];
 	IKComputePipelinePtr m_AtrousComposeFromBlurPipeline[2];
 
@@ -83,7 +103,6 @@ protected:
 	int32_t m_AtrousLevel;
 	int32_t m_Mode;
 	int32_t m_DebugView;
-	uint32_t m_CurrentIdx;
 	float m_Ratio;
 	float m_DepthThickness;
 	float m_SSRAcceptThreshold;
@@ -92,6 +111,7 @@ protected:
 	bool m_UseVNDF;
 	bool m_EnableJitter;
 	bool m_ForceSSRMiss;
+	bool m_ForceMirror;
 	bool m_RTUnshadowed;
 	bool m_CollectDiagnostics;
 	bool m_FirstFrame;
@@ -101,19 +121,52 @@ protected:
 	glm::vec3 m_PrevCameraPos;
 	int32_t m_HistoryMode;
 	bool m_HistoryForceSSRMiss;
+	bool m_HistoryForceMirror;
 	uint64_t m_HistoryGPUSceneRevision;
 	uint64_t m_HistoryRTMappingRevision;
 	uint64_t m_BoundGPUSceneRevision;
 	uint64_t m_BoundRTMappingRevision;
 	uint32_t m_BoundRayCount;
+	uint32_t m_IntersectionCapacity;
+	uint32_t m_MaxRTBatches;
 	bool m_RTPipelinesInitialized;
+	bool m_RTInitializationFailed;
+	int32_t m_LastRequestedMode;
+	size_t m_FailedRTTextureCount;
+	PixelFormat m_ResolvedHitInfoFormat;
 
+	struct RetiredResources
+	{
+		IKFencePtr fence;
+		std::vector<IKComputePipelinePtr> pipelines;
+		std::vector<IKRenderTargetPtr> targets;
+		std::vector<IKStorageBufferPtr> buffers;
+		void UnInit();
+	};
+	IKFencePtr m_LastUseFence;
+	std::vector<RetiredResources> m_RetiredResources;
+	uint32_t m_RTUnavailableFrames;
+	size_t m_BoundRTTextureCount;
+	bool m_WriteVariance;
+	bool m_DiagnosticsReadable;
+	bool m_HistoryDebug;
 	KRTDebugDrawer m_DebugDrawer;
 
-	void InitializeComputePipelines();
-	bool CanUseRayQuery(KGPUSceneComputeView& outView, std::shared_ptr<KRayTraceScene>& outRTScene) const;
+	IKRenderTargetPtr GetBlurTarget(uint32_t index) const { return index == 0 ? m_ResolvedColorTarget : m_TempFinalMomentsTarget; }
+	bool InitializeComputePipelines(bool runSSR);
+	bool PrepareResources(bool active, bool runSSR, bool runRT, bool writeVariance, bool retainRT);
+	RetiredResources& Retirement();
+	void Retire(IKComputePipelinePtr& pipeline);
+	void Retire(IKRenderTargetPtr& target);
+	void Retire(IKStorageBufferPtr& buffer);
+	void RetireRTResources(bool buffers);
+	void RetireWorkingResources();
+	void ReleaseRetiredResources(bool all = false);
+	KShaderCompileEnvironment CreateHitInfoEnvironment() const;
+	bool CanUseRayQuery(KGPUSceneComputeView& outView, std::shared_ptr<KRayTraceScene>& outRTScene, bool& supported) const;
 	bool EnsureRTPipelines(const KGPUSceneComputeView& view, const std::shared_ptr<KRayTraceScene>& rtScene);
 	void BindRTResources(const KGPUSceneComputeView& view, const std::shared_ptr<KRayTraceScene>& rtScene);
+	void DispatchRTBatches(KRHICommandList& commandList, const KCamera& camera, const std::shared_ptr<KRayTraceScene>& rtScene, const KReflectionFrameParams& frame);
 	void DispatchClearCompose(KRHICommandList& commandList);
 
 public:
@@ -132,6 +185,7 @@ public:
 	bool& GetUseVNDF() { return m_UseVNDF; }
 	bool& GetEnableJitter() { return m_EnableJitter; }
 	bool& GetForceSSRMiss() { return m_ForceSSRMiss; }
+	bool& GetForceMirror() { return m_ForceMirror; }
 	bool& GetRTUnshadowed() { return m_RTUnshadowed; }
 	bool& GetCollectDiagnostics() { return m_CollectDiagnostics; }
 
@@ -140,6 +194,7 @@ public:
 	uint32_t GetFullWidth() const { return m_FullWidth; }
 	uint32_t GetFullHeight() const { return m_FullHeight; }
 	bool ReadDiagnostics(Diagnostics& outDiagnostics) const;
+	bool ReadPackingDiagnostics(PackingDiagnostics& outDiagnostics) const;
 	IKStorageBufferPtr GetRayBuffer() const { return m_RayBuffer; }
 	IKStorageBufferPtr GetSampleBuffer() const { return m_SampleBuffer; }
 	IKRenderTargetPtr GetResolvedColorTarget() const { return m_ResolvedColorTarget; }

@@ -51,7 +51,6 @@ struct ReconstructedRTSurface
 {
 	MaterialEvalInput materialInput;
 	float triangleLODConstant; // 0.5 * log2(T_a / P_a) for Ray Cone LOD
-	float positionError;       // |reconstructedPos - (ray.origin + ray.direction * hitT)|
 	uint gpuSceneInstanceIndex;
 	uint meshStateIndex;
 	uint vertexFormatMask;
@@ -118,7 +117,6 @@ ReconstructedRTSurface ReconstructRTSurface(
 	ReconstructedRTSurface outSurf;
 	outSurf.valid = false;
 	outSurf.triangleLODConstant = 0.0;
-	outSurf.positionError = 0.0;
 	outSurf.gpuSceneInstanceIndex = REFLECTION_INVALID_ID;
 	outSurf.meshStateIndex = REFLECTION_INVALID_ID;
 	outSurf.vertexFormatMask = 0u;
@@ -184,10 +182,8 @@ ReconstructedRTSurface ReconstructRTSurface(
 	vec3 wp2 = (worldMatrix * vec4(p2, 1.0)).xyz;
 	vec3 worldPos = wp0 * bary.x + wp1 * bary.y + wp2 * bary.z;
 
-	vec3 rayDir = RTSafeNormalize(ray.direction, vec3(0.0, 0.0, -1.0));
-	vec3 rayHitPos = ray.origin + rayDir * hit.hitT;
-	outSurf.positionError = length(worldPos - rayHitPos);
 
+	vec3 rayDir = RTSafeNormalize(ray.direction, vec3(0.0, 0.0, -1.0));
 	vec3 e1 = wp1 - wp0;
 	vec3 e2 = wp2 - wp0;
 	vec3 geoCross = cross(e1, e2);

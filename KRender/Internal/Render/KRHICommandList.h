@@ -100,12 +100,13 @@ RHICOMMAND_DEFINE(KComputeExecuteIndirectCmd)
 	IKCommandBufferPtr commandBuffer;
 	IKComputePipelinePtr compute;
 	IKStorageBufferPtr indirectBuffer;
+	uint64_t offset;
 	KDynamicConstantBufferUsage dynamicUsage;
 	bool hasDynamicUsage;
 
 	KComputeExecuteIndirectCmd(IKCommandBufferPtr inCommandBuffer, IKComputePipelinePtr inCompute, IKStorageBufferPtr inIndirectBuffer,
-		const KDynamicConstantBufferUsage* inDynamicUsage)
-		: commandBuffer(inCommandBuffer), compute(inCompute), indirectBuffer(inIndirectBuffer)
+		const KDynamicConstantBufferUsage* inDynamicUsage, uint64_t inOffset)
+		: commandBuffer(inCommandBuffer), compute(inCompute), indirectBuffer(inIndirectBuffer), offset(inOffset)
 		, hasDynamicUsage(inDynamicUsage != nullptr)
 	{
 		if (inDynamicUsage)
@@ -584,7 +585,7 @@ struct KRHICommandListBase
 {
 	virtual void Execute(IKRayTracePipelinePtr rayTrace) = 0;
 	virtual void Execute(IKComputePipelinePtr compute, uint32_t groupX, uint32_t groupY, uint32_t groupZ, const KDynamicConstantBufferUsage* usage = nullptr) = 0;
-	virtual void ExecuteIndirect(IKComputePipelinePtr compute, IKStorageBufferPtr indirectBuffer, const KDynamicConstantBufferUsage* usage = nullptr) = 0;
+	virtual void ExecuteIndirect(IKComputePipelinePtr compute, IKStorageBufferPtr indirectBuffer, const KDynamicConstantBufferUsage* usage = nullptr, uint64_t offset = 0) = 0;
 	virtual void SetViewport(const KViewPortArea& area) = 0;
 	virtual void SetDepthBias(float depthBiasConstant, float depthBiasClamp, float depthBiasSlope) = 0;
 	virtual void Render(const KRenderCommand& command) = 0;
@@ -623,7 +624,7 @@ public:
 
 	void Execute(IKRayTracePipelinePtr rayTrace);
 	void Execute(IKComputePipelinePtr compute, uint32_t groupX, uint32_t groupY, uint32_t groupZ, const KDynamicConstantBufferUsage* usage = nullptr);
-	void ExecuteIndirect(IKComputePipelinePtr compute, IKStorageBufferPtr indirectBuffer, const KDynamicConstantBufferUsage* usage = nullptr);
+	void ExecuteIndirect(IKComputePipelinePtr compute, IKStorageBufferPtr indirectBuffer, const KDynamicConstantBufferUsage* usage = nullptr, uint64_t offset = 0);
 
 	void SetViewport(const KViewPortArea& area);
 	void SetDepthBias(float depthBiasConstant, float depthBiasClamp, float depthBiasSlope);
@@ -707,7 +708,7 @@ public:
 
 	void Execute(IKRayTracePipelinePtr rayTrace);
 	void Execute(IKComputePipelinePtr compute, uint32_t groupX, uint32_t groupY, uint32_t groupZ, const KDynamicConstantBufferUsage* usage = nullptr);
-	void ExecuteIndirect(IKComputePipelinePtr compute, IKStorageBufferPtr indirectBuffer, const KDynamicConstantBufferUsage* usage = nullptr);
+	void ExecuteIndirect(IKComputePipelinePtr compute, IKStorageBufferPtr indirectBuffer, const KDynamicConstantBufferUsage* usage = nullptr, uint64_t offset = 0);
 
 	void SetViewport(const KViewPortArea& area);
 	void SetDepthBias(float depthBiasConstant, float depthBiasClamp, float depthBiasSlope);

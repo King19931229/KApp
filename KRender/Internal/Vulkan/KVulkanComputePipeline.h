@@ -130,7 +130,7 @@ public:
 	virtual bool Init(const char* szShader, const KShaderCompileEnvironment& env, bool async = false);
 	virtual bool UnInit();
 	virtual bool Execute(IKCommandBufferPtr primaryBuffer, uint32_t groupX, uint32_t groupY, uint32_t groupZ, const KDynamicConstantBufferUsage* usage);
-	virtual bool ExecuteIndirect(IKCommandBufferPtr primaryBuffer, IKStorageBufferPtr indirectBuffer, const KDynamicConstantBufferUsage* usage);
+	virtual bool ExecuteIndirect(IKCommandBufferPtr primaryBuffer, IKStorageBufferPtr indirectBuffer, const KDynamicConstantBufferUsage* usage, uint64_t offset);
 	virtual bool Reload(bool reloadShader);
 
 	virtual bool DebugDump();

@@ -56,7 +56,7 @@ void KComputeExecuteCmd::Execute(KRHICommandList& commandList)
 
 void KComputeExecuteIndirectCmd::Execute(KRHICommandList& commandList)
 {
-	compute->ExecuteIndirect(commandBuffer, indirectBuffer, hasDynamicUsage ? &dynamicUsage : nullptr);
+	compute->ExecuteIndirect(commandBuffer, indirectBuffer, hasDynamicUsage ? &dynamicUsage : nullptr, offset);
 }
 
 void KSetViewportCmd::Execute(KRHICommandList& commandList)
@@ -329,9 +329,9 @@ void KRHICommandList::Execute(IKComputePipelinePtr compute, uint32_t groupX, uin
 	ExecuteOrInsertNextCommand(command);
 }
 
-void KRHICommandList::ExecuteIndirect(IKComputePipelinePtr compute, IKStorageBufferPtr indirectBuffer, const KDynamicConstantBufferUsage* usage)
+void KRHICommandList::ExecuteIndirect(IKComputePipelinePtr compute, IKStorageBufferPtr indirectBuffer, const KDynamicConstantBufferUsage* usage, uint64_t offset)
 {
-	KRHICommandBasePtr command = KRHICommandBasePtr(KNEW KComputeExecuteIndirectCmd(m_CommandBuffer, compute, indirectBuffer, usage));
+	KRHICommandBasePtr command = KRHICommandBasePtr(KNEW KComputeExecuteIndirectCmd(m_CommandBuffer, compute, indirectBuffer, usage, offset));
 	ExecuteOrInsertNextCommand(command);
 }
 

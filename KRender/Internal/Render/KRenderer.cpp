@@ -720,6 +720,7 @@ bool KRenderer::UpdateGlobal()
 		KConstantDefinition::GLOBAL GLOBAL;
 		GLOBAL.SUN_LIGHT_DIRECTION_AND_PBR_MAX_REFLECTION_LOD = sunLightDirAndMaxReflectionLod;
 		GLOBAL.MISCS[0] = KRenderGlobal::ABufferDepthPeeling.GetMaxElementCount();
+		GLOBAL.MISCS[1] = KRenderGlobal::ScreenSpaceReflection.GetForceMirror() ? 1u : 0u;
 
 		m_RHICommandList.UpdateUniformBuffer(globalBuffer, &GLOBAL, 0, (uint32_t)sizeof(GLOBAL));
 		return true;

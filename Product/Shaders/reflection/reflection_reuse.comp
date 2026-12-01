@@ -30,25 +30,29 @@ layout(binding = 2) uniform sampler2D GBuffer3;
 
 layout(std430, binding = 3) readonly buffer ReflectionRayBuffer
 {
-	ReflectionRay Rays[];
+	PackedReflectionRay Rays[];
 };
 
 layout(std430, binding = 4) readonly buffer ReflectionSampleBuffer
 {
-	ReflectionSample Samples[];
+	PackedReflectionSample Samples[];
 };
 
 layout(binding = 5, rgba16f) uniform writeonly image2D OutResolvedColor;
-layout(binding = 6, rgba16f) uniform writeonly image2D OutResolvedHitInfo;
+layout(binding = 6, REFLECTION_HIT_INFO_FORMAT) uniform writeonly REFLECTION_HIT_INFO_IMAGE OutResolvedHitInfo;
 
 layout(std140, binding = 7) uniform ReuseParams
 {
 	uvec4 sizes;             // x = fullWidth, y = fullHeight, z = rayWidth, w = rayHeight
-	uvec4 frameReuseFlags;   // x = frameNum, y = reuseCount, z = reuseFlags, w = debugView
-	vec4 roughnessParams;    // x = maxPBRLod, y = reserved, z = minRoughness, w = maxSampleWeight
+	uvec4 frameReuseFlags;   // x = frameNum, y = reuseCount, z = reserved, w = debugView
+	vec4 roughnessParams;    // x = maxPBRLod, yz = reserved, w = maxSampleWeight
+	ReflectionFrameParams frame;
 } reuseParams;
 
 layout(binding = 8) uniform samplerCube SpecularIrradianceMap;
+layout(binding = 9) uniform sampler2D HiZMin;
+
+#include "reflection/reflection_reconstruct.h"
 
 // Ordered so the first 4 taps (RayReuse = 4) form a balanced triangle around (0,0) with near-zero centroid shift.
 const ivec2 kReuseOffsets[3][9] =
@@ -135,12 +139,13 @@ void main()
 	if (curDepth >= 0.9999 || nLenSq <= 1e-6)
 	{
 		imageStore(OutResolvedColor, fullCoord, vec4(0.0));
-		imageStore(OutResolvedHitInfo, fullCoord, vec4(0.0));
+		imageStore(OutResolvedHitInfo, fullCoord, EncodeResolvedHitT(0.0));
 		return;
 	}
 
-	float minRoughness = max(reuseParams.roughnessParams.z, 0.03);
-	float roughness = clamp(DecodeRoughness(texelFetch(GBuffer3, gbPixel, 0)), minRoughness, 1.0);
+	float minRoughness = max(reuseParams.frame.roughnessParams.w, 0.03);
+	bool forceMirror = (reuseParams.frame.sizeFrameFlags.w & REFLECTION_RAYGEN_FLAG_FORCE_MIRROR) != 0u;
+	float roughness = ReflectionRoughness(DecodeRoughness(texelFetch(GBuffer3, gbPixel, 0)), forceMirror, minRoughness);
 
 	ivec2 baseRayCoord = clamp(ivec2(fullUV * vec2(rayW, rayH)), ivec2(0), ivec2(int(rayW) - 1, int(rayH) - 1));
 	uint baseRayIndex = uint(baseRayCoord.y) * rayW + uint(baseRayCoord.x);
@@ -148,11 +153,19 @@ void main()
 
 	if (debugView != REFLECTION_DEBUG_NONE)
 	{
-		ReflectionRay dbgRay = Rays[baseRayIndex];
-		ReflectionSample dbgSample = Samples[baseRayIndex];
+		ReflectionRay dbgRay = DecodeSourceReflectionRay(Rays[baseRayIndex], baseRayIndex, reuseParams.frame);
+		ReflectionSample dbgSample = DecodeReflectionSample(Samples[baseRayIndex]);
+		dbgSample.confidence = ReflectionSampleConfidence(dbgSample);
+		if (UnpackReflectionSampleState(dbgSample.state) == REFLECTION_STATE_ENVIRONMENT_HIT)
+			dbgSample.hitT = reuseParams.frame.rayRange.y;
+		if (debugView == REFLECTION_DEBUG_HIT_T && UnpackReflectionSampleState(dbgSample.state) == REFLECTION_STATE_SURFACE_HIT && UnpackReflectionBackend(dbgSample.state) == REFLECTION_BACKEND_SSR)
+		{
+			vec3 position = ReconstructReflectionSamplePosition(dbgSample, dbgRay, baseRayIndex, reuseParams.frame);
+			dbgSample.hitT = ReconstructReflectionSSRHitT(position, dbgRay, baseRayIndex, reuseParams.frame);
+		}
 		vec3 dbgColor = VisualizeDebugSample(dbgRay, dbgSample, debugView);
 		imageStore(OutResolvedColor, fullCoord, vec4(dbgColor, 1.0));
-		imageStore(OutResolvedHitInfo, fullCoord, vec4(dbgSample.hitT, float(UnpackReflectionBackend(dbgSample.state)), roughness, 0.0));
+		imageStore(OutResolvedHitInfo, fullCoord, EncodeResolvedHitT(0.0));
 		return;
 	}
 
@@ -183,8 +196,6 @@ void main()
 	float sumMaskWeight = 0.0;
 	float sumHitT = 0.0;
 	float sumHitTWeight = 0.0;
-	float dominantBackend = 0.0;
-	float bestSampleWeight = -1.0;
 
 	float maxPBRLod = max(reuseParams.roughnessParams.x, 0.0);
 	float envPrefilterBlend = (maxPBRLod > 0.0) ? smoothstep(0.12, 0.35, roughness) : 0.0;
@@ -212,15 +223,14 @@ void main()
 		}
 
 		uint sampleRayIndex = uint(sampleRayCoord.y) * rayW + uint(sampleRayCoord.x);
-		ReflectionSample s = Samples[sampleRayIndex];
-		uint sampleState = UnpackReflectionSampleState(s.state);
+		uint sampleState = UnpackReflectionSampleState(ReflectionSamplePackedState(Samples[sampleRayIndex].packedLiBState));
 
 		if (sampleState == REFLECTION_STATE_INVALID_RAY || sampleState == REFLECTION_STATE_SKIPPED_ROUGHNESS)
 		{
 			continue;
 		}
 
-		ReflectionRay r = Rays[sampleRayIndex];
+		ReflectionRay r = DecodeSourceReflectionRay(Rays[sampleRayIndex], sampleRayIndex, reuseParams.frame);
 		if ((r.flags & REFLECTION_RAY_FLAG_VALID) == 0u || r.pdf <= 1e-5 || isnan(r.pdf) || isinf(r.pdf))
 		{
 			continue;
@@ -229,8 +239,7 @@ void main()
 		float similarity = 1.0;
 		if (i > 0u)
 		{
-			ivec2 srcGbPixel = ivec2(r.pixelIndex % uint(gbSize.x), r.pixelIndex / uint(gbSize.x));
-			srcGbPixel = clamp(srcGbPixel, ivec2(0), gbSize - ivec2(1));
+			ivec2 srcGbPixel = ReflectionSourcePixel(r.pixelIndex);
 			vec4 srcG0 = texelFetch(GBuffer0, srcGbPixel, 0);
 			float srcDepth = DecodeDepth(srcG0);
 			float srcNLenSq = dot(srcG0.xyz, srcG0.xyz);
@@ -252,6 +261,10 @@ void main()
 			}
 		}
 
+		PackedReflectionSample packedSample = Samples[sampleRayIndex];
+		ReflectionSample s = DecodeReflectionSample(packedSample);
+		s.confidence = ReflectionSampleConfidence(s);
+
 		// Reuse original ssr_reuse.frag's smooth coverage weighting for SSR misses (UNRESOLVED):
 		// Unresolved neighbors do NOT dilute radiance Li, but DO contribute to coverage denominator so
 		// isolated 1-hit SSR specks fade smoothly into IBL instead of popping as alpha=1 fireflies.
@@ -268,6 +281,9 @@ void main()
 		bool isSurface = (sampleState == REFLECTION_STATE_SURFACE_HIT);
 		if (isSurface)
 		{
+			s.hitPosition = ReconstructReflectionSamplePosition(s, r, sampleRayIndex, reuseParams.frame);
+			if (UnpackReflectionBackend(s.state) == REFLECTION_BACKEND_SSR)
+				s.hitT = ReconstructReflectionSSRHitT(s.hitPosition, r, sampleRayIndex, reuseParams.frame);
 			vec3 toHit = s.hitPosition - curWorldPos;
 			float distSq = dot(toHit, toHit);
 			if (distSq <= 1e-8 || isnan(distSq) || isinf(distSq))
@@ -275,6 +291,7 @@ void main()
 				continue;
 			}
 			L = toHit * inversesqrt(distSq);
+			if (i > 0u) s.hitNormal = ReconstructReflectionSampleNormal(packedSample, s);
 			if (i > 0u && dot(s.hitNormal, s.hitNormal) > 0.25 && dot(-L, s.hitNormal) <= 0.0)
 			{
 				continue;
@@ -329,11 +346,6 @@ void main()
 			sumHitT += s.hitT * w;
 			sumHitTWeight += w;
 		}
-		if (w > bestSampleWeight)
-		{
-			bestSampleWeight = w;
-			dominantBackend = float(UnpackReflectionBackend(s.state));
-		}
 	}
 
 	vec3 resolvedLi = vec3(0.0);
@@ -351,8 +363,7 @@ void main()
 
 	float finalCoverage = resolvedConfidence;
 	float representativeHitT = (sumHitTWeight > 1e-6) ? (sumHitT / sumHitTWeight) : 0.0;
-	float hasSurfaceHit = (sumHitTWeight > 1e-6) ? 1.0 : 0.0;
 
 	imageStore(OutResolvedColor, fullCoord, vec4(resolvedLi, finalCoverage));
-	imageStore(OutResolvedHitInfo, fullCoord, vec4(representativeHitT, dominantBackend, roughness, hasSurfaceHit));
+	imageStore(OutResolvedHitInfo, fullCoord, EncodeResolvedHitT(representativeHitT));
 }

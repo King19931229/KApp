@@ -1,12 +1,17 @@
+#ifndef REFLECTION_DIAGNOSTICS_ONLY
+#define REFLECTION_DIAGNOSTICS_ONLY 0
+#endif
+
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 #include "reflection/reflection_common.h"
 
 layout(std430, binding = 0) readonly buffer ReflectionSampleBuffer
 {
-	ReflectionSample Samples[];
+	PackedReflectionSample Samples[];
 };
 
+#if !REFLECTION_DIAGNOSTICS_ONLY
 layout(std430, binding = 1) buffer TraceRayListBuffer
 {
 	uint listRayCount;
@@ -15,11 +20,10 @@ layout(std430, binding = 1) buffer TraceRayListBuffer
 
 layout(std430, binding = 2) buffer DispatchIndirectArgsBuffer
 {
-	uint groupCountX;
-	uint groupCountY;
-	uint groupCountZ;
-	uint padding;
+	uvec4 dispatchArgs[];
 };
+
+#endif
 
 layout(std430, binding = 3) buffer DiagnosticsBuffer
 {
@@ -32,6 +36,7 @@ layout(std140, binding = 4) uniform CompactParams
 	uint rayHeight;
 	uint phase;       // 0 = reset, 1 = 2D 8x8 tile compact unresolved, 2 = build DispatchIndirect args, 3 = post-RT stats
 	uint enableDiag;  // 0 = skip diagnostic atomics for peak perf, 1 = populate DiagnosticsBuffer
+	uvec4 batchInfo; // capacity, maximum batch count, reserved
 } compactParams;
 
 shared uint s_UnresolvedCount;
@@ -52,11 +57,9 @@ void main()
 	{
 		if (gl_GlobalInvocationID.x == 0u && gl_GlobalInvocationID.y == 0u)
 		{
+#if !REFLECTION_DIAGNOSTICS_ONLY
 			listRayCount = 0u;
-			groupCountX = 0u;
-			groupCountY = 1u;
-			groupCountZ = 1u;
-			padding = 0u;
+#endif
 
 			if (compactParams.enableDiag != 0u)
 			{
@@ -93,7 +96,7 @@ void main()
 
 		if (inBounds)
 		{
-			uint packedState = Samples[rayIndex].state;
+			uint packedState = ReflectionSamplePackedState(Samples[rayIndex].packedLiBState);
 			uint sampleState = UnpackReflectionSampleState(packedState);
 			uint backend = UnpackReflectionBackend(packedState);
 
@@ -125,7 +128,11 @@ void main()
 		{
 			if (s_UnresolvedCount > 0u)
 			{
+#if REFLECTION_DIAGNOSTICS_ONLY
+				atomicAdd(diag.unresolvedAfterAll, s_UnresolvedCount);
+#else
 				s_GlobalBase = atomicAdd(listRayCount, s_UnresolvedCount);
+#endif
 			}
 			if (compactParams.enableDiag != 0u)
 			{
@@ -136,6 +143,7 @@ void main()
 		}
 		barrier();
 
+#if !REFLECTION_DIAGNOSTICS_ONLY
 		if (isUnresolved)
 		{
 			uint dst = s_GlobalBase + localSlot;
@@ -144,9 +152,11 @@ void main()
 				listRayIndices[dst] = rayIndex;
 			}
 		}
+#endif
 		return;
 	}
 
+#if !REFLECTION_DIAGNOSTICS_ONLY
 	if (compactParams.phase == 2u)
 	{
 		if (gl_GlobalInvocationID.x == 0u && gl_GlobalInvocationID.y == 0u)
@@ -157,15 +167,17 @@ void main()
 			{
 				diag.rtDispatched = clampedCount;
 			}
-			// VkDispatchIndirectCommand: groupCountX == 0 safely skips vkCmdDispatchIndirect without CPU readback.
-			groupCountX = (clampedCount + 63u) / 64u;
-			groupCountY = 1u;
-			groupCountZ = 1u;
-			padding = 0u;
+			for (uint batch = 0u; batch < compactParams.batchInfo.y; ++batch)
+			{
+				uint base = batch * compactParams.batchInfo.x;
+				uint count = base < clampedCount ? min(compactParams.batchInfo.x, clampedCount - base) : 0u;
+				dispatchArgs[batch] = uvec4((count + 63u) / 64u, 1u, 1u, 0u);
+			}
 		}
 		return;
 	}
 
+#endif
 	if (compactParams.phase == 3u)
 	{
 		if (localIdx == 0u)
@@ -180,7 +192,7 @@ void main()
 		    gl_GlobalInvocationID.y < compactParams.rayHeight)
 		{
 			uint rayIndex = gl_GlobalInvocationID.y * compactParams.rayWidth + gl_GlobalInvocationID.x;
-			uint packedState = Samples[rayIndex].state;
+			uint packedState = ReflectionSamplePackedState(Samples[rayIndex].packedLiBState);
 			uint sampleState = UnpackReflectionSampleState(packedState);
 			uint backend = UnpackReflectionBackend(packedState);
 

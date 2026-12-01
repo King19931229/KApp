@@ -24,21 +24,27 @@ layout(binding = 4) uniform sampler2D HiZMin;
 
 layout(std430, binding = 5) readonly buffer ReflectionRayBuffer
 {
-	ReflectionRay Rays[];
+	PackedReflectionRay Rays[];
 };
 
 layout(std430, binding = 6) writeonly buffer ReflectionSampleBuffer
 {
-	ReflectionSample Samples[];
+	PackedReflectionSample Samples[];
 };
 
 layout(std140, binding = 7) uniform SSRParams
 {
 	uvec4 sizeMipFlags;   // x = rayWidth, y = rayHeight, z = maxHiZMip, w = ssrFlags
 	vec4 traceParams;     // x = depthThickness, y = acceptConfidenceThreshold, z = maxSteps, w = startMip
+	ReflectionFrameParams frame;
 } ssrParams;
 
+#define REFLECTION_PACKING_DIAGNOSTICS_BINDING 8
+#include "reflection/reflection_packing_diagnostics.h"
+
 #define SSR_FLOAT_MAX 3.402823466e+38
+
+#include "reflection/reflection_reconstruct.h"
 
 void InitialMaxT(vec3 origin, vec3 reflectDir, vec3 invReflectDir, vec2 screenSize, inout float maxT)
 {
@@ -99,13 +105,15 @@ void main()
 
 	uint rayIndex = gl_GlobalInvocationID.y * rayWidth + gl_GlobalInvocationID.x;
 
-	// Avoid reading 48B Samples[rayIndex] before tracing: RayGen sets REFLECTION_RAY_FLAG_VALID
+	// Avoid reading Samples[rayIndex] before tracing: RayGen sets REFLECTION_RAY_FLAG_VALID
 	// if and only if the pixel is active (UNRESOLVED).
-	ReflectionRay ray = Rays[rayIndex];
+	ReflectionRay ray = DecodeSourceReflectionRay(Rays[rayIndex], rayIndex, ssrParams.frame);
 	if ((ray.flags & REFLECTION_RAY_FLAG_VALID) == 0u)
 	{
 		return;
 	}
+
+	ray.origin = ReconstructReflectionOrigin(ray, rayIndex, ssrParams.frame);
 
 	vec3 reflectVSDir = normalize((camera.view * vec4(ray.direction, 0.0)).xyz);
 
@@ -116,7 +124,7 @@ void main()
 		return;
 	}
 
-	// Derive view-space ray origin directly from Rays[rayIndex].origin (avoids 1.95M 4K GBuffer0 reads/frame).
+	// Source position and cached Ng reconstruct the same origin as the RT backend.
 	vec3 originVSPos = (camera.view * vec4(ray.origin, 1.0)).xyz;
 	if (originVSPos.z >= -camera.parameters.x)
 	{
@@ -218,9 +226,7 @@ void main()
 	}
 
 	vec2 clampedUV = clamp(position.xy, vec2(1.5) / hiZSize0, vec2(1.0) - vec2(1.5) / hiZSize0);
-	vec2 fov = 0.05 * vec2(hiZSize0.y / hiZSize0.x, 1.0);
-	vec2 border = smoothstep(vec2(0.0), fov, clampedUV) * (vec2(1.0) - smoothstep(vec2(1.0) - fov, vec2(1.0), clampedUV));
-	float confidence = border.x * border.y;
+	float confidence = ComputeReflectionSSRConfidence(clampedUV, hiZSize0Int);
 	if (confidence < ssrParams.traceParams.y)
 	{
 		return;
@@ -281,9 +287,11 @@ void main()
 	ReflectionSample s;
 	s.Li = max(hitLi, vec3(0.0));
 	s.confidence = confidence;
+	s.hitUV = clampedUV;
 	s.hitPosition = hitWorldPos;
 	s.hitT = worldHitT;
 	s.hitNormal = hitNormal;
 	s.state = PackReflectionState(REFLECTION_STATE_SURFACE_HIT, REFLECTION_BACKEND_SSR);
-	Samples[rayIndex] = s;
+	RecordReflectionPackingIssues(s, ssrParams.frame.rayRange.z > 0.5);
+	Samples[rayIndex] = EncodeReflectionSample(s);
 }

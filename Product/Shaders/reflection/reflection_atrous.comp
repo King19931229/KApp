@@ -1,5 +1,7 @@
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
+#include "reflection/reflection_common.h"
+
 layout(std140, binding = 0) uniform CameraInfo
 {
 	mat4 view;
@@ -19,13 +21,15 @@ layout(std140, binding = 0) uniform CameraInfo
 layout(binding = 1) uniform sampler2D GBuffer0;
 layout(binding = 2, rgba16f) uniform readonly image2D InputColor;
 layout(binding = 3, rgba16f) uniform readonly image2D VarianceImage;
-layout(binding = 4, rgba16f) uniform readonly image2D HitInfoImage;
+layout(binding = 4, REFLECTION_HIT_INFO_FORMAT) uniform readonly REFLECTION_HIT_INFO_IMAGE HitInfoImage;
 layout(binding = 5, rgba16f) uniform writeonly image2D OutputColor;
 
 layout(std140, binding = 6) uniform AtrousParams
 {
-	uvec4 sizeAndLevel; // x = fullWidth, y = fullHeight, z = level (0 = bypass copy), w = clearToZero
+	uvec4 sizeAndLevel; // x = fullWidth, y = fullHeight, z = level (0 = bypass copy), w = bit0 clearToZero, bit1 forceMirror
 } atrousParams;
+
+layout(binding = 7) uniform sampler2D GBuffer3;
 
 // Direct Compute port of ssr_atrous.frag (SVGF 5x5 Gaussian kernel + Dammertz2010 distance-weighted
 // value edge-stopping + FloatPrecision depth tolerance), augmented with hitT/roughness mirror guard.
@@ -40,7 +44,7 @@ void main()
 
 	ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
 
-	if (atrousParams.sizeAndLevel.w != 0u)
+	if ((atrousParams.sizeAndLevel.w & 1u) != 0u)
 	{
 		imageStore(OutputColor, coord, vec4(0.0));
 		return;
@@ -74,8 +78,9 @@ void main()
 		return;
 	}
 
-	vec4 hitInfo = imageLoad(HitInfoImage, coord);
-	float roughness = clamp(hitInfo.z, 0.03, 1.0);
+	float hitT = DecodeResolvedHitT(imageLoad(HitInfoImage, coord));
+	float roughness = ReflectionRoughness(DecodeRoughness(texelFetch(GBuffer3, gbPixel, 0)),
+		(atrousParams.sizeAndLevel.w & 2u) != 0u, 0.03);
 	// Pure mirrors stay razor sharp without blurring.
 	if (roughness <= 0.04)
 	{
@@ -94,7 +99,7 @@ void main()
 	vec2 ddxy = vec2(depthR - depth, depthD - depth);
 
 	// Contact-hardening step scale: tight near contact hits, full A-trous expansion on distant/rough hits.
-	float contactScale = (hitInfo.w > 0.5) ? clamp(hitInfo.x * 0.25, 0.5, 1.0) : 1.0;
+	float contactScale = (hitT > 0.0) ? clamp(hitT * 0.25, 0.5, 1.0) : 1.0;
 	int kernelStep = max(1, int(round(exp2(float(level - 1u)) * contactScale)));
 
 	vec4 variance = max(imageLoad(VarianceImage, coord), vec4(0.0));

@@ -25,7 +25,7 @@ layout(binding = 0) uniform accelerationStructureEXT TopLevelAS;
 
 layout(std430, binding = 1) readonly buffer ReflectionRayBuffer
 {
-	ReflectionRay Rays[];
+	PackedReflectionRay Rays[];
 };
 
 layout(std430, binding = 2) readonly buffer TraceRayListBuffer
@@ -36,7 +36,7 @@ layout(std430, binding = 2) readonly buffer TraceRayListBuffer
 
 layout(std430, binding = 3) readonly buffer RTIntersectionBuffer
 {
-	RTIntersection Intersections[];
+	PackedRTIntersection Intersections[];
 };
 
 layout(binding = 14) uniform samplerCube DiffuseIrradianceMap;
@@ -46,16 +46,33 @@ layout(binding = 17) uniform samplerCube SkyEnvironmentMap;
 
 layout(std430, binding = 18) writeonly buffer ReflectionSampleBuffer
 {
-	ReflectionSample Samples[];
+	PackedReflectionSample Samples[];
 };
 
 layout(std140, binding = 19) uniform RTShadeParams
 {
 	vec4 sunLightDirAndMaxPBRLod;  // xyz = sun light travel dir (matches GlobalInfo), w = maxPBRLod
 	vec4 sunRadianceAndShadowMaxT; // xyz = sun radiance (default vec3(1.0)), w = shadow ray maxT
-	uvec4 countsAndFlags;          // x = rayCount, y = useRayIndexList, z = shadeFlags, w = debugMode
+	uvec4 countsAndFlags;          // x = rayCount, y = reserved, z = shadeFlags, w = debugMode
 	vec4 lodAndIBLParams;          // x = explicitLodOverride (<0 uses ray cone), y = iblDiffuseFactor, z = envMipScale, w = instanceMappingCount
+	ReflectionFrameParams frame;
+	uvec4 batchInfo; // compact-list base, intersection capacity, reserved
 } shadeParams;
+
+#define REFLECTION_PACKING_DIAGNOSTICS_BINDING 20
+#include "reflection/reflection_packing_diagnostics.h"
+
+layout(std140, binding = 24) uniform CameraInfo
+{
+	mat4 view; mat4 proj; mat4 viewInv; mat4 projInv;
+	mat4 viewProj; mat4 prevViewProj;
+	vec4 parameters; vec4 frustumPlanes[6];
+} camera;
+layout(binding = 22) uniform sampler2D GBuffer0;
+layout(binding = 23) uniform sampler2D HiZMin;
+layout(binding = 21) uniform sampler2D GBuffer3;
+
+#include "reflection/reflection_reconstruct.h"
 
 vec3 SanitizeRadiance(vec3 c)
 {
@@ -178,28 +195,33 @@ void StoreInvalidSample(uint rayIndex)
 	s.hitT = 0.0;
 	s.hitNormal = vec3(0.0);
 	s.state = PackReflectionState(REFLECTION_STATE_INVALID_RAY, REFLECTION_BACKEND_NONE);
-	Samples[rayIndex] = s;
+	Samples[rayIndex] = EncodeReflectionSample(s);
 }
 
 void main()
 {
 	uint tid = gl_GlobalInvocationID.x;
 	uint maxRays = shadeParams.countsAndFlags.x;
-	bool useList = (shadeParams.countsAndFlags.y != 0u);
-	uint activeCount = useList ? min(listRayCount, maxRays) : maxRays;
+	uint totalCount = min(listRayCount, maxRays);
+	uint activeCount = shadeParams.batchInfo.x < totalCount
+		? min(shadeParams.batchInfo.y, totalCount - shadeParams.batchInfo.x) : 0u;
 	if (tid >= activeCount)
 	{
 		return;
 	}
 
-	uint rayIndex = useList ? listRayIndices[tid] : tid;
+	uint rayIndex = listRayIndices[shadeParams.batchInfo.x + tid];
 	if (rayIndex >= maxRays)
 	{
 		return;
 	}
 
-	ReflectionRay ray = Rays[rayIndex];
-	RTIntersection hit = Intersections[rayIndex];
+	ReflectionRay ray = DecodeSourceReflectionRay(Rays[rayIndex], rayIndex, shadeParams.frame);
+	ivec2 sourcePixel = ReflectionSourcePixel(ray.pixelIndex);
+	float sourceRoughness = ReflectionRoughness(DecodeRoughness(texelFetch(GBuffer3, sourcePixel, 0)),
+		(shadeParams.frame.sizeFrameFlags.w & REFLECTION_RAYGEN_FLAG_FORCE_MIRROR) != 0u, shadeParams.frame.roughnessParams.w);
+	ray.coneSpreadAngle = ReflectionConeSpread(shadeParams.frame.sizeFrameFlags.y, sourceRoughness);
+	RTIntersection hit = DecodeRTIntersection(Intersections[tid]);
 	uint debugMode = shadeParams.countsAndFlags.w;
 
 	if ((hit.flags & RT_INTERSECTION_FLAG_HIT) != 0u)
@@ -293,7 +315,8 @@ void main()
 				outLi = vec3(texLod);
 				break;
 			case RT_SHADE_DEBUG_POS_ERROR:
-				outLi = vec3(recon.positionError);
+				ray.origin = ReconstructReflectionOrigin(ray, rayIndex, shadeParams.frame);
+				outLi = vec3(length(recon.materialInput.worldPos - (ray.origin + ReflectionTraceDirection(ray) * hit.hitT)));
 				break;
 			case RT_SHADE_DEBUG_PRIMITIVE_ID:
 				outLi = HashPrimitiveColor(hit.primitiveID);
@@ -307,7 +330,8 @@ void main()
 		s.hitT = hit.hitT;
 		s.hitNormal = recon.materialInput.geometricNormal;
 		s.state = PackReflectionState(REFLECTION_STATE_SURFACE_HIT, REFLECTION_BACKEND_RT);
-		Samples[rayIndex] = s;
+		RecordReflectionPackingIssues(s, shadeParams.frame.rayRange.z > 0.5);
+		Samples[rayIndex] = EncodeReflectionSample(s);
 	}
 	else if ((hit.flags & RT_INTERSECTION_FLAG_MISS) != 0u)
 	{
@@ -321,7 +345,8 @@ void main()
 		s.hitT = ray.tMax;
 		s.hitNormal = -rayDir;
 		s.state = PackReflectionState(REFLECTION_STATE_ENVIRONMENT_HIT, REFLECTION_BACKEND_RT);
-		Samples[rayIndex] = s;
+		RecordReflectionPackingIssues(s, shadeParams.frame.rayRange.z > 0.5);
+		Samples[rayIndex] = EncodeReflectionSample(s);
 	}
 	else
 	{

@@ -18,9 +18,13 @@ struct KRenderDeviceProperties
 	bool debugMarkerSupport;
 	bool r16fStorageImageSupport;
 	bool rgba16fStorageImageSupport;
+	bool r32uiStorageImageSupport;
+	bool r32fStorageImageSupport;
 	bool rgba8UnormColorAttachmentSupport;
 	uint32_t maxColorAttachments;
 	uint32_t maxFragmentOutputAttachments;
+	uint32_t maxComputeWorkGroupCountX;
+	uint32_t storageBufferMaxRange;
 	uint32_t uniformBufferMaxRange;
 	uint64_t uniformBufferOffsetAlignment;
 	uint64_t storageBufferOffsetAlignment;
@@ -37,9 +41,13 @@ struct KRenderDeviceProperties
 		debugMarkerSupport = false;
 		r16fStorageImageSupport = false;
 		rgba16fStorageImageSupport = false;
+		r32uiStorageImageSupport = false;
+		r32fStorageImageSupport = false;
 		rgba8UnormColorAttachmentSupport = false;
 		maxColorAttachments = 0;
 		maxFragmentOutputAttachments = 0;
+		maxComputeWorkGroupCountX = 65535;
+		storageBufferMaxRange = 128u * 1024u * 1024u;
 		uniformBufferMaxRange = 512;
 		uniformBufferOffsetAlignment = 8;
 		storageBufferOffsetAlignment = 8;

@@ -36,6 +36,7 @@
 // RayGen flags
 #define REFLECTION_RAYGEN_FLAG_USE_VNDF         (1u << 0u)
 #define REFLECTION_RAYGEN_FLAG_ENABLE_JITTER    (1u << 1u)
+#define REFLECTION_RAYGEN_FLAG_FORCE_MIRROR     (1u << 2u)
 
 // SSR flags
 #define REFLECTION_SSR_FLAG_FORCE_MISS      (1u << 0u)
@@ -94,11 +95,26 @@ vec3 ComputeAdaptiveOriginOffset(vec3 worldPos, vec3 geometricNormal, vec3 rayDi
 	return worldPos + geometricNormal * normalBias;
 }
 
-// World-space reflection ray shared by SSR and Compute Ray Query backends.
-// std430 size: 48 bytes
+// One Execute snapshot shared by source-pixel and primary-ray reconstruction.
+struct ReflectionFrameParams
+{
+	uvec4 sizeFrameFlags;
+	vec4 roughnessParams; // w = minimum roughness
+	vec4 rayRange;        // xy = tMin/tMax, z = packing diagnostics
+};
+
+float ReflectionRoughness(float roughness, bool forceMirror, float minimum)
+{
+	float rmin = max(minimum, 0.03);
+	return forceMirror ? rmin : clamp(roughness, rmin, 1.0);
+}
+
+// Logical world-space ray shared by SSR and Compute Ray Query backends.
+// SSBOs always use PackedReflectionRay (12 bytes).
 struct ReflectionRay
 {
 	vec3 origin;
+	vec3 geometricNormal; // Cached Ng, decoded before primary origin reconstruction
 	float tMin;
 	vec3 direction;
 	float tMax;
@@ -110,19 +126,19 @@ struct ReflectionRay
 
 // Backend-neutral reflection sample consumed by Reuse / Temporal / Denoise / Composite.
 // Li is raw incident radiance without multiplying origin P's BRDF or EnvBRDF.
-// std430 size: 48 bytes
+// Logical sample; SSBOs always use PackedReflectionSample (16 bytes).
 struct ReflectionSample
 {
 	vec3 Li;
 	float confidence;
+	vec2 hitUV;            // SSR payload, before pixel-center snapping
 	vec3 hitPosition;
 	float hitT;             // World-space distance; valid when surface hit
 	vec3 hitNormal;         // World-space geometric normal at hit point
 	uint state;             // PackReflectionState(sampleState, backend)
 };
 
-// Compact RT traversal record written by rt_trace.comp and consumed by rt_shade.comp.
-// std430 size: 32 bytes
+// Logical traversal record; SSBOs always use PackedRTIntersection (24 bytes).
 struct RTIntersection
 {
 	uint instanceCustomIndex;
@@ -156,5 +172,7 @@ struct ReflectionDiagnostics
 	uint rtEnvHits;
 	uint unresolvedAfterAll;
 };
+
+#include "reflection/reflection_packing.h"
 
 #endif

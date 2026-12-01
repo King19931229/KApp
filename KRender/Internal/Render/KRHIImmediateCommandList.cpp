@@ -35,9 +35,9 @@ void KRHIImmediateCommandList::Execute(IKComputePipelinePtr compute, uint32_t gr
 	compute->Execute(m_CommandBuffer, groupX, groupY, groupZ, usage);
 }
 
-void KRHIImmediateCommandList::ExecuteIndirect(IKComputePipelinePtr compute, IKStorageBufferPtr indirectBuffer, const KDynamicConstantBufferUsage* usage)
+void KRHIImmediateCommandList::ExecuteIndirect(IKComputePipelinePtr compute, IKStorageBufferPtr indirectBuffer, const KDynamicConstantBufferUsage* usage, uint64_t offset)
 {
-	compute->ExecuteIndirect(m_CommandBuffer, indirectBuffer, usage);
+	compute->ExecuteIndirect(m_CommandBuffer, indirectBuffer, usage, offset);
 }
 
 void KRHIImmediateCommandList::SetViewport(const KViewPortArea& area)

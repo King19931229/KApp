@@ -770,8 +770,13 @@ bool KVulkanComputePipeline::Execute(IKCommandBufferPtr primaryBuffer, uint32_t 
 	return false;
 }
 
-bool KVulkanComputePipeline::ExecuteIndirect(IKCommandBufferPtr primaryBuffer, IKStorageBufferPtr indirectBuffer, const KDynamicConstantBufferUsage* usage)
+bool KVulkanComputePipeline::ExecuteIndirect(IKCommandBufferPtr primaryBuffer, IKStorageBufferPtr indirectBuffer, const KDynamicConstantBufferUsage* usage, uint64_t offset)
 {
+	if (!indirectBuffer || !indirectBuffer->IsIndirect() || (offset & 3u) != 0u ||
+		offset > indirectBuffer->GetBufferSize() || indirectBuffer->GetBufferSize() - offset < sizeof(VkDispatchIndirectCommand))
+	{
+		return false;
+	}
 	if (primaryBuffer && EnsurePipeline())
 	{
 		VkDescriptorSet dstSet = Alloc();
@@ -792,7 +797,7 @@ bool KVulkanComputePipeline::ExecuteIndirect(IKCommandBufferPtr primaryBuffer, I
 
 		{
 			KVULKAN_COMPUTE_SCOPE(this);
-			vkCmdDispatchIndirect(cmdBuf, indirectBuf, 0);
+			vkCmdDispatchIndirect(cmdBuf, indirectBuf, offset);
 		}
 
 		PostDispatch(primaryBuffer);

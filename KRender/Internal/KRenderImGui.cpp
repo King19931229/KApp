@@ -262,6 +262,30 @@ void KRenderImGui::Run()
 			ImGui::Checkbox("ForceSSRMiss", &refl.GetForceSSRMiss());
 			ImGui::Checkbox("RTUnshadowed", &refl.GetRTUnshadowed());
 
+			bool& forceMirror = refl.GetForceMirror();
+			if (forceMirror)
+			{
+				ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.8f, 0.15f, 0.15f, 1.0f));
+				ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.9f, 0.25f, 0.25f, 1.0f));
+				ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.7f, 0.1f, 0.1f, 1.0f));
+			}
+			if (ImGui::Button(forceMirror ? "All Mirror: ON" : "All Mirror: OFF"))
+			{
+				forceMirror = !forceMirror;
+				if (forceMirror)
+				{
+					refl.GetEnable() = true;
+					if (refl.GetReflectionMode() == KScreenSpaceReflection::REFLECTION_MODE_DISABLED)
+					{
+						refl.GetReflectionMode() = KScreenSpaceReflection::REFLECTION_MODE_HYBRID;
+					}
+				}
+			}
+			if (forceMirror)
+			{
+				ImGui::PopStyleColor(3);
+			}
+
 			ImGui::End();
 		}
 
