@@ -15,10 +15,10 @@ namespace
 
 	constexpr uint32_t REFLECTION_RAYGEN_FLAG_USE_VNDF = (1u << 0u);
 	constexpr uint32_t REFLECTION_RAYGEN_FLAG_ENABLE_JITTER = (1u << 1u);
-	constexpr uint32_t REFLECTION_RAYGEN_FLAG_FORCE_MIRROR = (1u << 2u);
 	constexpr uint32_t REFLECTION_SSR_FLAG_FORCE_MISS = (1u << 0u);
 	constexpr uint32_t REFLECTION_SSR_FLAG_HYBRID_FAST = (1u << 1u);
 	constexpr uint32_t RT_SHADE_FLAG_UNSHADOWED = (1u << 0u);
+	constexpr uint32_t RT_SHADE_FLAG_FORCE_MIRROR = (1u << 1u);
 	constexpr uint32_t RT_SHADE_DEBUG_NONE = 0u;
 	constexpr uint32_t RT_SHADE_DEBUG_SUN_VISIBILITY = 7u;
 
@@ -647,7 +647,8 @@ void KScreenSpaceReflection::DispatchRTBatches(KRHICommandList& commandList, con
 	const float maxPBRLod = float(KRenderGlobal::CubeMap.GetSpecularIrradiance()->GetFrameBuffer()->GetMipmaps() - 1);
 	shade.sunLightDirAndMaxPBRLod = glm::vec4(KRenderGlobal::CascadedShadowMap.GetCamera().GetForward(), maxPBRLod);
 	shade.sunRadianceAndShadowMaxT = glm::vec4(1.0f, 1.0f, 1.0f, std::max(camera.GetFar(), 100.0f));
-	shade.countsAndFlags = glm::uvec4(rayCount, 0u, m_RTUnshadowed ? RT_SHADE_FLAG_UNSHADOWED : 0u,
+	shade.countsAndFlags = glm::uvec4(rayCount, 0u,
+		(m_RTUnshadowed ? RT_SHADE_FLAG_UNSHADOWED : 0u) | (m_ForceMirror ? RT_SHADE_FLAG_FORCE_MIRROR : 0u),
 		m_DebugView == REFLECTION_DEBUG_RT_SUN_VIS ? RT_SHADE_DEBUG_SUN_VISIBILITY : RT_SHADE_DEBUG_NONE);
 	shade.lodAndIBLParams = glm::vec4(-1.0f, 0.1f, 1.0f, float(rtScene->GetInstanceMappingCount()));
 	shade.frame = frame;
@@ -869,7 +870,6 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList)
 	uint32_t raygenFlags = 0u;
 	if (m_UseVNDF) raygenFlags |= REFLECTION_RAYGEN_FLAG_USE_VNDF;
 	if (m_EnableJitter) raygenFlags |= REFLECTION_RAYGEN_FLAG_ENABLE_JITTER;
-	if (m_ForceMirror) raygenFlags |= REFLECTION_RAYGEN_FLAG_FORCE_MIRROR;
 	const KReflectionFrameParams frame{
 		glm::uvec4(m_Width, m_Height, KRenderGlobal::CurrentFrameNum, raygenFlags),
 		glm::vec4(0.0f, 1.0f, std::max(camera->GetFar(), 100.0f), 0.03f),
@@ -1026,7 +1026,7 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList)
 			m_FullWidth,
 			m_FullHeight,
 			historyValid ? 1u : 0u,
-			((m_DebugView != REFLECTION_DEBUG_NONE) ? 1u : 0u) | (m_ForceMirror ? 2u : 0u));
+			(m_DebugView != REFLECTION_DEBUG_NONE) ? 1u : 0u);
 
 		KDynamicConstantBufferUsage usage;
 		usage.binding = 12;
@@ -1080,7 +1080,7 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList)
 		auto dispatchAtrous = [&](IKComputePipelinePtr& pipe, uint32_t level)
 		{
 			AtrousParamsGPU params;
-			params.sizeAndLevel = glm::uvec4(m_FullWidth, m_FullHeight, level, m_ForceMirror ? 2u : 0u);
+			params.sizeAndLevel = glm::uvec4(m_FullWidth, m_FullHeight, level, 0u);
 			KDynamicConstantBufferUsage usage;
 			usage.binding = 6;
 			usage.range = sizeof(params);

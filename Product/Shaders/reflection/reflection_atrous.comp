@@ -26,7 +26,7 @@ layout(binding = 5, rgba16f) uniform writeonly image2D OutputColor;
 
 layout(std140, binding = 6) uniform AtrousParams
 {
-	uvec4 sizeAndLevel; // x = fullWidth, y = fullHeight, z = level (0 = bypass copy), w = bit0 clearToZero, bit1 forceMirror
+	uvec4 sizeAndLevel; // x = fullWidth, y = fullHeight, z = level (0 = bypass copy), w = clearToZero
 } atrousParams;
 
 layout(binding = 7) uniform sampler2D GBuffer3;
@@ -44,7 +44,7 @@ void main()
 
 	ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
 
-	if ((atrousParams.sizeAndLevel.w & 1u) != 0u)
+	if (atrousParams.sizeAndLevel.w != 0u)
 	{
 		imageStore(OutputColor, coord, vec4(0.0));
 		return;
@@ -79,8 +79,7 @@ void main()
 	}
 
 	float hitT = DecodeResolvedHitT(imageLoad(HitInfoImage, coord));
-	float roughness = ReflectionRoughness(DecodeRoughness(texelFetch(GBuffer3, gbPixel, 0)),
-		(atrousParams.sizeAndLevel.w & 2u) != 0u, 0.03);
+	float roughness = ReflectionRoughness(DecodeRoughness(texelFetch(GBuffer3, gbPixel, 0)), 0.03);
 	// Pure mirrors stay razor sharp without blurring.
 	if (roughness <= 0.04)
 	{

@@ -18,7 +18,8 @@ float EvaluatePBRMaterialOpacityCore(MaterialPBRParameters params, MaterialTextu
 MaterialSurface EvaluatePBRMaterialCore(
 	MaterialEvalInput inputData,
 	MaterialPBRParameters params,
-	MaterialTextureSamples samples)
+	MaterialTextureSamples samples,
+	bool forceMirror)
 {
 	MaterialSurface surface;
 
@@ -100,17 +101,37 @@ MaterialSurface EvaluatePBRMaterialCore(
 
 	surface.ao = samples.hasAO ? samples.aoSample.r : 1.0;
 
+	if (forceMirror)
+	{
+		surface.baseColor = vec3(1.0);
+		surface.metallic = 1.0;
+		surface.roughness = 0.0;
+	}
+
 	return surface;
+}
+
+MaterialSurface EvaluatePBRMaterialCore(
+	MaterialEvalInput inputData,
+	MaterialPBRParameters params,
+	MaterialTextureSamples samples)
+{
+	return EvaluatePBRMaterialCore(inputData, params, samples, false);
 }
 
 #ifdef MATERIAL_GLOBAL_ACCESS_ENABLED
 
-MaterialSurface EvaluateMaterial(MaterialEvalInput inputData, MaterialSampleContext sampleContext)
+MaterialSurface EvaluateMaterial(MaterialEvalInput inputData, MaterialSampleContext sampleContext, bool forceMirror)
 {
 	MaterialPBRParameters params;
 	MaterialTextureSamples samples;
 	MaterialAccessFetchAll(inputData.materialID, inputData.uv, sampleContext, params, samples);
-	return EvaluatePBRMaterialCore(inputData, params, samples);
+	return EvaluatePBRMaterialCore(inputData, params, samples, forceMirror);
+}
+
+MaterialSurface EvaluateMaterial(MaterialEvalInput inputData, MaterialSampleContext sampleContext)
+{
+	return EvaluateMaterial(inputData, sampleContext, false);
 }
 
 float EvaluateMaterialOpacity(uint materialID, vec2 uv, MaterialSampleContext sampleContext, out bool alphaMasked, out float alphaCutoff)

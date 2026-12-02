@@ -144,8 +144,7 @@ void main()
 	}
 
 	float minRoughness = max(reuseParams.frame.roughnessParams.w, 0.03);
-	bool forceMirror = (reuseParams.frame.sizeFrameFlags.w & REFLECTION_RAYGEN_FLAG_FORCE_MIRROR) != 0u;
-	float roughness = ReflectionRoughness(DecodeRoughness(texelFetch(GBuffer3, gbPixel, 0)), forceMirror, minRoughness);
+	float roughness = ReflectionRoughness(DecodeRoughness(texelFetch(GBuffer3, gbPixel, 0)), minRoughness);
 
 	ivec2 baseRayCoord = clamp(ivec2(fullUV * vec2(rayW, rayH)), ivec2(0), ivec2(int(rayW) - 1, int(rayH) - 1));
 	uint baseRayIndex = uint(baseRayCoord.y) * rayW + uint(baseRayCoord.x);
@@ -248,7 +247,7 @@ void main()
 				continue;
 			}
 			vec3 srcNormal = srcG0.xyz * inversesqrt(srcNLenSq);
-			float srcRoughness = clamp(DecodeRoughness(texelFetch(GBuffer3, srcGbPixel, 0)), minRoughness, 1.0);
+			float srcRoughness = ReflectionRoughness(DecodeRoughness(texelFetch(GBuffer3, srcGbPixel, 0)), minRoughness);
 
 			float normalSim = pow(clamp(normalSigma * dot(curNormal, srcNormal), 0.0, 1.0), normalSigmaExp);
 			float depthDelta = abs(srcDepth - curDepth) / max(curDepth * 0.05, 1e-3);

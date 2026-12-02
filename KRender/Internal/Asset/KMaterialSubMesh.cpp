@@ -211,6 +211,9 @@ bool KMaterialSubMesh::CreateGBufferPipeline()
 			IKUniformBufferPtr cameraBuffer = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_CAMERA);
 			pipeline->SetConstantBuffer(SHADER_BINDING_CAMERA, ST_FRAGMENT, cameraBuffer);
 
+			IKUniformBufferPtr globalBuffer = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_GLOBAL);
+			pipeline->SetConstantBuffer(SHADER_BINDING_GLOBAL, ST_FRAGMENT, globalBuffer);
+
 			ASSERT_RESULT(pipeline->Init());
 
 			m_Pipelines[stage] = pipeline;
@@ -264,6 +267,9 @@ bool KMaterialSubMesh::CreateVirtualFeedbackPipeline()
 
 			IKUniformBufferPtr cameraBuffer = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_CAMERA);
 			pipeline->SetConstantBuffer(SHADER_BINDING_CAMERA, ST_FRAGMENT, cameraBuffer);
+
+			IKUniformBufferPtr globalBuffer = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_GLOBAL);
+			pipeline->SetConstantBuffer(SHADER_BINDING_GLOBAL, ST_FRAGMENT, globalBuffer);
 
 			ASSERT_RESULT(pipeline->Init());
 

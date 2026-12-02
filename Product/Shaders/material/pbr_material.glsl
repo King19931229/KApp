@@ -516,7 +516,7 @@ MaterialPixelParameters ComputeMaterialPixelParameters(
 	evalInput.materialID = 0u;
 #endif
 
-	MaterialSurface surface = EvaluatePBRMaterialCore(evalInput, pbrParams, texSamples);
+	MaterialSurface surface = EvaluatePBRMaterialCore(evalInput, pbrParams, texSamples, global.miscs[1] != 0u);
 
 	MaterialPixelParameters parameters;
 	parameters.position = worldPos;

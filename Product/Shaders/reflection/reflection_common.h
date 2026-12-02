@@ -36,7 +36,6 @@
 // RayGen flags
 #define REFLECTION_RAYGEN_FLAG_USE_VNDF         (1u << 0u)
 #define REFLECTION_RAYGEN_FLAG_ENABLE_JITTER    (1u << 1u)
-#define REFLECTION_RAYGEN_FLAG_FORCE_MIRROR     (1u << 2u)
 
 // SSR flags
 #define REFLECTION_SSR_FLAG_FORCE_MISS      (1u << 0u)
@@ -49,6 +48,7 @@
 
 // RTShadeParams flags
 #define RT_SHADE_FLAG_UNSHADOWED            (1u << 0u)
+#define RT_SHADE_FLAG_FORCE_MIRROR          (1u << 1u)
 
 // RTShadeParams debug modes
 #define RT_SHADE_DEBUG_NONE                 0u
@@ -103,10 +103,10 @@ struct ReflectionFrameParams
 	vec4 rayRange;        // xy = tMin/tMax, z = packing diagnostics
 };
 
-float ReflectionRoughness(float roughness, bool forceMirror, float minimum)
+float ReflectionRoughness(float roughness, float minimum)
 {
 	float rmin = max(minimum, 0.03);
-	return forceMirror ? rmin : clamp(roughness, rmin, 1.0);
+	return clamp(roughness, rmin, 1.0);
 }
 
 // Logical world-space ray shared by SSR and Compute Ray Query backends.

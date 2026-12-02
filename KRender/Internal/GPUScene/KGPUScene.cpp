@@ -218,6 +218,9 @@ uint32_t KGPUScene::CreateOrGetMegaShaderIndex(KSubMeshPtr subMesh, IKMaterialPt
 			IKUniformBufferPtr cameraBuffer = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_CAMERA);
 			pipeline->SetConstantBuffer(SHADER_BINDING_CAMERA, ST_FRAGMENT, cameraBuffer);
 
+			IKUniformBufferPtr globalBuffer = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_GLOBAL);
+			pipeline->SetConstantBuffer(SHADER_BINDING_GLOBAL, ST_FRAGMENT, globalBuffer);
+
 			if (newItem.hasVirtualTexture)
 			{
 				for (uint8_t i = 0; i < MAX_VIRTUAL_PHYSICAL_TEXTURE_BINDING; ++i)
@@ -1598,6 +1601,7 @@ bool KGPUScene::InitializeShadowDrawSet(ShadowDrawSet& drawSet, bool isStatic)
 		const auto shadowBuffer = isStatic ? CBT_STATIC_CASCADED_SHADOW : CBT_DYNAMIC_CASCADED_SHADOW;
 		pipeline->SetConstantBuffer(shadowBuffer, ST_VERTEX, KRenderGlobal::FrameResourceManager.GetConstantBuffer(shadowBuffer));
 		pipeline->SetConstantBuffer(SHADER_BINDING_CAMERA, ST_FRAGMENT, KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_CAMERA));
+		pipeline->SetConstantBuffer(SHADER_BINDING_GLOBAL, ST_FRAGMENT, KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_GLOBAL));
 		if (shader.hasVirtualTexture)
 		{
 			for (uint8_t binding = 0; binding < MAX_VIRTUAL_PHYSICAL_TEXTURE_BINDING; ++binding)

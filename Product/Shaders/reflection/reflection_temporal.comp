@@ -180,7 +180,7 @@ void main()
 	float currentDepth = DecodeDepth(currentGeometry);
 	float nLenSq = dot(currentGeometry.xyz, currentGeometry.xyz);
 
-	if ((temporalParams.sizeAndFlags.w & 1u) != 0u || currentDepth >= 0.9999 || nLenSq <= 1e-6)
+	if (temporalParams.sizeAndFlags.w != 0u || currentDepth >= 0.9999 || nLenSq <= 1e-6)
 	{
 		imageStore(OutFinalColor, coord, current);
 		imageStore(OutFinalMoments, coord, vec4(current.rgb * current.rgb, (current.a > 0.0 ? 1.0 : 0.0) / 255.0));
@@ -199,8 +199,7 @@ void main()
 	vec3 cameraPos = (camera.viewInv * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
 	vec3 prevCameraPos = temporalParams.prevCameraPos.xyz;
 
-	float roughness = ReflectionRoughness(DecodeRoughness(texelFetch(GBuffer3, gbPixel, 0)),
-		(temporalParams.sizeAndFlags.w & 2u) != 0u, 0.03);
+	float roughness = ReflectionRoughness(DecodeRoughness(texelFetch(GBuffer3, gbPixel, 0)), 0.03);
 	bool hasSurfaceHit = hitT > 1e-3;
 
 	// -------------------------------------------------------------------------

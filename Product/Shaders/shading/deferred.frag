@@ -66,13 +66,6 @@ void main()
 
 	DecodeGBuffer(screenCoord, worldPos, worldNormal, motion, albedo, emissive, metallic, roughness, ao);
 
-	if (global.miscs[1] != 0u)
-	{
-		albedo = vec3(1.0);
-		metallic = 1.0;
-		roughness = 0.0;
-	}
-
 	// ao combine
 	ao *= texture(aoMask, screenCoord).r;
 

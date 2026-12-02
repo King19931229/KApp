@@ -642,6 +642,7 @@ bool KVirtualGeometryScene::UpdateInstanceData(KRHICommandList& commandList)
 				pipeline->SetStorageBuffer(VG_BASEPASS_BINDING_OFFSET + BINDING_BINNING_HEADER, ST_VERTEX, m_BinningHeaderBuffer);
 
 				pipeline->SetConstantBuffer(VG_BASEPASS_BINDING_OFFSET + BINDING_GLOBAL_DATA, ST_VERTEX | ST_FRAGMENT, m_GlobalDataBuffer);
+				pipeline->SetConstantBuffer(SHADER_BINDING_GLOBAL, ST_FRAGMENT, KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_GLOBAL));
 
 				pipeline->SetConstantBuffer(VG_BASEPASS_BINDING_OFFSET + BINDING_STREAMING_DATA, ST_VERTEX, KRenderGlobal::VirtualGeometryManager.GetStreamingDataBuffer());
 				pipeline->SetStorageBuffer(VG_BASEPASS_BINDING_OFFSET + BINDING_PAGE_DATA, ST_VERTEX, KRenderGlobal::VirtualGeometryManager.GetPageDataBuffer());

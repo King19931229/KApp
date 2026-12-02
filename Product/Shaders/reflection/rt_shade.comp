@@ -219,7 +219,7 @@ void main()
 	ReflectionRay ray = DecodeSourceReflectionRay(Rays[rayIndex], rayIndex, shadeParams.frame);
 	ivec2 sourcePixel = ReflectionSourcePixel(ray.pixelIndex);
 	float sourceRoughness = ReflectionRoughness(DecodeRoughness(texelFetch(GBuffer3, sourcePixel, 0)),
-		(shadeParams.frame.sizeFrameFlags.w & REFLECTION_RAYGEN_FLAG_FORCE_MIRROR) != 0u, shadeParams.frame.roughnessParams.w);
+		shadeParams.frame.roughnessParams.w);
 	ray.coneSpreadAngle = ReflectionConeSpread(shadeParams.frame.sizeFrameFlags.y, sourceRoughness);
 	RTIntersection hit = DecodeRTIntersection(Intersections[tid]);
 	uint debugMode = shadeParams.countsAndFlags.w;
@@ -249,7 +249,8 @@ void main()
 		}
 
 		MaterialSampleContext sampleCtx = MakeExplicitLodSampleContext(texLod);
-		MaterialSurface material = EvaluateMaterial(recon.materialInput, sampleCtx);
+		bool forceMirror = (shadeParams.countsAndFlags.z & RT_SHADE_FLAG_FORCE_MIRROR) != 0u;
+		MaterialSurface material = EvaluateMaterial(recon.materialInput, sampleCtx, forceMirror);
 
 		// View vector at hit point Q is toward the reflection ray origin (-ray.direction), never the camera.
 		vec3 V_hit = -rayDir;

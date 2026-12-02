@@ -151,8 +151,7 @@ void main()
 	vec3 worldPos = ReflectionDepthPosition(gbPixel, depthPixel, g0, rawDepth, hasPreciseDepth);
 
 	float minRoughness = max(raygenParams.frame.roughnessParams.w, 0.03);
-	float roughness = ReflectionRoughness(DecodeRoughness(texelFetch(GBuffer3, gbPixel, 0)),
-		(flags & REFLECTION_RAYGEN_FLAG_FORCE_MIRROR) != 0u, minRoughness);
+	float roughness = ReflectionRoughness(DecodeRoughness(texelFetch(GBuffer3, gbPixel, 0)), minRoughness);
 
 	vec3 cameraPos = (camera.viewInv * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
 	vec3 toCam = cameraPos - worldPos;
