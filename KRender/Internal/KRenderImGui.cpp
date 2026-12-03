@@ -255,6 +255,8 @@ void KRenderImGui::Run()
 			}
 
 			ImGui::Combo("DebugView", &refl.GetDebugView(), "None\0Backend\0Confidence\0HitT\0RayPDF\0RawLi\0RTSunVis\0");
+			static const char* rtQualityItems[] = { "1-Bounce (No GI)", "1-Bounce + GI", "2-Bounce + 1-GI" };
+			ImGui::Combo("RTQuality", &refl.GetRTShadeQuality(), rtQualityItems, 3);
 			ImGui::Checkbox("DebugDraw", &refl.GetDebugDrawEnable());
 			ImGui::SliderInt("RayReuse", &refl.GetRayReuseCount(), 1, 9);
 			ImGui::SliderInt("Atrous", &refl.GetAtrousLevel(), 0, 5);

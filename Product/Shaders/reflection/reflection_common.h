@@ -5,7 +5,6 @@
 
 // ReflectionSampleState (low 8 bits of ReflectionSample::state)
 #define REFLECTION_STATE_INVALID_RAY        0u
-#define REFLECTION_STATE_SKIPPED_ROUGHNESS  1u
 #define REFLECTION_STATE_UNRESOLVED         2u
 #define REFLECTION_STATE_SURFACE_HIT        3u
 #define REFLECTION_STATE_ENVIRONMENT_HIT    4u
@@ -39,7 +38,6 @@
 
 // SSR flags
 #define REFLECTION_SSR_FLAG_FORCE_MISS      (1u << 0u)
-#define REFLECTION_SSR_FLAG_HYBRID_FAST     (1u << 1u)
 
 // RTIntersection::flags bits
 #define RT_INTERSECTION_FLAG_HIT            (1u << 0u)
@@ -49,19 +47,16 @@
 // RTShadeParams flags
 #define RT_SHADE_FLAG_UNSHADOWED            (1u << 0u)
 #define RT_SHADE_FLAG_FORCE_MIRROR          (1u << 1u)
+#define RT_SHADE_FLAG_ENABLE_GI             (1u << 2u)
+
+// RTShadeParams quality tiers (countsAndFlags.y)
+#define RT_SHADE_QUALITY_1BOUNCE_NO_GI      0u
+#define RT_SHADE_QUALITY_1BOUNCE_GI         1u
+#define RT_SHADE_QUALITY_2BOUNCE_1GI        2u
 
 // RTShadeParams debug modes
 #define RT_SHADE_DEBUG_NONE                 0u
-#define RT_SHADE_DEBUG_BASE_COLOR           1u
-#define RT_SHADE_DEBUG_SHADING_NORMAL       2u
-#define RT_SHADE_DEBUG_GEOMETRIC_NORMAL     3u
-#define RT_SHADE_DEBUG_UV                   4u
-#define RT_SHADE_DEBUG_METAL_ROUGHNESS      5u
-#define RT_SHADE_DEBUG_EMISSIVE             6u
-#define RT_SHADE_DEBUG_SUN_VISIBILITY       7u
-#define RT_SHADE_DEBUG_TEX_LOD              8u
-#define RT_SHADE_DEBUG_POS_ERROR            9u
-#define RT_SHADE_DEBUG_PRIMITIVE_ID         10u
+#define RT_SHADE_DEBUG_SUN_VISIBILITY       1u
 
 uint PackReflectionState(uint sampleState, uint backend)
 {

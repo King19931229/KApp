@@ -43,6 +43,14 @@ layout(std140, binding = 12) uniform TemporalParams
 	uvec4 sizeAndFlags; // x = fullWidth, y = fullHeight, z = historyValid, w = debugBypass
 } temporalParams;
 
+const float kMaxHalfMoment = 65504.0;
+
+vec3 SafeSquaredRGB(vec3 c)
+{
+	vec3 pos = max(c, vec3(0.0));
+	return min(pos * pos, vec3(kMaxHalfMoment));
+}
+
 // 2x2 bilateral-validated bilinear fetch from previous history.
 // Rejects cross-edge/disoccluded taps individually and normalizes quality across accepted taps
 // so edges/bevels and normal-mapped metallic panels never falsely collapse tspp while rotating.
@@ -125,9 +133,13 @@ void SampleHistoryBilateral(
 		float tapGeom = dWeight * nWeight;
 		float w = max(bw[i], 1e-4) * tapGeom;
 		vec4 hm = imageLoad(PrevHistoryMoments, c);
+		vec3 hmSq = (any(isnan(hm.rgb)) || any(isinf(hm.rgb)))
+			? SafeSquaredRGB(hc.rgb)
+			: min(max(hm.rgb, vec3(0.0)), vec3(kMaxHalfMoment));
+		float hmTspp = (isnan(hm.a) || isinf(hm.a)) ? 0.0 : clamp(hm.a, 0.0, 1.0);
 		sumColor += hc * w;
-		sumSq += max(hm.rgb, vec3(0.0)) * w;
-		sumTspp += (hm.a * 255.0) * w;
+		sumSq += hmSq * w;
+		sumTspp += (hmTspp * 255.0) * w;
 		wSum += w;
 		qualitySum += w * tapGeom;
 	}
@@ -183,14 +195,14 @@ void main()
 	if (temporalParams.sizeAndFlags.w != 0u || currentDepth >= 0.9999 || nLenSq <= 1e-6)
 	{
 		imageStore(OutFinalColor, coord, current);
-		imageStore(OutFinalMoments, coord, vec4(current.rgb * current.rgb, (current.a > 0.0 ? 1.0 : 0.0) / 255.0));
+		imageStore(OutFinalMoments, coord, vec4(SafeSquaredRGB(current.rgb), (current.a > 0.0 ? 1.0 : 0.0) / 255.0));
 #if WRITE_VARIANCE
 		imageStore(OutVariance, coord, vec4(0.0));
 #endif
 		return;
 	}
 
-	vec4 currentSquared = current * current;
+	vec4 currentSquared = vec4(SafeSquaredRGB(current.rgb), current.a * current.a);
 	float currentTspp = (current.a > 1e-4) ? 1.0 : 0.0;
 
 	// Co-locate worldPos with the exact GBuffer texel gbUV (eliminates +0.5px systematic reprojection drift).
@@ -268,8 +280,12 @@ void main()
 		{
 			ivec2 nc = clamp(coord + ivec2(dx, dy), ivec2(0), fullSize - ivec2(1));
 			vec4 v = imageLoad(CurrentResolvedColor, nc);
+			if (any(isnan(v)) || any(isinf(v)))
+			{
+				v = vec4(0.0);
+			}
 			spatialMean += v * invN9;
-			spatialSqMean += v * v * invN9;
+			spatialSqMean += vec4(SafeSquaredRGB(v.rgb), v.a * v.a) * invN9;
 			vec3 vPos = max(v.rgb, vec3(0.0));
 			spatialTmMean += (vPos / (vec3(1.0) + vPos)) * invN9;
 			float nh = DecodeResolvedHitT(imageLoad(CurrentResolvedHitInfo, nc));
@@ -480,7 +496,7 @@ void main()
 
 	vec4 historyVariance = max(vec4(0.0), historySquared - history * history);
 	history = clamp(history, minColor, maxColor);
-	historySquared = historyVariance + history * history;
+	historySquared = vec4(min(historyVariance.rgb + SafeSquaredRGB(history.rgb), vec3(kMaxHalfMoment)), history.a * history.a);
 
 	const float minSmoothingFactor = 0.008;
 	float blendFactor = weight * (1.0 - max(1.0 / max(tssp, 1.0), minSmoothingFactor));
@@ -489,15 +505,16 @@ void main()
 
 	bool valid = (result.a > 1e-4) && !any(isnan(result)) && !any(isinf(result));
 	vec4 finalOut = valid ? result : vec4(0.0);
-	vec4 finalSq = valid ? max(outSq, vec4(0.0)) : vec4(0.0);
+	vec4 finalSq = valid ? vec4(min(max(outSq.rgb, vec3(0.0)), vec3(kMaxHalfMoment)), max(outSq.a, 0.0)) : vec4(0.0);
 	float finalTspp = valid ? (tssp / 255.0) : 0.0;
 #if WRITE_VARIANCE
 	vec4 finalVar = (tssp > 4.0) ? max(vec4(0.0), finalSq - finalOut * finalOut) : spatialVariance;
+	finalVar = min(max(finalVar, vec4(0.0)), vec4(kMaxHalfMoment));
 #endif
 
 	imageStore(OutFinalColor, coord, finalOut);
 	imageStore(OutFinalMoments, coord, vec4(finalSq.rgb, finalTspp));
 #if WRITE_VARIANCE
-	imageStore(OutVariance, coord, valid ? max(finalVar, vec4(0.0)) : vec4(0.0));
+	imageStore(OutVariance, coord, valid ? finalVar : vec4(0.0));
 #endif
 }

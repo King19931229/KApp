@@ -226,11 +226,6 @@ void main()
 	}
 
 	vec2 clampedUV = clamp(position.xy, vec2(1.5) / hiZSize0, vec2(1.0) - vec2(1.5) / hiZSize0);
-	float confidence = ComputeReflectionSSRConfidence(clampedUV, hiZSize0Int);
-	if (confidence < ssrParams.traceParams.y)
-	{
-		return;
-	}
 
 	ivec2 hitHiZPixel = clamp(ivec2(clampedUV * hiZSize0), ivec2(0), hiZSize0Int - ivec2(1));
 	float surfaceZ = texelFetch(HiZMin, hitHiZPixel, 0).r;
@@ -286,7 +281,7 @@ void main()
 
 	ReflectionSample s;
 	s.Li = max(hitLi, vec3(0.0));
-	s.confidence = confidence;
+	s.confidence = 1.0;
 	s.hitUV = clampedUV;
 	s.hitPosition = hitWorldPos;
 	s.hitT = worldHitT;

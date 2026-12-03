@@ -209,13 +209,6 @@ vec3 ReflectionTraceDirection(ReflectionRay ray)
 	return ray.direction * inversesqrt(dot(ray.direction, ray.direction));
 }
 
-float ReflectionSampleConfidence(ReflectionSample s)
-{
-	return UnpackReflectionBackend(s.state) == REFLECTION_BACKEND_SSR &&
-		UnpackReflectionSampleState(s.state) == REFLECTION_STATE_SURFACE_HIT
-		? ComputeReflectionSSRConfidence(s.hitUV, textureSize(HiZMin, 0)) : s.confidence;
-}
-
 vec3 ReconstructReflectionSamplePosition(ReflectionSample s, ReflectionRay ray, uint rayIndex, ReflectionFrameParams frame)
 {
 	if (UnpackReflectionBackend(s.state) == REFLECTION_BACKEND_SSR)

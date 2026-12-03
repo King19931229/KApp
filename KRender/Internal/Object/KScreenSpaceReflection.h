@@ -37,6 +37,13 @@ public:
 		REFLECTION_DEBUG_RT_SUN_VIS = 6
 	};
 
+	enum RTShadeQuality : int32_t
+	{
+		RT_SHADE_QUALITY_1BOUNCE_NO_GI = 0,
+		RT_SHADE_QUALITY_1BOUNCE_GI = 1,
+		RT_SHADE_QUALITY_2BOUNCE_1GI = 2
+	};
+
 	struct Diagnostics
 	{
 		uint32_t totalRays = 0;
@@ -103,9 +110,9 @@ protected:
 	int32_t m_AtrousLevel;
 	int32_t m_Mode;
 	int32_t m_DebugView;
+	int32_t m_RTShadeQuality;
 	float m_Ratio;
 	float m_DepthThickness;
-	float m_SSRAcceptThreshold;
 	bool m_Enable;
 	bool m_ResolveInFullResolution;
 	bool m_UseVNDF;
@@ -122,6 +129,7 @@ protected:
 	int32_t m_HistoryMode;
 	bool m_HistoryForceSSRMiss;
 	bool m_HistoryForceMirror;
+	int32_t m_HistoryRTShadeQuality;
 	uint64_t m_HistoryGPUSceneRevision;
 	uint64_t m_HistoryRTMappingRevision;
 	uint64_t m_BoundGPUSceneRevision;
@@ -150,6 +158,7 @@ protected:
 	bool m_WriteVariance;
 	bool m_DiagnosticsReadable;
 	bool m_HistoryDebug;
+	IKFrameBufferPtr m_BoundDiffuseGI;
 	KRTDebugDrawer m_DebugDrawer;
 
 	IKRenderTargetPtr GetBlurTarget(uint32_t index) const { return index == 0 ? m_ResolvedColorTarget : m_TempFinalMomentsTarget; }
@@ -182,6 +191,7 @@ public:
 	int32_t& GetRayReuseCount() { return m_RayReuseCount; }
 	int32_t& GetReflectionMode() { return m_Mode; }
 	int32_t& GetDebugView() { return m_DebugView; }
+	int32_t& GetRTShadeQuality() { return m_RTShadeQuality; }
 	bool& GetUseVNDF() { return m_UseVNDF; }
 	bool& GetEnableJitter() { return m_EnableJitter; }
 	bool& GetForceSSRMiss() { return m_ForceSSRMiss; }

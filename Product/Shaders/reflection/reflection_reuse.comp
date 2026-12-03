@@ -102,7 +102,6 @@ vec3 VisualizeDebugSample(ReflectionRay ray, ReflectionSample s, uint debugView)
 		if (state == REFLECTION_STATE_SURFACE_HIT && backend == REFLECTION_BACKEND_RT)  return vec3(0.1, 0.85, 0.95);
 		if (state == REFLECTION_STATE_ENVIRONMENT_HIT)                                  return vec3(0.2, 0.35, 1.0);
 		if (state == REFLECTION_STATE_UNRESOLVED)                                       return vec3(0.95, 0.15, 0.15);
-		if (state == REFLECTION_STATE_SKIPPED_ROUGHNESS)                                return vec3(0.45, 0.45, 0.45);
 		return vec3(0.0);
 	}
 	if (debugView == REFLECTION_DEBUG_CONFIDENCE) return vec3(clamp(s.confidence, 0.0, 1.0));
@@ -154,7 +153,6 @@ void main()
 	{
 		ReflectionRay dbgRay = DecodeSourceReflectionRay(Rays[baseRayIndex], baseRayIndex, reuseParams.frame);
 		ReflectionSample dbgSample = DecodeReflectionSample(Samples[baseRayIndex]);
-		dbgSample.confidence = ReflectionSampleConfidence(dbgSample);
 		if (UnpackReflectionSampleState(dbgSample.state) == REFLECTION_STATE_ENVIRONMENT_HIT)
 			dbgSample.hitT = reuseParams.frame.rayRange.y;
 		if (debugView == REFLECTION_DEBUG_HIT_T && UnpackReflectionSampleState(dbgSample.state) == REFLECTION_STATE_SURFACE_HIT && UnpackReflectionBackend(dbgSample.state) == REFLECTION_BACKEND_SSR)
@@ -168,7 +166,13 @@ void main()
 		return;
 	}
 
-	vec3 curWorldPos = DecodePosition(curG0, fullUV);
+	ivec2 depthSize = textureSize(HiZMin, 0);
+	ivec2 depthPixel = (depthSize == gbSize)
+		? gbPixel
+		: clamp(ivec2(fullUV * vec2(depthSize)), ivec2(0), depthSize - ivec2(1));
+	float curRawDepth;
+	bool curHasPreciseDepth;
+	vec3 curWorldPos = ReflectionDepthPosition(gbPixel, depthPixel, curG0, curRawDepth, curHasPreciseDepth);
 	vec3 curNormal = curG0.xyz * inversesqrt(nLenSq);
 	vec3 cameraPos = (camera.viewInv * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
 	vec3 V = normalize(cameraPos - curWorldPos);
@@ -224,7 +228,7 @@ void main()
 		uint sampleRayIndex = uint(sampleRayCoord.y) * rayW + uint(sampleRayCoord.x);
 		uint sampleState = UnpackReflectionSampleState(ReflectionSamplePackedState(Samples[sampleRayIndex].packedLiBState));
 
-		if (sampleState == REFLECTION_STATE_INVALID_RAY || sampleState == REFLECTION_STATE_SKIPPED_ROUGHNESS)
+		if (sampleState == REFLECTION_STATE_INVALID_RAY)
 		{
 			continue;
 		}
@@ -262,7 +266,6 @@ void main()
 
 		PackedReflectionSample packedSample = Samples[sampleRayIndex];
 		ReflectionSample s = DecodeReflectionSample(packedSample);
-		s.confidence = ReflectionSampleConfidence(s);
 
 		// Reuse original ssr_reuse.frag's smooth coverage weighting for SSR misses (UNRESOLVED):
 		// Unresolved neighbors do NOT dilute radiance Li, but DO contribute to coverage denominator so

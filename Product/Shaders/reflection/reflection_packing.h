@@ -76,14 +76,6 @@ uint ReflectionSamplePackedState(uint packedLiBState)
 	return packedLiBState >> 16u;
 }
 
-float ComputeReflectionSSRConfidence(vec2 hitUV, ivec2 depthSize)
-{
-	vec2 size = vec2(depthSize);
-	vec2 fov = 0.05 * vec2(size.y / size.x, 1.0);
-	vec2 border = smoothstep(vec2(0.0), fov, hitUV) * (vec2(1.0) - smoothstep(vec2(1.0) - fov, vec2(1.0), hitUV));
-	return border.x * border.y;
-}
-
 // Bits describe the unmodified input; validation counters run before encoding.
 uint ReflectionRadianceIssues(vec3 c)
 {

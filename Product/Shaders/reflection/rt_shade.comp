@@ -53,7 +53,7 @@ layout(std140, binding = 19) uniform RTShadeParams
 {
 	vec4 sunLightDirAndMaxPBRLod;  // xyz = sun light travel dir (matches GlobalInfo), w = maxPBRLod
 	vec4 sunRadianceAndShadowMaxT; // xyz = sun radiance (default vec3(1.0)), w = shadow ray maxT
-	uvec4 countsAndFlags;          // x = rayCount, y = reserved, z = shadeFlags, w = debugMode
+	uvec4 countsAndFlags;          // x = rayCount, y = rtShadeQuality, z = shadeFlags, w = debugMode
 	vec4 lodAndIBLParams;          // x = explicitLodOverride (<0 uses ray cone), y = iblDiffuseFactor, z = envMipScale, w = instanceMappingCount
 	ReflectionFrameParams frame;
 	uvec4 batchInfo; // compact-list base, intersection capacity, reserved
@@ -71,7 +71,10 @@ layout(std140, binding = 24) uniform CameraInfo
 layout(binding = 22) uniform sampler2D GBuffer0;
 layout(binding = 23) uniform sampler2D HiZMin;
 layout(binding = 21) uniform sampler2D GBuffer3;
+layout(binding = 25) uniform sampler2D SceneColor;
+layout(binding = 26) uniform sampler2D GBuffer1;
 
+layout(binding = 27) uniform sampler2D DiffuseGI;
 #include "reflection/reflection_reconstruct.h"
 
 vec3 SanitizeRadiance(vec3 c)
@@ -83,11 +86,114 @@ vec3 SanitizeRadiance(vec3 c)
 	return max(c, vec3(0.0));
 }
 
-float TraceSpecularSkyVisibility(vec3 worldPos, vec3 geometricNormal, vec3 dir)
+float ComputeConeConvolvedRoughness(float roughness, float coneSpreadAngle)
 {
+	float coneRoughness = sqrt(clamp(coneSpreadAngle * 2.0, 0.0, 1.0));
+	return clamp(sqrt(roughness * roughness + coneRoughness * coneRoughness), roughness, 1.0);
+}
+
+bool TryGetScreenSurface(vec3 worldPos, vec3 geoNormal, out vec2 uv, out ivec2 gbPx)
+{
+	vec4 clip = camera.viewProj * vec4(worldPos, 1.0);
+	if (clip.w <= 1e-4)
+	{
+		return false;
+	}
+	vec3 ndc = clip.xyz / clip.w;
+	uv = ndc.xy * 0.5 + vec2(0.5);
+	if (any(lessThan(uv, vec2(0.002))) || any(greaterThan(uv, vec2(0.998))) || ndc.z <= 0.0 || ndc.z >= 0.99999)
+	{
+		return false;
+	}
+
+	ivec2 hiZSize = textureSize(HiZMin, 0);
+	ivec2 hiZPx = clamp(ivec2(uv * vec2(hiZSize)), ivec2(0), hiZSize - ivec2(1));
+	float surfaceZ = texelFetch(HiZMin, hiZPx, 0).r;
+	if (surfaceZ <= 0.0 || surfaceZ >= 0.999999)
+	{
+		return false;
+	}
+
+	vec4 surfViewH = camera.projInv * vec4(ndc.xy, surfaceZ, 1.0);
+	vec4 hitViewH = camera.projInv * vec4(ndc, 1.0);
+	if (abs(surfViewH.w) < 1e-6 || abs(hitViewH.w) < 1e-6)
+	{
+		return false;
+	}
+	vec3 surfView = surfViewH.xyz / surfViewH.w;
+	vec3 hitView = hitViewH.xyz / hitViewH.w;
+	float depthTol = max(3.0, abs(surfView.z) * 0.03);
+	if (abs(hitView.z - surfView.z) > depthTol)
+	{
+		return false;
+	}
+
+	ivec2 gbSize = textureSize(GBuffer0, 0);
+	gbPx = clamp(ivec2(uv * vec2(gbSize)), ivec2(0), gbSize - ivec2(1));
+	vec4 g0 = texelFetch(GBuffer0, gbPx, 0);
+	if (DecodeDepth(g0) >= 0.9999 || dot(g0.xyz, g0.xyz) <= 1e-6)
+	{
+		return false;
+	}
+	vec3 gbN = RTSafeNormalize(DecodeNormal(g0), vec3(0.0, 1.0, 0.0));
+	if (dot(gbN, geoNormal) < 0.25)
+	{
+		return false;
+	}
+
+	return true;
+}
+
+vec3 SampleDiffuseGICache(vec3 worldPos, vec3 geoNormal, float metallic)
+{
+	if (metallic >= 0.99) return vec3(0.0);
+	vec2 uv;
+	ivec2 gbPx;
+	if (!TryGetScreenSurface(worldPos, geoNormal, uv, gbPx))
+	{
+		return vec3(0.0);
+	}
+	ivec2 giSize = textureSize(DiffuseGI, 0);
+	ivec2 giPx = clamp(ivec2(uv * vec2(giSize)), ivec2(0), giSize - ivec2(1));
+	return SanitizeRadiance(texelFetch(DiffuseGI, giPx, 0).rgb);
+}
+
+bool TrySampleSceneColorCache(vec3 worldPos, vec3 geoNormal, out vec3 outRadiance)
+{
+	outRadiance = vec3(0.0);
+	vec2 uv;
+	ivec2 gbPx;
+	if (!TryGetScreenSurface(worldPos, geoNormal, uv, gbPx)) return false;
+	vec2 motion = DecodeMotion(texelFetch(GBuffer1, gbPx, 0));
+	vec2 prevUV = uv + motion;
+	if (any(lessThan(prevUV, vec2(0.0))) || any(greaterThan(prevUV, vec2(1.0))) ||
+		any(isnan(prevUV)) || any(isinf(prevUV)))
+	{
+		return false;
+	}
+
+	vec3 sc = textureLod(SceneColor, prevUV, 0.0).rgb;
+	if (any(isnan(sc)) || any(isinf(sc)))
+	{
+		return false;
+	}
+	outRadiance = max(sc, vec3(0.0));
+	return true;
+}
+
+bool TraceSecondaryClosestHit(vec3 worldPos, vec3 geometricNormal, vec3 dir, out RTIntersection outHit)
+{
+	outHit.instanceCustomIndex = REFLECTION_INVALID_ID;
+	outHit.geometryIndex = 0u;
+	outHit.primitiveID = 0u;
+	outHit.flags = RT_INTERSECTION_FLAG_MISS;
+	outHit.barycentrics = vec2(0.0);
+	outHit.hitT = 0.0;
+	outHit.padding = 0u;
+
 	if (dot(geometricNormal, dir) <= 0.0)
 	{
-		return 0.0;
+		return false;
 	}
 
 	vec3 origin = ComputeAdaptiveOriginOffset(worldPos, geometricNormal, dir);
@@ -97,7 +203,7 @@ float TraceSpecularSkyVisibility(vec3 worldPos, vec3 geometricNormal, vec3 dir)
 	rayQueryInitializeEXT(
 		specRQ,
 		TopLevelAS,
-		gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+		gl_RayFlagsOpaqueEXT,
 		0x01u,
 		origin,
 		1e-4,
@@ -108,7 +214,18 @@ float TraceSpecularSkyVisibility(vec3 worldPos, vec3 geometricNormal, vec3 dir)
 	{
 	}
 
-	return (rayQueryGetIntersectionTypeEXT(specRQ, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.0;
+	if (rayQueryGetIntersectionTypeEXT(specRQ, true) == gl_RayQueryCommittedIntersectionTriangleEXT)
+	{
+		outHit.instanceCustomIndex = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(specRQ, true));
+		outHit.geometryIndex = uint(rayQueryGetIntersectionGeometryIndexEXT(specRQ, true));
+		outHit.primitiveID = uint(rayQueryGetIntersectionPrimitiveIndexEXT(specRQ, true));
+		outHit.flags = RT_INTERSECTION_FLAG_HIT |
+			(rayQueryGetIntersectionFrontFaceEXT(specRQ, true) ? RT_INTERSECTION_FLAG_FRONT_FACE : 0u);
+		outHit.barycentrics = rayQueryGetIntersectionBarycentricsEXT(specRQ, true);
+		outHit.hitT = rayQueryGetIntersectionTEXT(specRQ, true);
+		return true;
+	}
+	return false;
 }
 
 float TraceSunVisibilityRayQuery(vec3 worldPos, vec3 geometricNormal, vec3 sunDir)
@@ -175,17 +292,6 @@ vec3 SampleEnvironmentRadiance(vec3 rayDir, float coneSpreadAngle)
 	return SanitizeRadiance(textureLod(SkyEnvironmentMap, CUBEMAP_UVW(rayDir), envMip).rgb);
 }
 
-vec3 HashPrimitiveColor(uint primitiveID)
-{
-	uint h = primitiveID * 747796405u + 2891336453u;
-	h = ((h >> ((h >> 28u) + 4u)) ^ h) * 277803737u;
-	h = (h >> 22u) ^ h;
-	return vec3(
-		float((h >> 0u) & 0xFFu),
-		float((h >> 8u) & 0xFFu),
-		float((h >> 16u) & 0xFFu)) / 255.0;
-}
-
 void StoreInvalidSample(uint rayIndex)
 {
 	ReflectionSample s;
@@ -196,6 +302,92 @@ void StoreInvalidSample(uint rayIndex)
 	s.hitNormal = vec3(0.0);
 	s.state = PackReflectionState(REFLECTION_STATE_INVALID_RAY, REFLECTION_BACKEND_NONE);
 	Samples[rayIndex] = EncodeReflectionSample(s);
+}
+
+vec3 EvaluateSecondaryReflection(
+	vec3 startPos,
+	vec3 startGeoNormal,
+	vec3 reflectDir,
+	float incomingConeSpread,
+	float primaryHitT,
+	float primaryRoughness,
+	float maxPBRLod,
+	uint mappingCount,
+	bool forceMirror,
+	vec3 sunDir)
+{
+	if (dot(startGeoNormal, reflectDir) <= 0.0)
+	{
+		return vec3(0.0);
+	}
+
+	RTIntersection secHit;
+	if (!TraceSecondaryClosestHit(startPos, startGeoNormal, reflectDir, secHit))
+	{
+		float skyRoughness = ComputeConeConvolvedRoughness(primaryRoughness, incomingConeSpread);
+		return SanitizeRadiance(textureLod(SpecularIrradianceMap, CUBEMAP_UVW(reflectDir), skyRoughness * maxPBRLod).rgb);
+	}
+
+	float secCone = incomingConeSpread + ReflectionConeSpread(shadeParams.frame.sizeFrameFlags.y, primaryRoughness);
+	ReflectionRay secRay;
+	secRay.origin = startPos;
+	secRay.direction = reflectDir;
+	secRay.tMin = 1e-4;
+	secRay.tMax = max(shadeParams.sunRadianceAndShadowMaxT.w, 1.0);
+	secRay.coneSpreadAngle = secCone;
+	secRay.pdf = 1.0;
+	secRay.pixelIndex = 0u;
+	secRay.flags = REFLECTION_RAY_FLAG_VALID;
+
+	ReconstructedRTSurface recon = ReconstructRTSurface(secRay, secHit, mappingCount);
+	if (!recon.valid)
+	{
+		return vec3(0.0);
+	}
+
+	vec3 cachedRadiance;
+	if (TrySampleSceneColorCache(recon.materialInput.worldPos, recon.materialInput.geometricNormal, cachedRadiance))
+	{
+		return cachedRadiance;
+	}
+
+	float texLod = shadeParams.lodAndIBLParams.x;
+	if (texLod < 0.0)
+	{
+		ivec2 texSize = ResolveMaterialPrimaryTextureSize(recon.materialInput.materialID);
+		texLod = ComputeRayConeTextureLOD(
+			reflectDir,
+			recon.materialInput.geometricNormal,
+			secCone,
+			primaryHitT + secHit.hitT,
+			recon.triangleLODConstant,
+			texSize);
+	}
+
+	MaterialSurface mat = EvaluateMaterial(recon.materialInput, MakeExplicitLodSampleContext(texLod), forceMirror);
+	vec3 V = -reflectDir;
+	vec3 N = RTSafeNormalize(mat.normal, recon.materialInput.geometricNormal);
+	mat.normal = N;
+
+	float sunVis = TraceSunVisibilityRayQuery(recon.materialInput.worldPos, recon.materialInput.geometricNormal, sunDir);
+	float NdotV = clamp(dot(N, V), 0.0, 1.0);
+
+	LightingInputs li;
+	li.sunDirection = sunDir;
+	li.sunRadiance = shadeParams.sunRadianceAndShadowMaxT.xyz;
+	li.sunVisibility = sunVis;
+	li.diffuseIrradiance = TextureCubeFixedLod(DiffuseIrradianceMap, CUBEMAP_UVW(N), 0.0).rgb;
+	vec3 R = normalize(reflect(-V, N));
+	float secSpecRoughness = ComputeConeConvolvedRoughness(mat.roughness, secCone);
+	li.prefilteredRadiance = (sunVis > 0.0 && dot(recon.materialInput.geometricNormal, R) > 0.0)
+		? textureLod(SpecularIrradianceMap, CUBEMAP_UVW(R), secSpecRoughness * maxPBRLod).rgb * sunVis
+		: vec3(0.0);
+	li.integratedBRDF = textureLod(IntegrateBRDFMap, vec2(NdotV, mat.roughness), 0.0).rg;
+	li.indirectGI = vec3(0.0);
+	li.ao = mat.ao;
+	li.iblDiffuseFactor = shadeParams.lodAndIBLParams.y;
+
+	return SanitizeRadiance(EvaluateSurfaceLighting(mat, V, li));
 }
 
 void main()
@@ -249,7 +441,11 @@ void main()
 		}
 
 		MaterialSampleContext sampleCtx = MakeExplicitLodSampleContext(texLod);
+		uint shadeQuality = shadeParams.countsAndFlags.y;
 		bool forceMirror = (shadeParams.countsAndFlags.z & RT_SHADE_FLAG_FORCE_MIRROR) != 0u;
+		bool giEnabled = (shadeParams.countsAndFlags.z & RT_SHADE_FLAG_ENABLE_GI) != 0u;
+		bool usePrimaryGI = giEnabled && (shadeQuality >= RT_SHADE_QUALITY_1BOUNCE_GI);
+		bool useSecondaryShade = (shadeQuality >= RT_SHADE_QUALITY_2BOUNCE_1GI);
 		MaterialSurface material = EvaluateMaterial(recon.materialInput, sampleCtx, forceMirror);
 
 		// View vector at hit point Q is toward the reflection ray origin (-ray.direction), never the camera.
@@ -272,57 +468,37 @@ void main()
 		lighting.sunRadiance = shadeParams.sunRadianceAndShadowMaxT.xyz;
 		lighting.sunVisibility = sunVisibility;
 		lighting.diffuseIrradiance = TextureCubeFixedLod(DiffuseIrradianceMap, CUBEMAP_UVW(N_hit), 0.0).rgb;
-		// Convolve 2nd-bounce specular IBL roughness with incoming ray cone (path-space regularization)
-		// and test 2nd-bounce sky visibility so enclosed interiors do not leak unoccluded HDR skybox peaks.
-		float coneRoughness = sqrt(clamp(ray.coneSpreadAngle * 2.0, 0.0, 1.0));
-		float specIBLRoughness = clamp(sqrt(material.roughness * material.roughness + coneRoughness * coneRoughness), material.roughness, 1.0);
-		float specSkyVis = TraceSpecularSkyVisibility(recon.materialInput.worldPos, recon.materialInput.geometricNormal, R_hit);
-		vec3 openSpecIBL = textureLod(SpecularIrradianceMap, CUBEMAP_UVW(R_hit), specIBLRoughness * maxPBRLod).rgb;
-		vec3 occludedSpecIBL = textureLod(SpecularIrradianceMap, CUBEMAP_UVW(R_hit), maxPBRLod).rgb * 0.45;
-		lighting.prefilteredRadiance = mix(occludedSpecIBL, openSpecIBL, specSkyVis);
+		if (useSecondaryShade)
+		{
+			lighting.prefilteredRadiance = EvaluateSecondaryReflection(
+				recon.materialInput.worldPos,
+				recon.materialInput.geometricNormal,
+				R_hit,
+				ray.coneSpreadAngle,
+				hit.hitT,
+				material.roughness,
+				maxPBRLod,
+				mappingCount,
+				forceMirror,
+				sunDir);
+		}
+		else
+		{
+			float specIBLRoughness = ComputeConeConvolvedRoughness(material.roughness, ray.coneSpreadAngle);
+			lighting.prefilteredRadiance = (sunVisibility > 0.0 && dot(recon.materialInput.geometricNormal, R_hit) > 0.0)
+				? textureLod(SpecularIrradianceMap, CUBEMAP_UVW(R_hit), specIBLRoughness * maxPBRLod).rgb * sunVisibility
+				: vec3(0.0);
+		}
 		lighting.integratedBRDF = textureLod(IntegrateBRDFMap, vec2(NdotV, material.roughness), 0.0).rg;
-		lighting.indirectGI = vec3(0.0);
+		lighting.indirectGI = usePrimaryGI
+			? SampleDiffuseGICache(recon.materialInput.worldPos, recon.materialInput.geometricNormal, material.metallic)
+			: vec3(0.0);
 		lighting.ao = material.ao;
 		lighting.iblDiffuseFactor = shadeParams.lodAndIBLParams.y;
 
-		vec3 outLi = SanitizeRadiance(EvaluateSurfaceLighting(material, V_hit, lighting));
-
-		switch (debugMode)
-		{
-			case RT_SHADE_DEBUG_NONE:
-				break;
-			case RT_SHADE_DEBUG_BASE_COLOR:
-				outLi = material.baseColor;
-				break;
-			case RT_SHADE_DEBUG_SHADING_NORMAL:
-				outLi = N_hit * 0.5 + 0.5;
-				break;
-			case RT_SHADE_DEBUG_GEOMETRIC_NORMAL:
-				outLi = recon.materialInput.geometricNormal * 0.5 + 0.5;
-				break;
-			case RT_SHADE_DEBUG_UV:
-				outLi = vec3(fract(recon.materialInput.uv), 0.0);
-				break;
-			case RT_SHADE_DEBUG_METAL_ROUGHNESS:
-				outLi = vec3(material.metallic, material.roughness, 0.0);
-				break;
-			case RT_SHADE_DEBUG_EMISSIVE:
-				outLi = material.emissive;
-				break;
-			case RT_SHADE_DEBUG_SUN_VISIBILITY:
-				outLi = vec3(sunVisibility);
-				break;
-			case RT_SHADE_DEBUG_TEX_LOD:
-				outLi = vec3(texLod);
-				break;
-			case RT_SHADE_DEBUG_POS_ERROR:
-				ray.origin = ReconstructReflectionOrigin(ray, rayIndex, shadeParams.frame);
-				outLi = vec3(length(recon.materialInput.worldPos - (ray.origin + ReflectionTraceDirection(ray) * hit.hitT)));
-				break;
-			case RT_SHADE_DEBUG_PRIMITIVE_ID:
-				outLi = HashPrimitiveColor(hit.primitiveID);
-				break;
-		}
+		vec3 outLi = (debugMode == RT_SHADE_DEBUG_SUN_VISIBILITY)
+			? vec3(sunVisibility)
+			: SanitizeRadiance(EvaluateSurfaceLighting(material, V_hit, lighting));
 
 		ReflectionSample s;
 		s.Li = outLi;

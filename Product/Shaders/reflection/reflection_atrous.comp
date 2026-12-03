@@ -26,13 +26,11 @@ layout(binding = 5, rgba16f) uniform writeonly image2D OutputColor;
 
 layout(std140, binding = 6) uniform AtrousParams
 {
-	uvec4 sizeAndLevel; // x = fullWidth, y = fullHeight, z = level (0 = bypass copy), w = clearToZero
+	uvec4 sizeAndLevel; // x = fullWidth, y = fullHeight, z = level (>= 1), w = reserved
 } atrousParams;
 
 layout(binding = 7) uniform sampler2D GBuffer3;
 
-// Direct Compute port of ssr_atrous.frag (SVGF 5x5 Gaussian kernel + Dammertz2010 distance-weighted
-// value edge-stopping + FloatPrecision depth tolerance), augmented with hitT/roughness mirror guard.
 void main()
 {
 	uint fullW = atrousParams.sizeAndLevel.x;
@@ -44,12 +42,6 @@ void main()
 
 	ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
 
-	if (atrousParams.sizeAndLevel.w != 0u)
-	{
-		imageStore(OutputColor, coord, vec4(0.0));
-		return;
-	}
-
 	vec4 value = imageLoad(InputColor, coord);
 	if (any(isnan(value)) || any(isinf(value)))
 	{
@@ -57,7 +49,7 @@ void main()
 	}
 
 	uint level = atrousParams.sizeAndLevel.z;
-	if (level == 0u || value.a <= 1e-4)
+	if (value.a <= 1e-4)
 	{
 		imageStore(OutputColor, coord, value);
 		return;
@@ -90,9 +82,10 @@ void main()
 	float depth = LinearDepthToNonLinearDepth(camera.proj, linDepth);
 	vec3 normal = normalize((camera.view * vec4(gbuffer0Data.xyz * inversesqrt(nLenSq), 0.0)).xyz);
 
-	// Finite-difference ddxy matching ssr_atrous.frag's vec2(dFdx(depth), dFdy(depth)).
-	ivec2 gbR = min(gbPixel + ivec2(1, 0), gbSize - ivec2(1));
-	ivec2 gbD = min(gbPixel + ivec2(0, 1), gbSize - ivec2(1));
+	// Finite-difference ddxy scaled to the resolve-grid pixel stride.
+	ivec2 gbStride = max(gbSize / fullSize, ivec2(1));
+	ivec2 gbR = min(gbPixel + ivec2(gbStride.x, 0), gbSize - ivec2(1));
+	ivec2 gbD = min(gbPixel + ivec2(0, gbStride.y), gbSize - ivec2(1));
 	float depthR = LinearDepthToNonLinearDepth(camera.proj, DecodeDepth(texelFetch(GBuffer0, gbR, 0)));
 	float depthD = LinearDepthToNonLinearDepth(camera.proj, DecodeDepth(texelFetch(GBuffer0, gbD, 0)));
 	vec2 ddxy = vec2(depthR - depth, depthD - depth);
@@ -102,15 +95,17 @@ void main()
 	int kernelStep = max(1, int(round(exp2(float(level - 1u)) * contactScale)));
 
 	vec4 variance = max(imageLoad(VarianceImage, coord), vec4(0.0));
-	vec4 stdDeviation = sqrt(variance);
+	const vec3 kLumaWeights = vec3(0.2126, 0.7152, 0.0722);
+	float centerLuma = dot(max(value.rgb, vec3(0.0)), kLumaWeights);
+	float centerStdLuma = sqrt(max(dot(variance.rgb, kLumaWeights), 0.0));
 
 	const float valueSigma = 4.0;
 	const float normalSigma = 32.0;
 	const float depthSigma = 1.0;
 
 	float wCenter = Kernel[Radius][Radius];
-	vec4 weightSum = vec4(wCenter);
-	vec4 weightedValueSum = weightSum * value;
+	float weightSum = wCenter;
+	vec4 weightedValueSum = wCenter * value;
 
 	for (uint r = 0u; r < Width; ++r)
 	{
@@ -128,7 +123,7 @@ void main()
 			}
 
 			vec4 iValue = imageLoad(InputColor, nCoord);
-			if (any(isnan(iValue)) || any(isinf(iValue)))
+			if (iValue.a <= 1e-4 || any(isnan(iValue)) || any(isinf(iValue)))
 			{
 				continue;
 			}
@@ -146,11 +141,12 @@ void main()
 			float iDepth = LinearDepthToNonLinearDepth(camera.proj, nLinDepth);
 			vec3 iNormal = normalize((camera.view * vec4(nG0.xyz * inversesqrt(nNLenSq), 0.0)).xyz);
 
-			// Value-based weight (Dammertz 2010 distance-weighted SVGF)
-			const vec4 errorOffset = vec4(0.005);
-			vec4 valueSigmaDistCoef = vec4(1.0 / max(length(vec2(pixOff)), 1.0));
-			vec4 e_x = -abs(value - iValue) / (valueSigmaDistCoef * valueSigma * stdDeviation + errorOffset);
-			vec4 w_x = exp(e_x);
+			// Scalar luminance edge-stopping (avoids per-channel RGB color shift and alpha mismatch).
+			const float errorOffset = 0.005;
+			float iLuma = dot(max(iValue.rgb, vec3(0.0)), kLumaWeights);
+			float valueSigmaDistCoef = 1.0 / max(length(vec2(pixOff)), 1.0);
+			float e_x = -abs(centerLuma - iLuma) / (valueSigmaDistCoef * valueSigma * centerStdLuma + errorOffset);
+			float w_x = exp(e_x);
 
 			// Normal-based weight
 			float w_n = pow(max(0.0, dot(normal, iNormal)), normalSigma);
@@ -164,14 +160,14 @@ void main()
 			w_d *= float(w_d >= 0.2);
 
 			float w_h = Kernel[r][c];
-			vec4 w = w_h * w_n * w_x * w_d;
+			float w = w_h * w_n * w_x * w_d;
 
 			weightedValueSum += w * iValue;
 			weightSum += w;
 		}
 	}
 
-	vec4 filteredValue = weightedValueSum / max(weightSum, vec4(1e-6));
+	vec4 filteredValue = weightedValueSum / max(weightSum, 1e-6);
 	if (any(isnan(filteredValue)) || any(isinf(filteredValue)))
 	{
 		filteredValue = value;

@@ -41,7 +41,6 @@ layout(std140, binding = 4) uniform CompactParams
 
 shared uint s_UnresolvedCount;
 shared uint s_GlobalBase;
-shared uint s_SkipCount;
 shared uint s_InvalidCount;
 shared uint s_SSRAcceptedCount;
 shared uint s_RTSurfCount;
@@ -82,7 +81,6 @@ void main()
 		{
 			s_UnresolvedCount = 0u;
 			s_GlobalBase = 0u;
-			s_SkipCount = 0u;
 			s_InvalidCount = 0u;
 			s_SSRAcceptedCount = 0u;
 		}
@@ -107,11 +105,7 @@ void main()
 			}
 			else if (compactParams.enableDiag != 0u)
 			{
-				if (sampleState == REFLECTION_STATE_SKIPPED_ROUGHNESS)
-				{
-					atomicAdd(s_SkipCount, 1u);
-				}
-				else if (sampleState == REFLECTION_STATE_INVALID_RAY)
+				if (sampleState == REFLECTION_STATE_INVALID_RAY)
 				{
 					atomicAdd(s_InvalidCount, 1u);
 				}
@@ -136,7 +130,6 @@ void main()
 			}
 			if (compactParams.enableDiag != 0u)
 			{
-				if (s_SkipCount > 0u) atomicAdd(diag.skippedRoughness, s_SkipCount);
 				if (s_InvalidCount > 0u) atomicAdd(diag.invalidRays, s_InvalidCount);
 				if (s_SSRAcceptedCount > 0u) atomicAdd(diag.ssrAccepted, s_SSRAcceptedCount);
 			}

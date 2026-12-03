@@ -15,6 +15,10 @@ layout(binding = VOXEL_CLIPMAP_BINDING_GBUFFER_RT3) uniform sampler2D gbuffer3;
 layout(binding = VOXEL_CLIPMAP_BINDING_VISIBILITY) uniform sampler3D voxelVisibility;
 layout(binding = VOXEL_CLIPMAP_BINDING_RADIANCE) uniform sampler3D voxelRadiance;
 
+#define GI_BACKEND 1
+#define GI_USE_EXTERNAL_RESOURCES
+#include "voxel/gi_query.h"
+
 vec3 clipCenter = (voxel_clipmap.region_min_and_voxelsize[0].xyz + voxel_clipmap.region_max_and_extent[0].xyz) * 0.5;
 vec4 cameraPosition = camera.viewInv * vec4(0.0, 0.0, 0.0, 1.0);
 
@@ -31,26 +35,6 @@ vec2 texCoord = screenCoord;
 const ivec2 blockSize = ivec2(2, 3);
 const ivec2 splitSize = ivec2(4, 4);
 
-const vec3 diffuseConeDirections[] =
-{
-	vec3(0.0f, 1.0f, 0.0f),
-	vec3(0.0f, 0.5f, 0.866025f),
-	vec3(0.823639f, 0.5f, 0.267617f),
-	vec3(0.509037f, 0.5f, -0.7006629f),
-	vec3(-0.509037f, 0.5f, -0.7006629f),
-	vec3(-0.823639f, 0.5f, 0.267617f)
-};
-
-const float diffuseConeWeights[] =
-{
-	PI / 4.0f,
-	3.0f * PI / 20.0f,
-	3.0f * PI / 20.0f,
-	3.0f * PI / 20.0f,
-	3.0f * PI / 20.0f,
-	3.0f * PI / 20.0f,
-};
-
 layout(binding = BINDING_OBJECT)
 uniform Object_DYN_UNIFORM
 {
@@ -59,33 +43,6 @@ uniform Object_DYN_UNIFORM
 
 ivec2 texSize = object.params.xy;
 bool useInterleave = object.params.z != 0;
-
-vec4 SampleClipmap(vec3 posW, uint clipmapLevel, uvec3 visibleFace, vec3 weight)
-{
-	float extent = voxel_clipmap.region_max_and_extent[clipmapLevel].w;
-	vec3 samplePosX = WorldPositionToSampleCoord(posW, extent, clipmapLevel, levelCount, visibleFace.x, 6);
-	vec3 samplePosY = WorldPositionToSampleCoord(posW, extent, clipmapLevel, levelCount, visibleFace.y, 6);
-	vec3 samplePosZ = WorldPositionToSampleCoord(posW, extent, clipmapLevel, levelCount, visibleFace.z, 6);
-	vec4 value = texture(voxelRadiance, samplePosX) * weight.x +
-				 texture(voxelRadiance, samplePosY) * weight.y +
-				 texture(voxelRadiance, samplePosZ) * weight.z;
-	return vec4(max(value.rgb, vec3(0.0)), clamp(value.a, 0.0, 1.0));
-}
-
-vec4 SampleClipmapLinearly(vec3 posW, float curLevel, uvec3 visibleFace, vec3 weight)
-{
-	uint lowerLevel = uint(floor(curLevel));
-	uint upperLevel = uint(ceil(curLevel));
-
-	vec4 lowSample = SampleClipmap(posW, lowerLevel, visibleFace, weight);
-
-	if (lowerLevel == upperLevel)
-		return lowSample;
-
-	vec4 highSample = SampleClipmap(posW, upperLevel, visibleFace, weight);
-
-	return mix(lowSample, highSample, fract(curLevel));
-}
 
 bool IntersectRayWithWorldAABB(vec3 ro, vec3 rd, out float enter, out float leave)
 {
@@ -101,79 +58,6 @@ bool IntersectRayWithWorldAABB(vec3 ro, vec3 rd, out float enter, out float leav
 	return leave > enter;
 }
 
-float GetMinLevel(vec3 center, vec3 posW)
-{
-	// Keep the transition continuous as the clipmap's snapped bounds move.
-	float radius = baseExtent * 0.5;
-	float distanceToCenter = distance(center, posW);
-	float level = max(0.0, ceil(log2(max(distanceToCenter / radius, 1.0))));
-	float scaledRadius = radius * exp2(level);
-	float transition = clamp((distanceToCenter / scaledRadius - 0.5) * 2.0, 0.0, 1.0);
-	return min(level + transition, float(levelCount - 1));
-}
-
-vec4 TraceCone(vec3 position, vec3 normal, vec3 direction, float aperture, bool traceOcclusion)
-{
-	uvec3 visibleFace;
-	visibleFace.x = (direction.x < 0.0) ? 0 : 1;
-	visibleFace.y = (direction.y < 0.0) ? 2 : 3;
-	visibleFace.z = (direction.z < 0.0) ? 4 : 5;
-	traceOcclusion = traceOcclusion && aoAlpha < 1.0f;
-
-	float startLevel = GetAvailableClipmapLevel(position, GetMinLevel(cameraPosition.xyz, position), false);
-	if (startLevel < 0.0) return vec4(0.0);
-	// weight per axis for aniso sampling
-	vec3 weight = direction * direction;
-	float dst = baseVoxelSize * exp2(startLevel);
-	// move further to avoid self collision
-	vec3 startPosition = position + normal * baseVoxelSize * exp2(startLevel);;
-	// final results
-	vec4 coneSample = vec4(0.0f);
-	vec4 anisoSample = vec4(0.0f);
-	float occlusion = 0.0f;
-
-	float curSegmentLength = dst;
-	float opacity = 0;
-
-	float maxDistance = lastExtent * maxTracingDistanceGlobal;
-	float falloff = 0.5f * aoFalloff / lastExtent;
-	while (coneSample.a < 1.0f && dst <= maxDistance)
-	{
-		vec3 conePosition = startPosition + direction * dst;
-
-		// cone expansion and respective mip level based on diameter
-		float diameter = 2.0f * aperture * dst;
-
-		float mipLevel = GetAvailableClipmapLevel(conePosition,
-			max(GetMinLevel(cameraPosition.xyz, conePosition), max(startLevel, log2(max(diameter / baseVoxelSize, 1.0)))), false);
-		if (mipLevel < 0.0) break;
-
-		// Radiance correction
-		float correctionQuotient = curSegmentLength / (baseVoxelSize * exp2(mipLevel));
-
-		// aniso sampling
-		anisoSample = SampleClipmapLinearly(conePosition, mipLevel, visibleFace, weight);
-		opacity = anisoSample.a;
-		opacity = clamp(1.0 - pow(1.0 - opacity, correctionQuotient), 0.0, 1.0);
-		// RGB is premultiplied by coverage. Correct it with the same opacity ratio.
-		anisoSample.rgb *= anisoSample.a > 0.0 ? opacity / anisoSample.a : 0.0;
-		anisoSample.a = opacity;
-
-		coneSample += (1.0f - coneSample.a) * anisoSample;
-		if(traceOcclusion && occlusion < 1.0)
-		{
-			occlusion += ((1.0f - occlusion) * opacity) / (1.0f + falloff * diameter);
-		}
-
-		float dstLast = dst;
-		// move further into volume
-		dst += max(diameter, baseVoxelSize * exp2(mipLevel)) * samplingFactor;
-		curSegmentLength = (dst - dstLast);
-	}
-
-	return vec4(coneSample.rgb, occlusion);
-}
-
 float TraceShadowCone(vec3 position, vec3 direction, float aperture, float maxTracingDistance) 
 {
 	bool hardShadows = false;
@@ -186,7 +70,7 @@ float TraceShadowCone(vec3 position, vec3 direction, float aperture, float maxTr
 	visibleFace.y = (direction.y < 0.0) ? 2 : 3;
 	visibleFace.z = (direction.z < 0.0) ? 4 : 5;
 
-	float startLevel = GetMinLevel(clipCenter, position);
+	float startLevel = GI_ClipmapMinLevel(clipCenter, position);
 
 	// weight per axis for aniso sampling
 	vec3 weight = direction * direction;
@@ -233,7 +117,7 @@ float TraceShadowCone(vec3 position, vec3 direction, float aperture, float maxTr
 		mipLevel = min(max(max(mipLevel, startLevel), minLevel), levelCount - 1);
 
 		// aniso sampling
-		anisoSample = SampleClipmapLinearly(conePosition, mipLevel, visibleFace, weight);
+		anisoSample = GI_SampleClipmapLinearly(conePosition, mipLevel, visibleFace, weight);
 
 		// hard shadows exit as soon cone hits something
 		if(hardShadows && anisoSample.a > EPSILON) { return 0.0f; }  
@@ -414,67 +298,21 @@ vec3 CalculateDirectLighting(vec3 position, vec3 normal, vec3 albedo, vec4 specu
 
 vec4 CalculateIndirectLighting(vec3 position, vec3 normal, vec3 albedo, vec4 specular, bool ambientOcclusion, out float diffuseWeight)
 {
-	vec4 specularTrace = vec4(0.0f);
-	vec4 diffuseTrace = vec4(0.0f);
-	vec3 coneDirection = vec3(0.0f);
+	vec3 camPos = cameraPosition.xyz / cameraPosition.w;
+	vec3 specularRadiance = vec3(0.0);
 
-	// component greater than zero
-	if(any(greaterThan(specular.rgb, specularTrace.rgb)))
+	if (any(greaterThan(specular.rgb, vec3(0.0))))
 	{
-		vec3 viewDirection = normalize(cameraPosition.xyz / cameraPosition.w - position);
-		vec3 coneDirection = reflect(-viewDirection, normal);
-		coneDirection = normalize(coneDirection);
-		// specular cone setup, minimum of 1 grad, fewer can severly slow down performance
-		float aperture = clamp(tan(HALF_PI * (1.0f - specular.a)), 0.0174533f, PI);
-		specularTrace = TraceCone(position, normal, coneDirection, aperture, false);
-		specularTrace.rgb *= specular.rgb;
+		vec3 viewDirection = normalize(camPos - position);
+		vec3 coneDirection = normalize(reflect(-viewDirection, normal));
+		float aperture = clamp(tan(HALF_PI * (1.0 - specular.a)), 0.0174533, PI);
+		specularRadiance = GI_BOUNCE_STRENGTH * GI_TraceCone(position, normal, coneDirection, aperture, camPos, false).rgb * specular.rgb;
 	}
 
-	diffuseWeight = useInterleave ? diffuseConeWeights[BlockIndex(texCoord, blockSize, texSize)] : 1.0;
+	int singleConeIndex = useInterleave ? int(BlockIndex(texCoord, blockSize, texSize)) : -1;
+	vec4 diffuseResult = GI_EvaluateDiffuse(position, normal, albedo, camPos, ambientOcclusion, singleConeIndex, diffuseWeight);
 
-	// component greater than zero
-	if (any(greaterThan(albedo, diffuseTrace.rgb)))
-	{
-		// diffuse cone setup
-		const float aperture = 0.57735f;
-		vec3 guide = vec3(0.0f, 1.0f, 0.0f);
-
-		if (abs(abs(dot(normal, guide)) - 1.0) < 1e-2)
-		{
-			guide = vec3(0.0f, 0.0f, 1.0f);
-		}
-
-		// Find a tangent and a bitangent
-		vec3 right = normalize(guide - dot(normal, guide) * normal);
-		vec3 up = cross(right, normal);
-
-		if (useInterleave)
-		{
-			uint i = BlockIndex(texCoord, blockSize, texSize);
-
-			coneDirection = diffuseConeDirections[i].y * normal + diffuseConeDirections[i].x * right + diffuseConeDirections[i].z * up;
-			coneDirection = normalize(coneDirection);
-			diffuseTrace = TraceCone(position, normal, coneDirection, aperture, ambientOcclusion);
-			diffuseWeight = diffuseConeWeights[i];
-		}
-		else
-		{
-			for (uint i = 0; i < 6; ++i)
-			{
-				coneDirection = diffuseConeDirections[i].y * normal + diffuseConeDirections[i].x * right + diffuseConeDirections[i].z * up;
-				coneDirection = normalize(coneDirection);
-				// cumulative result
-				diffuseTrace += TraceCone(position, normal, coneDirection, aperture, ambientOcclusion) * (diffuseConeWeights[i] / PI);
-			}
-			diffuseWeight = 1.0;
-		}
-
-		diffuseTrace.rgb *= albedo;
-	}
-
-	vec3 result = bounceStrength * (diffuseTrace.rgb + specularTrace.rgb);
-
-	return vec4(result, ambientOcclusion ? clamp(1.0f - diffuseTrace.a + aoAlpha, 0.0f, 1.0f) : 1.0f);
+	return vec4(diffuseResult.rgb + specularRadiance, diffuseResult.a);
 }
 
 void main()
