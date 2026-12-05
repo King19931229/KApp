@@ -16,9 +16,11 @@ namespace
 	constexpr uint32_t REFLECTION_RAYGEN_FLAG_USE_VNDF = (1u << 0u);
 	constexpr uint32_t REFLECTION_RAYGEN_FLAG_ENABLE_JITTER = (1u << 1u);
 	constexpr uint32_t REFLECTION_SSR_FLAG_FORCE_MISS = (1u << 0u);
+	constexpr uint32_t REFLECTION_SSR_FLAG_HISTORY_COLOR_VALID = (1u << 1u);
 	constexpr uint32_t RT_SHADE_FLAG_UNSHADOWED = (1u << 0u);
 	constexpr uint32_t RT_SHADE_FLAG_FORCE_MIRROR = (1u << 1u);
 	constexpr uint32_t RT_SHADE_FLAG_ENABLE_GI = (1u << 2u);
+	constexpr uint32_t RT_SHADE_FLAG_HISTORY_COLOR_VALID = (1u << 3u);
 	constexpr uint32_t RT_SHADE_DEBUG_NONE = 0u;
 	constexpr uint32_t RT_SHADE_DEBUG_SUN_VISIBILITY = 1u;
 
@@ -125,7 +127,6 @@ KScreenSpaceReflection::KScreenSpaceReflection()
 	, m_ForceMirror(false)
 	, m_RTUnshadowed(false)
 	, m_CollectDiagnostics(false)
-	, m_FirstFrame(false)
 	, m_ComposeCleared(true)
 	, m_HistoryCamera(nullptr)
 	, m_PrevProj(1.0f)
@@ -212,7 +213,7 @@ bool KScreenSpaceReflection::InitializeComputePipelines(bool runSSR)
 		m_SSRTracePipeline->BindUniformBuffer(0, cameraBuffer);
 		m_SSRTracePipeline->BindSampler(1, KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0)->GetFrameBuffer(), gbSampler, true);
 		m_SSRTracePipeline->BindSampler(2, KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET1)->GetFrameBuffer(), gbSampler, true);
-		m_SSRTracePipeline->BindSampler(3, KRenderGlobal::GBuffer.GetSceneColor()->GetFrameBuffer(), gbSampler, true);
+		m_SSRTracePipeline->BindSampler(3, m_BoundHistoryColor, gbSampler, true);
 		m_SSRTracePipeline->BindSampler(4, KRenderGlobal::HiZBuffer.GetMinBuffer()->GetFrameBuffer(), hiZSampler, true);
 		m_SSRTracePipeline->BindStorageBuffer(5, m_RayBuffer, COMPUTE_RESOURCE_IN, true);
 		m_SSRTracePipeline->BindStorageBuffer(6, m_SampleBuffer, COMPUTE_RESOURCE_OUT, true);
@@ -425,7 +426,7 @@ void KScreenSpaceReflection::BindRTResources(const KGPUSceneComputeView& view, c
 	m_RTShadePipeline->BindSampler(22, KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0)->GetFrameBuffer(), gbSampler, true);
 	m_RTShadePipeline->BindSampler(23, KRenderGlobal::HiZBuffer.GetMinBuffer()->GetFrameBuffer(), hiZSampler, true);
 	m_RTShadePipeline->BindUniformBuffer(24, cameraBuffer);
-	m_RTShadePipeline->BindSampler(25, KRenderGlobal::GBuffer.GetSceneColor()->GetFrameBuffer(), gbSampler, true);
+	m_RTShadePipeline->BindSampler(25, m_BoundHistoryColor, gbSampler, true);
 	m_RTShadePipeline->BindSampler(26, KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET1)->GetFrameBuffer(), gbSampler, true);
 
 	auto& cache = KRenderGlobal::WorldDiffuseGICache;
@@ -694,7 +695,7 @@ bool KScreenSpaceReflection::PrepareResources(bool active, bool runSSR, bool run
 }
 
 void KScreenSpaceReflection::DispatchRTBatches(KRHICommandList& commandList, const KCamera& camera,
-	const std::shared_ptr<KRayTraceScene>& rtScene, const KReflectionFrameParams& frame, bool mainView)
+	const std::shared_ptr<KRayTraceScene>& rtScene, const KReflectionFrameParams& frame, bool mainView, bool historyColorValid)
 {
 	const uint32_t rayCount = m_Width * m_Height;
 	auto& cache = KRenderGlobal::WorldDiffuseGICache;
@@ -720,7 +721,8 @@ void KScreenSpaceReflection::DispatchRTBatches(KRHICommandList& commandList, con
 	shade.countsAndFlags = glm::uvec4(rayCount, rtQuality,
 		(m_RTUnshadowed ? RT_SHADE_FLAG_UNSHADOWED : 0u) |
 		(m_ForceMirror ? RT_SHADE_FLAG_FORCE_MIRROR : 0u) |
-		((screen.image || useWorldGI) ? RT_SHADE_FLAG_ENABLE_GI : 0u),
+		((screen.image || useWorldGI) ? RT_SHADE_FLAG_ENABLE_GI : 0u) |
+		(historyColorValid ? RT_SHADE_FLAG_HISTORY_COLOR_VALID : 0u),
 		m_DebugView == REFLECTION_DEBUG_RT_SUN_VIS ? RT_SHADE_DEBUG_SUN_VISIBILITY : RT_SHADE_DEBUG_NONE);
 	shade.lodAndIBLParams = glm::vec4(-1.0f, 0.1f, 1.0f, float(rtScene->GetInstanceMappingCount()));
 	shade.frame = frame;
@@ -777,6 +779,8 @@ bool KScreenSpaceReflection::UnInit()
 	ReleaseRetiredResources(true);
 	SAFE_UNINIT(m_ClearComposePipeline);
 	SAFE_UNINIT(m_ComposeTarget);
+	m_SurfaceColorHistory = {};
+	m_BoundHistoryColor.reset();
 	m_LastUseFence.reset();
 	m_FullWidth = m_FullHeight = m_Width = m_Height = 0;
 	m_RTUnavailableFrames = 0;
@@ -823,7 +827,7 @@ bool KScreenSpaceReflection::Resize(uint32_t width, uint32_t height)
 	const uint32_t fullWidth = m_ResolveInFullResolution ? width : rayWidth;
 	const uint32_t fullHeight = m_ResolveInFullResolution ? height : rayHeight;
 	if (uint64_t(rayWidth) * rayHeight > std::numeric_limits<uint32_t>::max()) return false;
-	m_FirstFrame = true;
+	m_SurfaceColorHistory = {};
 	m_RTInitializationFailed = false;
 	m_HistoryCamera = nullptr;
 	m_HistoryMode = REFLECTION_MODE_DISABLED;
@@ -878,7 +882,13 @@ bool KScreenSpaceReflection::UsesPrimaryGI() const
 	return KRenderGlobal::RenderDevice->QueryProperty(&properties) && properties && properties->raytraceSupport;
 }
 
-bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView)
+void KScreenSpaceReflection::RecordSurfaceColorHistory(const IKRenderScene* scene, const KCamera& camera)
+{
+	m_SurfaceColorHistory = { KRenderGlobal::GBuffer.GetReflectionHistoryColor()->GetFrameBuffer(),
+		scene, &camera, camera.GetPosition(), camera.GetForward() };
+}
+
+bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView, bool cameraOutdate)
 {
 	ReleaseRetiredResources();
 	m_DiagnosticsReadable = false;
@@ -906,13 +916,32 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 		DispatchClearCompose(commandList);
 		return true;
 	}
-	if (m_FirstFrame)
-	{
-		m_FirstFrame = false;
-		if (requestedMode != REFLECTION_MODE_RTR) { DispatchClearCompose(commandList); return true; }
-	}
 	const KCamera* camera = KRenderGlobal::Renderer.GetCamera();
 	if (!camera) { m_HistoryCamera = nullptr; DispatchClearCompose(commandList); return true; }
+
+	const IKFrameBufferPtr historyColor = KRenderGlobal::GBuffer.GetReflectionHistoryColor()->GetFrameBuffer();
+	if (historyColor != m_BoundHistoryColor)
+	{
+		if (m_SSRTracePipeline || m_RTShadePipeline)
+		{
+			commandList.Flush(RHICommandFlush::FlushRHIThread);
+			const auto sampler = KRenderGlobal::GBuffer.GetSampler();
+			if (m_SSRTracePipeline) m_SSRTracePipeline->BindSampler(3, historyColor, sampler, true);
+			if (m_RTShadePipeline) m_RTShadePipeline->BindSampler(25, historyColor, sampler, true);
+		}
+		m_BoundHistoryColor = historyColor;
+	}
+
+	constexpr float cameraCutDistance = 128.0f;
+	constexpr float cameraCutForwardDot = 0.707107f; // 45 degrees
+	const glm::vec3 cameraDelta = camera->GetPosition() - m_SurfaceColorHistory.cameraPosition;
+	const bool historyColorValid = mainView && !cameraOutdate &&
+		m_SurfaceColorHistory.image == historyColor && m_SurfaceColorHistory.camera == camera &&
+		m_SurfaceColorHistory.scene == KRenderGlobal::Renderer.GetScene() &&
+		glm::dot(cameraDelta, cameraDelta) <= cameraCutDistance * cameraCutDistance &&
+		glm::dot(camera->GetForward(), m_SurfaceColorHistory.cameraForward) >= cameraCutForwardDot;
+	if (mainView && !historyColorValid) m_HistoryCamera = nullptr;
+
 	KGPUSceneComputeView gpuSceneView;
 	std::shared_ptr<KRayTraceScene> rtScene;
 	const bool wantsRT = requestedMode == REFLECTION_MODE_RTR || requestedMode == REFLECTION_MODE_HYBRID;
@@ -983,13 +1012,6 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 	commandList.BeginDebugMarker("HybridReflection", glm::vec4(0.2f, 0.8f, 1.0f, 1.0f));
 
 	commandList.PipelineMemoryBarrier(PIPELINE_STAGE_ALL_COMMANDS, PIPELINE_STAGE_COMPUTE_SHADER);
-	const bool needSceneColor = runSSR || (runRT && m_RTShadeQuality >= RT_SHADE_QUALITY_2BOUNCE_1GI);
-	if (needSceneColor)
-	{
-		commandList.Transition(KRenderGlobal::GBuffer.GetSceneColor()->GetFrameBuffer(),
-			PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_COMPUTE_SHADER,
-			IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
-	}
 
 	// =========================================================================
 	// 1. Ray Generation
@@ -1016,6 +1038,7 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 		SSRParamsGPU params;
 		uint32_t ssrFlags = 0u;
 		if (m_ForceSSRMiss) ssrFlags |= REFLECTION_SSR_FLAG_FORCE_MISS;
+		if (historyColorValid) ssrFlags |= REFLECTION_SSR_FLAG_HISTORY_COLOR_VALID;
 
 		const uint32_t maxHiZMip = (KRenderGlobal::HiZBuffer.GetNumMips() > 0) ? (KRenderGlobal::HiZBuffer.GetNumMips() - 1u) : 0u;
 		const float mostDetailMip = 0.0f;
@@ -1065,7 +1088,7 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 	// =========================================================================
 	if (runRT)
 	{
-		DispatchRTBatches(commandList, *camera, rtScene, frame, mainView);
+		DispatchRTBatches(commandList, *camera, rtScene, frame, mainView, historyColorValid);
 
 		if (m_CollectDiagnostics)
 		{
@@ -1213,13 +1236,6 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 	// m_ComposeTarget stays in VK_IMAGE_LAYOUT_GENERAL (matching InitFromStorage descriptor layout).
 	commandList.PipelineMemoryBarrier(PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_FRAGMENT_SHADER);
 	m_ComposeCleared = false;
-
-	if (needSceneColor)
-	{
-		commandList.Transition(KRenderGlobal::GBuffer.GetSceneColor()->GetFrameBuffer(),
-			PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
-			IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_COLOR_ATTACHMENT);
-	}
 
 	commandList.EndDebugMarker();
 

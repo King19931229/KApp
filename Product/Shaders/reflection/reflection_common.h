@@ -37,7 +37,8 @@
 #define REFLECTION_RAYGEN_FLAG_ENABLE_JITTER    (1u << 1u)
 
 // SSR flags
-#define REFLECTION_SSR_FLAG_FORCE_MISS      (1u << 0u)
+#define REFLECTION_SSR_FLAG_FORCE_MISS          (1u << 0u)
+#define REFLECTION_SSR_FLAG_HISTORY_COLOR_VALID (1u << 1u)
 
 // RTIntersection::flags bits
 #define RT_INTERSECTION_FLAG_HIT            (1u << 0u)
@@ -48,6 +49,7 @@
 #define RT_SHADE_FLAG_UNSHADOWED            (1u << 0u)
 #define RT_SHADE_FLAG_FORCE_MIRROR          (1u << 1u)
 #define RT_SHADE_FLAG_ENABLE_GI             (1u << 2u)
+#define RT_SHADE_FLAG_HISTORY_COLOR_VALID   (1u << 3u)
 
 // RTShadeParams quality tiers (countsAndFlags.y)
 #define RT_SHADE_QUALITY_1BOUNCE_NO_GI      0u
@@ -167,6 +169,18 @@ struct ReflectionDiagnostics
 	uint rtEnvHits;
 	uint unresolvedAfterAll;
 };
+
+bool TrySampleReflectionHistoryColor(sampler2D history, vec2 uv, out vec3 radiance)
+{
+	vec4 sampleColor = textureLod(history, uv, 0.0);
+	if (sampleColor.a < 0.999 || any(isnan(sampleColor)) || any(isinf(sampleColor)))
+	{
+		radiance = vec3(0.0);
+		return false;
+	}
+	radiance = max(sampleColor.rgb, vec3(0.0));
+	return true;
+}
 
 #include "reflection/reflection_packing.h"
 

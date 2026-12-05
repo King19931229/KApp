@@ -19,12 +19,15 @@ protected:
 	IKRenderTargetPtr m_FinalTarget;
 
 	IKPipelinePtr m_LightingPipeline;
+	IKPipelinePtr m_LightingHistoryPipeline;
+	IKRenderPassPtr m_LightingHistoryPass;
 	IKPipelinePtr m_DrawSceneColorPipeline;
 	IKPipelinePtr m_DrawProcessResultPipeline;
 	IKPipelinePtr m_DrawFinalPipeline;
 
 	KShaderRef m_QuadVS;
 	KShaderRef m_DeferredLightingFS;
+	KShaderRef m_DeferredLightingHistoryFS;
 	KShaderRef m_SceneColorDrawFS;
 
 	uint32_t m_CurrentVirtualFeedbackTargetBinding = 0;
@@ -54,7 +57,7 @@ public:
 	void PrePass(KRHICommandList& commandList, const std::vector<IKEntity*>& cullRes);
 	void MainBasePass(KRHICommandList& commandList, const std::vector<IKEntity*>& cullRes, const KMeshLODView& lodView, bool gpuScene);
 	void PostBasePass(KRHICommandList& commandList);
-	void DeferredLighting(KRHICommandList& commandList);
+	void DeferredLighting(KRHICommandList& commandList, bool writeReflectionHistory);
 	void ForwardOpaque(KRHICommandList& commandList, const std::vector<IKEntity*>& cullRes);
 	void CopyOpaqueColor(KRHICommandList& commandList);
 	void ForwardTransprant(KRHICommandList& commandList, const std::vector<IKEntity*>& cullRes);

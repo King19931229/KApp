@@ -19,7 +19,7 @@ layout(std140, binding = 0) uniform CameraInfo
 
 layout(binding = 1) uniform sampler2D GBuffer0;
 layout(binding = 2) uniform sampler2D GBuffer1;
-layout(binding = 3) uniform sampler2D SceneColor;
+layout(binding = 3) uniform sampler2D ReflectionHistoryColor;
 layout(binding = 4) uniform sampler2D HiZMin;
 
 layout(std430, binding = 5) readonly buffer ReflectionRayBuffer
@@ -98,7 +98,7 @@ void main()
 	}
 
 	uint flags = ssrParams.sizeMipFlags.w;
-	if ((flags & REFLECTION_SSR_FLAG_FORCE_MISS) != 0u)
+	if ((flags & REFLECTION_SSR_FLAG_FORCE_MISS) != 0u || (flags & REFLECTION_SSR_FLAG_HISTORY_COLOR_VALID) == 0u)
 	{
 		return;
 	}
@@ -266,8 +266,8 @@ void main()
 		return;
 	}
 
-	vec3 hitLi = textureLod(SceneColor, prevHitUV, 0.0).rgb;
-	if (any(isnan(hitLi)) || any(isinf(hitLi)))
+	vec3 hitLi;
+	if (!TrySampleReflectionHistoryColor(ReflectionHistoryColor, prevHitUV, hitLi))
 	{
 		return;
 	}
@@ -280,7 +280,7 @@ void main()
 	}
 
 	ReflectionSample s;
-	s.Li = max(hitLi, vec3(0.0));
+	s.Li = hitLi;
 	s.confidence = 1.0;
 	s.hitUV = clampedUV;
 	s.hitPosition = hitWorldPos;

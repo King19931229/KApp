@@ -75,6 +75,9 @@ void KDeferredRenderer::Init(const KCamera* camera, uint32_t width, uint32_t hei
 
 	KRenderGlobal::ShaderManager.Acquire(ST_VERTEX, "shading/quad.vert", m_QuadVS, KRenderGlobal::EnableAsyncShaderCompile);
 	KRenderGlobal::ShaderManager.Acquire(ST_FRAGMENT, "shading/deferred.frag", m_DeferredLightingFS, KRenderGlobal::EnableAsyncShaderCompile);
+	KShaderCompileEnvironment historyEnv;
+	historyEnv.macros.push_back({ "DEFERRED_WRITE_REFLECTION_HISTORY", "1" });
+	KRenderGlobal::ShaderManager.Acquire(ST_FRAGMENT, "shading/deferred.frag", historyEnv, m_DeferredLightingHistoryFS, KRenderGlobal::EnableAsyncShaderCompile);
 	KRenderGlobal::ShaderManager.Acquire(ST_FRAGMENT, "shading/draw.frag", m_SceneColorDrawFS, KRenderGlobal::EnableAsyncShaderCompile);
 	
 	renderDevice->CreateRenderTarget(m_FinalTarget);
@@ -89,10 +92,13 @@ void KDeferredRenderer::UnInit()
 {
 	m_QuadVS.Release();
 	m_DeferredLightingFS.Release();
+	m_DeferredLightingHistoryFS.Release();
 	m_SceneColorDrawFS.Release();
 
 	SAFE_UNINIT(m_FinalTarget);
 	SAFE_UNINIT(m_LightingPipeline);
+	SAFE_UNINIT(m_LightingHistoryPipeline);
+	SAFE_UNINIT(m_LightingHistoryPass);
 	SAFE_UNINIT(m_DrawSceneColorPipeline);
 	SAFE_UNINIT(m_DrawProcessResultPipeline);
 	SAFE_UNINIT(m_DrawFinalPipeline);
@@ -167,10 +173,18 @@ void KDeferredRenderer::RecreateRenderPass(uint32_t width, uint32_t height)
 
 		if (idx == DRS_STAGE_DEFERRED_LIGHTING)
 		{
-			renderPass->SetColorAttachment(0, KRenderGlobal::GBuffer.GetSceneColor()->GetFrameBuffer());
-			renderPass->SetOpColor(0, LO_CLEAR, SO_STORE);
-			renderPass->SetClearColor(0, { 0.0f, 0.0f, 0.0f, 0.0f });
+			EnsureRenderPass(m_LightingHistoryPass);
+			for (const auto& lightingPass : { renderPass, m_LightingHistoryPass })
+			{
+				lightingPass->SetColorAttachment(0, KRenderGlobal::GBuffer.GetSceneColor()->GetFrameBuffer());
+				lightingPass->SetOpColor(0, LO_CLEAR, SO_STORE);
+				lightingPass->SetClearColor(0, { 0.0f, 0.0f, 0.0f, 0.0f });
+			}
+			m_LightingHistoryPass->SetColorAttachment(1, KRenderGlobal::GBuffer.GetReflectionHistoryColor()->GetFrameBuffer());
+			m_LightingHistoryPass->SetOpColor(1, LO_CLEAR, SO_STORE);
+			m_LightingHistoryPass->SetClearColor(1, { 0.0f, 0.0f, 0.0f, 0.0f });
 			ASSERT_RESULT(renderPass->Init());
+			ASSERT_RESULT(m_LightingHistoryPass->Init());
 		}
 
 		if (idx == DRS_STAGE_FORWARD_OPAQUE)
@@ -245,13 +259,12 @@ void KDeferredRenderer::RecreatePipeline()
 		else ASSERT_RESULT(KRenderGlobal::RenderDevice->CreatePipeline(pipeline));
 	};
 
+	auto SetupLightingPipeline = [&](IKPipelinePtr& pipeline, const KShaderRef& fragmentShader, const char* name)
 	{
-		EnsurePipeline(m_LightingPipeline);
-		IKPipelinePtr& pipeline = m_LightingPipeline;
-
+		EnsurePipeline(pipeline);
 		pipeline->SetVertexBinding(KRenderGlobal::QuadDataProvider.GetVertexFormat(), KRenderGlobal::QuadDataProvider.GetVertexFormatArraySize());
 		pipeline->SetShader(ST_VERTEX, *m_QuadVS);
-		pipeline->SetShader(ST_FRAGMENT, *m_DeferredLightingFS);
+		pipeline->SetShader(ST_FRAGMENT, *fragmentShader);
 
 		pipeline->SetPrimitiveTopology(PT_TRIANGLE_LIST);
 		pipeline->SetBlendEnable(false);
@@ -345,9 +358,11 @@ void KDeferredRenderer::RecreatePipeline()
 			KRenderGlobal::CubeMap.GetIntegrateBRDFSampler(),
 			true);
 
-		pipeline->SetDebugName("LightingPipeline");
+		pipeline->SetDebugName(name);
 		pipeline->Init();
-	}
+	};
+	SetupLightingPipeline(m_LightingPipeline, m_DeferredLightingFS, "LightingPipeline");
+	SetupLightingPipeline(m_LightingHistoryPipeline, m_DeferredLightingHistoryFS, "LightingHistoryPipeline");
 
 	{
 		EnsurePipeline(m_DrawFinalPipeline);
@@ -906,18 +921,25 @@ void KDeferredRenderer::DebugObject(KRHICommandList& commandList, const std::vec
 	commandList.EndDebugMarker();
 }
 
-void KDeferredRenderer::DeferredLighting(KRHICommandList& commandList)
+void KDeferredRenderer::DeferredLighting(KRHICommandList& commandList, bool writeReflectionHistory)
 {
 	commandList.BeginDebugMarker(GDeferredRenderStageDescription[DRS_STAGE_DEFERRED_LIGHTING].debugMarker, glm::vec4(1));
-	commandList.BeginRenderPass(m_RenderPass[DRS_STAGE_DEFERRED_LIGHTING], SUBPASS_CONTENTS_INLINE, m_DrawStatsStages[DRS_STAGE_DEFERRED_LIGHTING]);
-	commandList.SetViewport(m_RenderPass[DRS_STAGE_DEFERRED_LIGHTING]->GetViewPort());
+	IKFrameBufferPtr historyColor;
+	if (writeReflectionHistory)
+	{
+		historyColor = KRenderGlobal::GBuffer.GetReflectionHistoryColor()->GetFrameBuffer();
+		commandList.Transition(historyColor, PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+			IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_COLOR_ATTACHMENT);
+	}
 
-	IKRenderPassPtr renderPass = m_RenderPass[DRS_STAGE_DEFERRED_LIGHTING];
+	const IKRenderPassPtr& renderPass = writeReflectionHistory ? m_LightingHistoryPass : m_RenderPass[DRS_STAGE_DEFERRED_LIGHTING];
+	commandList.BeginRenderPass(renderPass, SUBPASS_CONTENTS_INLINE, m_DrawStatsStages[DRS_STAGE_DEFERRED_LIGHTING]);
+	commandList.SetViewport(renderPass->GetViewPort());
 
 	KRenderCommand command;
 	command.vertexData = &KRenderGlobal::QuadDataProvider.GetVertexData();
 	command.indexData = &KRenderGlobal::QuadDataProvider.GetIndexData();
-	command.pipeline = m_LightingPipeline;
+	command.pipeline = writeReflectionHistory ? m_LightingHistoryPipeline : m_LightingPipeline;
 	command.pipeline->GetHandle(renderPass, command.pipelineHandle);
 	command.indexDraw = true;
 
@@ -938,6 +960,11 @@ void KDeferredRenderer::DeferredLighting(KRHICommandList& commandList)
 	commandList.Render(command);
 
 	commandList.EndRenderPass();
+	if (writeReflectionHistory)
+	{
+		commandList.Transition(historyColor, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_COMPUTE_SHADER,
+			IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
+	}
 	commandList.EndDebugMarker();
 }
 
@@ -966,10 +993,14 @@ void KDeferredRenderer::Reload()
 		m_QuadVS->Reload();
 	if (m_DeferredLightingFS)
 		m_DeferredLightingFS->Reload();
+	if (m_DeferredLightingHistoryFS)
+		m_DeferredLightingHistoryFS->Reload();
 	if (m_SceneColorDrawFS)
 		m_SceneColorDrawFS->Reload();
 	if (m_LightingPipeline)
 		m_LightingPipeline->Reload(false);
+	if (m_LightingHistoryPipeline)
+		m_LightingHistoryPipeline->Reload(false);
 	if (m_DrawSceneColorPipeline)
 		m_DrawSceneColorPipeline->Reload(false);
 	if (m_DrawProcessResultPipeline)

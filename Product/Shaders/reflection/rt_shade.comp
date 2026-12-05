@@ -75,7 +75,7 @@ layout(std140, binding = 24) uniform CameraInfo
 layout(binding = 22) uniform sampler2D GBuffer0;
 layout(binding = 23) uniform sampler2D HiZMin;
 layout(binding = 21) uniform sampler2D GBuffer3;
-layout(binding = 25) uniform sampler2D SceneColor;
+layout(binding = 25) uniform sampler2D ReflectionHistoryColor;
 layout(binding = 26) uniform sampler2D GBuffer1;
 
 layout(binding = 27) uniform sampler2D DiffuseGI;
@@ -258,6 +258,7 @@ void ApplyPrimaryDiffuseGI(vec3 worldPos, vec3 geoNormal, MaterialSurface materi
 bool TrySampleSceneColorCache(vec3 worldPos, vec3 geoNormal, out vec3 outRadiance)
 {
 	outRadiance = vec3(0.0);
+	if ((shadeParams.countsAndFlags.z & RT_SHADE_FLAG_HISTORY_COLOR_VALID) == 0u) return false;
 	vec2 uv;
 	ivec2 gbPx;
 	if (!TryGetScreenSurface(worldPos, geoNormal, uv, gbPx)) return false;
@@ -269,13 +270,7 @@ bool TrySampleSceneColorCache(vec3 worldPos, vec3 geoNormal, out vec3 outRadianc
 		return false;
 	}
 
-	vec3 sc = textureLod(SceneColor, prevUV, 0.0).rgb;
-	if (any(isnan(sc)) || any(isinf(sc)))
-	{
-		return false;
-	}
-	outRadiance = max(sc, vec3(0.0));
-	return true;
+	return TrySampleReflectionHistoryColor(ReflectionHistoryColor, prevUV, outRadiance);
 }
 
 bool IsMaterialAlphaBlend(uint materialID)

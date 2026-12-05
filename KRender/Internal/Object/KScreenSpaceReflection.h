@@ -5,6 +5,7 @@
 
 class KCamera;
 class KRayTraceScene;
+struct IKRenderScene;
 struct KGPUSceneComputeView;
 struct KShaderCompileEnvironment;
 
@@ -122,7 +123,6 @@ protected:
 	bool m_ForceMirror;
 	bool m_RTUnshadowed;
 	bool m_CollectDiagnostics;
-	bool m_FirstFrame;
 	bool m_ComposeCleared;
 	const KCamera* m_HistoryCamera;
 	glm::mat4 m_PrevProj;
@@ -163,6 +163,15 @@ protected:
 	bool m_WriteVariance;
 	bool m_DiagnosticsReadable;
 	bool m_HistoryDebug;
+	struct SurfaceColorHistory
+	{
+		IKFrameBufferPtr image;
+		const IKRenderScene* scene = nullptr;
+		const KCamera* camera = nullptr;
+		glm::vec3 cameraPosition = glm::vec3(0.0f);
+		glm::vec3 cameraForward = glm::vec3(0.0f);
+	} m_SurfaceColorHistory;
+	IKFrameBufferPtr m_BoundHistoryColor;
 	IKFrameBufferPtr m_BoundDiffuseGI;
 	std::array<IKFrameBufferPtr, 6> m_BoundWorldDiffuseGI;
 	KRTDebugDrawer m_DebugDrawer;
@@ -181,7 +190,7 @@ protected:
 	bool CanUseRayQuery(KGPUSceneComputeView& outView, std::shared_ptr<KRayTraceScene>& outRTScene, bool& supported) const;
 	bool EnsureRTPipelines(const KGPUSceneComputeView& view, const std::shared_ptr<KRayTraceScene>& rtScene);
 	void BindRTResources(const KGPUSceneComputeView& view, const std::shared_ptr<KRayTraceScene>& rtScene);
-	void DispatchRTBatches(KRHICommandList& commandList, const KCamera& camera, const std::shared_ptr<KRayTraceScene>& rtScene, const KReflectionFrameParams& frame, bool mainView);
+	void DispatchRTBatches(KRHICommandList& commandList, const KCamera& camera, const std::shared_ptr<KRayTraceScene>& rtScene, const KReflectionFrameParams& frame, bool mainView, bool historyColorValid);
 	void DispatchClearCompose(KRHICommandList& commandList);
 
 public:
@@ -220,7 +229,8 @@ public:
 	bool Resize(uint32_t width, uint32_t height);
 
 	bool DebugRender(IKRenderPassPtr renderPass, KRHICommandList& commandList);
-	bool Execute(KRHICommandList& commandList, bool mainView = true);
+	bool Execute(KRHICommandList& commandList, bool mainView, bool cameraOutdate);
+	void RecordSurfaceColorHistory(const IKRenderScene* scene, const KCamera& camera);
 	bool UsesPrimaryGI() const;
 
 	IKRenderTargetPtr GetAOTarget() { return m_ComposeTarget; }

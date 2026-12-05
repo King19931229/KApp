@@ -148,6 +148,7 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 	static const auto hiZStage = KRenderGlobal::Statistics.RegisterDrawStatsStage("Hi-Z");
 	static const auto postProcessStage = KRenderGlobal::Statistics.RegisterDrawStatsStage("PostProcess");
 
+	const bool cameraOutdate = m_CameraOutdate;
 	UpdateCamera();
 
 	if (m_PrevEnableAsyncCompute != KRenderGlobal::EnableAsyncCompute)
@@ -171,6 +172,7 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 	m_Scene->GetVisibleEntities(*m_Camera, cullRes);
 
 	IKRenderWindow* window = m_SwapChain->GetWindow();
+	const bool mainView = window == KRenderGlobal::MainWindow;
 	auto& view = m_LODViews[window];
 	if (view.scene != m_Scene || view.camera != m_Camera)
 	{
@@ -279,7 +281,6 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 			KScopedDrawStatsStage statsStage(m_RHICommandList, giStage);
 			KRenderGlobal::ClipmapVoxilzer.UpdateFrame(m_RHICommandList);
 		}
-		const bool mainView = window == KRenderGlobal::MainWindow;
 		if (mainView)
 		{
 			KRenderGlobal::WorldDiffuseGICache.Update(m_RHICommandList, m_Scene, *m_Camera, KRenderGlobal::ScreenSpaceReflection.UsesPrimaryGI());
@@ -292,7 +293,7 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 				KScopedDrawStatsStage hiZStats(m_RHICommandList, hiZStage);
 				KRenderGlobal::HiZBuffer.Construct(m_RHICommandList);
 			}
-			KRenderGlobal::ScreenSpaceReflection.Execute(m_RHICommandList, mainView);
+			KRenderGlobal::ScreenSpaceReflection.Execute(m_RHICommandList, mainView, cameraOutdate);
 		}
 	}
 	m_RHICommandList.EndRecord();
@@ -306,7 +307,11 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 	{
 		m_RHICommandList.Transition(KRenderGlobal::GBuffer.GetAOTarget()->GetFrameBuffer(), PIPELINE_STAGE_ALL_COMMANDS, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_GENERAL, IMAGE_LAYOUT_SHADER_READ_ONLY);
 
-		KRenderGlobal::DeferredRenderer.DeferredLighting(m_RHICommandList);
+		KRenderGlobal::DeferredRenderer.DeferredLighting(m_RHICommandList, mainView);
+		if (mainView)
+		{
+			KRenderGlobal::ScreenSpaceReflection.RecordSurfaceColorHistory(m_Scene, *m_Camera);
+		}
 
 		// 转换 GBufferRT 到 Attachment
 		KRenderGlobal::GBuffer.TransitionGBuffer(m_RHICommandList, m_PostGraphics.queue, m_PostGraphics.queue, PIPELINE_STAGE_FRAGMENT_SHADER, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_COLOR_ATTACHMENT);

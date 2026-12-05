@@ -40,6 +40,7 @@ protected:
 	IKRenderTargetPtr m_DepthStencilTarget;
 	IKRenderTargetPtr m_OpaqueColorCopyTarget;
 	IKRenderTargetPtr m_SceneColorTarget;
+	IKRenderTargetPtr m_ReflectionHistoryColorTarget;
 	IKRenderTargetPtr m_AOTarget;
 	IKSamplerPtr m_GBufferSampler;
 	IKSamplerPtr m_GBufferClosestSampler;
@@ -63,6 +64,7 @@ public:
 	inline IKRenderTargetPtr GetDepthStencilTarget() { return m_DepthStencilTarget; }
 	inline IKRenderTargetPtr GetOpaqueColorCopy() { return m_OpaqueColorCopyTarget; }
 	inline IKRenderTargetPtr GetSceneColor() { return m_SceneColorTarget; }
+	inline IKRenderTargetPtr GetReflectionHistoryColor() { return m_ReflectionHistoryColorTarget; }
 	inline IKRenderTargetPtr GetAOTarget() { return m_AOTarget; }
 	inline IKSamplerPtr GetSampler() { return m_GBufferSampler; }
 	inline IKSamplerPtr GetClosestSampler() { return m_GBufferClosestSampler; }

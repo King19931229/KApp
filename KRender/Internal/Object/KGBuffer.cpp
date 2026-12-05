@@ -18,6 +18,7 @@ KGBuffer::KGBuffer()
 KGBuffer::~KGBuffer()
 {
 	ASSERT_RESULT(m_DepthStencilTarget == nullptr);
+	ASSERT_RESULT(m_ReflectionHistoryColorTarget == nullptr);
 	ASSERT_RESULT(m_GBufferSampler == nullptr);
 	for (uint32_t i = 0; i < GBUFFER_TARGET_COUNT; ++i)
 	{
@@ -52,6 +53,7 @@ bool KGBuffer::UnInit()
 	}
 	SAFE_UNINIT(m_OpaqueColorCopyTarget);
 	SAFE_UNINIT(m_SceneColorTarget);
+	SAFE_UNINIT(m_ReflectionHistoryColorTarget);
 	SAFE_UNINIT(m_DepthStencilTarget);
 	SAFE_UNINIT(m_AOTarget);
 	SAFE_UNINIT(m_GBufferSampler);
@@ -99,6 +101,16 @@ bool KGBuffer::Resize(uint32_t width, uint32_t height)
 		EnsureRenderTarget(m_SceneColorTarget);
 		ASSERT_RESULT(m_SceneColorTarget->InitFromColor(width, height, 1, 1, PF_R16G16B16A16_FLOAT));
 		m_SceneColorTarget->GetFrameBuffer()->SetDebugName("SceneColor");
+
+		EnsureRenderTarget(m_ReflectionHistoryColorTarget);
+		ASSERT_RESULT(m_ReflectionHistoryColorTarget->InitFromColor(width, height, 1, 1, PF_R16G16B16A16_FLOAT, true));
+		IKFrameBufferPtr historyColor = m_ReflectionHistoryColorTarget->GetFrameBuffer();
+		historyColor->SetDebugName("ReflectionHistoryColor");
+		// Both reflection descriptors are sampled images even when the history is invalid.
+		KRenderGlobal::ImmediateCommandList.BeginRecord();
+		KRenderGlobal::ImmediateCommandList.Transition(historyColor, PIPELINE_STAGE_TOP_OF_PIPE, PIPELINE_STAGE_COMPUTE_SHADER,
+			IMAGE_LAYOUT_UNDEFINED, IMAGE_LAYOUT_SHADER_READ_ONLY);
+		KRenderGlobal::ImmediateCommandList.EndRecord();
 
 		m_Width = width;
 		m_Height = height;

@@ -21,11 +21,14 @@ layout(binding = BINDING_TEXTURE11) uniform samplerCube specularIrradiance;
 layout(binding = BINDING_TEXTURE12) uniform sampler2D integrateBRDF;
 
 layout(location = 0) out vec4 outColor;
+#ifdef DEFERRED_WRITE_REFLECTION_HISTORY
+layout(location = 1) out vec4 outSurfaceColor;
+#endif
 
 #include "gbuffer.h"
 #include "lighting_evaluate.h"
 
-void DecodeGBuffer(in vec2 uv, out vec3 worldPos, out vec3 worldNormal, out vec2 motion, out vec3 baseColor, out vec3 emissive, out float metal, out float roughness, out float ao)
+void DecodeGBuffer(in vec2 uv, out vec3 worldPos, out vec3 worldNormal, out vec2 motion, out vec3 baseColor, out vec3 emissive, out float metal, out float roughness, out float ao, out float linearDepth)
 {
 	GBufferEncodeData encode;
 	encode.gbuffer0 = texture(gbuffer0, uv);
@@ -45,6 +48,7 @@ void DecodeGBuffer(in vec2 uv, out vec3 worldPos, out vec3 worldNormal, out vec2
 	metal = decode.metal;
 	roughness = decode.roughness;
 	ao = decode.ao;
+	linearDepth = DecodeDepth(encode.gbuffer0);
 }
 
 layout(binding = BINDING_DEBUG)
@@ -63,8 +67,9 @@ void main()
 	float metallic;
 	float roughness;
 	float ao;
+	float linearDepth;
 
-	DecodeGBuffer(screenCoord, worldPos, worldNormal, motion, albedo, emissive, metallic, roughness, ao);
+	DecodeGBuffer(screenCoord, worldPos, worldNormal, motion, albedo, emissive, metallic, roughness, ao, linearDepth);
 
 	// ao combine
 	ao *= texture(aoMask, screenCoord).r;
@@ -130,6 +135,11 @@ void main()
 	vec3 indirect = lightingResult.indirectAO;
 
 	vec3 final = lightingResult.totalRadiance;
+
+#ifdef DEFERRED_WRITE_REFLECTION_HISTORY
+	bool hasSurface = linearDepth < 0.9999 && dot(worldNormal, worldNormal) > 1e-6;
+	outSurfaceColor = hasSurface ? vec4(final, 1.0) : vec4(0.0);
+#endif
 
 	vec4 scattering = texture(scatteringMask, screenCoord);
 	final = final * scattering.a + scattering.rgb;
