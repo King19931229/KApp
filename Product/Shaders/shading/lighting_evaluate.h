@@ -17,7 +17,7 @@ struct LightingInputs
 {
 	vec3 sunDirection;          // Normalized direction toward the sun: normalize(-sunLightDir)
 	vec3 sunRadiance;           // Incident directional light radiance (deferred.frag default: vec3(1.0))
-	float sunVisibility;        // [0, 1] shadow visibility factor
+	float sunVisibility;        // [0, 1] visibility of direct sunlight
 	vec3 diffuseIrradiance;     // Pre-sampled diffuse irradiance along surface normal
 	vec3 prefilteredRadiance;   // Pre-sampled specular environment radiance (or reflection-mixed radiance in Raster)
 	vec2 integratedBRDF;        // Pre-sampled split-sum BRDF LUT at (NdotV, roughness)
@@ -44,7 +44,7 @@ struct IBLEval
 {
 	vec3 diffuseIBL;            // diffuseIrradiance * baseColor
 	vec3 specularIBL;           // prefilteredRadiance * (F * envBRDF.x + envBRDF.y)
-	vec3 ambient;               // sunVisibility * iblDiffuseFactor * kD * diffuseIBL + specularIBL
+	vec3 ambient;               // iblDiffuseFactor * kD * diffuseIBL + specularIBL
 	vec3 kS;
 	vec3 kD;
 };
@@ -133,7 +133,6 @@ IBLEval EvaluateIBLDetailed(
 	vec3 diffuseIrradiance,
 	vec3 prefilteredRadiance,
 	vec2 integratedBRDF,
-	float sunVisibility,
 	float iblDiffuseFactor)
 {
 	IBLEval result;
@@ -147,7 +146,7 @@ IBLEval EvaluateIBLDetailed(
 
 	vec3 diffuseIBL = diffuseIrradiance * material.baseColor;
 	vec3 specularIBL = prefilteredRadiance * (F * integratedBRDF.x + integratedBRDF.y);
-	vec3 ambient = sunVisibility * iblDiffuseFactor * kD * diffuseIBL + specularIBL;
+	vec3 ambient = iblDiffuseFactor * kD * diffuseIBL + specularIBL;
 
 	result.diffuseIBL = diffuseIBL;
 	result.specularIBL = specularIBL;
@@ -167,7 +166,7 @@ vec3 EvaluateIBL(
 {
 	return EvaluateIBLDetailed(
 		material, N, V, diffuseIrradiance, prefilteredRadiance, integratedBRDF,
-		1.0, IBL_FACTOR).ambient;
+		IBL_FACTOR).ambient;
 }
 
 SurfaceLightingResult EvaluateSurfaceLightingDetailed(
@@ -188,7 +187,6 @@ SurfaceLightingResult EvaluateSurfaceLightingDetailed(
 		lighting.diffuseIrradiance,
 		lighting.prefilteredRadiance,
 		lighting.integratedBRDF,
-		lighting.sunVisibility,
 		lighting.iblDiffuseFactor);
 
 	result.direct = EvaluateDirectLightDetailed(

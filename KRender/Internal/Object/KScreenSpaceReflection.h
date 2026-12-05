@@ -132,8 +132,10 @@ protected:
 	int32_t m_HistoryRTShadeQuality;
 	uint64_t m_HistoryGPUSceneRevision;
 	uint64_t m_HistoryRTMappingRevision;
+	uint64_t m_HistoryRTOpacityRevision;
 	uint64_t m_BoundGPUSceneRevision;
 	uint64_t m_BoundRTMappingRevision;
+	uint64_t m_BoundRTOpacityRevision;
 	uint32_t m_BoundRayCount;
 	uint32_t m_IntersectionCapacity;
 	uint32_t m_MaxRTBatches;
@@ -141,6 +143,7 @@ protected:
 	bool m_RTInitializationFailed;
 	int32_t m_LastRequestedMode;
 	size_t m_FailedRTTextureCount;
+	size_t m_FailedRTOpacityTextureCount;
 	PixelFormat m_ResolvedHitInfoFormat;
 
 	struct RetiredResources
@@ -155,6 +158,7 @@ protected:
 	std::vector<RetiredResources> m_RetiredResources;
 	uint32_t m_RTUnavailableFrames;
 	size_t m_BoundRTTextureCount;
+	size_t m_BoundRTOpacityTextureCount;
 	bool m_WriteVariance;
 	bool m_DiagnosticsReadable;
 	bool m_HistoryDebug;

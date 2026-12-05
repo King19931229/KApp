@@ -1,6 +1,14 @@
 #extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+#extension GL_EXT_buffer_reference2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+
+#define BINDING_RT_OPACITY_INSTANCES 8
+#define BINDING_RT_OPACITY_TEXTURES  9
 
 #include "reflection/reflection_common.h"
+#include "raytrace/rt_opacity.h"
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -28,7 +36,7 @@ layout(std140, binding = 4) uniform RTTraceParams
 {
 	uint rayCount;         // Total ray buffer capacity / linear ray count
 	uint reserved;
-	uint extraRayFlags;    // Additional gl_RayFlags* OR'd with gl_RayFlagsOpaqueEXT
+	uint extraRayFlags;    // Additional gl_RayFlags* (TLAS instance flags control opaque fast-path)
 	uint cullMask;         // TLAS instance cull mask (typically 0xFFu)
 	ReflectionFrameParams frame;
 	uvec4 batchInfo; // compact-list base, intersection capacity, reserved
@@ -92,14 +100,13 @@ void main()
 	}
 
 	vec3 rayDir = ReflectionTraceDirection(ray);
-	uint rayFlags = gl_RayFlagsOpaqueEXT | traceParams.extraRayFlags;
+	uint rayFlags = traceParams.extraRayFlags;
 	uint cullMask = (traceParams.cullMask != 0u) ? traceParams.cullMask : 0xFFu;
+	uint opacitySeed = TEA(ray.pixelIndex, traceParams.frame.sizeFrameFlags.z ^ 0xA511E9B3u);
 
 	rayQueryEXT rq;
 	rayQueryInitializeEXT(rq, TopLevelAS, rayFlags, cullMask, ray.origin, max(ray.tMin, 0.0), rayDir, ray.tMax);
-	while (rayQueryProceedEXT(rq))
-	{
-	}
+	RT_PROCEED_RAY_QUERY_WITH_OPACITY(rq, opacitySeed);
 
 	if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT)
 	{

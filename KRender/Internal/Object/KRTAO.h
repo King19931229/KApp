@@ -90,6 +90,9 @@ protected:
 
 	KShaderCompileEnvironment m_RTAOEnv;
 
+	IKRayTraceScene* m_RayTraceScene;
+	uint64_t m_BoundOpacityRevision;
+
 	const KCamera* m_Camera;
 	glm::mat4 m_PrevCamMat;
 	const KCamera* m_HistoryCamera;
@@ -104,6 +107,7 @@ protected:
 
 	void UpdateAOUniform();
 	void UpdateMeanUniform();
+	void BindOpacityResources();
 public:
 	KRTAO();
 	~KRTAO();

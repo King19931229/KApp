@@ -17,6 +17,24 @@ struct KRTInstanceMapping
 };
 static_assert(sizeof(KRTInstanceMapping) == 16, "Must match GLSL RTInstanceMapping");
 
+constexpr uint32_t RT_OPACITY_FLAG_ALPHA_MASKED = 1u << 0;
+constexpr uint32_t RT_OPACITY_FLAG_ALPHA_BLEND = 1u << 1;
+
+struct KRTOpacityInstance
+{
+	uint64_t vertexAddress = 0;
+	uint64_t indexAddress = 0;
+	uint32_t indexCount = 0;
+	uint32_t indexIs16Bit = 0;
+	int32_t  diffuseTexIndex = -1;
+	uint32_t flags = 0;
+	float    baseColorAlpha = 1.0f;
+	float    alphaCutoff = 0.5f;
+	uint32_t pad0 = 0;
+	uint32_t pad1 = 0;
+};
+static_assert(sizeof(KRTOpacityInstance) == 48, "Must match GLSL RTOpacityInstance");
+
 class KRayTraceScene : public IKRayTraceScene
 {
 protected:
@@ -26,6 +44,7 @@ protected:
 		IKEntity* entity = nullptr;
 		size_t subMeshSlot = 0;
 		KSubMeshPtr subMesh;
+		KMaterialRef material;
 	};
 
 	IKRenderScene* m_Scene;
@@ -45,8 +64,13 @@ protected:
 	std::vector<uint32_t> m_OrderedHandles;
 	std::vector<KRTInstanceMapping> m_InstanceMappings;
 	IKStorageBufferPtr m_InstanceMappingBuffer;
+	std::vector<KRTOpacityInstance> m_OpacityInstances;
+	IKStorageBufferPtr m_OpacityInstanceBuffer;
+	std::vector<IKFrameBufferPtr> m_OpacityTextureImages;
+	std::vector<IKSamplerPtr> m_OpacityTextureSamplers;
 	uint64_t m_GPUSceneRevision;
 	uint64_t m_MappingRevision;
+	uint64_t m_OpacityRevision;
 
 	IKUniformBufferPtr m_CameraBuffer;
 
@@ -82,13 +106,16 @@ protected:
 	RenderComponentObserverFunc m_OnRenderComponentChangedFunc;
 	void OnRenderComponentChanged(IKRenderComponent* renderComponent, bool init);
 
-	uint32_t AddBottomLevelAS(IKAccelerationStructurePtr as, const glm::mat4& transform, IKMaterialTextureBindingPtr textureBinding, IKEntity* entity = nullptr, size_t subMeshSlot = 0, KSubMeshPtr subMesh = nullptr, uint32_t instanceMask = 0xFFu);
+	uint32_t AddBottomLevelAS(IKAccelerationStructurePtr as, const glm::mat4& transform, IKMaterialTextureBindingPtr textureBinding, IKEntity* entity = nullptr, size_t subMeshSlot = 0, KSubMeshPtr subMesh = nullptr, uint32_t instanceMask = 0xFFu, KMaterialRef material = KMaterialRef());
+	bool AddEntityBottomLevelAS(IKEntity* entity, IKRenderComponent* renderComponent, const glm::mat4& transform);
+	bool RemoveEntityBottomLevelAS(IKEntity* entity);
 	bool RemoveBottomLevelAS(uint32_t handle);
 	bool TransformBottomLevelAS(uint32_t handle, const glm::mat4& transform);
 	bool ClearBottomLevelAS();
 
 	void BuildBottomASListAndMappings(std::vector<IKAccelerationStructure::BottomASTransformTuple>& bottomASs);
 	void UploadInstanceMappingBuffer(KRHICommandList* commandList);
+	void UploadOpacityBuffer(KRHICommandList* commandList);
 	void RefreshInstanceMappings(KRHICommandList& commandList);
 
 	void CreateAccelerationStructure();
@@ -118,6 +145,12 @@ public:
 	virtual IKStorageBufferPtr GetInstanceMappingBuffer();
 	virtual uint32_t GetInstanceMappingCount() const;
 	virtual uint64_t GetMappingRevision() const;
+
+	IKStorageBufferPtr GetOpacityInstanceBuffer() const { return m_OpacityInstanceBuffer; }
+	uint32_t GetOpacityInstanceCount() const { return static_cast<uint32_t>(m_OpacityInstances.size()); }
+	const std::vector<IKFrameBufferPtr>& GetOpacityTextureImages() const { return m_OpacityTextureImages; }
+	const std::vector<IKSamplerPtr>& GetOpacityTextureSamplers() const { return m_OpacityTextureSamplers; }
+	uint64_t GetOpacityRevision() const { return m_OpacityRevision; }
 
 	void UpdateSize();
 	void Reload();

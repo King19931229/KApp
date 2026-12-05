@@ -1,10 +1,18 @@
 #extension GL_EXT_ray_tracing : enable
 #extension GL_EXT_ray_query : enable
+#extension GL_EXT_nonuniform_qualifier : enable
+#extension GL_EXT_buffer_reference2 : enable
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : enable
 
 #include "sampling.h"
 #include "rtao_define.h"
 
 layout(binding = BINDING_AS) uniform accelerationStructureEXT topLevelAS;
+
+#define BINDING_RT_OPACITY_INSTANCES BINDING_OPACITY_INSTANCES
+#define BINDING_RT_OPACITY_TEXTURES  BINDING_OPACITY_TEXTURES
+#include "raytrace/rt_opacity.h"
 
 layout(binding = BINDING_UNIFORM) uniform AOProperties 
 {
@@ -43,18 +51,14 @@ layout(binding = BINDING_GBUFFER_RT1) uniform sampler2D gbuffer1Image;
 //----------------------------------------------------------------------------
 // Tracing a ray and returning the weight based on the distance of the hit
 //
-float TraceRay(in rayQueryEXT rayQuery, in vec3 origin, in vec3 direction, in out float dis)
+float TraceRay(in rayQueryEXT rayQuery, in vec3 origin, in vec3 direction, inout uint seed, in out float dis)
 {
 	uint flags = gl_RayFlagsNoneEXT;
 	if(rtao_distance_based == 0)
 		flags = gl_RayFlagsTerminateOnFirstHitEXT;
 
 	rayQueryInitializeEXT(rayQuery, topLevelAS, flags, 0xFF, origin, 0.0f, direction, rtao_radius);
-
-	// Start traversal: return false if traversal is complete
-	while(rayQueryProceedEXT(rayQuery))
-	{
-	}
+	RT_PROCEED_RAY_QUERY_WITH_OPACITY(rayQuery, seed);
 
 	dis = rtao_radius + 0.001;
 
@@ -168,7 +172,7 @@ void main()
 			rayQueryEXT rayQuery;
 
 			float dis = 0.0;
-			occlusion += TraceRay(rayQuery, origin, direction, dis);
+			occlusion += TraceRay(rayQuery, origin, direction, seed, dis);
 			hitDistance += dis;
 		}
 

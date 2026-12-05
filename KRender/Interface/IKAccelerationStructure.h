@@ -12,6 +12,7 @@ struct IKAccelerationStructure
 		IKMaterialTextureBindingPtr tex;
 		uint32_t customIndex = UINT32_MAX;
 		uint32_t mask = 0xFFu;
+		bool opaque = true;
 	};
 
 	virtual ~IKAccelerationStructure() {}
@@ -20,4 +21,8 @@ struct IKAccelerationStructure
 	virtual bool UpdateTopDown(const std::vector<BottomASTransformTuple>& bottomASs) = 0;
 	virtual bool UnInit() = 0;
 	virtual bool SetDebugName(const char* name) = 0;
+	virtual uint64_t GetVertexDeviceAddress() const { return 0; }
+	virtual uint64_t GetIndexDeviceAddress() const { return 0; }
+	virtual uint32_t GetIndexCount() const { return 0; }
+	virtual bool IsIndex16Bit() const { return false; }
 };

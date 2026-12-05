@@ -1,9 +1,12 @@
 #include "KRTAO.h"
 #include "Internal/KRenderGlobal.h"
+#include "Internal/RayTrace/KRayTraceScene.h"
 #include "interface/IKComputePipeline.h"
 
 KRTAO::KRTAO()
-	: m_Camera(nullptr)
+	: m_RayTraceScene(nullptr)
+	, m_BoundOpacityRevision(0)
+	, m_Camera(nullptr)
 	, m_PrevCamMat(glm::mat4(1.0f))
 	, m_HistoryCamera(nullptr)
 	, m_PrevProj(1.0f)
@@ -61,6 +64,27 @@ void KRTAO::UpdateMeanUniform()
 	}
 }
 
+void KRTAO::BindOpacityResources()
+{
+	KRayTraceScene* rtScene = dynamic_cast<KRayTraceScene*>(m_RayTraceScene);
+	if (!rtScene || !rtScene->GetOpacityInstanceBuffer() ||
+		rtScene->GetOpacityTextureImages().empty() ||
+		rtScene->GetOpacityTextureImages().size() != rtScene->GetOpacityTextureSamplers().size())
+	{
+		return;
+	}
+
+	for (uint32_t i = 0; i < 2; ++i)
+	{
+		if (m_AOComputePipeline[i])
+		{
+			m_AOComputePipeline[i]->BindStorageBuffer(BINDING_OPACITY_INSTANCES, rtScene->GetOpacityInstanceBuffer(), COMPUTE_RESOURCE_IN, true);
+			m_AOComputePipeline[i]->BindSamplers(BINDING_OPACITY_TEXTURES, rtScene->GetOpacityTextureImages(), rtScene->GetOpacityTextureSamplers(), true);
+		}
+	}
+	m_BoundOpacityRevision = rtScene->GetOpacityRevision();
+}
+
 bool KRTAO::Init(IKRayTraceScene* scene)
 {
 	if (scene)
@@ -94,6 +118,8 @@ bool KRTAO::Init(IKRayTraceScene* scene)
 			IKSwapChain* chain = KRenderGlobal::MainWindow->GetSwapChain();
 			Resize(chain->GetWidth(), chain->GetHeight());
 
+			m_RayTraceScene = scene;
+			m_BoundOpacityRevision = 0;
 			m_Camera = scene->GetCamera();
 			m_PrevCamMat = glm::mat4(0.0f);
 
@@ -124,7 +150,12 @@ bool KRTAO::Init(IKRayTraceScene* scene)
 				m_AOComputePipeline[i]->BindStorageImage(BINDING_CUR_HITDISTANCE, m_HitDistanceTarget[i]->GetFrameBuffer(), PF_UNKNOWN, COMPUTE_RESOURCE_OUT, 0, true);
 				m_AOComputePipeline[i]->BindStorageImage(BINDING_LOCAL_MEAN_VARIANCE_OUTPUT, m_MeanVarianceTarget[1]->GetFrameBuffer(), PF_UNKNOWN, COMPUTE_RESOURCE_OUT, 0, true);
 				m_AOComputePipeline[i]->BindStorageImage(BINDING_CUR_NORMAL_DEPTH, m_NormalDepthTarget[i]->GetFrameBuffer(), PF_UNKNOWN, COMPUTE_RESOURCE_OUT, 0, true);
+			}
 
+			BindOpacityResources();
+
+			for (uint32_t i = 0; i < 2; ++i)
+			{
 				// 似乎目前SPIRV源码级别调试处理不了光追ComputeShader(glslang 12.3.1)
 				KShaderCompileEnvironment env;
 				env.parentEnv = &m_RTAOEnv;
@@ -302,6 +333,8 @@ bool KRTAO::UnInit()
 	SAFE_UNINIT(m_AOUniformBuffer);
 	SAFE_UNINIT(m_MeanUniformBuffer);
 
+	m_RayTraceScene = nullptr;
+	m_BoundOpacityRevision = 0;
 	m_Camera = nullptr;
 	m_HistoryCamera = nullptr;
 	return true;
@@ -342,6 +375,14 @@ bool KRTAO::Execute(KRHICommandList& commandList)
 
 		{
 			commandList.BeginDebugMarker("RTAO_ComputeAO", glm::vec4(1));
+			if (KRayTraceScene* rtScene = dynamic_cast<KRayTraceScene*>(m_RayTraceScene))
+			{
+				if (rtScene->GetOpacityRevision() != m_BoundOpacityRevision)
+				{
+					commandList.Flush(RHICommandFlush::FlushRHIThread);
+					BindOpacityResources();
+				}
+			}
 			UpdateAOUniform();
 			commandList.Execute(m_AOComputePipeline[m_CurrentAOIndex], groupX, groupY, 1);
 			commandList.EndDebugMarker();

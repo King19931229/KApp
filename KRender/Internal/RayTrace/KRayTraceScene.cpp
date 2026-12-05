@@ -5,6 +5,7 @@
 #include "Internal/ECS/Component/KRenderComponent.h"
 #include "Internal/ECS/Component/KTransformComponent.h"
 #include <algorithm>
+#include <map>
 
 KRayTraceScene::KRayTraceScene()
 	: m_Scene(nullptr)
@@ -20,6 +21,7 @@ KRayTraceScene::KRayTraceScene()
 	, m_bNeedRecreateAS(false)
 	, m_GPUSceneRevision(0)
 	, m_MappingRevision(0)
+	, m_OpacityRevision(0)
 {
 	m_OnSceneChangedFunc = std::bind(&KRayTraceScene::OnSceneChanged, this, std::placeholders::_1, std::placeholders::_2);
 	m_OnRenderComponentChangedFunc = std::bind(&KRayTraceScene::OnRenderComponentChanged, this, std::placeholders::_1, std::placeholders::_2);
@@ -36,7 +38,7 @@ namespace
 {
 	uint32_t ComputeRTInstanceMask(const KMaterialRef& material, const KSubMeshPtr& subMesh)
 	{
-		if (!material || material->GetShadingMode() != MSM_OPAQUE)
+		if (!material || (material->GetShadingMode() != MSM_OPAQUE && material->GetShadingMode() != MSM_TRANSRPANT))
 		{
 			return 0x02u;
 		}
@@ -56,9 +58,72 @@ namespace
 		}
 		return 0x01u;
 	}
+
+	float ReadMaterialFloatParam(const IKMaterialParameterPtr& parameter, const char* name, float defaultValue)
+	{
+		if (!parameter)
+		{
+			return defaultValue;
+		}
+		const auto value = parameter->GetValue(name);
+		if (!value || value->GetType() != MaterialValueType::FLOAT || !value->GetData())
+		{
+			return defaultValue;
+		}
+		return *static_cast<const float*>(value->GetData());
+	}
+
+	float ReadMaterialVec4Alpha(const IKMaterialParameterPtr& parameter, const char* name, float defaultAlpha)
+	{
+		if (!parameter)
+		{
+			return defaultAlpha;
+		}
+		const auto value = parameter->GetValue(name);
+		if (!value || value->GetType() != MaterialValueType::FLOAT || !value->GetData() || value->GetVecSize() < 4)
+		{
+			return defaultAlpha;
+		}
+		return static_cast<const float*>(value->GetData())[3];
+	}
+
+	void InspectMaterialOpacity(
+		const KMaterialRef& material,
+		bool& outAlphaMasked,
+		bool& outAlphaBlend,
+		float& outBaseColorAlpha,
+		float& outAlphaCutoff)
+	{
+		outAlphaMasked = false;
+		outAlphaBlend = false;
+		outBaseColorAlpha = 1.0f;
+		outAlphaCutoff = 0.5f;
+
+		if (!material)
+		{
+			return;
+		}
+
+		outAlphaBlend = (material->GetShadingMode() == MSM_TRANSRPANT);
+		const IKMaterialParameterPtr parameter = material->GetParameter();
+		if (parameter)
+		{
+			const float alphaMask = ReadMaterialFloatParam(parameter, "alphaMask", 0.0f);
+			outAlphaCutoff = ReadMaterialFloatParam(parameter, "alphaMaskCutoff", 0.5f);
+			outAlphaMasked = (!outAlphaBlend) && (alphaMask > 0.0f);
+			if (parameter->GetValue("diffuseFactor") && parameter->GetValue("specularFactor"))
+			{
+				outBaseColorAlpha = ReadMaterialVec4Alpha(parameter, "diffuseFactor", 1.0f);
+			}
+			else
+			{
+				outBaseColorAlpha = ReadMaterialVec4Alpha(parameter, "baseColorFactor", 1.0f);
+			}
+		}
+	}
 }
 
-uint32_t KRayTraceScene::AddBottomLevelAS(IKAccelerationStructurePtr as, const glm::mat4& transform, IKMaterialTextureBindingPtr textureBinding, IKEntity* entity, size_t subMeshSlot, KSubMeshPtr subMesh, uint32_t instanceMask)
+uint32_t KRayTraceScene::AddBottomLevelAS(IKAccelerationStructurePtr as, const glm::mat4& transform, IKMaterialTextureBindingPtr textureBinding, IKEntity* entity, size_t subMeshSlot, KSubMeshPtr subMesh, uint32_t instanceMask, KMaterialRef material)
 {
 	uint32_t handle = m_Handles.NewHandle();
 	BottomASEntry entry;
@@ -70,6 +135,7 @@ uint32_t KRayTraceScene::AddBottomLevelAS(IKAccelerationStructurePtr as, const g
 	entry.entity = entity;
 	entry.subMeshSlot = subMeshSlot;
 	entry.subMesh = std::move(subMesh);
+	entry.material = material;
 	m_BottomASMap[handle] = std::move(entry);
 	return handle;
 }
@@ -101,6 +167,9 @@ bool KRayTraceScene::ClearBottomLevelAS()
 	m_BottomASMap.clear();
 	m_OrderedHandles.clear();
 	m_InstanceMappings.clear();
+	m_OpacityInstances.clear();
+	m_OpacityTextureImages.clear();
+	m_OpacityTextureSamplers.clear();
 	m_Handles.Clear();
 	return true;
 }
@@ -121,13 +190,69 @@ void KRayTraceScene::BuildBottomASListAndMappings(std::vector<IKAccelerationStru
 	bottomASs.reserve(m_OrderedHandles.size());
 	m_InstanceMappings.clear();
 	m_InstanceMappings.reserve(m_OrderedHandles.size());
+	m_OpacityInstances.clear();
+	m_OpacityInstances.reserve(m_OrderedHandles.size());
+	m_OpacityTextureImages.clear();
+	m_OpacityTextureSamplers.clear();
 
+	std::map<std::pair<IKTexturePtr, IKSamplerPtr>, int32_t> opacityTexIndexMap;
 	const bool gpuSceneActive = KRenderGlobal::GPUScene.IsActiveForScene(m_Scene);
 	for (uint32_t customIndex = 0; customIndex < static_cast<uint32_t>(m_OrderedHandles.size()); ++customIndex)
 	{
 		const BottomASEntry& entry = m_BottomASMap.at(m_OrderedHandles[customIndex]);
 		IKAccelerationStructure::BottomASTransformTuple tuple = entry.tuple;
 		tuple.customIndex = customIndex;
+
+		bool alphaMasked = false;
+		bool alphaBlend = false;
+		float baseColorAlpha = 1.0f;
+		float alphaCutoff = 0.5f;
+		InspectMaterialOpacity(entry.material, alphaMasked, alphaBlend, baseColorAlpha, alphaCutoff);
+		tuple.opaque = (!alphaMasked && !alphaBlend);
+
+		KRTOpacityInstance opacityInst;
+		opacityInst.baseColorAlpha = baseColorAlpha;
+		opacityInst.alphaCutoff = alphaCutoff;
+		if (!tuple.opaque)
+		{
+			opacityInst.flags = (alphaMasked ? RT_OPACITY_FLAG_ALPHA_MASKED : 0u) |
+				(alphaBlend ? RT_OPACITY_FLAG_ALPHA_BLEND : 0u);
+			if (tuple.as)
+			{
+				opacityInst.vertexAddress = tuple.as->GetVertexDeviceAddress();
+				opacityInst.indexAddress = tuple.as->GetIndexDeviceAddress();
+				opacityInst.indexCount = tuple.as->GetIndexCount();
+				opacityInst.indexIs16Bit = tuple.as->IsIndex16Bit() ? 1u : 0u;
+			}
+			if (tuple.tex && !tuple.tex->GetIsVirtualTexture(MTS_DIFFUSE))
+			{
+				IKTexturePtr diffuseTex = tuple.tex->GetTexture(MTS_DIFFUSE);
+				IKSamplerPtr diffuseSampler = tuple.tex->GetSampler(MTS_DIFFUSE);
+				if (diffuseTex && diffuseSampler)
+				{
+					const auto texKey = std::make_pair(diffuseTex, diffuseSampler);
+					auto itTex = opacityTexIndexMap.find(texKey);
+					if (itTex == opacityTexIndexMap.end())
+					{
+						diffuseTex->WaitForDevice();
+						IKFrameBufferPtr fb = diffuseTex->GetFrameBuffer();
+						if (fb)
+						{
+							int32_t newIdx = static_cast<int32_t>(m_OpacityTextureImages.size());
+							m_OpacityTextureImages.push_back(fb);
+							m_OpacityTextureSamplers.push_back(diffuseSampler);
+							opacityTexIndexMap.emplace(texKey, newIdx);
+							opacityInst.diffuseTexIndex = newIdx;
+						}
+					}
+					else
+					{
+						opacityInst.diffuseTexIndex = itTex->second;
+					}
+				}
+			}
+		}
+		m_OpacityInstances.push_back(opacityInst);
 		bottomASs.push_back(std::move(tuple));
 
 		KRTInstanceMapping mapping;
@@ -145,8 +270,62 @@ void KRayTraceScene::BuildBottomASListAndMappings(std::vector<IKAccelerationStru
 		}
 		m_InstanceMappings.push_back(mapping);
 	}
+
+	if (m_OpacityTextureImages.empty())
+	{
+		KTextureRef errorTex;
+		KSamplerRef errorSampler;
+		if (KRenderGlobal::TextureManager.GetErrorTexture(errorTex) &&
+			KRenderGlobal::SamplerManager.GetErrorSampler(errorSampler) &&
+			errorTex && errorSampler)
+		{
+			m_OpacityTextureImages.push_back(errorTex->GetFrameBuffer());
+			m_OpacityTextureSamplers.push_back(errorSampler.Get());
+		}
+	}
+
 	m_GPUSceneRevision = gpuSceneActive ? KRenderGlobal::GPUScene.GetSnapshotRevision() : 0;
 	++m_MappingRevision;
+	++m_OpacityRevision;
+}
+
+void KRayTraceScene::UploadOpacityBuffer(KRHICommandList* commandList)
+{
+	if (!m_OpacityInstanceBuffer)
+	{
+		KRenderGlobal::RenderDevice->CreateStorageBuffer(m_OpacityInstanceBuffer);
+	}
+	const size_t requiredCount = std::max<size_t>(1, m_OpacityInstances.size());
+	const uint64_t requiredBytes = uint64_t(requiredCount) * sizeof(KRTOpacityInstance);
+	const bool needRecreate = m_OpacityInstanceBuffer->GetBufferSize() < requiredBytes;
+	if (needRecreate)
+	{
+		if (commandList)
+		{
+			FLUSH_INFLIGHT_RENDER_JOB();
+		}
+		m_OpacityInstanceBuffer->UnInit();
+		m_OpacityInstanceBuffer->InitMemory(requiredBytes, nullptr);
+		m_OpacityInstanceBuffer->InitDevice(false, false);
+		m_OpacityInstanceBuffer->SetDebugName(((m_Scene ? m_Scene->GetName() : std::string("RT")) + "_OpacityInstances").c_str());
+	}
+	if (!m_OpacityInstances.empty())
+	{
+		const uint32_t uploadBytes = static_cast<uint32_t>(m_OpacityInstances.size() * sizeof(KRTOpacityInstance));
+		if (commandList && !needRecreate)
+		{
+			commandList->UpdateStorageBuffer(m_OpacityInstanceBuffer, m_OpacityInstances.data(), 0, uploadBytes);
+		}
+		else
+		{
+			m_OpacityInstanceBuffer->Write(m_OpacityInstances.data(), 0, uploadBytes);
+		}
+	}
+	else
+	{
+		KRTOpacityInstance emptyInst;
+		m_OpacityInstanceBuffer->Write(&emptyInst, 0, sizeof(KRTOpacityInstance));
+	}
 }
 
 void KRayTraceScene::UploadInstanceMappingBuffer(KRHICommandList* commandList)
@@ -218,6 +397,7 @@ void KRayTraceScene::UpdateAccelerationStructure()
 	BuildBottomASListAndMappings(bottomASs);
 	ASSERT_RESULT(m_TopDown->UpdateTopDown(bottomASs));
 	UploadInstanceMappingBuffer(nullptr);
+	UploadOpacityBuffer(nullptr);
 }
 
 void KRayTraceScene::CreateAccelerationStructure()
@@ -227,6 +407,7 @@ void KRayTraceScene::CreateAccelerationStructure()
 	m_TopDown->SetDebugName((m_Scene->GetName() + "_TLAS").c_str());
 	ASSERT_RESULT(m_TopDown->InitTopDown(bottomASs));
 	UploadInstanceMappingBuffer(nullptr);
+	UploadOpacityBuffer(nullptr);
 }
 
 void KRayTraceScene::DestroyAccelerationStructure()
@@ -260,6 +441,66 @@ bool KRayTraceScene::DebugRender(IKRenderPassPtr renderPass, KRHICommandList& co
 	return true;
 }
 
+bool KRayTraceScene::AddEntityBottomLevelAS(IKEntity* entity, IKRenderComponent* renderComponent, const glm::mat4& transform)
+{
+	if (!entity || !renderComponent)
+	{
+		return false;
+	}
+	bool changed = false;
+	KRenderComponent* concreteRenderComp = static_cast<KRenderComponent*>(renderComponent);
+	const std::vector<KMaterialSubMeshPtr>& materialSubMeshes = concreteRenderComp->GetMaterialSubMeshs();
+	if (!materialSubMeshes.empty())
+	{
+		for (size_t slot = 0; slot < materialSubMeshes.size(); ++slot)
+		{
+			const KMaterialSubMeshPtr& binding = materialSubMeshes[slot];
+			KSubMeshPtr subMesh = binding ? binding->GetSubMesh() : nullptr;
+			IKAccelerationStructurePtr as = subMesh ? subMesh->GetIKAccelerationStructure() : nullptr;
+			KMaterialRef material = binding ? binding->GetMaterial() : KMaterialRef();
+			IKMaterialTextureBindingPtr tex = material ? material->GetTextureBinding() : nullptr;
+			if (as && tex)
+			{
+				uint32_t handle = AddBottomLevelAS(as, transform, tex, entity, slot, subMesh, ComputeRTInstanceMask(material, subMesh), material);
+				m_ASHandles[entity].insert(handle);
+				changed = true;
+			}
+		}
+	}
+	else
+	{
+		std::vector<IKAccelerationStructurePtr> subAS;
+		std::vector<IKMaterialTextureBindingPtr> mtlTex;
+		renderComponent->GetAllAccelerationStructure(subAS);
+		renderComponent->GetAllTextrueBinding(mtlTex);
+		if (subAS.size() == mtlTex.size() && !subAS.empty())
+		{
+			for (uint32_t idx = 0; idx < subAS.size(); ++idx)
+			{
+				uint32_t handle = AddBottomLevelAS(subAS[idx], transform, mtlTex[idx], entity, idx, nullptr);
+				m_ASHandles[entity].insert(handle);
+			}
+			changed = true;
+		}
+	}
+	return changed;
+}
+
+bool KRayTraceScene::RemoveEntityBottomLevelAS(IKEntity* entity)
+{
+	auto it = m_ASHandles.find(entity);
+	if (it != m_ASHandles.end())
+	{
+		for (uint32_t handle : it->second)
+		{
+			RemoveBottomLevelAS(handle);
+		}
+		m_ASHandles.erase(it);
+		return true;
+	}
+	return false;
+}
+
 void KRayTraceScene::OnSceneChanged(EntitySceneOp op, IKEntity* entity)
 {
 	bool bottomUpChanged = false;
@@ -272,43 +513,11 @@ void KRayTraceScene::OnSceneChanged(EntitySceneOp op, IKEntity* entity)
 		ASSERT_RESULT(entity->GetComponent(CT_RENDER, &renderComponent));
 		ASSERT_RESULT(entity->GetComponent(CT_TRANSFORM, &transformComponent));
 
-		std::vector<IKAccelerationStructurePtr> subAS;
-		std::vector<IKMaterialTextureBindingPtr> mtlTex;
-
-		renderComponent->GetAllAccelerationStructure(subAS);
-		renderComponent->GetAllTextrueBinding(mtlTex);
-
 		const glm::mat4& transform = transformComponent->GetFinal_RenderThread();
 
 		if (op == ESO_ADD)
 		{
-			const std::vector<KMaterialSubMeshPtr>& materialSubMeshes = renderComponent->GetMaterialSubMeshs();
-			if (!materialSubMeshes.empty())
-			{
-				for (size_t slot = 0; slot < materialSubMeshes.size(); ++slot)
-				{
-					const KMaterialSubMeshPtr& binding = materialSubMeshes[slot];
-					KSubMeshPtr subMesh = binding ? binding->GetSubMesh() : nullptr;
-					IKAccelerationStructurePtr as = subMesh ? subMesh->GetIKAccelerationStructure() : nullptr;
-					KMaterialRef material = binding ? binding->GetMaterial() : KMaterialRef();
-					IKMaterialTextureBindingPtr tex = material ? material->GetTextureBinding() : nullptr;
-					if (as && tex)
-					{
-						uint32_t handle = AddBottomLevelAS(as, transform, tex, entity, slot, subMesh, ComputeRTInstanceMask(material, subMesh));
-						m_ASHandles[entity].insert(handle);
-						bottomUpChanged = true;
-					}
-				}
-			}
-			else if (subAS.size() == mtlTex.size() && !subAS.empty())
-			{
-				for (uint32_t idx = 0; idx < subAS.size(); ++idx)
-				{
-					uint32_t handle = AddBottomLevelAS(subAS[idx], transform, mtlTex[idx], entity, idx, nullptr);
-					m_ASHandles[entity].insert(handle);
-				}
-				bottomUpChanged = true;
-			}
+			bottomUpChanged = AddEntityBottomLevelAS(entity, renderComponent, transform);
 			renderComponent->RegisterCallback(&m_OnRenderComponentChangedFunc);
 		}
 		else if (op == ESO_TRANSFORM)
@@ -331,16 +540,7 @@ void KRayTraceScene::OnSceneChanged(EntitySceneOp op, IKEntity* entity)
 		{
 			renderComponent->UnRegisterCallback(&m_OnRenderComponentChangedFunc);
 		}
-		auto it = m_ASHandles.find(entity);
-		if (it != m_ASHandles.end())
-		{
-			for (uint32_t handle : it->second)
-			{
-				RemoveBottomLevelAS(handle);
-			}
-			m_ASHandles.erase(it);
-			bottomUpChanged = true;
-		}
+		bottomUpChanged = RemoveEntityBottomLevelAS(entity);
 	}
 
 	if (m_TopDown && bottomUpChanged)
@@ -365,58 +565,13 @@ void KRayTraceScene::OnRenderComponentChanged(IKRenderComponent* renderComponent
 		KTransformComponent* transformComponent = nullptr;
 		ASSERT_RESULT(entity->GetComponent(CT_TRANSFORM, &transformComponent));
 
-		KRenderComponent* concreteRenderComp = static_cast<KRenderComponent*>(renderComponent);
 		const glm::mat4& transform = transformComponent->GetFinal_RenderThread();
-		const std::vector<KMaterialSubMeshPtr>& materialSubMeshes = concreteRenderComp->GetMaterialSubMeshs();
-
-		if (!materialSubMeshes.empty())
-		{
-			for (size_t slot = 0; slot < materialSubMeshes.size(); ++slot)
-			{
-				const KMaterialSubMeshPtr& binding = materialSubMeshes[slot];
-				KSubMeshPtr subMesh = binding ? binding->GetSubMesh() : nullptr;
-				IKAccelerationStructurePtr as = subMesh ? subMesh->GetIKAccelerationStructure() : nullptr;
-				KMaterialRef material = binding ? binding->GetMaterial() : KMaterialRef();
-				IKMaterialTextureBindingPtr tex = material ? material->GetTextureBinding() : nullptr;
-				if (as && tex)
-				{
-					uint32_t handle = AddBottomLevelAS(as, transform, tex, entity, slot, subMesh, ComputeRTInstanceMask(material, subMesh));
-					m_ASHandles[entity].insert(handle);
-					bottomUpChanged = true;
-				}
-			}
-		}
-		else
-		{
-			std::vector<IKAccelerationStructurePtr> subAS;
-			std::vector<IKMaterialTextureBindingPtr> mtlTex;
-
-			renderComponent->GetAllAccelerationStructure(subAS);
-			renderComponent->GetAllTextrueBinding(mtlTex);
-
-			if (subAS.size() == mtlTex.size() && !subAS.empty())
-			{
-				for (uint32_t idx = 0; idx < subAS.size(); ++idx)
-				{
-					uint32_t handle = AddBottomLevelAS(subAS[idx], transform, mtlTex[idx], entity, idx, nullptr);
-					m_ASHandles[entity].insert(handle);
-				}
-				bottomUpChanged = true;
-			}
-		}
+		bottomUpChanged |= RemoveEntityBottomLevelAS(entity);
+		bottomUpChanged |= AddEntityBottomLevelAS(entity, renderComponent, transform);
 	}
 	else
 	{
-		auto it = m_ASHandles.find(entity);
-		if (it != m_ASHandles.end())
-		{
-			for (uint32_t handle : it->second)
-			{
-				RemoveBottomLevelAS(handle);
-			}
-			m_ASHandles.erase(it);
-			bottomUpChanged = true;
-		}
+		bottomUpChanged = RemoveEntityBottomLevelAS(entity);
 	}
 
 	if (m_TopDown && bottomUpChanged)
@@ -532,9 +687,11 @@ bool KRayTraceScene::UnInit()
 
 	SAFE_UNINIT(m_CameraBuffer);
 	SAFE_UNINIT(m_InstanceMappingBuffer);
+	SAFE_UNINIT(m_OpacityInstanceBuffer);
 	SAFE_UNINIT(m_TopDown);
 	m_GPUSceneRevision = 0;
 	m_MappingRevision = 0;
+	m_OpacityRevision = 0;
 
 	return true;
 }

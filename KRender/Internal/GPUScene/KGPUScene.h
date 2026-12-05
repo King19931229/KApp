@@ -62,7 +62,8 @@ enum KGPUSceneMaterialFeatureBits : uint32_t
 	GPUSCENE_MAT_FLAG_SPECULAR_GLOSSINESS = 1u << 16,
 	GPUSCENE_MAT_FLAG_DOUBLE_SIDED = 1u << 17,
 	GPUSCENE_MAT_FLAG_VIRTUAL_TEXTURE = 1u << 18,
-	GPUSCENE_MAT_FLAG_ALPHA_MASK = 1u << 19
+	GPUSCENE_MAT_FLAG_ALPHA_MASK = 1u << 19,
+	GPUSCENE_MAT_FLAG_ALPHA_BLEND = 1u << 20
 };
 
 struct KGPUSceneMaterialRecord
@@ -254,6 +255,7 @@ protected:
 	{
 		KMaterialSubMeshPtr binding;
 		size_t slot = 0;
+		bool hasMegaShader = false;
 		std::array<uint32_t, KSubMesh::LOD_COUNT> meshIndices{};
 		uint32_t materialIndex = UINT32_MAX;
 		uint32_t instanceIndex = UINT32_MAX;

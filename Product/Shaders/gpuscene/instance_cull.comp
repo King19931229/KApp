@@ -19,6 +19,9 @@ void main()
 	if (globalIndex >= camera.instanceCount) return;
 	uint instanceIndex = globalIndex;
 
+	uint megaShaderIndex = InstanceData[instanceIndex].miscs[2];
+	if (megaShaderIndex == GPUSCENE_INVALID_ID) return;
+
 	uint meshIndex = InstanceData[instanceIndex].miscs[1];
 
 	vec4 boundCenter = MeshState[meshIndex].boundCenter;
@@ -34,7 +37,6 @@ void main()
 		uint visibleInstanceIndex = 0;
 		INTERLOCK_ADD(SceneStateData[0].instanceCount, 1, visibleInstanceIndex);
 
-		uint megaShaderIndex = InstanceData[instanceIndex].miscs[2];
 		INTERLOCK_ADD_ONLY(MegaShaderState[megaShaderIndex].instanceCount, 1);
 
 		InstanceCullResult[visibleInstanceIndex] = instanceIndex;

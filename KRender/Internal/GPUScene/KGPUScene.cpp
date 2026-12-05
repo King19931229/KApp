@@ -368,21 +368,29 @@ bool KGPUScene::AddEntity(IKEntity* entity, const KAABBBox& worldBound, const gl
 			const auto& binding = subMeshes[slot];
 			const auto base = binding->GetSubMesh();
 			const auto material = binding->GetMaterial();
-			if (!base || !material || material->GetShadingMode() != MSM_OPAQUE || !base->GetDrawElementCount())
+			const bool isOpaque = material && (material->GetShadingMode() == MSM_OPAQUE);
+			const bool isTransparent = material && (material->GetShadingMode() == MSM_TRANSRPANT);
+			if (!base || !material || (!isOpaque && !isTransparent) || !base->GetDrawElementCount())
 			{
 				continue;
 			}
-			sceneEntity->subMeshes.push_back({ binding, slot });
+			sceneEntity->subMeshes.push_back({ binding, slot, isOpaque });
 			CreateOrGetSubMeshIndex(base, true);
-			for (const auto& lod : base->GetReducedLODs())
+			if (isOpaque)
 			{
-				if (lod)
+				for (const auto& lod : base->GetReducedLODs())
 				{
-					CreateOrGetSubMeshIndex(lod, true);
+					if (lod)
+					{
+						CreateOrGetSubMeshIndex(lod, true);
+					}
 				}
 			}
 			CreateOrGetMaterialIndex(material.Get(), true);
-			CreateOrGetMegaShaderIndex(base, material.Get(), true);
+			if (isOpaque)
+			{
+				CreateOrGetMegaShaderIndex(base, material.Get(), true);
+			}
 		}
 		sceneEntity->worldBound = worldBound;
 		m_DataDirtyBits |= INSTANCE_DIRTY;
@@ -423,17 +431,23 @@ bool KGPUScene::RemoveEntity(IKEntity* entity)
 		for (const auto& subMesh : sceneEntity->subMeshes)
 		{
 			const auto base = subMesh.binding->GetSubMesh();
-			for (const auto& lod : base->GetReducedLODs())
+			if (subMesh.hasMegaShader)
 			{
-				if (lod)
+				for (const auto& lod : base->GetReducedLODs())
 				{
-					RemoveSubMesh(lod);
+					if (lod)
+					{
+						RemoveSubMesh(lod);
+					}
 				}
 			}
 			const auto material = subMesh.binding->GetMaterial();
 			RemoveSubMesh(base);
 			RemoveMaterial(material.Get());
-			RemoveMegaShader(base, material.Get());
+			if (subMesh.hasMegaShader)
+			{
+				RemoveMegaShader(base, material.Get());
+			}
 		}
 
 		for (uint32_t i = index + 1; i < m_Entities.size(); ++i)
@@ -463,14 +477,22 @@ void KGPUScene::RebuildEntityDataIndex()
 			subMesh.meshIndices[0] = CreateOrGetSubMeshIndex(base, false);
 			for (uint32_t level = 1; level < KSubMesh::LOD_COUNT; ++level)
 			{
-				const auto& lod = base->GetReducedLODs()[level - 1];
+				const auto& lod = subMesh.hasMegaShader ? base->GetReducedLODs()[level - 1] : KSubMeshPtr();
 				subMesh.meshIndices[level] = lod ? CreateOrGetSubMeshIndex(lod, false) : subMesh.meshIndices[level - 1];
 			}
-			subMesh.megaShaderIndex = CreateOrGetMegaShaderIndex(base, material.Get(), false);
 			subMesh.materialIndex = CreateOrGetMaterialIndex(material.Get(), false);
-			MegaShaderItem& megaShader = m_MegaShaders[subMesh.megaShaderIndex];
-			subMesh.shaderDrawIndex = static_cast<uint32_t>(megaShader.materialIndices.size());
-			megaShader.materialIndices.push_back(subMesh.materialIndex);
+			if (subMesh.hasMegaShader)
+			{
+				subMesh.megaShaderIndex = CreateOrGetMegaShaderIndex(base, material.Get(), false);
+				MegaShaderItem& megaShader = m_MegaShaders[subMesh.megaShaderIndex];
+				subMesh.shaderDrawIndex = static_cast<uint32_t>(megaShader.materialIndices.size());
+				megaShader.materialIndices.push_back(subMesh.materialIndex);
+			}
+			else
+			{
+				subMesh.megaShaderIndex = UINT32_MAX;
+				subMesh.shaderDrawIndex = UINT32_MAX;
+			}
 		}
 	}
 }
@@ -669,7 +691,7 @@ void KGPUScene::RebuildMeshStateBuffer()
 void KGPUScene::RebuildMegaShaderState()
 {
 	m_MegaShaderStateBuffer->UnInit();
-	m_MegaShaderStateBuffer->InitMemory(uint64_t(sizeof(KGPUSceneMegaShaderState)) * m_MegaShaders.size(), nullptr);
+	m_MegaShaderStateBuffer->InitMemory(uint64_t(sizeof(KGPUSceneMegaShaderState)) * std::max<size_t>(1, m_MegaShaders.size()), nullptr);
 	m_MegaShaderStateBuffer->InitDevice(false, false, false);
 }
 
@@ -695,9 +717,14 @@ void KGPUScene::RebuildTextureBindings()
 
 		IKMaterialPtr material = materialItem.material;
 		IKMaterialTextureBindingPtr textureBinding = material->GetTextureBinding();
+		const bool isAlphaBlend = (material->GetShadingMode() == MSM_TRANSRPANT);
 		if (material->IsDoubleSide())
 		{
 			record.featureFlags |= GPUSCENE_MAT_FLAG_DOUBLE_SIDED;
+		}
+		if (isAlphaBlend)
+		{
+			record.featureFlags |= GPUSCENE_MAT_FLAG_ALPHA_BLEND;
 		}
 		const IKMaterialParameterPtr parameter = material->GetParameter();
 		if (parameter)
@@ -707,12 +734,15 @@ void KGPUScene::RebuildTextureBindings()
 				record.materialType = GPUSCENE_MATERIAL_PBR_SPECULAR_GLOSSINESS;
 				record.featureFlags |= GPUSCENE_MAT_FLAG_SPECULAR_GLOSSINESS;
 			}
-			if (const auto alphaMaskVal = parameter->GetValue("alphaMask"))
+			if (!isAlphaBlend)
 			{
-				if (alphaMaskVal->GetType() == MaterialValueType::FLOAT && alphaMaskVal->GetData() &&
-					*static_cast<const float*>(alphaMaskVal->GetData()) > 0.0f)
+				if (const auto alphaMaskVal = parameter->GetValue("alphaMask"))
 				{
-					record.featureFlags |= GPUSCENE_MAT_FLAG_ALPHA_MASK;
+					if (alphaMaskVal->GetType() == MaterialValueType::FLOAT && alphaMaskVal->GetData() &&
+						*static_cast<const float*>(alphaMaskVal->GetData()) > 0.0f)
+					{
+						record.featureFlags |= GPUSCENE_MAT_FLAG_ALPHA_MASK;
+					}
 				}
 			}
 		}
@@ -1235,6 +1265,10 @@ bool KGPUScene::Execute(KRHICommandList& commandList, IKRenderScene* scene, cons
 	UpdateMaterialParameterBuffers(commandList);
 
 	uint32_t megaShaderNum = (uint32_t)m_MegaShaders.size();
+	if (megaShaderNum == 0)
+	{
+		return true;
+	}
 	const uint32_t instanceGroups = (static_cast<uint32_t>(m_Instances.size()) + GPUSCENE_GROUP_SIZE - 1) / GPUSCENE_GROUP_SIZE;
 
 	commandList.BeginDebugMarker("GPUScene", glm::vec4(1));
@@ -1406,7 +1440,8 @@ void KGPUScene::UpdateMaterialParameterBuffers(KRHICommandList& commandList)
 			if (i < m_MaterialRecords.size())
 			{
 				const uint32_t prevFlags = m_MaterialRecords[i].featureFlags;
-				if (dst.alphaMask > 0.0f)
+				const bool isAlphaBlend = (prevFlags & GPUSCENE_MAT_FLAG_ALPHA_BLEND) != 0;
+				if (!isAlphaBlend && dst.alphaMask > 0.0f)
 				{
 					m_MaterialRecords[i].featureFlags |= GPUSCENE_MAT_FLAG_ALPHA_MASK;
 				}
@@ -1624,7 +1659,7 @@ void KGPUScene::PrepareShadowCommands(KRHICommandList& commandList, IKRenderPass
 	const KGPUSceneShadowCullParameters& parameters, KRenderCommandList& commands)
 {
 	assert(commands.empty());
-	if (m_Instances.empty()) return;
+	if (m_Instances.empty() || m_MegaShaders.empty()) return;
 	const uint32_t key = cascadeIndex * 2 + (isStatic ? 1u : 0u);
 	auto& drawSet = m_ShadowDrawSets[key];
 	drawSet.hasDrawArgs = false;

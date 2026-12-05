@@ -51,9 +51,7 @@ layout(location = 0) out vec4 outColor;
 /* Shader compiler will replace this into the texcode of the material */
 #include "material_generate_code.h"
 
-#include "pbr.h"
-
-#include "shading_public.h"
+#include "lighting_evaluate.h"
 
 layout(binding = BINDING_DEBUG)
 uniform Debug_DYN_UNIFORM
@@ -90,59 +88,32 @@ void main()
 	vec3 R = normalize(reflect(-V, N));
 	vec3 L = normalize(-global.sunLightDirAndMaxPBRLod.xyz);
 
-	float NdotL = max(dot(N, L), 0.0);
 	float NdotV = max(dot(N, V), 0.0);
-
-	vec3 F0 = vec3(0.04);
-	F0 = mix(F0, albedo, metallic);
-
-	vec3 F = FresnelSchlickRoughness(NdotV, F0, roughness);
-
-	vec3 kS = F;
-	vec3 kD = vec3(1.0) - kS;
-	kD *= 1.0 - metallic;
-
-	// IBL
 	float MAX_REFLECTION_LOD = global.sunLightDirAndMaxPBRLod.w;
-	vec3 irradiance = TextureCubeFixed(diffuseIrradiance, CUBEMAP_UVW(N)).rgb;
-	vec3 diffuseIBL = irradiance * albedo;
 
-	vec3 prefilteredColor = textureLod(specularIrradiance, CUBEMAP_UVW(R), roughness * MAX_REFLECTION_LOD).rgb;   
+	MaterialSurface surface;
+	surface.baseColor = albedo;
+	surface.normal = N;
+	surface.emissive = emissive;
+	surface.metallic = metallic;
+	surface.roughness = roughness;
+	surface.ao = ao;
+	surface.opacity = opacity;
 
-	vec2 envBRDF = texture(integrateBRDF, vec2(NdotV, roughness)).rg;
-	vec3 specularIBL = prefilteredColor * (F * envBRDF.x + envBRDF.y);
+	LightingInputs lighting;
+	lighting.sunDirection = L;
+	lighting.sunRadiance = vec3(1.0);
+	lighting.sunVisibility = min(CalcStaticCSM(worldPos.xyz), CalcDynamicCSM(worldPos.xyz)).r;
+	lighting.diffuseIrradiance = TextureCubeFixed(diffuseIrradiance, CUBEMAP_UVW(N)).rgb;
+	lighting.prefilteredRadiance = textureLod(specularIrradiance, CUBEMAP_UVW(R), roughness * MAX_REFLECTION_LOD).rgb;
+	lighting.integratedBRDF = texture(integrateBRDF, vec2(NdotV, roughness)).rg;
+	lighting.indirectGI = vec3(0.0);
+	lighting.ao = ao;
+	lighting.iblDiffuseFactor = IBL_FACTOR;
 
-	vec3 ambient = kD * diffuseIBL + specularIBL;
+	SurfaceLightingResult lightingResult = EvaluateSurfaceLightingDetailed(surface, V, lighting);
 
-	// DirectLight
-	// cook-torrance brdf
-	vec3 H = normalize(V + L);
-	float VdotH = max(dot(V, H), 0.0);
-
-	float NDF = DistributionGGX(N, H, roughness * roughness);
-	float G = GeometrySmithGGXJoint(N, V, L, roughness * roughness); // G = GeometrySmithGGX(N, V, 0.0), roughness);
-	F = FresnelSchlick(VdotH, F0); // F = FresnelSchlick(NdotV, F0);
-
-	vec3 numerator = NDF * G * F;
-	float denominator = 4.0 * NdotV * NdotL;
-	vec3 diffuseLight = (vec3(1.0) - F) * (1.0 - metallic) * albedo / PI;
-	vec3 specularLight = numerator / max(denominator, 0.001);
-
-	vec3 Lo = vec3(0.0);
-	vec3 radiance = vec3(1.0);
-	Lo += (diffuseLight + specularLight) * radiance * NdotL;
-	vec3 direct = Lo;
-
-	float shadow = min(CalcStaticCSM(worldPos.xyz), CalcDynamicCSM(worldPos.xyz)).r;
-	direct *= shadow;
-
-	ambient *= IBL_FACTOR;
-	ambient *= ao;
-	ambient *= shadow;
-
-	vec3 final = ambient + direct + emissive;
-
-	vec4 finalColor = vec4(final, opacity);
+	vec4 finalColor = vec4(lightingResult.totalRadiance, opacity);
 
 	uint debugOption = debug.debugOption;
 	switch(debugOption)
@@ -168,49 +139,49 @@ void main()
 			finalColor = vec4(emissive, 1.0);
 			break;
 		case DRD_IBL_DIFFUSE:
-			finalColor = vec4(diffuseIBL, 1.0);
+			finalColor = vec4(lightingResult.ibl.diffuseIBL, 1.0);
 			break;
 		case DRD_IBL_SPECULAR:
-			finalColor = vec4(specularIBL, 1.0);
+			finalColor = vec4(lightingResult.ibl.specularIBL, 1.0);
 			break;
 		case DRD_IBL:
-			finalColor = vec4(ambient, 1.0);
+			finalColor = vec4(lightingResult.ambientAO, 1.0);
 			break;
 		case DRD_DIRECTLIGHT_DIFFUSE:
-			finalColor = vec4(diffuseLight, 1.0);
+			finalColor = vec4(lightingResult.direct.diffuse, 1.0);
 			break;
 		case DRD_DIRECTLIGHT_SPECULAR:
-			finalColor = vec4(specularLight, 1.0);
+			finalColor = vec4(lightingResult.direct.specular, 1.0);
 			break;
 		case DRD_DIRECTLIGHT:
-			finalColor = vec4(Lo, 1.0);
+			finalColor = vec4(lightingResult.direct.unshadowedLo, 1.0);
 			break;
 		case DRD_NOV:
 			finalColor = vec4(vec3(NdotV), 1.0);
 			break;
 		case DRD_NOL:
-			finalColor = vec4(vec3(NdotL), 1.0);
+			finalColor = vec4(vec3(lightingResult.direct.NdotL), 1.0);
 			break;
 		case DRD_VOH:
-			finalColor = vec4(vec3(VdotH), 1.0);
+			finalColor = vec4(vec3(lightingResult.direct.VdotH), 1.0);
 			break;
 		case DRD_NDF:
-			finalColor = vec4(vec3(NDF), 1.0);
+			finalColor = vec4(vec3(lightingResult.direct.NDF), 1.0);
 			break;
 		case DRD_G:
-			finalColor = vec4(vec3(G), 1.0);
+			finalColor = vec4(vec3(lightingResult.direct.G), 1.0);
 			break;
 		case DRD_F:
-			finalColor = vec4(F, 1.0);
+			finalColor = vec4(lightingResult.direct.F, 1.0);
 			break;
 		case DRD_KS:
-			finalColor = vec4(kS, 1.0);
+			finalColor = vec4(lightingResult.ibl.kS, 1.0);
 			break;
 		case DRD_KD:
-			finalColor = vec4(kD, 1.0);
+			finalColor = vec4(lightingResult.ibl.kD, 1.0);
 			break;
 		case DRD_DIRECT:
-			finalColor = vec4(direct, 1.0);
+			finalColor = vec4(lightingResult.direct.shadowedLo, 1.0);
 			break;
 		case DRD_INDIRECT:
 			finalColor = vec4(vec3(0), 1.0);

@@ -481,6 +481,15 @@ namespace
 	constexpr float ExampleSceneSize = 1000.0f;
 	constexpr int NoScene = -1;
 	constexpr int StartupScene = -2;
+	constexpr int ReflectionShowcaseSceneCount = 1;
+	const char* ReflectionShowcaseScenePaths[ReflectionShowcaseSceneCount] =
+	{
+		"RTReflectionShowcase/AlphaFoliageReflection/AlphaFoliageReflection.gltf"
+	};
+	const char* ReflectionShowcaseSceneLabels[ReflectionShowcaseSceneCount] =
+	{
+		"Reflection Showcase / Alpha Foliage"
+	};
 
 	struct ExampleSceneAsset
 	{
@@ -490,6 +499,15 @@ namespace
 
 	std::string GetExampleSceneLabel(const std::string& resourceDirectory, const std::string& relativePath)
 	{
+		if (resourceDirectory == ExampleSceneDirectory)
+		{
+			for (int i = 0; i < ReflectionShowcaseSceneCount; ++i)
+			{
+				if (relativePath == ReflectionShowcaseScenePaths[i])
+					return ReflectionShowcaseSceneLabels[i];
+			}
+		}
+
 		if (resourceDirectory == KhronosSampleDirectory)
 		{
 			const size_t modelEnd = relativePath.find('/');
@@ -503,6 +521,16 @@ namespace
 			return "glTF 2.0 / " + relativePath;
 		}
 		return relativePath;
+	}
+
+	int GetReflectionShowcaseSceneOrder(const std::string& resourcePath)
+	{
+		for (int i = 0; i < ReflectionShowcaseSceneCount; ++i)
+		{
+			if (resourcePath == std::string(ExampleSceneDirectory) + "/" + ReflectionShowcaseScenePaths[i])
+				return i;
+		}
+		return ReflectionShowcaseSceneCount;
 	}
 
 	void CollectExampleScenes(const std::string& directory, const std::string& relativeDirectory,
@@ -589,6 +617,10 @@ namespace
 		}
 		std::sort(scenes.begin(), scenes.end(), [](const ExampleSceneAsset& left, const ExampleSceneAsset& right)
 		{
+			const int leftShowcaseOrder = GetReflectionShowcaseSceneOrder(left.resourcePath);
+			const int rightShowcaseOrder = GetReflectionShowcaseSceneOrder(right.resourcePath);
+			if (leftShowcaseOrder != rightShowcaseOrder)
+				return leftShowcaseOrder < rightShowcaseOrder;
 			if (left.label != right.label)
 				return left.label < right.label;
 			return left.resourcePath < right.resourcePath;

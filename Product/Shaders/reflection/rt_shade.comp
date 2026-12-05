@@ -16,6 +16,7 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 #define BINDING_GLOBAL_MATERIAL_TEXTURES         13
 
 #include "reflection/reflection_common.h"
+#include "raytrace/rt_opacity.h"
 #include "material/material_access.h"
 #include "material/material_evaluate.h"
 #include "reflection/rt_surface.h"
@@ -181,7 +182,68 @@ bool TrySampleSceneColorCache(vec3 worldPos, vec3 geoNormal, out vec3 outRadianc
 	return true;
 }
 
-bool TraceSecondaryClosestHit(vec3 worldPos, vec3 geometricNormal, vec3 dir, out RTIntersection outHit)
+bool IsMaterialAlphaBlend(uint materialID)
+{
+	if (materialID == REFLECTION_INVALID_ID)
+	{
+		return false;
+	}
+	return (GlobalMaterialRecords[materialID].featureFlags & GPUSCENE_MAT_FLAG_ALPHA_BLEND) != 0u;
+}
+
+bool RTShouldConfirmGPUSceneCandidate(in rayQueryEXT rq, uint mappingCount, inout uint seed)
+{
+	uint instIdx = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false));
+	if (instIdx >= mappingCount)
+	{
+		return true;
+	}
+	RTInstanceMapping mapping = RTInstanceMappings[instIdx];
+	if (mapping.meshStateIndex == REFLECTION_INVALID_ID || mapping.materialID == REFLECTION_INVALID_ID)
+	{
+		return true;
+	}
+
+	uint featureFlags = GlobalMaterialRecords[mapping.materialID].featureFlags;
+	bool isBlend = (featureFlags & GPUSCENE_MAT_FLAG_ALPHA_BLEND) != 0u;
+	bool isMaskedFlag = (featureFlags & GPUSCENE_MAT_FLAG_ALPHA_MASK) != 0u;
+	if (!isBlend && !isMaskedFlag)
+	{
+		return true;
+	}
+
+	MeshStateStruct meshState = RTMeshState[mapping.meshStateIndex];
+	uint indexCount = meshState.miscs[0u];
+	uint indexOffset = meshState.miscs[2u];
+	uint vfMask = meshState.miscs[GPUSCENE_MESH_STATE_VERTEX_FORMAT_MASK_INDEX];
+	uint primID = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
+	uint triBase = primID * 3u;
+
+	vec2 uv = vec2(0.0);
+	if ((vfMask & RT_VF_BIT_POINT_NORMAL_UV) != 0u && triBase + 2u < indexCount)
+	{
+		uint i0 = RTIndexData[indexOffset + triBase + 0u];
+		uint i1 = RTIndexData[indexOffset + triBase + 1u];
+		uint i2 = RTIndexData[indexOffset + triBase + 2u];
+		uint vOffset0 = meshState.miscs[3u + 0u];
+		uint b0 = (vOffset0 + i0) * 8u + 6u;
+		uint b1 = (vOffset0 + i1) * 8u + 6u;
+		uint b2 = (vOffset0 + i2) * 8u + 6u;
+		vec2 uv0 = vec2(RTPointNormalUVData[b0], RTPointNormalUVData[b0 + 1u]);
+		vec2 uv1 = vec2(RTPointNormalUVData[b1], RTPointNormalUVData[b1 + 1u]);
+		vec2 uv2 = vec2(RTPointNormalUVData[b2], RTPointNormalUVData[b2 + 1u]);
+		vec2 bary2 = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+		vec3 bary = vec3(1.0 - bary2.x - bary2.y, bary2.x, bary2.y);
+		uv = uv0 * bary.x + uv1 * bary.y + uv2 * bary.z;
+	}
+
+	bool alphaMasked = false;
+	float alphaCutoff = 0.5;
+	float alpha = EvaluateMaterialOpacity(mapping.materialID, uv, MakeExplicitLodSampleContext(0.0), alphaMasked, alphaCutoff);
+	return RTShouldConfirmOpacityAlpha(alpha, isBlend, (!isBlend) && alphaMasked, alphaCutoff, seed);
+}
+
+bool TraceSecondaryClosestHit(vec3 worldPos, vec3 geometricNormal, vec3 dir, uint mappingCount, inout uint seed, out RTIntersection outHit)
 {
 	outHit.instanceCustomIndex = REFLECTION_INVALID_ID;
 	outHit.geometryIndex = 0u;
@@ -203,16 +265,13 @@ bool TraceSecondaryClosestHit(vec3 worldPos, vec3 geometricNormal, vec3 dir, out
 	rayQueryInitializeEXT(
 		specRQ,
 		TopLevelAS,
-		gl_RayFlagsOpaqueEXT,
+		gl_RayFlagsNoneEXT,
 		0x01u,
 		origin,
 		1e-4,
 		dir,
 		maxT);
-
-	while (rayQueryProceedEXT(specRQ))
-	{
-	}
+	RT_PROCEED_RAY_QUERY_WITH_TEST(specRQ, RTShouldConfirmGPUSceneCandidate(specRQ, mappingCount, seed));
 
 	if (rayQueryGetIntersectionTypeEXT(specRQ, true) == gl_RayQueryCommittedIntersectionTriangleEXT)
 	{
@@ -228,7 +287,7 @@ bool TraceSecondaryClosestHit(vec3 worldPos, vec3 geometricNormal, vec3 dir, out
 	return false;
 }
 
-float TraceSunVisibilityRayQuery(vec3 worldPos, vec3 geometricNormal, vec3 sunDir)
+float TraceSunVisibilityRayQuery(vec3 worldPos, vec3 geometricNormal, vec3 sunDir, uint mappingCount, inout uint seed)
 {
 	if ((shadeParams.countsAndFlags.z & RT_SHADE_FLAG_UNSHADOWED) != 0u)
 	{
@@ -246,16 +305,13 @@ float TraceSunVisibilityRayQuery(vec3 worldPos, vec3 geometricNormal, vec3 sunDi
 	rayQueryInitializeEXT(
 		shadowRQ,
 		TopLevelAS,
-		gl_RayFlagsTerminateOnFirstHitEXT | gl_RayFlagsOpaqueEXT,
+		gl_RayFlagsTerminateOnFirstHitEXT,
 		0x01u,
 		shadowOrigin,
 		1e-4,
 		sunDir,
 		shadowMaxT);
-
-	while (rayQueryProceedEXT(shadowRQ))
-	{
-	}
+	RT_PROCEED_RAY_QUERY_WITH_TEST(shadowRQ, RTShouldConfirmGPUSceneCandidate(shadowRQ, mappingCount, seed));
 
 	return (rayQueryGetIntersectionTypeEXT(shadowRQ, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.0;
 }
@@ -314,7 +370,8 @@ vec3 EvaluateSecondaryReflection(
 	float maxPBRLod,
 	uint mappingCount,
 	bool forceMirror,
-	vec3 sunDir)
+	vec3 sunDir,
+	inout uint seed)
 {
 	if (dot(startGeoNormal, reflectDir) <= 0.0)
 	{
@@ -322,7 +379,7 @@ vec3 EvaluateSecondaryReflection(
 	}
 
 	RTIntersection secHit;
-	if (!TraceSecondaryClosestHit(startPos, startGeoNormal, reflectDir, secHit))
+	if (!TraceSecondaryClosestHit(startPos, startGeoNormal, reflectDir, mappingCount, seed, secHit))
 	{
 		float skyRoughness = ComputeConeConvolvedRoughness(primaryRoughness, incomingConeSpread);
 		return SanitizeRadiance(textureLod(SpecularIrradianceMap, CUBEMAP_UVW(reflectDir), skyRoughness * maxPBRLod).rgb);
@@ -345,8 +402,9 @@ vec3 EvaluateSecondaryReflection(
 		return vec3(0.0);
 	}
 
+	bool secIsAlphaBlend = IsMaterialAlphaBlend(recon.materialInput.materialID);
 	vec3 cachedRadiance;
-	if (TrySampleSceneColorCache(recon.materialInput.worldPos, recon.materialInput.geometricNormal, cachedRadiance))
+	if (!secIsAlphaBlend && TrySampleSceneColorCache(recon.materialInput.worldPos, recon.materialInput.geometricNormal, cachedRadiance))
 	{
 		return cachedRadiance;
 	}
@@ -369,7 +427,7 @@ vec3 EvaluateSecondaryReflection(
 	vec3 N = RTSafeNormalize(mat.normal, recon.materialInput.geometricNormal);
 	mat.normal = N;
 
-	float sunVis = TraceSunVisibilityRayQuery(recon.materialInput.worldPos, recon.materialInput.geometricNormal, sunDir);
+	float sunVis = TraceSunVisibilityRayQuery(recon.materialInput.worldPos, recon.materialInput.geometricNormal, sunDir, mappingCount, seed);
 	float NdotV = clamp(dot(N, V), 0.0, 1.0);
 
 	LightingInputs li;
@@ -379,8 +437,8 @@ vec3 EvaluateSecondaryReflection(
 	li.diffuseIrradiance = TextureCubeFixedLod(DiffuseIrradianceMap, CUBEMAP_UVW(N), 0.0).rgb;
 	vec3 R = normalize(reflect(-V, N));
 	float secSpecRoughness = ComputeConeConvolvedRoughness(mat.roughness, secCone);
-	li.prefilteredRadiance = (sunVis > 0.0 && dot(recon.materialInput.geometricNormal, R) > 0.0)
-		? textureLod(SpecularIrradianceMap, CUBEMAP_UVW(R), secSpecRoughness * maxPBRLod).rgb * sunVis
+	li.prefilteredRadiance = (dot(recon.materialInput.geometricNormal, R) > 0.0)
+		? textureLod(SpecularIrradianceMap, CUBEMAP_UVW(R), secSpecRoughness * maxPBRLod).rgb
 		: vec3(0.0);
 	li.integratedBRDF = textureLod(IntegrateBRDFMap, vec2(NdotV, mat.roughness), 0.0).rg;
 	li.indirectGI = vec3(0.0);
@@ -454,10 +512,14 @@ void main()
 		material.normal = N_hit;
 
 		vec3 sunDir = RTSafeNormalize(-shadeParams.sunLightDirAndMaxPBRLod.xyz, vec3(0.0, 1.0, 0.0));
+		uint frameIndex = shadeParams.frame.sizeFrameFlags.z;
+		uint shadowSeed = TEA(ray.pixelIndex, frameIndex ^ 0x517CC1B7u);
 		float sunVisibility = TraceSunVisibilityRayQuery(
 			recon.materialInput.worldPos,
 			recon.materialInput.geometricNormal,
-			sunDir);
+			sunDir,
+			mappingCount,
+			shadowSeed);
 
 		float NdotV = clamp(dot(N_hit, V_hit), 0.0, 1.0);
 		vec3 R_hit = normalize(reflect(-V_hit, N_hit));
@@ -470,6 +532,7 @@ void main()
 		lighting.diffuseIrradiance = TextureCubeFixedLod(DiffuseIrradianceMap, CUBEMAP_UVW(N_hit), 0.0).rgb;
 		if (useSecondaryShade)
 		{
+			uint secondarySeed = TEA(ray.pixelIndex, frameIndex ^ 0x9E3779B9u);
 			lighting.prefilteredRadiance = EvaluateSecondaryReflection(
 				recon.materialInput.worldPos,
 				recon.materialInput.geometricNormal,
@@ -480,17 +543,19 @@ void main()
 				maxPBRLod,
 				mappingCount,
 				forceMirror,
-				sunDir);
+				sunDir,
+				secondarySeed);
 		}
 		else
 		{
 			float specIBLRoughness = ComputeConeConvolvedRoughness(material.roughness, ray.coneSpreadAngle);
-			lighting.prefilteredRadiance = (sunVisibility > 0.0 && dot(recon.materialInput.geometricNormal, R_hit) > 0.0)
-				? textureLod(SpecularIrradianceMap, CUBEMAP_UVW(R_hit), specIBLRoughness * maxPBRLod).rgb * sunVisibility
+			lighting.prefilteredRadiance = (dot(recon.materialInput.geometricNormal, R_hit) > 0.0)
+				? textureLod(SpecularIrradianceMap, CUBEMAP_UVW(R_hit), specIBLRoughness * maxPBRLod).rgb
 				: vec3(0.0);
 		}
 		lighting.integratedBRDF = textureLod(IntegrateBRDFMap, vec2(NdotV, material.roughness), 0.0).rg;
-		lighting.indirectGI = usePrimaryGI
+		bool primaryIsAlphaBlend = IsMaterialAlphaBlend(recon.materialInput.materialID);
+		lighting.indirectGI = (usePrimaryGI && !primaryIsAlphaBlend)
 			? SampleDiffuseGICache(recon.materialInput.worldPos, recon.materialInput.geometricNormal, material.metallic)
 			: vec3(0.0);
 		lighting.ao = material.ao;

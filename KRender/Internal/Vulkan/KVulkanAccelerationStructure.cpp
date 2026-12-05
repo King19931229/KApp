@@ -11,6 +11,10 @@
 KVulkanAccelerationStructure::KVulkanAccelerationStructure()
 	: m_IndexBuffer(nullptr)
 	, m_VertexBuffer(nullptr)
+	, m_VertexDeviceAddress(0)
+	, m_IndexDeviceAddress(0)
+	, m_IndexCount(0)
+	, m_Index16Bit(false)
 	, m_TLASInstancesHash(0)
 {
 }
@@ -52,6 +56,11 @@ bool KVulkanAccelerationStructure::InitBottomUp(VertexFormat format, IKVertexBuf
 
 			const uint32_t indexStride = vulkanIndexBuffer->GetIndexType() == IT_32 ? sizeof(uint32_t) : sizeof(uint16_t);
 			indexBufferDeviceAddress.deviceAddress += static_cast<VkDeviceAddress>(indexStart) * indexStride;
+
+			m_VertexDeviceAddress = vertexBufferDeviceAddress.deviceAddress;
+			m_IndexDeviceAddress = indexBufferDeviceAddress.deviceAddress;
+			m_IndexCount = effectiveIndexCount;
+			m_Index16Bit = (vulkanIndexBuffer->GetIndexType() == IT_16);
 
 			// Always triangle list for now 
 			uint32_t numTriangles = effectiveIndexCount / 3;
@@ -251,8 +260,8 @@ bool KVulkanAccelerationStructure::BuildTopDown(const std::vector<BottomASTransf
 			rayInstance.objIndex = (uint32_t)objIndex;
 			rayInstance.mtlIndex = (uint32_t)mtlIndex;
 			rayInstance.materials = materialAddress;
-			rayInstance.vertices = vulkanAS->GetVertexBuffer()->GetDeviceAddress();
-			rayInstance.indices = vulkanAS->GetIndexBuffer()->GetDeviceAddress();
+			rayInstance.vertices = vulkanAS->GetVertexDeviceAddress();
+			rayInstance.indices = vulkanAS->GetIndexDeviceAddress();
 			m_Instances.push_back(rayInstance);
 
 			// glm matrix column major
@@ -273,7 +282,8 @@ bool KVulkanAccelerationStructure::BuildTopDown(const std::vector<BottomASTransf
 			instance.instanceCustomIndex = customIndex & 0x00FFFFFFu;
 			instance.mask = asTuple.mask & 0xFFu;
 			instance.instanceShaderBindingTableRecordOffset = 0;
-			instance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR;
+			instance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR |
+				(asTuple.opaque ? VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR : VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR);
 			instance.accelerationStructureReference = vulkanAS->GetBottomUp().deviceAddress;
 
 			instances.push_back(instance);
@@ -358,7 +368,7 @@ bool KVulkanAccelerationStructure::BuildTopDown(const std::vector<BottomASTransf
 		VkAccelerationStructureGeometryKHR accelerationStructureGeometry = {};
 		accelerationStructureGeometry.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
 		accelerationStructureGeometry.geometryType = VK_GEOMETRY_TYPE_INSTANCES_KHR;
-		accelerationStructureGeometry.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
+		accelerationStructureGeometry.flags = 0;
 		accelerationStructureGeometry.geometry.instances = instancesVk;
 
 		// Get size info
@@ -474,6 +484,10 @@ bool KVulkanAccelerationStructure::UnInit()
 	m_Textures.clear();
 	m_IndexBuffer = nullptr;
 	m_VertexBuffer = nullptr;
+	m_VertexDeviceAddress = 0;
+	m_IndexDeviceAddress = 0;
+	m_IndexCount = 0;
+	m_Index16Bit = false;
 
 	return true;
 }

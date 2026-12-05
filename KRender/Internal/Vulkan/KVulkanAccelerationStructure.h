@@ -49,6 +49,10 @@ protected:
 
 	const class KVulkanIndexBuffer* m_IndexBuffer;
 	const class KVulkanVertexBuffer* m_VertexBuffer;
+	VkDeviceAddress m_VertexDeviceAddress;
+	VkDeviceAddress m_IndexDeviceAddress;
+	uint32_t m_IndexCount;
+	bool m_Index16Bit;
 
 	uint32_t m_TLASInstancesHash;
 
@@ -71,4 +75,8 @@ public:
 	virtual bool UpdateTopDown(const std::vector<BottomASTransformTuple>& bottomASs);
 	virtual bool UnInit();
 	virtual bool SetDebugName(const char* name);
+	virtual uint64_t GetVertexDeviceAddress() const { return static_cast<uint64_t>(m_VertexDeviceAddress); }
+	virtual uint64_t GetIndexDeviceAddress() const { return static_cast<uint64_t>(m_IndexDeviceAddress); }
+	virtual uint32_t GetIndexCount() const { return m_IndexCount; }
+	virtual bool IsIndex16Bit() const { return m_Index16Bit; }
 };
