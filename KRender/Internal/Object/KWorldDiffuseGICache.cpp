@@ -4,12 +4,14 @@
 #include "Publish/KCamera.h"
 #include <cmath>
 #include <limits>
+#include <string>
 
 namespace
 {
-	constexpr uint32_t GRID_X = 64;
-	constexpr uint32_t GRID_Y = 32;
-	constexpr uint32_t GRID_Z = 64;
+	constexpr uint32_t GRID_X = 48;
+	constexpr uint32_t GRID_Y = 24;
+	constexpr uint32_t GRID_Z = 48;
+	constexpr uint32_t FACE_COUNT = KWorldDiffuseGICache::FACE_COUNT;
 	constexpr float CELL_SIZE = 32.0f;
 	constexpr PixelFormat VOLUME_FORMAT = PF_R16G16B16A16_FLOAT;
 
@@ -45,21 +47,34 @@ KWorldDiffuseGICache::ScreenInput KWorldDiffuseGICache::GetScreenInput()
 bool KWorldDiffuseGICache::Init()
 {
 	auto* device = KRenderGlobal::RenderDevice;
-	std::vector<glm::uvec4> zeros(GRID_X * GRID_Y * GRID_Z, glm::uvec4(0));
+	std::vector<glm::uvec4> zeros(GRID_X * GRID_Y * GRID_Z * FACE_COUNT, glm::uvec4(0));
 	if (!device->CreateStorageBuffer(m_Accumulation) ||
 		!m_Accumulation->InitMemory(zeros.size() * sizeof(zeros[0]), zeros.data()) ||
-		!m_Accumulation->InitDevice(false, false, true) ||
-		!device->CreateRenderTarget(m_HistoryVolume) ||
-		!m_HistoryVolume->InitFromStorage3D(GRID_X, GRID_Y, GRID_Z, 1, VOLUME_FORMAT) ||
-		!device->CreateRenderTarget(m_RenderVolume) ||
-		!m_RenderVolume->InitFromStorage3D(GRID_X, GRID_Y, GRID_Z, 1, VOLUME_FORMAT))
+		!m_Accumulation->InitDevice(false, false, true))
 	{
 		UnInit();
 		return false;
 	}
 	m_Accumulation->SetDebugName("WorldGI_Accumulation");
-	m_HistoryVolume->GetFrameBuffer()->SetDebugName("WorldGI_History");
-	m_RenderVolume->GetFrameBuffer()->SetDebugName("WorldGI_Render");
+
+	std::vector<IKFrameBufferPtr> historyImages(FACE_COUNT);
+	std::vector<IKFrameBufferPtr> renderImages(FACE_COUNT);
+	static const char* kFaceNames[FACE_COUNT] = { "PosX", "NegX", "PosY", "NegY", "PosZ", "NegZ" };
+	for (uint32_t face = 0; face < FACE_COUNT; ++face)
+	{
+		if (!device->CreateRenderTarget(m_HistoryVolumes[face]) ||
+			!m_HistoryVolumes[face]->InitFromStorage3D(GRID_X, GRID_Y, GRID_Z, 1, VOLUME_FORMAT) ||
+			!device->CreateRenderTarget(m_RenderVolumes[face]) ||
+			!m_RenderVolumes[face]->InitFromStorage3D(GRID_X, GRID_Y, GRID_Z, 1, VOLUME_FORMAT))
+		{
+			UnInit();
+			return false;
+		}
+		historyImages[face] = m_HistoryVolumes[face]->GetFrameBuffer();
+		renderImages[face] = m_RenderVolumes[face]->GetFrameBuffer();
+		historyImages[face]->SetDebugName((std::string("WorldGI_History_") + kFaceNames[face]).c_str());
+		renderImages[face]->SetDebugName((std::string("WorldGI_Render_") + kFaceNames[face]).c_str());
+	}
 
 	KSamplerDescription sampler;
 	sampler.minFilter = sampler.magFilter = FM_LINEAR;
@@ -87,11 +102,11 @@ bool KWorldDiffuseGICache::Init()
 
 	m_ResolvePipeline->BindDynamicUniformBuffer(SHADER_BINDING_OBJECT);
 	m_ResolvePipeline->BindStorageBuffer(SHADER_BINDING_TEXTURE0, m_Accumulation, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, false);
-	m_ResolvePipeline->BindStorageImage(SHADER_BINDING_TEXTURE1, m_HistoryVolume->GetFrameBuffer(), VOLUME_FORMAT, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, 0, false);
+	m_ResolvePipeline->BindStorageImages(SHADER_BINDING_TEXTURE1, historyImages, VOLUME_FORMAT, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, 0, false);
 
 	m_FillPipeline->BindDynamicUniformBuffer(SHADER_BINDING_OBJECT);
-	m_FillPipeline->BindStorageImage(SHADER_BINDING_TEXTURE0, m_HistoryVolume->GetFrameBuffer(), VOLUME_FORMAT, COMPUTE_RESOURCE_IN, 0, false);
-	m_FillPipeline->BindStorageImage(SHADER_BINDING_TEXTURE1, m_RenderVolume->GetFrameBuffer(), VOLUME_FORMAT, COMPUTE_RESOURCE_OUT, 0, false);
+	m_FillPipeline->BindStorageImages(SHADER_BINDING_TEXTURE0, historyImages, VOLUME_FORMAT, COMPUTE_RESOURCE_IN, 0, false);
+	m_FillPipeline->BindStorageImages(SHADER_BINDING_TEXTURE1, renderImages, VOLUME_FORMAT, COMPUTE_RESOURCE_OUT, 0, false);
 
 	KShaderCompileEnvironment env;
 	env.enableSourceDebug = false;
@@ -124,8 +139,11 @@ void KWorldDiffuseGICache::UnInit()
 	SAFE_UNINIT(m_ResolvePipeline);
 	SAFE_UNINIT(m_FillPipeline);
 	SAFE_UNINIT(m_Accumulation);
-	SAFE_UNINIT(m_HistoryVolume);
-	SAFE_UNINIT(m_RenderVolume);
+	for (uint32_t face = 0; face < FACE_COUNT; ++face)
+	{
+		SAFE_UNINIT(m_HistoryVolumes[face]);
+		SAFE_UNINIT(m_RenderVolumes[face]);
+	}
 	m_ScreenSampler.Release();
 	m_VolumeSampler.Release();
 	m_BoundInjectImages = {};
@@ -150,33 +168,64 @@ void KWorldDiffuseGICache::BindInjectImages(const std::array<IKFrameBufferPtr, 4
 
 bool KWorldDiffuseGICache::SetProviderVolume(const Volume& volume)
 {
-	if (volume.image && (!std::isfinite(volume.cellSize) || volume.cellSize <= 0.0f ||
-		!std::isfinite(volume.origin.x) || !std::isfinite(volume.origin.y) || !std::isfinite(volume.origin.z) ||
-		volume.image->GetWidth() == 0 || volume.image->GetHeight() == 0 || volume.image->GetDepth() <= 1))
+	bool anyImage = false;
+	for (const auto& img : volume.images)
 	{
-		return false;
+		if (img)
+		{
+			anyImage = true;
+			break;
+		}
 	}
-	if (volume.image != m_ProviderVolume.image)
+	if (anyImage)
+	{
+		if (!volume.IsValid() || !std::isfinite(volume.cellSize) || volume.cellSize <= 0.0f ||
+			!std::isfinite(volume.origin.x) || !std::isfinite(volume.origin.y) || !std::isfinite(volume.origin.z) ||
+			volume.images[0]->GetWidth() == 0 || volume.images[0]->GetHeight() == 0 || volume.images[0]->GetDepth() <= 1)
+		{
+			return false;
+		}
+		const uint32_t w = volume.images[0]->GetWidth();
+		const uint32_t h = volume.images[0]->GetHeight();
+		const uint32_t d = volume.images[0]->GetDepth();
+		for (uint32_t face = 1; face < FACE_COUNT; ++face)
+		{
+			if (volume.images[face]->GetWidth() != w ||
+				volume.images[face]->GetHeight() != h ||
+				volume.images[face]->GetDepth() != d)
+			{
+				return false;
+			}
+		}
+	}
+	if (volume.images != m_ProviderVolume.images)
 	{
 		m_HistoryValid = false;
 	}
-	m_ProviderVolume = volume;
+	m_ProviderVolume = anyImage ? volume : Volume{};
 	return true;
 }
 
 KWorldDiffuseGICache::Volume KWorldDiffuseGICache::GetVolume() const
 {
-	if (m_ProviderVolume.image)
+	if (m_ProviderVolume.IsValid())
 	{
 		return m_ProviderVolume;
 	}
-	return { m_RenderVolume ? m_RenderVolume->GetFrameBuffer() : nullptr, glm::vec3(m_OriginCell) * CELL_SIZE, CELL_SIZE };
+	Volume volume;
+	for (uint32_t face = 0; face < FACE_COUNT; ++face)
+	{
+		volume.images[face] = m_RenderVolumes[face] ? m_RenderVolumes[face]->GetFrameBuffer() : nullptr;
+	}
+	volume.origin = glm::vec3(m_OriginCell) * CELL_SIZE;
+	volume.cellSize = CELL_SIZE;
+	return volume;
 }
 
 void KWorldDiffuseGICache::Update(KRHICommandList& commandList, const IKRenderScene* scene, const KCamera& camera, bool enabled)
 {
 	auto screen = GetScreenInput();
-	if (!enabled || !m_InjectPipeline || !screen.image || m_ProviderVolume.image)
+	if (!enabled || !m_InjectPipeline || !screen.image || m_ProviderVolume.IsValid())
 	{
 		m_HistoryValid = false;
 		return;

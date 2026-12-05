@@ -79,7 +79,7 @@ layout(binding = 25) uniform sampler2D SceneColor;
 layout(binding = 26) uniform sampler2D GBuffer1;
 
 layout(binding = 27) uniform sampler2D DiffuseGI;
-layout(binding = 28) uniform sampler3D WorldDiffuseGI;
+layout(binding = 28) uniform sampler3D WorldDiffuseGI[6];
 #include "reflection/reflection_reconstruct.h"
 
 const uint WORLD_GI_ENABLED = 1u << 0u;
@@ -169,16 +169,53 @@ vec3 SampleDiffuseGICache(vec3 worldPos, vec3 geoNormal)
 vec4 SampleWorldDiffuseGI(vec3 worldPos, vec3 geoNormal)
 {
 	float cellSize = shadeParams.worldGIOriginAndCellSize.w;
-	vec3 samplePos = worldPos + geoNormal * (0.5 * cellSize);
+	vec3 n = RTSafeNormalize(geoNormal, vec3(0.0, 1.0, 0.0));
+	vec3 samplePos = worldPos + n * (0.5 * cellSize);
 	vec3 edge = min(samplePos - shadeParams.worldGIOriginAndCellSize.xyz, shadeParams.worldGIOptions.yzw - samplePos);
 	float edgeCells = min(edge.x, min(edge.y, edge.z)) / cellSize;
 	if (edgeCells <= 0.5) return vec4(0.0);
 
 	vec3 uvw = fract(samplePos * shadeParams.worldGIInvExtentAndFlags.xyz);
-	vec4 s = textureLod(WorldDiffuseGI, uvw, 0.0);
+	vec3 n2 = n * n;
+
+	vec3 irrSum = vec3(0.0);
+	float wSum = 0.0;
+
+	if (n2.x > 1e-4)
+	{
+		vec4 s = (n.x >= 0.0) ? textureLod(WorldDiffuseGI[0], uvw, 0.0) : textureLod(WorldDiffuseGI[1], uvw, 0.0);
+		float sw = smoothstep(0.0, 0.125, s.a);
+		if (sw > 0.0 && s.a > 1e-4)
+		{
+			irrSum += (SanitizeRadiance(s.rgb) / s.a) * (n2.x * sw);
+			wSum += n2.x * sw;
+		}
+	}
+	if (n2.y > 1e-4)
+	{
+		vec4 s = (n.y >= 0.0) ? textureLod(WorldDiffuseGI[2], uvw, 0.0) : textureLod(WorldDiffuseGI[3], uvw, 0.0);
+		float sw = smoothstep(0.0, 0.125, s.a);
+		if (sw > 0.0 && s.a > 1e-4)
+		{
+			irrSum += (SanitizeRadiance(s.rgb) / s.a) * (n2.y * sw);
+			wSum += n2.y * sw;
+		}
+	}
+	if (n2.z > 1e-4)
+	{
+		vec4 s = (n.z >= 0.0) ? textureLod(WorldDiffuseGI[4], uvw, 0.0) : textureLod(WorldDiffuseGI[5], uvw, 0.0);
+		float sw = smoothstep(0.0, 0.125, s.a);
+		if (sw > 0.0 && s.a > 1e-4)
+		{
+			irrSum += (SanitizeRadiance(s.rgb) / s.a) * (n2.z * sw);
+			wSum += n2.z * sw;
+		}
+	}
+
+	if (wSum <= 1e-4) return vec4(0.0);
 	float coverageFade = smoothstep(0.5, 2.0, edgeCells);
-	float worldWeight = smoothstep(0.0, 0.125, s.a) * coverageFade;
-	return vec4(SanitizeRadiance(s.rgb) / max(s.a, 1e-4), worldWeight);
+	float worldWeight = smoothstep(0.0, 0.25, wSum) * coverageFade;
+	return vec4(irrSum / wSum, worldWeight);
 }
 
 void ApplyPrimaryDiffuseGI(vec3 worldPos, vec3 geoNormal, MaterialSurface material, inout LightingInputs lighting)

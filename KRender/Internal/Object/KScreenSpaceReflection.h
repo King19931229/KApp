@@ -1,6 +1,7 @@
 #pragma once
 #include "KHiZBuffer.h"
 #include "Internal/Object/KDebugDrawer.h"
+#include <array>
 
 class KCamera;
 class KRayTraceScene;
@@ -163,7 +164,7 @@ protected:
 	bool m_DiagnosticsReadable;
 	bool m_HistoryDebug;
 	IKFrameBufferPtr m_BoundDiffuseGI;
-	IKFrameBufferPtr m_BoundWorldDiffuseGI;
+	std::array<IKFrameBufferPtr, 6> m_BoundWorldDiffuseGI;
 	KRTDebugDrawer m_DebugDrawer;
 
 	IKRenderTargetPtr GetBlurTarget(uint32_t index) const { return index == 0 ? m_ResolvedColorTarget : m_TempFinalMomentsTarget; }

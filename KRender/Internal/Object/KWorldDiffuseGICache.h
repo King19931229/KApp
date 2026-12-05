@@ -8,6 +8,8 @@ class KRHICommandList;
 class KWorldDiffuseGICache
 {
 public:
+	static constexpr uint32_t FACE_COUNT = 6;
+
 	struct ScreenInput
 	{
 		IKFrameBufferPtr image;
@@ -16,9 +18,18 @@ public:
 
 	struct Volume
 	{
-		IKFrameBufferPtr image;
+		std::array<IKFrameBufferPtr, FACE_COUNT> images;
 		glm::vec3 origin = glm::vec3(0.0f);
 		float cellSize = 0.0f;
+
+		bool IsValid() const
+		{
+			for (const auto& image : images)
+			{
+				if (!image) return false;
+			}
+			return true;
+		}
 	};
 
 	static ScreenInput GetScreenInput();
@@ -26,18 +37,18 @@ public:
 	void UnInit();
 	void Update(KRHICommandList& commandList, const IKRenderScene* scene, const KCamera& camera, bool enabled);
 
-	// The provider publishes a sampled 3D image of (irradiance * confidence, confidence).
-	// Its origin is cell-aligned and the image uses absolute world cells modulo its dimensions.
-	// Publish on the render thread after making the image available to compute on the graphics queue.
+	// The provider publishes 6 sampled 3D images (+X,-X,+Y,-Y,+Z,-Z) of (irradiance * confidence, confidence).
+	// Their origin is cell-aligned and each image uses absolute world cells modulo its dimensions.
+	// Publish on the render thread after making the images available to compute on the graphics queue.
 	bool SetProviderVolume(const Volume& volume);
 	Volume GetVolume() const;
-	bool IsReady() const { return m_ProviderVolume.image || m_HistoryValid; }
+	bool IsReady() const { return m_ProviderVolume.IsValid() || m_HistoryValid; }
 	IKSamplerPtr GetScreenSampler() const { return *m_ScreenSampler; }
 	IKSamplerPtr GetVolumeSampler() const { return *m_VolumeSampler; }
 
 private:
-	IKRenderTargetPtr m_HistoryVolume;
-	IKRenderTargetPtr m_RenderVolume;
+	std::array<IKRenderTargetPtr, FACE_COUNT> m_HistoryVolumes;
+	std::array<IKRenderTargetPtr, FACE_COUNT> m_RenderVolumes;
 	IKStorageBufferPtr m_Accumulation;
 	IKComputePipelinePtr m_InjectPipeline;
 	IKComputePipelinePtr m_ResolvePipeline;

@@ -1,8 +1,10 @@
 #ifndef WORLD_GI_COMMON_H
 #define WORLD_GI_COMMON_H
 
-const ivec3 WORLD_GI_SIZE = ivec3(64, 32, 64);
+const ivec3 WORLD_GI_SIZE = ivec3(48, 24, 48);
+const uint WORLD_GI_FACE_COUNT = 6u;
 const float WORLD_GI_CELL_SIZE = 32.0;
+const float WORLD_GI_NORMAL_OFFSET = 0.5 * WORLD_GI_CELL_SIZE;
 const vec3 WORLD_GI_LUMA = vec3(0.2126, 0.7152, 0.0722);
 
 layout(std140, binding = BINDING_OBJECT) uniform WorldGIUpdate
@@ -14,7 +16,8 @@ layout(std140, binding = BINDING_OBJECT) uniform WorldGIUpdate
 
 ivec3 WorldGIPhysicalCell(ivec3 worldCell)
 {
-	return worldCell & (WORLD_GI_SIZE - 1);
+	ivec3 rem = worldCell % WORLD_GI_SIZE;
+	return rem + ivec3(lessThan(rem, ivec3(0))) * WORLD_GI_SIZE;
 }
 
 ivec3 WorldGIAbsoluteCell(ivec3 physicalCell)
@@ -32,6 +35,11 @@ bool WorldGIContains(ivec3 worldCell, ivec3 origin)
 uint WorldGILinearIndex(ivec3 cell)
 {
 	return uint(cell.x + WORLD_GI_SIZE.x * (cell.y + WORLD_GI_SIZE.y * cell.z));
+}
+
+uint WorldGIFaceLinearIndex(ivec3 cell, uint face)
+{
+	return WorldGILinearIndex(cell) * WORLD_GI_FACE_COUNT + face;
 }
 
 #endif

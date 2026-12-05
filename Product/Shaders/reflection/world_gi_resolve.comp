@@ -7,29 +7,40 @@ layout(std430, binding = BINDING_TEXTURE0) buffer WorldGIAccumulation
 {
 	uvec4 cells[];
 } accumulation;
-layout(rgba16f, binding = BINDING_TEXTURE1) uniform image3D HistoryVolume;
+layout(rgba16f, binding = BINDING_TEXTURE1) uniform image3D HistoryVolume[6];
+
+#define WORLD_GI_RESOLVE_FACE(F) \
+	do { \
+		uint idx = baseIndex + uint(F); \
+		uvec4 sampleSum = accumulation.cells[idx]; \
+		if (sampleSum.w != 0u) \
+		{ \
+			accumulation.cells[idx] = uvec4(0u); \
+			vec3 irradiance = vec3(sampleSum.xyz) / float(sampleSum.w); \
+			vec4 previous = resident ? imageLoad(HistoryVolume[F], cell) : vec4(0.0); \
+			if (previous.a > 0.0) \
+			{ \
+				irradiance = mix(previous.rgb, irradiance, 0.125); \
+			} \
+			imageStore(HistoryVolume[F], cell, vec4(irradiance, mix(previous.a, 1.0, 0.25))); \
+		} \
+		else if (!resident) \
+		{ \
+			imageStore(HistoryVolume[F], cell, vec4(0.0)); \
+		} \
+	} while (false)
 
 void main()
 {
 	ivec3 cell = ivec3(gl_GlobalInvocationID);
-	uint index = WorldGILinearIndex(cell);
-	uvec4 sampleSum = accumulation.cells[index];
+	uint baseIndex = WorldGILinearIndex(cell) * WORLD_GI_FACE_COUNT;
 	bool resident = worldGI.previousOriginAndReset.w == 0 &&
 		WorldGIContains(WorldGIAbsoluteCell(cell), worldGI.previousOriginAndReset.xyz);
 
-	if (sampleSum.w != 0u)
-	{
-		accumulation.cells[index] = uvec4(0u);
-		vec3 irradiance = vec3(sampleSum.xyz) / float(sampleSum.w);
-		vec4 previous = resident ? imageLoad(HistoryVolume, cell) : vec4(0.0);
-		if (previous.a > 0.0)
-		{
-			irradiance = mix(previous.rgb, irradiance, 0.125);
-		}
-		imageStore(HistoryVolume, cell, vec4(irradiance, mix(previous.a, 1.0, 0.25)));
-	}
-	else if (!resident)
-	{
-		imageStore(HistoryVolume, cell, vec4(0.0));
-	}
+	WORLD_GI_RESOLVE_FACE(0);
+	WORLD_GI_RESOLVE_FACE(1);
+	WORLD_GI_RESOLVE_FACE(2);
+	WORLD_GI_RESOLVE_FACE(3);
+	WORLD_GI_RESOLVE_FACE(4);
+	WORLD_GI_RESOLVE_FACE(5);
 }

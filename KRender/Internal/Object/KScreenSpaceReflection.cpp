@@ -352,7 +352,7 @@ bool KScreenSpaceReflection::CanUseRayQuery(KGPUSceneComputeView& outView, std::
 	{
 		return false;
 	}
-	if (!KRenderGlobal::EnableRayTrace || !KRenderGlobal::EnableGPUScene || !KRenderGlobal::WorldDiffuseGICache.GetVolume().image)
+	if (!KRenderGlobal::EnableRayTrace || !KRenderGlobal::EnableGPUScene || !KRenderGlobal::WorldDiffuseGICache.GetVolume().IsValid())
 	{
 		return false;
 	}
@@ -430,15 +430,18 @@ void KScreenSpaceReflection::BindRTResources(const KGPUSceneComputeView& view, c
 
 	auto& cache = KRenderGlobal::WorldDiffuseGICache;
 	const auto screen = cache.GetScreenInput();
-	if (!m_BoundWorldDiffuseGI || m_BoundDiffuseGI != screen.image)
+	const auto volume = cache.GetVolume();
+	if (m_BoundWorldDiffuseGI != volume.images || m_BoundDiffuseGI != screen.image)
 	{
 		m_RTShadePipeline->BindSampler(27, screen.image ? screen.image : KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET2)->GetFrameBuffer(), cache.GetScreenSampler(), true);
 		m_BoundDiffuseGI = screen.image;
 	}
-	if (!m_BoundWorldDiffuseGI)
+	if (m_BoundWorldDiffuseGI != volume.images)
 	{
-		m_BoundWorldDiffuseGI = cache.GetVolume().image;
-		m_RTShadePipeline->BindSampler(28, m_BoundWorldDiffuseGI, cache.GetVolumeSampler(), false);
+		m_BoundWorldDiffuseGI = volume.images;
+		std::vector<IKFrameBufferPtr> volumeImages(volume.images.begin(), volume.images.end());
+		std::vector<IKSamplerPtr> volumeSamplers(volumeImages.size(), cache.GetVolumeSampler());
+		m_RTShadePipeline->BindSamplers(28, volumeImages, volumeSamplers, false);
 	}
 
 	m_BoundGPUSceneRevision = view.snapshotRevision;
@@ -452,7 +455,7 @@ void KScreenSpaceReflection::BindRTResources(const KGPUSceneComputeView& view, c
 bool KScreenSpaceReflection::EnsureRTPipelines(const KGPUSceneComputeView& view, const std::shared_ptr<KRayTraceScene>& rtScene)
 {
 	const uint32_t rayCount = m_Width * m_Height;
-	const bool worldVolumeChanged = m_BoundWorldDiffuseGI != KRenderGlobal::WorldDiffuseGICache.GetVolume().image;
+	const bool worldVolumeChanged = m_BoundWorldDiffuseGI != KRenderGlobal::WorldDiffuseGICache.GetVolume().images;
 	if (m_RTPipelinesInitialized &&
 		(m_BoundRTTextureCount != view.materialTextureImages->size() ||
 			m_BoundRTOpacityTextureCount != rtScene->GetOpacityTextureImages().size() ||
@@ -553,7 +556,7 @@ void KScreenSpaceReflection::RetireRTResources(bool buffers)
 	Retire(m_RTTracePipeline);
 	Retire(m_RTShadePipeline);
 	m_BoundDiffuseGI.reset();
-	m_BoundWorldDiffuseGI.reset();
+	m_BoundWorldDiffuseGI = {};
 	if (buffers)
 	{
 		Retire(m_RTCompactPipeline);
@@ -705,7 +708,7 @@ void KScreenSpaceReflection::DispatchRTBatches(KRHICommandList& commandList, con
 	}
 	const bool useWorldGI = mainView && cache.IsReady();
 	const auto volume = cache.GetVolume();
-	const glm::vec3 extent = volume.cellSize * glm::vec3(volume.image->GetWidth(), volume.image->GetHeight(), volume.image->GetDepth());
+	const glm::vec3 extent = volume.cellSize * glm::vec3(volume.images[0]->GetWidth(), volume.images[0]->GetHeight(), volume.images[0]->GetDepth());
 	const uint32_t worldFlags = (useWorldGI ? WORLD_GI_ENABLED : 0u) |
 		(screen.reinhard ? WORLD_GI_REINHARD : 0u) |
 		(screen.image ? WORLD_GI_SCREEN_ENABLED : 0u);
@@ -938,7 +941,7 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 			m_BoundRTMappingRevision != rtScene->GetMappingRevision() ||
 			m_BoundRTOpacityRevision != rtScene->GetOpacityRevision() ||
 			m_BoundRayCount != m_Width * m_Height ||
-			m_BoundWorldDiffuseGI != KRenderGlobal::WorldDiffuseGICache.GetVolume().image));
+			m_BoundWorldDiffuseGI != KRenderGlobal::WorldDiffuseGICache.GetVolume().images));
 	if (active && needsPreparation)
 	{
 		// Resource initialization uses the backend's shared upload pool. Finish CPU

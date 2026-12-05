@@ -39,7 +39,8 @@ void main()
 	vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
 	vec3 position = DecodePosition(normalDepth, uv);
 	if (!WorldGIFinite(position)) return;
-	vec3 samplePos = position + normalize(normal) * (0.5 * WORLD_GI_CELL_SIZE);
+	vec3 n = normalize(normal);
+	vec3 samplePos = position + n * WORLD_GI_NORMAL_OFFSET;
 	vec3 sampleCell = floor(samplePos / WORLD_GI_CELL_SIZE);
 	vec3 localCell = sampleCell - vec3(worldGI.originAndPhase.xyz);
 	if (any(lessThan(localCell, vec3(0.0))) || any(greaterThanEqual(localCell, vec3(WORLD_GI_SIZE)))) return;
@@ -57,11 +58,38 @@ void main()
 	vec3 irradiance = mix(lumaIrr, gi / max(albedo, vec3(0.05)), smoothstep(0.05, 0.20, albedo));
 	irradiance = clamp(irradiance, vec3(0.0), vec3(16.0));
 
-	uint weight = max(1u, uint(round(lumaAlb * float(worldGI.injectionParams.x))));
-	uvec3 weighted = uvec3(round(irradiance * float(weight)));
-	uint index = WorldGILinearIndex(WorldGIPhysicalCell(ivec3(sampleCell)));
-	atomicAdd(accumulation.cells[index].x, weighted.x);
-	atomicAdd(accumulation.cells[index].y, weighted.y);
-	atomicAdd(accumulation.cells[index].z, weighted.z);
-	atomicAdd(accumulation.cells[index].w, weight);
+	ivec3 physCell = WorldGIPhysicalCell(ivec3(sampleCell));
+	vec3 n2 = n * n;
+	float baseWeight = lumaAlb * float(worldGI.injectionParams.x);
+
+	if (n2.x > 1e-3)
+	{
+		uint w = max(1u, uint(round(baseWeight * n2.x)));
+		uvec3 weighted = uvec3(round(irradiance * float(w)));
+		uint idx = WorldGIFaceLinearIndex(physCell, (n.x >= 0.0) ? 0u : 1u);
+		atomicAdd(accumulation.cells[idx].x, weighted.x);
+		atomicAdd(accumulation.cells[idx].y, weighted.y);
+		atomicAdd(accumulation.cells[idx].z, weighted.z);
+		atomicAdd(accumulation.cells[idx].w, w);
+	}
+	if (n2.y > 1e-3)
+	{
+		uint w = max(1u, uint(round(baseWeight * n2.y)));
+		uvec3 weighted = uvec3(round(irradiance * float(w)));
+		uint idx = WorldGIFaceLinearIndex(physCell, (n.y >= 0.0) ? 2u : 3u);
+		atomicAdd(accumulation.cells[idx].x, weighted.x);
+		atomicAdd(accumulation.cells[idx].y, weighted.y);
+		atomicAdd(accumulation.cells[idx].z, weighted.z);
+		atomicAdd(accumulation.cells[idx].w, w);
+	}
+	if (n2.z > 1e-3)
+	{
+		uint w = max(1u, uint(round(baseWeight * n2.z)));
+		uvec3 weighted = uvec3(round(irradiance * float(w)));
+		uint idx = WorldGIFaceLinearIndex(physCell, (n.z >= 0.0) ? 4u : 5u);
+		atomicAdd(accumulation.cells[idx].x, weighted.x);
+		atomicAdd(accumulation.cells[idx].y, weighted.y);
+		atomicAdd(accumulation.cells[idx].z, weighted.z);
+		atomicAdd(accumulation.cells[idx].w, w);
+	}
 }
