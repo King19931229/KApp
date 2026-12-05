@@ -279,6 +279,11 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 			KScopedDrawStatsStage statsStage(m_RHICommandList, giStage);
 			KRenderGlobal::ClipmapVoxilzer.UpdateFrame(m_RHICommandList);
 		}
+		const bool mainView = window == KRenderGlobal::MainWindow;
+		if (mainView)
+		{
+			KRenderGlobal::WorldDiffuseGICache.Update(m_RHICommandList, m_Scene, *m_Camera, KRenderGlobal::ScreenSpaceReflection.UsesPrimaryGI());
+		}
 		KRenderGlobal::CascadedShadowMap.UpdateMask(m_RHICommandList);
 		{
 			KScopedDrawStatsStage statsStage(m_RHICommandList, postProcessStage);
@@ -287,7 +292,7 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 				KScopedDrawStatsStage hiZStats(m_RHICommandList, hiZStage);
 				KRenderGlobal::HiZBuffer.Construct(m_RHICommandList);
 			}
-			KRenderGlobal::ScreenSpaceReflection.Execute(m_RHICommandList);
+			KRenderGlobal::ScreenSpaceReflection.Execute(m_RHICommandList, mainView);
 		}
 	}
 	m_RHICommandList.EndRecord();
@@ -398,6 +403,7 @@ bool KRenderer::Init(const KRendererInitContext& initContext)
 
 	KRenderGlobal::VolumetricFog.Init(64, 64, 128, (camera->GetFar() - camera->GetNear()) * 0.5f, width, height, camera);
 
+	ASSERT_RESULT(KRenderGlobal::WorldDiffuseGICache.Init());
 	KRenderGlobal::ScreenSpaceReflection.Init(width, height, 0.5f, false);
 
 	KRenderGlobal::DepthOfField.Init(width, height, 0.5f);
@@ -544,10 +550,11 @@ bool KRenderer::UnInit()
 	KRenderGlobal::ShadowMap.UnInit();
 	KRenderGlobal::CascadedShadowMap.UnInit();
 	KRenderGlobal::RTAO.UnInit();
+	KRenderGlobal::ScreenSpaceReflection.UnInit();
+	KRenderGlobal::WorldDiffuseGICache.UnInit();
 	KRenderGlobal::Voxilzer.UnInit();
 	KRenderGlobal::ClipmapVoxilzer.UnInit();
 	KRenderGlobal::VolumetricFog.UnInit();
-	KRenderGlobal::ScreenSpaceReflection.UnInit();
 	KRenderGlobal::DepthOfField.UnInit();
 
 	KRenderGlobal::RayTraceManager.UnInit();

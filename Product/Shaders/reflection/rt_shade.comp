@@ -58,6 +58,9 @@ layout(std140, binding = 19) uniform RTShadeParams
 	vec4 lodAndIBLParams;          // x = explicitLodOverride (<0 uses ray cone), y = iblDiffuseFactor, z = envMipScale, w = instanceMappingCount
 	ReflectionFrameParams frame;
 	uvec4 batchInfo; // compact-list base, intersection capacity, reserved
+	vec4 worldGIOriginAndCellSize;
+	vec4 worldGIInvExtentAndFlags;
+	vec4 worldGIOptions; // x = fallback diffuse IBL factor, yzw = grid maximum
 } shadeParams;
 
 #define REFLECTION_PACKING_DIAGNOSTICS_BINDING 20
@@ -76,7 +79,12 @@ layout(binding = 25) uniform sampler2D SceneColor;
 layout(binding = 26) uniform sampler2D GBuffer1;
 
 layout(binding = 27) uniform sampler2D DiffuseGI;
+layout(binding = 28) uniform sampler3D WorldDiffuseGI;
 #include "reflection/reflection_reconstruct.h"
+
+const uint WORLD_GI_ENABLED = 1u << 0u;
+const uint WORLD_GI_REINHARD = 1u << 1u;
+const uint WORLD_GI_SCREEN_ENABLED = 1u << 2u;
 
 vec3 SanitizeRadiance(vec3 c)
 {
@@ -145,9 +153,8 @@ bool TryGetScreenSurface(vec3 worldPos, vec3 geoNormal, out vec2 uv, out ivec2 g
 	return true;
 }
 
-vec3 SampleDiffuseGICache(vec3 worldPos, vec3 geoNormal, float metallic)
+vec3 SampleDiffuseGICache(vec3 worldPos, vec3 geoNormal)
 {
-	if (metallic >= 0.99) return vec3(0.0);
 	vec2 uv;
 	ivec2 gbPx;
 	if (!TryGetScreenSurface(worldPos, geoNormal, uv, gbPx))
@@ -157,6 +164,58 @@ vec3 SampleDiffuseGICache(vec3 worldPos, vec3 geoNormal, float metallic)
 	ivec2 giSize = textureSize(DiffuseGI, 0);
 	ivec2 giPx = clamp(ivec2(uv * vec2(giSize)), ivec2(0), giSize - ivec2(1));
 	return SanitizeRadiance(texelFetch(DiffuseGI, giPx, 0).rgb);
+}
+
+vec4 SampleWorldDiffuseGI(vec3 worldPos, vec3 geoNormal)
+{
+	float cellSize = shadeParams.worldGIOriginAndCellSize.w;
+	vec3 samplePos = worldPos + geoNormal * (0.5 * cellSize);
+	vec3 edge = min(samplePos - shadeParams.worldGIOriginAndCellSize.xyz, shadeParams.worldGIOptions.yzw - samplePos);
+	float edgeCells = min(edge.x, min(edge.y, edge.z)) / cellSize;
+	if (edgeCells <= 0.5) return vec4(0.0);
+
+	vec3 uvw = fract(samplePos * shadeParams.worldGIInvExtentAndFlags.xyz);
+	vec4 s = textureLod(WorldDiffuseGI, uvw, 0.0);
+	float coverageFade = smoothstep(0.5, 2.0, edgeCells);
+	float worldWeight = smoothstep(0.0, 0.125, s.a) * coverageFade;
+	return vec4(SanitizeRadiance(s.rgb) / max(s.a, 1e-4), worldWeight);
+}
+
+void ApplyPrimaryDiffuseGI(vec3 worldPos, vec3 geoNormal, MaterialSurface material, inout LightingInputs lighting)
+{
+	if (material.metallic >= 0.99) return;
+	uint flags = uint(shadeParams.worldGIInvExtentAndFlags.w);
+	if ((flags & WORLD_GI_ENABLED) == 0u)
+	{
+		lighting.indirectGI = SampleDiffuseGICache(worldPos, geoNormal);
+		return;
+	}
+
+	vec3 screenGI = vec3(0.0);
+	float screenWeight = 0.0;
+	vec2 uv;
+	ivec2 gbPx;
+	if ((flags & WORLD_GI_SCREEN_ENABLED) != 0u && TryGetScreenSurface(worldPos, geoNormal, uv, gbPx))
+	{
+		vec2 edge = min(uv, vec2(1.0) - uv);
+		screenWeight = smoothstep(0.002, 0.04, min(edge.x, edge.y));
+		screenGI = SanitizeRadiance(textureLod(DiffuseGI, uv, 0.0).rgb);
+	}
+	if (screenWeight >= 1.0)
+	{
+		lighting.indirectGI = screenGI;
+		return;
+	}
+
+	vec4 world = SampleWorldDiffuseGI(worldPos, geoNormal);
+	vec3 worldGI = world.rgb * material.baseColor;
+	if ((flags & WORLD_GI_REINHARD) != 0u)
+	{
+		worldGI /= worldGI + vec3(1.0);
+	}
+	lighting.indirectGI = mix(worldGI * world.a, screenGI, screenWeight);
+	float giConf = clamp(screenWeight + (1.0 - screenWeight) * world.a, 0.0, 1.0);
+	lighting.iblDiffuseFactor = mix(shadeParams.worldGIOptions.x, lighting.iblDiffuseFactor, giConf);
 }
 
 bool TrySampleSceneColorCache(vec3 worldPos, vec3 geoNormal, out vec3 outRadiance)
@@ -555,11 +614,13 @@ void main()
 		}
 		lighting.integratedBRDF = textureLod(IntegrateBRDFMap, vec2(NdotV, material.roughness), 0.0).rg;
 		bool primaryIsAlphaBlend = IsMaterialAlphaBlend(recon.materialInput.materialID);
-		lighting.indirectGI = (usePrimaryGI && !primaryIsAlphaBlend)
-			? SampleDiffuseGICache(recon.materialInput.worldPos, recon.materialInput.geometricNormal, material.metallic)
-			: vec3(0.0);
+		lighting.indirectGI = vec3(0.0);
 		lighting.ao = material.ao;
 		lighting.iblDiffuseFactor = shadeParams.lodAndIBLParams.y;
+		if (usePrimaryGI && !primaryIsAlphaBlend)
+		{
+			ApplyPrimaryDiffuseGI(recon.materialInput.worldPos, recon.materialInput.geometricNormal, material, lighting);
+		}
 
 		vec3 outLi = (debugMode == RT_SHADE_DEBUG_SUN_VISIBILITY)
 			? vec3(sunVisibility)

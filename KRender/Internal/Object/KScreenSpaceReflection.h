@@ -163,6 +163,7 @@ protected:
 	bool m_DiagnosticsReadable;
 	bool m_HistoryDebug;
 	IKFrameBufferPtr m_BoundDiffuseGI;
+	IKFrameBufferPtr m_BoundWorldDiffuseGI;
 	KRTDebugDrawer m_DebugDrawer;
 
 	IKRenderTargetPtr GetBlurTarget(uint32_t index) const { return index == 0 ? m_ResolvedColorTarget : m_TempFinalMomentsTarget; }
@@ -179,7 +180,7 @@ protected:
 	bool CanUseRayQuery(KGPUSceneComputeView& outView, std::shared_ptr<KRayTraceScene>& outRTScene, bool& supported) const;
 	bool EnsureRTPipelines(const KGPUSceneComputeView& view, const std::shared_ptr<KRayTraceScene>& rtScene);
 	void BindRTResources(const KGPUSceneComputeView& view, const std::shared_ptr<KRayTraceScene>& rtScene);
-	void DispatchRTBatches(KRHICommandList& commandList, const KCamera& camera, const std::shared_ptr<KRayTraceScene>& rtScene, const KReflectionFrameParams& frame);
+	void DispatchRTBatches(KRHICommandList& commandList, const KCamera& camera, const std::shared_ptr<KRayTraceScene>& rtScene, const KReflectionFrameParams& frame, bool mainView);
 	void DispatchClearCompose(KRHICommandList& commandList);
 
 public:
@@ -218,7 +219,8 @@ public:
 	bool Resize(uint32_t width, uint32_t height);
 
 	bool DebugRender(IKRenderPassPtr renderPass, KRHICommandList& commandList);
-	bool Execute(KRHICommandList& commandList);
+	bool Execute(KRHICommandList& commandList, bool mainView = true);
+	bool UsesPrimaryGI() const;
 
 	IKRenderTargetPtr GetAOTarget() { return m_ComposeTarget; }
 };

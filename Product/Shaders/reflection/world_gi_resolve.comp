@@ -1,0 +1,35 @@
+#include "binding_generate_code.h"
+#include "reflection/world_gi_common.h"
+
+layout(local_size_x = 8, local_size_y = 4, local_size_z = 4) in;
+
+layout(std430, binding = BINDING_TEXTURE0) buffer WorldGIAccumulation
+{
+	uvec4 cells[];
+} accumulation;
+layout(rgba16f, binding = BINDING_TEXTURE1) uniform image3D HistoryVolume;
+
+void main()
+{
+	ivec3 cell = ivec3(gl_GlobalInvocationID);
+	uint index = WorldGILinearIndex(cell);
+	uvec4 sampleSum = accumulation.cells[index];
+	bool resident = worldGI.previousOriginAndReset.w == 0 &&
+		WorldGIContains(WorldGIAbsoluteCell(cell), worldGI.previousOriginAndReset.xyz);
+
+	if (sampleSum.w != 0u)
+	{
+		accumulation.cells[index] = uvec4(0u);
+		vec3 irradiance = vec3(sampleSum.xyz) / float(sampleSum.w);
+		vec4 previous = resident ? imageLoad(HistoryVolume, cell) : vec4(0.0);
+		if (previous.a > 0.0)
+		{
+			irradiance = mix(previous.rgb, irradiance, 0.125);
+		}
+		imageStore(HistoryVolume, cell, vec4(irradiance, mix(previous.a, 1.0, 0.25)));
+	}
+	else if (!resident)
+	{
+		imageStore(HistoryVolume, cell, vec4(0.0));
+	}
+}

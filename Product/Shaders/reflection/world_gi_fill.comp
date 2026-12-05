@@ -1,0 +1,47 @@
+#include "binding_generate_code.h"
+#include "reflection/world_gi_common.h"
+
+layout(local_size_x = 8, local_size_y = 4, local_size_z = 4) in;
+
+layout(rgba16f, binding = BINDING_TEXTURE0) readonly uniform image3D HistoryVolume;
+layout(rgba16f, binding = BINDING_TEXTURE1) writeonly uniform image3D RenderVolume;
+
+const ivec3 AXIAL_NEIGHBORS[6] = ivec3[6](
+	ivec3(-1, 0, 0), ivec3(1, 0, 0),
+	ivec3(0, -1, 0), ivec3(0, 1, 0),
+	ivec3(0, 0, -1), ivec3(0, 0, 1));
+
+void main()
+{
+	ivec3 cell = ivec3(gl_GlobalInvocationID);
+	vec4 value = imageLoad(HistoryVolume, cell);
+	if (value.a < 0.25)
+	{
+		ivec3 worldCell = WorldGIAbsoluteCell(cell);
+		vec3 irradiance = vec3(0.0);
+		float weight = 0.0;
+		float confidence = 0.0;
+		float minLuma = 16.0;
+		float maxLuma = 0.0;
+		for (int i = 0; i < 6; ++i)
+		{
+			ivec3 neighbor = worldCell + AXIAL_NEIGHBORS[i];
+			if (!WorldGIContains(neighbor, worldGI.originAndPhase.xyz)) continue;
+			vec4 sampleValue = imageLoad(HistoryVolume, WorldGIPhysicalCell(neighbor));
+			if (sampleValue.a < 0.25) continue;
+
+			irradiance += sampleValue.rgb * sampleValue.a;
+			weight += sampleValue.a;
+			confidence = max(confidence, sampleValue.a);
+			float luma = dot(sampleValue.rgb, WORLD_GI_LUMA);
+			minLuma = min(minLuma, luma);
+			maxLuma = max(maxLuma, luma);
+		}
+		// Leave gaps between strongly different surfaces unfilled.
+		if (weight > 0.0 && maxLuma <= max(0.04, 4.0 * minLuma))
+		{
+			value = vec4(irradiance / weight, 0.85 * confidence);
+		}
+	}
+	imageStore(RenderVolume, cell, vec4(value.rgb * value.a, value.a));
+}

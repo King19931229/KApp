@@ -1,0 +1,67 @@
+#include "public.h"
+#include "shading/gbuffer.h"
+#include "reflection/world_gi_common.h"
+
+layout(local_size_x = 8, local_size_y = 8) in;
+
+layout(binding = BINDING_TEXTURE0) uniform sampler2D GBuffer0;
+layout(binding = BINDING_TEXTURE1) uniform sampler2D GBuffer2;
+layout(binding = BINDING_TEXTURE2) uniform sampler2D GBuffer3;
+layout(binding = BINDING_TEXTURE3) uniform sampler2D DiffuseGI;
+layout(std430, binding = BINDING_TEXTURE4) buffer WorldGIAccumulation
+{
+	uvec4 cells[];
+} accumulation;
+
+bool WorldGIFinite(vec3 value)
+{
+	return !any(isnan(value)) && !any(isinf(value));
+}
+
+void main()
+{
+	int phase = worldGI.originAndPhase.w;
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) * 4 + ivec2(phase & 3, phase >> 2);
+	ivec2 size = textureSize(GBuffer0, 0);
+	if (any(greaterThanEqual(pixel, size))) return;
+
+	vec4 normalDepth = texelFetch(GBuffer0, pixel, 0);
+	float depth = DecodeDepth(normalDepth);
+	vec3 normal = DecodeNormal(normalDepth);
+	if (!(depth >= 0.0 && depth < 0.9999) || !WorldGIFinite(normal) || dot(normal, normal) < 1e-6) return;
+
+	vec3 albedo = DecodeBaseColor(texelFetch(GBuffer2, pixel, 0));
+	float metallic = DecodeMetal(texelFetch(GBuffer3, pixel, 0));
+	if (!WorldGIFinite(albedo) || max(albedo.r, max(albedo.g, albedo.b)) < 0.05 ||
+		isnan(metallic) || isinf(metallic) || (metallic > 0.9 && global.miscs[1] == 0u)) return;
+	albedo = clamp(albedo, vec3(0.0), vec3(1.0));
+
+	vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+	vec3 position = DecodePosition(normalDepth, uv);
+	if (!WorldGIFinite(position)) return;
+	vec3 samplePos = position + normalize(normal) * (0.5 * WORLD_GI_CELL_SIZE);
+	vec3 sampleCell = floor(samplePos / WORLD_GI_CELL_SIZE);
+	vec3 localCell = sampleCell - vec3(worldGI.originAndPhase.xyz);
+	if (any(lessThan(localCell, vec3(0.0))) || any(greaterThanEqual(localCell, vec3(WORLD_GI_SIZE)))) return;
+
+	vec3 gi = textureLod(DiffuseGI, uv, 0.0).rgb;
+	if (!WorldGIFinite(gi)) return;
+	gi = max(gi, vec3(0.0));
+	if (worldGI.injectionParams.y != 0u)
+	{
+		gi = min(gi, vec3(0.95));
+		gi /= vec3(1.0) - gi;
+	}
+	float lumaAlb = max(dot(albedo, WORLD_GI_LUMA), 0.08);
+	vec3 lumaIrr = vec3(dot(gi, WORLD_GI_LUMA) / lumaAlb);
+	vec3 irradiance = mix(lumaIrr, gi / max(albedo, vec3(0.05)), smoothstep(0.05, 0.20, albedo));
+	irradiance = clamp(irradiance, vec3(0.0), vec3(16.0));
+
+	uint weight = max(1u, uint(round(lumaAlb * float(worldGI.injectionParams.x))));
+	uvec3 weighted = uvec3(round(irradiance * float(weight)));
+	uint index = WorldGILinearIndex(WorldGIPhysicalCell(ivec3(sampleCell)));
+	atomicAdd(accumulation.cells[index].x, weighted.x);
+	atomicAdd(accumulation.cells[index].y, weighted.y);
+	atomicAdd(accumulation.cells[index].z, weighted.z);
+	atomicAdd(accumulation.cells[index].w, weight);
+}

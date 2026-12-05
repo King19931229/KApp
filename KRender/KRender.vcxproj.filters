@@ -534,6 +534,9 @@
     <ClInclude Include="Internal\Object\KScreenSpaceReflection.h">
       <Filter>Internal\Object</Filter>
     </ClInclude>
+    <ClInclude Include="Internal\Object\KWorldDiffuseGICache.h">
+      <Filter>Internal\Object</Filter>
+    </ClInclude>
     <ClInclude Include="Internal\Object\KDepthOfField.h">
       <Filter>Internal\Object</Filter>
     </ClInclude>
@@ -934,6 +937,9 @@
       <Filter>Internal\Object</Filter>
     </ClCompile>
     <ClCompile Include="Internal\Object\KScreenSpaceReflection.cpp">
+      <Filter>Internal\Object</Filter>
+    </ClCompile>
+    <ClCompile Include="Internal\Object\KWorldDiffuseGICache.cpp">
       <Filter>Internal\Object</Filter>
     </ClCompile>
     <ClCompile Include="Internal\Object\KDepthOfField.cpp">

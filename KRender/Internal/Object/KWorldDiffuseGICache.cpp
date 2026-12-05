@@ -1,0 +1,234 @@
+#include "KWorldDiffuseGICache.h"
+#include "Internal/KConstantGlobal.h"
+#include "Internal/KRenderGlobal.h"
+#include "Publish/KCamera.h"
+#include <cmath>
+#include <limits>
+
+namespace
+{
+	constexpr uint32_t GRID_X = 64;
+	constexpr uint32_t GRID_Y = 32;
+	constexpr uint32_t GRID_Z = 64;
+	constexpr float CELL_SIZE = 32.0f;
+	constexpr PixelFormat VOLUME_FORMAT = PF_R16G16B16A16_FLOAT;
+
+	struct WorldGIUpdateGPU
+	{
+		glm::ivec4 originAndPhase;
+		glm::ivec4 previousOriginAndReset;
+		glm::uvec4 injectionParams;
+	};
+	static_assert(sizeof(WorldGIUpdateGPU) == 48 && offsetof(WorldGIUpdateGPU, injectionParams) == 32, "World GI update ABI mismatch");
+
+	uint32_t DivideRoundUp(uint32_t value, uint32_t divisor)
+	{
+		return (value + divisor - 1) / divisor;
+	}
+}
+
+KWorldDiffuseGICache::ScreenInput KWorldDiffuseGICache::GetScreenInput()
+{
+	IKRenderTargetPtr target;
+	const bool reinhard = KRenderGlobal::GIMethod == KRenderGlobal::SVO_GI;
+	if (reinhard && KRenderGlobal::Voxilzer.GetEnable())
+	{
+		target = KRenderGlobal::Voxilzer.GetFinalMask();
+	}
+	else if (KRenderGlobal::GIMethod == KRenderGlobal::CLIPMAP_GI && KRenderGlobal::ClipmapVoxilzer.GetEnable())
+	{
+		target = KRenderGlobal::ClipmapVoxilzer.GetFinalMask();
+	}
+	return { target ? target->GetFrameBuffer() : nullptr, reinhard };
+}
+
+bool KWorldDiffuseGICache::Init()
+{
+	auto* device = KRenderGlobal::RenderDevice;
+	std::vector<glm::uvec4> zeros(GRID_X * GRID_Y * GRID_Z, glm::uvec4(0));
+	if (!device->CreateStorageBuffer(m_Accumulation) ||
+		!m_Accumulation->InitMemory(zeros.size() * sizeof(zeros[0]), zeros.data()) ||
+		!m_Accumulation->InitDevice(false, false, true) ||
+		!device->CreateRenderTarget(m_HistoryVolume) ||
+		!m_HistoryVolume->InitFromStorage3D(GRID_X, GRID_Y, GRID_Z, 1, VOLUME_FORMAT) ||
+		!device->CreateRenderTarget(m_RenderVolume) ||
+		!m_RenderVolume->InitFromStorage3D(GRID_X, GRID_Y, GRID_Z, 1, VOLUME_FORMAT))
+	{
+		UnInit();
+		return false;
+	}
+	m_Accumulation->SetDebugName("WorldGI_Accumulation");
+	m_HistoryVolume->GetFrameBuffer()->SetDebugName("WorldGI_History");
+	m_RenderVolume->GetFrameBuffer()->SetDebugName("WorldGI_Render");
+
+	KSamplerDescription sampler;
+	sampler.minFilter = sampler.magFilter = FM_LINEAR;
+	sampler.addressU = sampler.addressV = sampler.addressW = AM_REPEAT;
+	KRenderGlobal::SamplerManager.Acquire(sampler, m_VolumeSampler);
+	sampler.addressU = sampler.addressV = sampler.addressW = AM_CLAMP_TO_EDGE;
+	KRenderGlobal::SamplerManager.Acquire(sampler, m_ScreenSampler);
+
+	device->CreateComputePipeline(m_InjectPipeline);
+	device->CreateComputePipeline(m_ResolvePipeline);
+	device->CreateComputePipeline(m_FillPipeline);
+
+	auto screen = GetScreenInput();
+	auto material = KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET2)->GetFrameBuffer();
+	BindInjectImages({
+		KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0)->GetFrameBuffer(),
+		material,
+		KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET3)->GetFrameBuffer(),
+		screen.image ? screen.image : material
+	});
+	m_InjectPipeline->BindUniformBuffer(SHADER_BINDING_CAMERA, KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_CAMERA));
+	m_InjectPipeline->BindUniformBuffer(SHADER_BINDING_GLOBAL, KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_GLOBAL));
+	m_InjectPipeline->BindDynamicUniformBuffer(SHADER_BINDING_OBJECT);
+	m_InjectPipeline->BindStorageBuffer(SHADER_BINDING_TEXTURE4, m_Accumulation, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, false);
+
+	m_ResolvePipeline->BindDynamicUniformBuffer(SHADER_BINDING_OBJECT);
+	m_ResolvePipeline->BindStorageBuffer(SHADER_BINDING_TEXTURE0, m_Accumulation, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, false);
+	m_ResolvePipeline->BindStorageImage(SHADER_BINDING_TEXTURE1, m_HistoryVolume->GetFrameBuffer(), VOLUME_FORMAT, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, 0, false);
+
+	m_FillPipeline->BindDynamicUniformBuffer(SHADER_BINDING_OBJECT);
+	m_FillPipeline->BindStorageImage(SHADER_BINDING_TEXTURE0, m_HistoryVolume->GetFrameBuffer(), VOLUME_FORMAT, COMPUTE_RESOURCE_IN, 0, false);
+	m_FillPipeline->BindStorageImage(SHADER_BINDING_TEXTURE1, m_RenderVolume->GetFrameBuffer(), VOLUME_FORMAT, COMPUTE_RESOURCE_OUT, 0, false);
+
+	KShaderCompileEnvironment env;
+	env.enableSourceDebug = false;
+	if (!m_InjectPipeline->Init("reflection/world_gi_inject.comp", env, false) ||
+		!m_ResolvePipeline->Init("reflection/world_gi_resolve.comp", env, false) ||
+		!m_FillPipeline->Init("reflection/world_gi_fill.comp", env, false))
+	{
+		UnInit();
+		return false;
+	}
+	m_InjectPipeline->SetDebugName("WorldGI_Inject");
+	m_ResolvePipeline->SetDebugName("WorldGI_Resolve");
+	m_FillPipeline->SetDebugName("WorldGI_Fill");
+	m_SceneObserver = [this](EntitySceneOp op, IKEntity*)
+	{
+		if (op == ESO_ADD || op == ESO_REMOVE) m_HistoryValid = false;
+	};
+	KRenderGlobal::Scene.RegisterEntityObserver(&m_SceneObserver);
+	return true;
+}
+
+void KWorldDiffuseGICache::UnInit()
+{
+	if (m_SceneObserver)
+	{
+		KRenderGlobal::Scene.UnRegisterEntityObserver(&m_SceneObserver);
+		m_SceneObserver = {};
+	}
+	SAFE_UNINIT(m_InjectPipeline);
+	SAFE_UNINIT(m_ResolvePipeline);
+	SAFE_UNINIT(m_FillPipeline);
+	SAFE_UNINIT(m_Accumulation);
+	SAFE_UNINIT(m_HistoryVolume);
+	SAFE_UNINIT(m_RenderVolume);
+	m_ScreenSampler.Release();
+	m_VolumeSampler.Release();
+	m_BoundInjectImages = {};
+	m_ProviderVolume = {};
+	m_Scene = nullptr;
+	m_Camera = nullptr;
+	m_HistoryValid = false;
+}
+
+void KWorldDiffuseGICache::BindInjectImages(const std::array<IKFrameBufferPtr, 4>& images)
+{
+	for (uint32_t index = 0; index < images.size(); ++index)
+	{
+		if (images[index] != m_BoundInjectImages[index])
+		{
+			m_InjectPipeline->BindSampler(SHADER_BINDING_TEXTURE0 + index, images[index],
+				index == 3 ? GetScreenSampler() : KRenderGlobal::GBuffer.GetSampler(), true);
+		}
+	}
+	m_BoundInjectImages = images;
+}
+
+bool KWorldDiffuseGICache::SetProviderVolume(const Volume& volume)
+{
+	if (volume.image && (!std::isfinite(volume.cellSize) || volume.cellSize <= 0.0f ||
+		!std::isfinite(volume.origin.x) || !std::isfinite(volume.origin.y) || !std::isfinite(volume.origin.z) ||
+		volume.image->GetWidth() == 0 || volume.image->GetHeight() == 0 || volume.image->GetDepth() <= 1))
+	{
+		return false;
+	}
+	if (volume.image != m_ProviderVolume.image)
+	{
+		m_HistoryValid = false;
+	}
+	m_ProviderVolume = volume;
+	return true;
+}
+
+KWorldDiffuseGICache::Volume KWorldDiffuseGICache::GetVolume() const
+{
+	if (m_ProviderVolume.image)
+	{
+		return m_ProviderVolume;
+	}
+	return { m_RenderVolume ? m_RenderVolume->GetFrameBuffer() : nullptr, glm::vec3(m_OriginCell) * CELL_SIZE, CELL_SIZE };
+}
+
+void KWorldDiffuseGICache::Update(KRHICommandList& commandList, const IKRenderScene* scene, const KCamera& camera, bool enabled)
+{
+	auto screen = GetScreenInput();
+	if (!enabled || !m_InjectPipeline || !screen.image || m_ProviderVolume.image)
+	{
+		m_HistoryValid = false;
+		return;
+	}
+
+	const auto position = camera.GetPosition();
+	const auto forward = camera.GetForward();
+	const auto delta = position - m_CameraPosition;
+	const bool reset = !m_HistoryValid || m_Scene != scene || m_Camera != &camera || m_Reinhard != screen.reinhard ||
+		glm::dot(delta, delta) > (4 * CELL_SIZE) * (4 * CELL_SIZE) || glm::dot(forward, m_CameraForward) < 0.707107f;
+	const auto origin = glm::ivec3(glm::floor(position / CELL_SIZE)) - glm::ivec3(GRID_X / 2, GRID_Y / 2, GRID_Z / 2);
+
+	const std::array<IKFrameBufferPtr, 4> images = {
+		KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0)->GetFrameBuffer(),
+		KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET2)->GetFrameBuffer(),
+		KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET3)->GetFrameBuffer(),
+		screen.image
+	};
+	if (images != m_BoundInjectImages)
+	{
+		commandList.Flush(RHICommandFlush::FlushRHIThread);
+		BindInjectImages(images);
+	}
+
+	const uint32_t width = DivideRoundUp(images[0]->GetWidth(), 4);
+	const uint32_t height = DivideRoundUp(images[0]->GetHeight(), 4);
+	const uint64_t maximumSamples = uint64_t(width) * height;
+	if (maximumSamples == 0) return;
+	// Even a single cell receiving the whole frame cannot overflow a channel.
+	const uint32_t fixedScale = uint32_t(std::min(uint64_t(512), std::numeric_limits<uint32_t>::max() / (maximumSamples * 16)));
+	if (fixedScale == 0) return;
+	const WorldGIUpdateGPU params{
+		glm::ivec4(origin, int(KRenderGlobal::CurrentFrameNum % 16)),
+		glm::ivec4(m_OriginCell, reset ? 1 : 0),
+		glm::uvec4(fixedScale, screen.reinhard ? 1u : 0u, 0, 0)
+	};
+	KDynamicConstantBufferUsage usage;
+	usage.binding = SHADER_BINDING_OBJECT;
+	usage.range = sizeof(params);
+	if (!KRenderGlobal::DynamicConstantBufferManager.Alloc(&params, usage)) return;
+
+	commandList.BeginDebugMarker("WorldGI", glm::vec4(0.4f, 0.8f, 0.4f, 1.0f));
+	commandList.Execute(m_InjectPipeline, DivideRoundUp(width, 8), DivideRoundUp(height, 8), 1, &usage);
+	commandList.Execute(m_ResolvePipeline, GRID_X / 8, GRID_Y / 4, GRID_Z / 4, &usage);
+	commandList.Execute(m_FillPipeline, GRID_X / 8, GRID_Y / 4, GRID_Z / 4, &usage);
+	commandList.EndDebugMarker();
+
+	m_OriginCell = origin;
+	m_CameraPosition = position;
+	m_CameraForward = forward;
+	m_Camera = &camera;
+	m_Scene = scene;
+	m_Reinhard = screen.reinhard;
+	m_HistoryValid = true;
+}

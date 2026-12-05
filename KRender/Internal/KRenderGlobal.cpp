@@ -41,6 +41,7 @@ namespace KRenderGlobal
 	KClipmapVoxilzer ClipmapVoxilzer;
 	KVolumetricFog VolumetricFog;
 	KScreenSpaceReflection ScreenSpaceReflection;
+	KWorldDiffuseGICache WorldDiffuseGICache;
 	KDepthOfField DepthOfField;
 
 	KQuadDataProvider QuadDataProvider;
