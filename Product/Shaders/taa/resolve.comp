@@ -1,0 +1,310 @@
+#include "taa/common.h"
+#include "taa/resolve_config.h"
+
+layout(local_size_x = TAA_GROUP_X, local_size_y = TAA_GROUP_Y, local_size_z = 1) in;
+layout(std140, binding = 0) uniform CameraInfo
+{
+#include "camera_fields.h"
+} camera;
+layout(binding = 1) uniform sampler2D SceneColor;
+layout(binding = 2) uniform sampler2D GBuffer0;
+layout(binding = 3) uniform sampler2D Motion;
+layout(binding = 4) uniform sampler2D SceneDepth;
+layout(binding = 5) uniform sampler2D Reactive;
+layout(binding = 6) uniform sampler2D HistoryColor;
+layout(binding = 7) uniform sampler2D HistoryDepth;
+layout(binding = 8, rgba16f) uniform writeonly image2D OutColor;
+layout(binding = 9, r32f) uniform writeonly image2D OutDepth;
+layout(binding = 11, rgba16f) uniform writeonly image2D OutDiagnostics;
+layout(std140, binding = 10) uniform ResolveParams
+{
+	vec4 resolve; // gamma, minimum current weight, history valid, dt
+	vec4 debug;
+} params;
+
+// A representative may move one texel from the output pixel; its 3x3 support
+// therefore needs a two-texel halo. All invocations load before the bounds exit.
+const int TILE_WIDTH = TAA_GROUP_X + 2 * TAA_TILE_HALO;
+const int TILE_HEIGHT = TAA_GROUP_Y + 2 * TAA_TILE_HALO;
+const int TILE_PIXELS = TILE_WIDTH * TILE_HEIGHT;
+shared vec4 tileColor[TILE_PIXELS]; // Safe RGB, finite input flag.
+shared vec4 tileMotion[TILE_PIXELS];
+shared vec2 tileSurface[TILE_PIXELS]; // View depth, reactive coverage.
+
+ivec2 ClampPixel(ivec2 p) { return clamp(p, ivec2(0), textureSize(SceneDepth, 0) - 1); }
+ivec2 TileOrigin() { return ivec2(gl_WorkGroupID.xy) * ivec2(TAA_GROUP_X, TAA_GROUP_Y) - TAA_TILE_HALO; }
+int TileIndex(ivec2 p)
+{
+	ivec2 local = p - TileOrigin();
+	return local.y * TILE_WIDTH + local.x;
+}
+vec4 CurrentColor(ivec2 p) { return tileColor[TileIndex(p)]; }
+vec4 CurrentMotion(ivec2 p) { return tileMotion[TileIndex(p)]; }
+float CurrentReactive(ivec2 p) { return tileSurface[TileIndex(p)].y; }
+float CurrentViewDepth(ivec2 p) { return tileSurface[TileIndex(p)].x; }
+
+float ReconstructViewDepth(ivec2 pixel, float d, float motionClass)
+{
+	if (!TaaFinite(d)) return 0.0;
+	if (d >= 1.0 && motionClass < 0.5) return -1.0;
+	vec2 uv = (vec2(pixel) + 0.5) * camera.renderSize.zw;
+	vec4 view = camera.projInv * vec4(uv * 2.0 - 1.0, d, 1.0);
+	return abs(view.w) > 1e-8 ? -view.z / view.w : 0.0;
+}
+
+void LoadCurrentTile()
+{
+	for (uint index = gl_LocalInvocationIndex; index < uint(TILE_PIXELS); index += TAA_GROUP_X * TAA_GROUP_Y)
+	{
+		ivec2 p = ClampPixel(TileOrigin() + ivec2(int(index) % TILE_WIDTH, int(index) / TILE_WIDTH));
+		vec3 color = texelFetch(SceneColor, p, 0).rgb;
+		vec4 motion = texelFetch(Motion, p, 0);
+		float d = texelFetch(SceneDepth, p, 0).r;
+		tileColor[index] = vec4(TaaSafeColor(color), TaaFinite(color) ? 1.0 : 0.0);
+		tileMotion[index] = motion;
+		tileSurface[index] = vec2(ReconstructViewDepth(p, d, motion.w), texelFetch(Reactive, p, 0).r);
+	}
+	barrier();
+}
+
+float ExpectedDepth(vec4 motion)
+{
+	return mix(camera.prevParameters.x, camera.prevParameters.y, motion.z);
+}
+
+bool SameSurface(float a, float b)
+{
+	return a > 0.0 && b > 0.0 && abs(a - b) <= max(0.01, 0.02 * min(a, b));
+}
+
+vec3 SampleHistoryCatmullRom(vec2 uv, vec2 texSize, vec3 fallback)
+{
+	vec2 invSize = 1.0 / texSize;
+	vec2 samplePos = uv * texSize;
+	vec2 texPos1 = floor(samplePos - 0.5) + 0.5;
+	vec2 f = samplePos - texPos1;
+	vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+	vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+	vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+	vec2 w3 = f * f * (-0.5 + 0.5 * f);
+	vec2 w12 = w1 + w2;
+	vec2 offset12 = w2 / max(w12, vec2(1e-5));
+	vec2 texPos0 = clamp((texPos1 - 1.0) * invSize, 0.5 * invSize, 1.0 - 0.5 * invSize);
+	vec2 texPos3 = clamp((texPos1 + 2.0) * invSize, 0.5 * invSize, 1.0 - 0.5 * invSize);
+	vec2 texPos12 = clamp((texPos1 + offset12) * invSize, 0.5 * invSize, 1.0 - 0.5 * invSize);
+	vec4 s0 = textureLod(HistoryColor, vec2(texPos12.x, texPos0.y), 0.0);
+	vec4 s1 = textureLod(HistoryColor, vec2(texPos0.x, texPos12.y), 0.0);
+	vec4 s2 = textureLod(HistoryColor, vec2(texPos12.x, texPos12.y), 0.0);
+	vec4 s3 = textureLod(HistoryColor, vec2(texPos3.x, texPos12.y), 0.0);
+	vec4 s4 = textureLod(HistoryColor, vec2(texPos12.x, texPos3.y), 0.0);
+	if (!TaaFinite(s0) || !TaaFinite(s1) || !TaaFinite(s2) || !TaaFinite(s3) || !TaaFinite(s4) ||
+		s0.a <= 0.0 || s1.a <= 0.0 || s2.a <= 0.0 || s3.a <= 0.0 || s4.a <= 0.0)
+		return fallback;
+	float cw0 = w12.x * w0.y;
+	float cw1 = w0.x * w12.y;
+	float cw2 = w12.x * w12.y;
+	float cw3 = w3.x * w12.y;
+	float cw4 = w12.x * w3.y;
+	vec3 result = s0.rgb * cw0 + s1.rgb * cw1 + s2.rgb * cw2 + s3.rgb * cw3 + s4.rgb * cw4;
+	float weightSum = cw0 + cw1 + cw2 + cw3 + cw4;
+	return max(result / max(weightSum, 1e-5), vec3(0.0));
+}
+
+void main()
+{
+	LoadCurrentTile();
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 size = imageSize(OutColor);
+	if (any(greaterThanEqual(pixel, size))) return;
+	vec2 outputUV = (vec2(pixel) + 0.5) / vec2(size);
+	vec2 rasterUV = outputUV + camera.jitterUV.xy;
+	vec2 sourcePosition = rasterUV * vec2(size) - 0.5;
+	ivec2 base = ivec2(floor(sourcePosition));
+	vec2 fraction = fract(sourcePosition);
+	vec3 current = vec3(0.0);
+	float representativeDepth = -1.0;
+	ivec2 representative = ClampPixel(ivec2(rasterUV * vec2(size)));
+	vec4 centerColor = CurrentColor(pixel);
+	float reactive = CurrentReactive(pixel);
+	bool finiteInput = centerColor.a > 0.5;
+	// Current color and its representative depth use the same reconstruction footprint.
+	for (int y = 0; y < 2; ++y)
+	for (int x = 0; x < 2; ++x)
+	{
+		ivec2 p = ClampPixel(base + ivec2(x, y));
+		float weight = (x == 0 ? 1.0 - fraction.x : fraction.x) * (y == 0 ? 1.0 - fraction.y : fraction.y);
+		vec4 color = CurrentColor(p);
+		finiteInput = finiteInput && color.a > 0.5;
+		current += weight * color.rgb;
+		float depth = CurrentViewDepth(p);
+		if (weight > 0.05 && depth > 0.0 && (representativeDepth <= 0.0 || depth < representativeDepth))
+		{
+			representativeDepth = depth;
+			representative = p;
+		}
+		if (weight > 0.0) reactive = max(reactive, CurrentReactive(p));
+	}
+	vec4 motion = CurrentMotion(representative);
+	bool sky = representativeDepth < 0.0;
+	// Untracked forward geometry must not be mistaken for the GBuffer behind it.
+	if (!sky)
+	{
+		vec4 g0 = texelFetch(GBuffer0, representative, 0);
+		float gbufferDepth = mix(camera.parameters.x, camera.parameters.y, g0.w);
+		float encodingError = (camera.parameters.y - camera.parameters.x) * max(abs(g0.w) * 0.001, 6e-8);
+		if (motion.w < 0.5 || dot(g0.xyz, g0.xyz) < 1e-4 ||
+			abs(gbufferDepth - representativeDepth) > encodingError + max(0.002, representativeDepth * 0.001))
+			reactive = 1.0;
+	}
+
+	float depthGradient = 0.0;
+	bool hardReactive = reactive >= 0.99;
+	bool needsDepthGradient = params.resolve.z > 0.5 && finiteInput && !hardReactive && !sky && motion.w > 1.5;
+	// Foreground motion dilation never substitutes a different surface's depth/validity.
+	for (int y = -1; y <= 1; ++y)
+	for (int x = -1; x <= 1; ++x)
+	{
+		ivec2 p = ClampPixel(representative + ivec2(x, y));
+		if (needsDepthGradient)
+		{
+			float d = CurrentViewDepth(p);
+			vec4 neighborMotion = CurrentMotion(p);
+			if (SameSurface(d, representativeDepth) && neighborMotion.w > 1.5)
+				depthGradient = max(depthGradient, abs(ExpectedDepth(neighborMotion) - ExpectedDepth(motion)));
+		}
+		// Soft reactive halo around transparent edges without killing opaque neighbors.
+		float neighborReactive = CurrentReactive(p);
+		reactive = max(reactive, neighborReactive >= 0.99 ? 0.5 : 0.5 * neighborReactive);
+	}
+	hardReactive = hardReactive || reactive >= 0.99;
+
+	vec2 unjitteredMotion = motion.xy + camera.jitterUV.xy - camera.jitterUV.zw;
+	vec2 historyUV = outputUV + unjitteredMotion;
+	float expectedDepth = ExpectedDepth(motion);
+	bool historyValid = params.resolve.z > 0.5 && finiteInput && !hardReactive;
+	int rejection = params.resolve.z > 0.5 ? 0 : 1;
+	if (!finiteInput) rejection = 6;
+	if (hardReactive) rejection = 5;
+	if (sky)
+	{
+		vec4 viewDirection = camera.projInv * vec4(rasterUV * 2.0 - 1.0, 1.0, 1.0);
+		vec3 worldDirection = mat3(camera.viewInv) * viewDirection.xyz;
+		vec4 previous = camera.prevUnjitteredViewProj * vec4(worldDirection, 0.0);
+		historyValid = historyValid && previous.w > 1e-6;
+		historyUV = previous.xy / max(previous.w, 1e-6) * 0.5 + 0.5;
+		unjitteredMotion = historyUV - outputUV;
+	}
+	else
+	{
+		historyValid = historyValid && motion.w > 1.5 && expectedDepth > 0.0;
+		if (rejection == 0 && motion.w <= 1.5) rejection = 2;
+	}
+	bool inside = TaaFinite(historyUV) && all(greaterThanEqual(historyUV, vec2(0.0))) && all(lessThan(historyUV, vec2(1.0)));
+	if (rejection == 0 && !inside) rejection = 3;
+	historyValid = historyValid && inside;
+
+	vec3 history = vec3(0.0);
+	float historyCount = 0.0, acceptedWeight = 0.0;
+	float depthError = 0.0;
+	bool previousReactive = false;
+	if (historyValid)
+	{
+		vec2 historyPosition = historyUV * vec2(size) - 0.5;
+		ivec2 historyBase = ivec2(floor(historyPosition));
+		vec2 f = fract(historyPosition);
+		float quantization = (camera.prevParameters.y - camera.prevParameters.x) * max(abs(motion.z) * 0.0005, 3e-8);
+		float tolerance = 0.005 + expectedDepth * 0.03 + quantization + 2.0 * depthGradient;
+		depthError = 1.0;
+		for (int y = 0; y < 2; ++y)
+		for (int x = 0; x < 2; ++x)
+		{
+			ivec2 p = historyBase + ivec2(x, y);
+			if (any(lessThan(p, ivec2(0))) || any(greaterThanEqual(p, size))) continue;
+			float d = texelFetch(HistoryDepth, p, 0).r;
+			vec4 color = texelFetch(HistoryColor, p, 0);
+			if (TaaFinite(d) && (sky ? d < 0.0 : d > 0.0))
+				depthError = min(depthError, sky ? 0.0 : abs(d - expectedDepth) / max(tolerance, 1e-6));
+			previousReactive = previousReactive || color.a <= 0.0;
+			bool valid = TaaFinite(d) && TaaFinite(color) && color.a > 0.0 &&
+				(sky ? d < 0.0 : (d > 0.0 && abs(d - expectedDepth) <= tolerance));
+			if (!valid) continue;
+			float weight = (x == 0 ? 1.0 - f.x : f.x) * (y == 0 ? 1.0 - f.y : f.y);
+			history += weight * color.rgb;
+			historyCount += weight * color.a;
+			acceptedWeight += weight;
+		}
+	}
+	if (historyValid && acceptedWeight <= 0.05 && rejection == 0) rejection = previousReactive ? 5 : 4;
+	float currentWeight = 1.0;
+	float motionPixels = length(unjitteredMotion * vec2(size));
+	float motionFactor = clamp(motionPixels / 8.0, 0.0, 1.0);
+	if (acceptedWeight > 0.05)
+	{
+		// Clipping statistics centered on pixel in max3-tonemapped YCoCg space.
+		vec3 mean = vec3(0.0), squareMean = vec3(0.0);
+		vec3 minimum = vec3(1e30), maximum = vec3(-1e30);
+		for (int y = -1; y <= 1; ++y)
+		for (int x = -1; x <= 1; ++x)
+		{
+			ivec2 p = ClampPixel(pixel + ivec2(x, y));
+			vec3 color = TaaRGBToYCoCg(TaaTonemap(CurrentColor(p).rgb));
+			mean += color;
+			squareMean += color * color;
+			minimum = min(minimum, color);
+			maximum = max(maximum, color);
+		}
+		mean /= 9.0;
+		squareMean /= 9.0;
+		vec3 sigma = sqrt(max(vec3(0.0), squareMean - mean * mean));
+		vec3 lower = max(minimum, mean - max(params.resolve.x, 0.0) * sigma);
+		vec3 upper = min(maximum, mean + max(params.resolve.x, 0.0) * sigma);
+		history /= acceptedWeight;
+		historyCount /= acceptedWeight;
+		if (acceptedWeight > 0.99 && !previousReactive)
+		{
+			history = SampleHistoryCatmullRom(historyUV, vec2(size), history);
+		}
+		vec3 historyTM = TaaTonemap(history);
+		vec3 clippedTM = clamp(TaaYCoCgToRGB(TaaClipHistory(TaaRGBToYCoCg(historyTM), lower, upper)), vec3(0.0), vec3(0.99999));
+		currentWeight = max(params.resolve.y, 1.0 / (min(historyCount, 63.0) + 1.0));
+		float movingWeight = 1.0 - pow(0.75, params.resolve.w * 60.0);
+		currentWeight = max(currentWeight, mix(params.resolve.y, movingWeight, motionFactor));
+		if (reactive > 0.0)
+		{
+			currentWeight = max(currentWeight, reactive * mix(0.25, 0.85, motionFactor));
+		}
+		vec3 currentTM = TaaTonemap(current);
+		vec3 resolvedTM = mix(clippedTM, currentTM, clamp(currentWeight, 0.0, 1.0));
+		current = TaaInvTonemap(resolvedTM);
+	}
+	// Monotonic confidence accumulation; only full reactive / non-finite resets history to 0.
+	float count = 0.0;
+	if (!hardReactive && finiteInput)
+	{
+		count = acceptedWeight > 0.05 ? min(historyCount + 1.0, 64.0) : 1.0;
+		if (reactive > 0.0)
+		{
+			count = mix(count, 1.0, reactive * motionFactor);
+		}
+	}
+	imageStore(OutColor, pixel, vec4(TaaSafeColor(current), count));
+	imageStore(OutDepth, pixel, vec4(representativeDepth));
+	int mode = int(params.debug.x);
+	if (mode > 0 && all(lessThan(pixel, imageSize(OutDiagnostics))))
+	{
+		vec3 diagnostic = vec3(0.0);
+		if (mode == 1) diagnostic = vec3(clamp(0.5 + unjitteredMotion * vec2(size) / 8.0, vec2(0), vec2(1)), 0.5);
+		else if (mode == 2) diagnostic = vec3(clamp(historyUV, vec2(0), vec2(1)), 0.0);
+		else if (mode == 3) diagnostic = vec3(clamp(depthError, 0.0, 1.0), 1.0 - clamp(depthError, 0.0, 1.0), 0.0);
+		else if (mode == 4)
+		{
+			diagnostic = rejection == 0 ? vec3(0, 1, 0) : rejection == 1 ? vec3(0.25) :
+				rejection == 2 ? vec3(0, 0, 1) : rejection == 3 ? vec3(1, 1, 0) :
+				rejection == 4 ? vec3(1, 0, 0) : rejection == 5 ? vec3(1, 0, 1) : vec3(0, 1, 1);
+		}
+		else if (mode == 5) diagnostic = vec3(max(reactive, previousReactive ? 1.0 : 0.0));
+		else if (mode == 6) diagnostic = vec3(currentWeight);
+		else if (mode == 7) diagnostic = vec3(count / 64.0);
+		imageStore(OutDiagnostics, pixel, vec4(diagnostic, 1.0));
+	}
+}

@@ -24,6 +24,9 @@ bool KDepthPeeling::Init(uint32_t width, uint32_t height, uint32_t layers)
 
 	KRenderGlobal::ShaderManager.Acquire(ST_VERTEX, "shading/quad.vert", m_QuadVS, KRenderGlobal::EnableAsyncShaderCompile);
 	KRenderGlobal::ShaderManager.Acquire(ST_FRAGMENT, "shading/underblend.frag", m_UnderBlendFS, KRenderGlobal::EnableAsyncShaderCompile);
+	KShaderCompileEnvironment opaqueEnv;
+	opaqueEnv.macros.push_back({ "UNDERBLEND_OPAQUE", "1" });
+	KRenderGlobal::ShaderManager.Acquire(ST_FRAGMENT, "shading/underblend.frag", opaqueEnv, m_UnderBlendOpaqueFS, KRenderGlobal::EnableAsyncShaderCompile);
 
 	Resize(width, height);
 
@@ -62,7 +65,7 @@ bool KDepthPeeling::Init(uint32_t width, uint32_t height, uint32_t layers)
 
 		pipeline->SetVertexBinding(KRenderGlobal::QuadDataProvider.GetVertexFormat(), KRenderGlobal::QuadDataProvider.GetVertexFormatArraySize());
 		pipeline->SetShader(ST_VERTEX, *m_QuadVS);
-		pipeline->SetShader(ST_FRAGMENT, *m_UnderBlendFS);
+		pipeline->SetShader(ST_FRAGMENT, *m_UnderBlendOpaqueFS);
 
 		pipeline->SetPrimitiveTopology(PT_TRIANGLE_LIST);
 		pipeline->SetBlendEnable(true);
@@ -89,6 +92,7 @@ bool KDepthPeeling::UnInit()
 		m_QuadVS.Release();
 	if (m_UnderBlendFS)
 		m_UnderBlendFS.Release();
+	m_UnderBlendOpaqueFS.Release();
 	SAFE_UNINIT(m_DeelingDepthSampler);
 	SAFE_UNINIT(m_UnderBlendPeelingPipeline);
 	SAFE_UNINIT(m_UnderBlendOpaquePipeline);
@@ -142,6 +146,8 @@ bool KDepthPeeling::Resize(uint32_t width, uint32_t height)
 		m_UnderBlendPass->SetClearColor(0, { 0.0f, 0.0f, 0.0f, 0.0f });
 		m_UnderBlendPass->SetColorAttachment(0, KRenderGlobal::GBuffer.GetSceneColor()->GetFrameBuffer());
 		m_UnderBlendPass->SetOpColor(0, LO_LOAD, SO_STORE);
+		m_UnderBlendPass->SetColorAttachment(1, KRenderGlobal::GBuffer.GetTemporalReactive()->GetFrameBuffer());
+		m_UnderBlendPass->SetOpColor(1, LO_LOAD, SO_STORE);
 		m_UnderBlendPass->Init();
 		m_UnderBlendPass->SetDebugName("UnderBlendPass");
 	}
@@ -206,7 +212,7 @@ bool KDepthPeeling::Resize(uint32_t width, uint32_t height)
 	}
 
 	KRenderGlobal::ImmediateCommandList.BeginRecord();
-	KRenderGlobal::ImmediateCommandList.Transition(m_PeelingDepthTarget[1]->GetFrameBuffer(), PIPELINE_STAGE_LATE_FRAGMENT_TESTS, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
+	KRenderGlobal::ImmediateCommandList.Transition(m_PeelingDepthTarget[1]->GetFrameBuffer(), (PIPELINE_STAGE_EARLY_FRAGMENT_TESTS | PIPELINE_STAGE_LATE_FRAGMENT_TESTS), PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
 	KRenderGlobal::ImmediateCommandList.EndRecord();
 
 	return true;
@@ -226,11 +232,11 @@ bool KDepthPeeling::Execute(KRHICommandList& commandList, const std::vector<IKEn
 
 		{
 			commandList.BeginDebugMarker("CleanPeelingDepth", glm::vec4(1));
-			commandList.Transition(m_PeelingDepthTarget[1]->GetFrameBuffer(), PIPELINE_STAGE_FRAGMENT_SHADER, PIPELINE_STAGE_EARLY_FRAGMENT_TESTS, IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT);
+			commandList.Transition(m_PeelingDepthTarget[1]->GetFrameBuffer(), PIPELINE_STAGE_FRAGMENT_SHADER, (PIPELINE_STAGE_EARLY_FRAGMENT_TESTS | PIPELINE_STAGE_LATE_FRAGMENT_TESTS), IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT);
 			commandList.BeginRenderPass(m_CleanPeelingDepthPass, SUBPASS_CONTENTS_INLINE);
 			commandList.SetViewport(m_CleanPeelingDepthPass->GetViewPort());
 			commandList.EndRenderPass();
-			commandList.Transition(m_PeelingDepthTarget[1]->GetFrameBuffer(), PIPELINE_STAGE_EARLY_FRAGMENT_TESTS, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
+			commandList.Transition(m_PeelingDepthTarget[1]->GetFrameBuffer(), (PIPELINE_STAGE_EARLY_FRAGMENT_TESTS | PIPELINE_STAGE_LATE_FRAGMENT_TESTS), PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
 			commandList.EndDebugMarker();
 		}
 
@@ -243,11 +249,11 @@ bool KDepthPeeling::Execute(KRHICommandList& commandList, const std::vector<IKEn
 				commandList.BeginDebugMarker(("Peeling" + std::to_string(i)).c_str(), glm::vec4(1));
 
 				{
-					commandList.Transition(KRenderGlobal::GBuffer.GetDepthStencilTarget()->GetFrameBuffer(), PIPELINE_STAGE_LATE_FRAGMENT_TESTS, PIPELINE_STAGE_TRANSFER, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT, IMAGE_LAYOUT_TRANSFER_SRC);
-					commandList.Transition(m_PeelingDepthTarget[0]->GetFrameBuffer(), PIPELINE_STAGE_LATE_FRAGMENT_TESTS, PIPELINE_STAGE_TRANSFER, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT, IMAGE_LAYOUT_TRANSFER_DST);
+					commandList.Transition(KRenderGlobal::GBuffer.GetDepthStencilTarget()->GetFrameBuffer(), (PIPELINE_STAGE_EARLY_FRAGMENT_TESTS | PIPELINE_STAGE_LATE_FRAGMENT_TESTS), PIPELINE_STAGE_TRANSFER, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT, IMAGE_LAYOUT_TRANSFER_SRC);
+					commandList.Transition(m_PeelingDepthTarget[0]->GetFrameBuffer(), (PIPELINE_STAGE_EARLY_FRAGMENT_TESTS | PIPELINE_STAGE_LATE_FRAGMENT_TESTS), PIPELINE_STAGE_TRANSFER, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT, IMAGE_LAYOUT_TRANSFER_DST);
 					commandList.Blit(KRenderGlobal::GBuffer.GetDepthStencilTarget()->GetFrameBuffer(), m_PeelingDepthTarget[0]->GetFrameBuffer());
-					commandList.Transition(m_PeelingDepthTarget[0]->GetFrameBuffer(), PIPELINE_STAGE_TRANSFER, PIPELINE_STAGE_EARLY_FRAGMENT_TESTS, IMAGE_LAYOUT_TRANSFER_DST, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT);
-					commandList.Transition(KRenderGlobal::GBuffer.GetDepthStencilTarget()->GetFrameBuffer(), PIPELINE_STAGE_TRANSFER, PIPELINE_STAGE_EARLY_FRAGMENT_TESTS, IMAGE_LAYOUT_TRANSFER_SRC, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT);
+					commandList.Transition(m_PeelingDepthTarget[0]->GetFrameBuffer(), PIPELINE_STAGE_TRANSFER, (PIPELINE_STAGE_EARLY_FRAGMENT_TESTS | PIPELINE_STAGE_LATE_FRAGMENT_TESTS), IMAGE_LAYOUT_TRANSFER_DST, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT);
+					commandList.Transition(KRenderGlobal::GBuffer.GetDepthStencilTarget()->GetFrameBuffer(), PIPELINE_STAGE_TRANSFER, (PIPELINE_STAGE_EARLY_FRAGMENT_TESTS | PIPELINE_STAGE_LATE_FRAGMENT_TESTS), IMAGE_LAYOUT_TRANSFER_SRC, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT);
 				}
 
 				commandList.BeginRenderPass(m_PeelingPass, SUBPASS_CONTENTS_INLINE);
@@ -260,13 +266,13 @@ bool KDepthPeeling::Execute(KRHICommandList& commandList, const std::vector<IKEn
 
 				commandList.EndRenderPass();
 
-				commandList.Transition(m_PeelingDepthTarget[0]->GetFrameBuffer(), PIPELINE_STAGE_LATE_FRAGMENT_TESTS, PIPELINE_STAGE_TRANSFER, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT, IMAGE_LAYOUT_TRANSFER_SRC);
+				commandList.Transition(m_PeelingDepthTarget[0]->GetFrameBuffer(), (PIPELINE_STAGE_EARLY_FRAGMENT_TESTS | PIPELINE_STAGE_LATE_FRAGMENT_TESTS), PIPELINE_STAGE_TRANSFER, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT, IMAGE_LAYOUT_TRANSFER_SRC);
 				commandList.Transition(m_PeelingDepthTarget[1]->GetFrameBuffer(), PIPELINE_STAGE_FRAGMENT_SHADER, PIPELINE_STAGE_TRANSFER, IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_TRANSFER_DST);
 
 				commandList.Blit(m_PeelingDepthTarget[0]->GetFrameBuffer(), m_PeelingDepthTarget[1]->GetFrameBuffer());
 
 				commandList.Transition(m_PeelingDepthTarget[1]->GetFrameBuffer(), PIPELINE_STAGE_TRANSFER, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_TRANSFER_DST, IMAGE_LAYOUT_SHADER_READ_ONLY);
-				commandList.Transition(m_PeelingDepthTarget[0]->GetFrameBuffer(), PIPELINE_STAGE_TRANSFER, PIPELINE_STAGE_EARLY_FRAGMENT_TESTS, IMAGE_LAYOUT_TRANSFER_SRC, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT);
+				commandList.Transition(m_PeelingDepthTarget[0]->GetFrameBuffer(), PIPELINE_STAGE_TRANSFER, (PIPELINE_STAGE_EARLY_FRAGMENT_TESTS | PIPELINE_STAGE_LATE_FRAGMENT_TESTS), IMAGE_LAYOUT_TRANSFER_SRC, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT);
 
 				commandList.EndDebugMarker();
 			}

@@ -17,6 +17,7 @@ protected:
 
 	KShaderRef m_QuadVS;
 	KShaderRef m_UnderBlendFS;
+	KShaderRef m_UnderBlendOpaqueFS;
 	
 	IKPipelinePtr m_UnderBlendPeelingPipeline;
 	IKPipelinePtr m_UnderBlendOpaquePipeline;

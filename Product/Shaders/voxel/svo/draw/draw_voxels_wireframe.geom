@@ -56,7 +56,7 @@ void main()
 	for(int i = 0; i < 8; ++i)
 	{
 		vec4 vertex = gl_in[0].gl_Position + cubeVertices[i];
-		projectedVertices[i] = camera.viewProj * vec4(VoxelToWorld(vertex.xyz), 1.0);
+		projectedVertices[i] = (camera.temporalParameters.x > 0.5 ? camera.unjitteredViewProj : camera.viewProj) * vec4(VoxelToWorld(vertex.xyz), 1.0);
 	}
 
 	for(int idx = 0; idx < 16; ++idx)

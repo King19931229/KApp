@@ -22,6 +22,10 @@ uniform Object_DYN_UNIFORM
 
 bool IsBackgroundSample(vec4 gbuffer0Data)
 {
+	if (camera.temporalParameters.x > 0.5)
+	{
+		return !DofFinite(gbuffer0Data.r) || !(gbuffer0Data.r > 0.0);
+	}
 	if (!DofFinite(gbuffer0Data))
 	{
 		return true;

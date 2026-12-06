@@ -8,6 +8,7 @@ public:
 	{
 		CSM,
 		SSR,
+		TAA,
 		DOF,
 		RTAO,
 		SVO_GI,

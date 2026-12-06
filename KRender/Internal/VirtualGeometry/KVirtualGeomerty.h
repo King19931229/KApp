@@ -68,6 +68,8 @@ struct KVirtualGeometryGlobal
 	glm::mat4 worldToTranslateView;
 	glm::vec4 misc;
 	glm::uvec4 misc2;
+	glm::mat4 unjitteredWorldToClip;
+	glm::mat4 cullWorldToClip;
 };
 
 struct KVirtualGeometryMaterial

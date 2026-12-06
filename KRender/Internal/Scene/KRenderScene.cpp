@@ -103,6 +103,7 @@ const std::string& KRenderScene::GetName() const
 
 void KRenderScene::OnEntityChange(EntitySceneOp op, IKEntity* entity)
 {
+	if (op == ESO_ADD || op == ESO_REMOVE) { ++m_TemporalHistoryRevision; }
 	for (EntityObserverFunc* observer : m_Observers)
 	{
 		(*observer)(op, entity);

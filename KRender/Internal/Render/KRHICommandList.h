@@ -693,6 +693,10 @@ protected:
 		m_CommandNext = &command->next;
 	}
 public:
+	// Sampler changes are ordered with draw/dispatch recording on the RHI thread.
+	// Each draw/dispatch allocates its own descriptor snapshot; no in-flight set is rewritten.
+	void SetSampler(IKPipelinePtr pipeline, uint32_t binding, IKFrameBufferPtr image, IKSamplerPtr sampler);
+	void SetSampler(IKComputePipelinePtr pipeline, uint32_t binding, IKFrameBufferPtr image, IKSamplerPtr sampler);
 	KRHICommandList();
 	~KRHICommandList();
 

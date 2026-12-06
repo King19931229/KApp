@@ -135,6 +135,8 @@ bool KABufferDepthPeeling::Resize(uint32_t width, uint32_t height)
 bool KABufferDepthPeeling::Execute(KRHICommandList& commandList, IKRenderPassPtr renderPass, const std::vector<IKEntity*>& cullRes)
 {
 	commandList.BeginDebugMarker("DepthPeelingABuffer", glm::vec4(1));
+	// Previous replay reads and record writes must finish before reusing the lists.
+	commandList.PipelineMemoryBarrier(PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_COMPUTE_SHADER);
 
 	glm::uvec4 constant = glm::uvec4(m_Width, m_Height, m_MaxElementCount, 0);
 	KDynamicConstantBufferUsage objectUsage;
@@ -163,6 +165,7 @@ bool KABufferDepthPeeling::Execute(KRHICommandList& commandList, IKRenderPassPtr
 		commandList.EndDebugMarker();
 	}
 
+	commandList.PipelineMemoryBarrier(PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_FRAGMENT_SHADER);
 	{
 		commandList.BeginDebugMarker("DepthPeelingABufferRecord", glm::vec4(1));
 
@@ -179,6 +182,7 @@ bool KABufferDepthPeeling::Execute(KRHICommandList& commandList, IKRenderPassPtr
 		commandList.EndDebugMarker();
 	}
 
+	commandList.PipelineMemoryBarrier(PIPELINE_STAGE_FRAGMENT_SHADER, PIPELINE_STAGE_FRAGMENT_SHADER);
 	{
 		commandList.BeginDebugMarker("DepthPeelingABufferReplay", glm::vec4(1));
 		commandList.BeginRenderPass(renderPass, SUBPASS_CONTENTS_INLINE);

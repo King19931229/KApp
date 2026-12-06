@@ -349,6 +349,13 @@ MaterialPixelParameters ComputeMaterialPixelParameters(
 #endif
 	)
 {
+#if !defined(VIRTUAL_GEOMETRY)
+	vec3 geomN = normalize(worldNormal);
+	vec3 geomDndx = dFdx(geomN);
+	vec3 geomDndy = dFdy(geomN);
+	float geomNormalVariance = dot(geomDndx, geomDndx) + dot(geomDndy, geomDndy);
+#endif
+
 #ifdef DEPTH_PEELING_TRANSRPANT_PASS
 	ivec2 screenCoord = ivec2(gl_FragCoord.xy);
 	if (gl_FragCoord.z <= texelFetch(prevPeelingDepth, screenCoord, 0).r)
@@ -517,6 +524,17 @@ MaterialPixelParameters ComputeMaterialPixelParameters(
 #endif
 
 	MaterialSurface surface = EvaluatePBRMaterialCore(evalInput, pbrParams, texSamples, global.miscs[1] != 0u);
+
+#if !defined(VIRTUAL_GEOMETRY)
+	if (global.miscs[1] == 0u)
+	{
+		float kernelRoughness2 = min(0.5 * geomNormalVariance, 0.18);
+		float alpha = surface.roughness * surface.roughness;
+		float minAlpha2 = MATERIAL_MIN_ROUGHNESS * MATERIAL_MIN_ROUGHNESS * MATERIAL_MIN_ROUGHNESS * MATERIAL_MIN_ROUGHNESS;
+		float filteredAlpha2 = clamp(alpha * alpha + kernelRoughness2, minAlpha2, 1.0);
+		surface.roughness = sqrt(sqrt(filteredAlpha2));
+	}
+#endif
 
 	MaterialPixelParameters parameters;
 	parameters.position = worldPos;

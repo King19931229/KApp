@@ -22,6 +22,7 @@ KRayTraceScene::KRayTraceScene()
 	, m_GPUSceneRevision(0)
 	, m_MappingRevision(0)
 	, m_OpacityRevision(0)
+	, m_HasTranslucentInstances(false)
 {
 	m_OnSceneChangedFunc = std::bind(&KRayTraceScene::OnSceneChanged, this, std::placeholders::_1, std::placeholders::_2);
 	m_OnRenderComponentChangedFunc = std::bind(&KRayTraceScene::OnRenderComponentChanged, this, std::placeholders::_1, std::placeholders::_2);
@@ -55,6 +56,10 @@ namespace
 					}
 				}
 			}
+		}
+		if (material->GetShadingMode() == MSM_TRANSRPANT)
+		{
+			return 0x04u;
 		}
 		return 0x01u;
 	}
@@ -170,6 +175,8 @@ bool KRayTraceScene::ClearBottomLevelAS()
 	m_OpacityInstances.clear();
 	m_OpacityTextureImages.clear();
 	m_OpacityTextureSamplers.clear();
+	m_HasTranslucentInstances = false;
+	m_TranslucentWorldBound.SetNull();
 	m_Handles.Clear();
 	return true;
 }
@@ -194,6 +201,8 @@ void KRayTraceScene::BuildBottomASListAndMappings(std::vector<IKAccelerationStru
 	m_OpacityInstances.reserve(m_OrderedHandles.size());
 	m_OpacityTextureImages.clear();
 	m_OpacityTextureSamplers.clear();
+	m_HasTranslucentInstances = false;
+	m_TranslucentWorldBound.SetNull();
 
 	std::map<std::pair<IKTexturePtr, IKSamplerPtr>, int32_t> opacityTexIndexMap;
 	const bool gpuSceneActive = KRenderGlobal::GPUScene.IsActiveForScene(m_Scene);
@@ -209,6 +218,29 @@ void KRayTraceScene::BuildBottomASListAndMappings(std::vector<IKAccelerationStru
 		float alphaCutoff = 0.5f;
 		InspectMaterialOpacity(entry.material, alphaMasked, alphaBlend, baseColorAlpha, alphaCutoff);
 		tuple.opaque = (!alphaMasked && !alphaBlend);
+		if (tuple.mask == 0x04u)
+		{
+			m_HasTranslucentInstances = true;
+			if (entry.subMesh && entry.subMesh->GetBound().IsDefault())
+			{
+				KAABBBox worldBound = entry.subMesh->GetBound().Transform(tuple.transform);
+				if (worldBound.IsDefault())
+				{
+					constexpr float kPad = 0.01f;
+					KAABBBox padded;
+					padded.InitFromMinMax(worldBound.GetMin() - glm::vec3(kPad), worldBound.GetMax() + glm::vec3(kPad));
+					m_TranslucentWorldBound = m_TranslucentWorldBound.Merge(padded);
+				}
+				else
+				{
+					m_TranslucentWorldBound.SetInfinite();
+				}
+			}
+			else
+			{
+				m_TranslucentWorldBound.SetInfinite();
+			}
+		}
 
 		KRTOpacityInstance opacityInst;
 		opacityInst.baseColorAlpha = baseColorAlpha;

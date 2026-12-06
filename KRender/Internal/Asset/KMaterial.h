@@ -78,6 +78,7 @@ protected:
 	{
 		bool depthBiasEnable = false;
 		DepthPeelingMode depthPeeling = DepthPeelingMode::NONE;
+		FrontFace frontFace = FF_COUNTER_CLOCKWISE;
 	};
 
 	IKPipelinePtr CreatePipelineInternal(const PipelineCreateContext& context, const VertexFormat* formats, uint32_t count, IKShaderPtr vertexShader, IKShaderPtr fragmentShader);

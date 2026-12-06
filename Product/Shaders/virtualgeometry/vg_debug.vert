@@ -44,7 +44,7 @@ void main()
 		DecodeClusterBatchDataVertex(index, batchIndex, localToWorld, position, normal, uv);
 
 		outWorldPos = (localToWorld * vec4(position, 1.0)).xyz;
-		outPrevWorldPos = (localToWorld * vec4(position, 1.0)).xyz;
+		outPrevWorldPos = (InstanceData[instanceId].prevTransform * vec4(position, 1.0)).xyz;
 		outTexCoord = uv;
 		outWorldNormal = normalize(mat3(localToWorld) * normal);
 
@@ -52,7 +52,7 @@ void main()
 		outVertexColor = RandomColor(selectedCluster.clusterIndex * MAX_CLUSTER_TRIANGLE_NUM + triangleIndex);
 		// outVertexColor = outWorldNormal;
 
-		gl_Position = worldToClip * localToWorld * vec4(position, 1.0);
+		gl_Position = unjitteredWorldToClip * localToWorld * vec4(position, 1.0);
 	}
 	else
 	{

@@ -113,9 +113,10 @@ void main()
 			mean *= invN;
 			sqMean *= invN;
 			vec3 localStd = sqrt(max(vec3(0.0), sqMean - mean * mean));
-			// Preserve crisp mirror highlights while still clipping extreme >2.5-3 sigma fireflies; never clamp alpha.
-			float outSigma = (roughness <= 0.04) ? 2.5 : 1.0;
-			float histSigma = (roughness <= 0.04) ? 3.0 : 1.5;
+			// Smoothly transition outlier sigma from crisp mirror/glossy highlights to rough VNDF denoising; never clamp alpha.
+			float roughBlend = smoothstep(0.04, 0.20, roughness);
+			float outSigma = mix(2.5, 1.25, roughBlend);
+			float histSigma = mix(3.0, 1.75, roughBlend);
 			finalVal.rgb = clamp(finalVal.rgb, max(mean - outSigma * localStd, vec3(0.0)), mean + outSigma * localStd);
 			rawVal.rgb = clamp(rawVal.rgb, max(mean - histSigma * localStd, vec3(0.0)), mean + histSigma * localStd);
 		}

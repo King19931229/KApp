@@ -33,6 +33,7 @@ layout(location = GPUSCENE_DRAW_INDEX_LOCATION) in flat uint darwIndex;
 
 /* Shader compiler will replace this into the textcode of the material */
 #include "material_generate_code.h"
+#include "temporal_motion.h"
 
 #ifdef BASE_PASS
 layout(location = 0) out vec4 RT0;
@@ -49,7 +50,7 @@ void EncodeGBuffer(vec3 pos, vec3 normal, vec2 motion, vec3 baseColor, vec3 emis
 	float depth = (-viewPos.z - near) / (far - near);
 	RT0.xyz = normalize(normal);
 	RT0.w = depth;
-	RT1.xy = vec2(motion.x, motion.y);
+	RT1 = EncodeTemporalMotion(motion, prevWorldPos);
 	RT2.xyz = baseColor;
 	RT2.w = ao;
 	RT3.x = metal;

@@ -4,14 +4,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(std140, binding = 0) uniform CameraInfo
 {
-	mat4 view;
-	mat4 proj;
-	mat4 viewInv;
-	mat4 projInv;
-	mat4 viewProj;
-	mat4 prevViewProj;
-	vec4 parameters;
-	vec4 frustumPlanes[6];
+#include "camera_fields.h"
 } camera;
 
 #define GAUSSIAN_KERNEL_5X5
@@ -172,5 +165,6 @@ void main()
 	{
 		filteredValue = value;
 	}
-	imageStore(OutputColor, coord, filteredValue);
+	float atrousBlend = smoothstep(0.04, 0.12, roughness);
+	imageStore(OutputColor, coord, mix(value, filteredValue, atrousBlend));
 }

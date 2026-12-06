@@ -13,6 +13,7 @@
 #include "Publish/KCamera.h"
 #include "KRHICommandList.h"
 #include "KMeshLODView.h"
+#include "KViewFrameState.h"
 
 class KRenderer;
 
@@ -64,6 +65,9 @@ protected:
 	IKCameraCubePtr m_CameraCube;
 	KMainPassPtr m_Pass;
 	glm::mat4 m_PrevViewProj;
+	KViewFrameState m_ViewFrame;
+	KCamera m_CullCamera;
+	std::unordered_map<IKRenderWindow*, KTemporalViewState> m_TemporalViews;
 
 	RenderPassCallFuncType m_BasePassMainCallFunc;
 	RenderPassCallFuncType m_BasePassPostCallFunc;
@@ -147,6 +151,9 @@ public:
 	int& GetMultithreadCount() { return m_MultithreadCount; }
 	KMeshLODSelectionStats GetLODStats() const;
 	bool MainUsesGPUScene() const { return m_MainUsesGPUScene; }
+	const KViewFrameState& GetViewFrameState() const { return m_ViewFrame; }
+	const KCamera& GetCullingCamera() const { return m_CullCamera; }
+	void InvalidateTemporalHistory();
 
 	KRHICommandList& GetRHICommandList() { return m_RHICommandList; }
 

@@ -10,6 +10,7 @@ const char* KRenderImGui::SettingMenuName[] =
 {
 	"CSM",
 	"Reflection",
+	"TAA",
 	"DOF",
 	"RTAO",
 	"SVOGI",
@@ -288,6 +289,21 @@ void KRenderImGui::Run()
 				ImGui::PopStyleColor(3);
 			}
 
+			ImGui::End();
+		}
+
+		if (m_SettingMenuEnable[TAA])
+		{
+			ImGui::Begin(SettingMenuName[TAA], nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+			auto& taa = KRenderGlobal::TemporalAntiAliasing;
+			ImGui::Checkbox("Enable (main view)", &taa.GetEnable());
+			ImGui::SliderFloat("Variance gamma", &taa.GetVarianceGamma(), 0.5f, 2.5f);
+			ImGui::SliderFloat("Minimum current weight", &taa.GetMinCurrentWeight(), 0.02f, 0.5f);
+			ImGui::Combo("Diagnostic", &taa.GetDebugView(), "Final\0Unjittered motion\0History UV\0Depth error\0History rejection\0Reactive coverage\0Current weight\0History length\0");
+			ImGui::Text("History: %s", taa.IsHistoryValid() ? "valid" : "reset");
+			if (taa.GetDebugView() == 4) ImGui::TextDisabled("Green: valid; gray: reset; blue: motion; yellow: UV; red: depth; magenta: reactive; cyan: numeric");
+			ImGui::TextDisabled("%s", taa.GetStatus().c_str());
+			if (ImGui::Button("Reset history")) KRenderGlobal::Renderer.InvalidateTemporalHistory();
 			ImGui::End();
 		}
 

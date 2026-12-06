@@ -24,7 +24,7 @@ struct KGBufferDescription
 constexpr KGBufferDescription GBufferDescription[GBUFFER_TARGET_COUNT]
 {
 	{ GBUFFER_TARGET0, PF_R16G16B16A16_FLOAT, "xyz:world_normal w:depth" },
-	{ GBUFFER_TARGET1, PF_R16G16_FLOAT, "xy:motion" },
+	{ GBUFFER_TARGET1, PF_R16G16B16A16_FLOAT, "xy:raster_motion z:previous_linear_depth w:surface_validity" },
 	{ GBUFFER_TARGET2, PF_R8G8B8A8_UNORM, "xyz:base_color w:ao" },
 	{ GBUFFER_TARGET3, PF_R8G8_UNORM, "x:metal y:roughness zw:idle" },
 	{ GBUFFER_TARGET4, PF_R8G8B8A8_UNORM, "xyz:emissive w:idle" },
@@ -41,6 +41,7 @@ protected:
 	IKRenderTargetPtr m_OpaqueColorCopyTarget;
 	IKRenderTargetPtr m_SceneColorTarget;
 	IKRenderTargetPtr m_ReflectionHistoryColorTarget;
+	IKRenderTargetPtr m_TemporalReactiveTarget;
 	IKRenderTargetPtr m_AOTarget;
 	IKSamplerPtr m_GBufferSampler;
 	IKSamplerPtr m_GBufferClosestSampler;
@@ -65,6 +66,7 @@ public:
 	inline IKRenderTargetPtr GetOpaqueColorCopy() { return m_OpaqueColorCopyTarget; }
 	inline IKRenderTargetPtr GetSceneColor() { return m_SceneColorTarget; }
 	inline IKRenderTargetPtr GetReflectionHistoryColor() { return m_ReflectionHistoryColorTarget; }
+	inline IKRenderTargetPtr GetTemporalReactive() { return m_TemporalReactiveTarget; }
 	inline IKRenderTargetPtr GetAOTarget() { return m_AOTarget; }
 	inline IKSamplerPtr GetSampler() { return m_GBufferSampler; }
 	inline IKSamplerPtr GetClosestSampler() { return m_GBufferClosestSampler; }

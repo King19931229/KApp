@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
     <Filter Include="Interface">
@@ -537,6 +537,8 @@
     <ClInclude Include="Internal\Object\KWorldDiffuseGICache.h">
       <Filter>Internal\Object</Filter>
     </ClInclude>
+    <ClInclude Include="Internal\Object\KTemporalAntiAliasing.h"><Filter>Internal\Object</Filter></ClInclude>
+    <ClInclude Include="Internal\Render\KViewFrameState.h"><Filter>Internal\Render</Filter></ClInclude>
     <ClInclude Include="Internal\Object\KDepthOfField.h">
       <Filter>Internal\Object</Filter>
     </ClInclude>
@@ -942,6 +944,7 @@
     <ClCompile Include="Internal\Object\KWorldDiffuseGICache.cpp">
       <Filter>Internal\Object</Filter>
     </ClCompile>
+    <ClCompile Include="Internal\Object\KTemporalAntiAliasing.cpp"><Filter>Internal\Object</Filter></ClCompile>
     <ClCompile Include="Internal\Object\KDepthOfField.cpp">
       <Filter>Internal\Object</Filter>
     </ClCompile>

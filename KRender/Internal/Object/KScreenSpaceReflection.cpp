@@ -72,6 +72,17 @@ namespace
 	static_assert(sizeof(RTShadeParamsGPU) == 176 && offsetof(RTShadeParamsGPU, batchInfo) == 112 &&
 		offsetof(RTShadeParamsGPU, frame) == 64 && offsetof(RTShadeParamsGPU, worldGIOriginAndCellSize) == 128, "RTShadeParamsGPU mismatch");
 
+	struct RTTranslucentParamsGPU
+	{
+		glm::vec4 sunLightDirAndMaxPBRLod;
+		glm::vec4 sunRadianceAndShadowMaxT;
+		glm::vec4 boundsMinAndHasBounds;
+		glm::vec4 boundsMaxAndIBLFactor;
+		glm::uvec4 countsAndFlags;
+		KReflectionFrameParams frame;
+	};
+	static_assert(sizeof(RTTranslucentParamsGPU) == 128 && offsetof(RTTranslucentParamsGPU, frame) == 80, "RTTranslucentParamsGPU mismatch");
+
 	struct ReuseParamsGPU
 	{
 		glm::uvec4 sizes;
@@ -156,6 +167,7 @@ KScreenSpaceReflection::KScreenSpaceReflection()
 	, m_WriteVariance(false)
 	, m_DiagnosticsReadable(false)
 	, m_HistoryDebug(false)
+	, m_HistoryTAAActive(false)
 {
 }
 
@@ -266,13 +278,14 @@ bool KScreenSpaceReflection::InitializeComputePipelines(bool runSSR)
 		pipe->BindSampler(3, KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET3)->GetFrameBuffer(), gbSampler, true);
 		pipe->BindStorageImage(4, m_ResolvedColorTarget->GetFrameBuffer(), PF_UNKNOWN, COMPUTE_RESOURCE_IN, 0, true);
 		pipe->BindStorageImage(5, m_ResolvedHitInfoTarget->GetFrameBuffer(), PF_UNKNOWN, COMPUTE_RESOURCE_IN, 0, true);
-		pipe->BindStorageImage(6, m_HistoryColorTarget->GetFrameBuffer(), PF_UNKNOWN, COMPUTE_RESOURCE_IN, 0, true);
+		pipe->BindSampler(6, m_HistoryColorTarget->GetFrameBuffer(), gbSampler, true);
 		pipe->BindStorageImage(7, m_HistoryMomentsTarget->GetFrameBuffer(), PF_UNKNOWN, COMPUTE_RESOURCE_IN, 0, true);
 		pipe->BindStorageImage(8, m_HistoryNormalDepthTarget->GetFrameBuffer(), PF_UNKNOWN, COMPUTE_RESOURCE_IN, 0, true);
 		pipe->BindStorageImage(9, m_TempFinalColorTarget->GetFrameBuffer(), PF_UNKNOWN, COMPUTE_RESOURCE_OUT, 0, true);
 		pipe->BindStorageImage(10, m_TempFinalMomentsTarget->GetFrameBuffer(), PF_UNKNOWN, COMPUTE_RESOURCE_OUT, 0, true);
 		if (m_WriteVariance) pipe->BindStorageImage(11, m_VarianceTarget->GetFrameBuffer(), PF_UNKNOWN, COMPUTE_RESOURCE_OUT, 0, true);
 		pipe->BindDynamicUniformBuffer(12);
+		pipe->BindSampler(13, KRenderGlobal::HiZBuffer.GetMinBuffer()->GetFrameBuffer(), hiZSampler, true);
 		KShaderCompileEnvironment temporalEnv = hitInfoEnv;
 		temporalEnv.macros.push_back({ "WRITE_VARIANCE", m_WriteVariance ? "1" : "0" });
 		if (!pipe->Init("reflection/reflection_temporal.comp", temporalEnv, asyncCompile)) return false;
@@ -445,6 +458,32 @@ void KScreenSpaceReflection::BindRTResources(const KGPUSceneComputeView& view, c
 		m_RTShadePipeline->BindSamplers(28, volumeImages, volumeSamplers, false);
 	}
 
+	if (m_RTTranslucentPipeline)
+	{
+		m_RTTranslucentPipeline->BindAccelerationStructure(0, rtScene->GetTopDownAS(), true);
+		m_RTTranslucentPipeline->BindStorageBuffer(1, m_RayBuffer, COMPUTE_RESOURCE_IN, true);
+		m_RTTranslucentPipeline->BindStorageBuffer(2, m_SampleBuffer, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, true);
+		m_RTTranslucentPipeline->BindUniformBuffer(3, cameraBuffer);
+		m_RTTranslucentPipeline->BindStorageBuffer(4, rtScene->GetInstanceMappingBuffer(), COMPUTE_RESOURCE_IN, true);
+		m_RTTranslucentPipeline->BindStorageBuffer(5, view.instanceDataBuffer, COMPUTE_RESOURCE_IN, true);
+		m_RTTranslucentPipeline->BindStorageBuffer(6, view.meshStateBuffer, COMPUTE_RESOURCE_IN, true);
+		m_RTTranslucentPipeline->BindStorageBuffer(7, view.indexBuffer, COMPUTE_RESOURCE_IN, true);
+		m_RTTranslucentPipeline->BindStorageBuffer(8, view.vertexBuffers[VF_POINT_NORMAL_UV], COMPUTE_RESOURCE_IN, true);
+		m_RTTranslucentPipeline->BindStorageBuffer(9, view.vertexBuffers[VF_TANGENT_BINORMAL], COMPUTE_RESOURCE_IN, true);
+		m_RTTranslucentPipeline->BindStorageBuffer(10, view.materialRecordBuffer, COMPUTE_RESOURCE_IN, true);
+		m_RTTranslucentPipeline->BindStorageBuffer(11, view.materialParamBuffer, COMPUTE_RESOURCE_IN, true);
+		m_RTTranslucentPipeline->BindStorageBuffer(12, view.materialTextureBindingBuffer, COMPUTE_RESOURCE_IN, true);
+		m_RTTranslucentPipeline->BindSamplers(13, *view.materialTextureImages, *view.materialTextureSamplers, true);
+		m_RTTranslucentPipeline->BindSampler(14, KRenderGlobal::CubeMap.GetDiffuseIrradiance()->GetFrameBuffer(), KRenderGlobal::CubeMap.GetDiffuseIrradianceSampler(), true);
+		m_RTTranslucentPipeline->BindSampler(15, KRenderGlobal::CubeMap.GetSpecularIrradiance()->GetFrameBuffer(), KRenderGlobal::CubeMap.GetSpecularIrradianceSampler(), true);
+		m_RTTranslucentPipeline->BindSampler(16, KRenderGlobal::CubeMap.GetIntegrateBRDF()->GetFrameBuffer(), KRenderGlobal::CubeMap.GetIntegrateBRDFSampler(), true);
+		m_RTTranslucentPipeline->BindSampler(17, KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0)->GetFrameBuffer(), gbSampler, true);
+		m_RTTranslucentPipeline->BindSampler(18, KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET3)->GetFrameBuffer(), gbSampler, true);
+		m_RTTranslucentPipeline->BindSampler(19, KRenderGlobal::HiZBuffer.GetMinBuffer()->GetFrameBuffer(), hiZSampler, true);
+		m_RTTranslucentPipeline->BindDynamicUniformBuffer(20);
+		m_RTTranslucentPipeline->BindStorageBuffer(21, m_PackingDiagnosticsBuffer, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, true);
+	}
+
 	m_BoundGPUSceneRevision = view.snapshotRevision;
 	m_BoundRTMappingRevision = rtScene->GetMappingRevision();
 	m_BoundRTOpacityRevision = rtScene->GetOpacityRevision();
@@ -469,6 +508,7 @@ bool KScreenSpaceReflection::EnsureRTPipelines(const KGPUSceneComputeView& view,
 	{
 		KRenderGlobal::RenderDevice->CreateComputePipeline(m_RTTracePipeline);
 		KRenderGlobal::RenderDevice->CreateComputePipeline(m_RTShadePipeline);
+		KRenderGlobal::RenderDevice->CreateComputePipeline(m_RTTranslucentPipeline);
 		BindRTResources(view, rtScene);
 
 		KShaderCompileEnvironment rtEnv;
@@ -492,6 +532,16 @@ bool KScreenSpaceReflection::EnsureRTPipelines(const KGPUSceneComputeView& view,
 			return false;
 		}
 		m_RTShadePipeline->SetDebugName("Reflection_RTShade");
+
+		if (!m_RTTranslucentPipeline->Init("reflection/rt_translucent.comp", rtEnv, false))
+		{
+			RetireRTResources(false);
+			m_RTInitializationFailed = true;
+			m_FailedRTTextureCount = view.materialTextureImages->size();
+			m_FailedRTOpacityTextureCount = rtScene->GetOpacityTextureImages().size();
+			return false;
+		}
+		m_RTTranslucentPipeline->SetDebugName("Reflection_RTTranslucent");
 
 		m_RTPipelinesInitialized = true;
 		return true;
@@ -556,6 +606,7 @@ void KScreenSpaceReflection::RetireRTResources(bool buffers)
 {
 	Retire(m_RTTracePipeline);
 	Retire(m_RTShadePipeline);
+	Retire(m_RTTranslucentPipeline);
 	m_BoundDiffuseGI.reset();
 	m_BoundWorldDiffuseGI = {};
 	if (buffers)
@@ -795,7 +846,7 @@ bool KScreenSpaceReflection::Reload()
 	FLUSH_INFLIGHT_RENDER_JOB();
 	KRenderGlobal::ShaderManager.ClearSourceCache();
 	for (IKComputePipelinePtr* p : { &m_RayGenPipeline, &m_SSRTracePipeline, &m_RTCompactPipeline, &m_SSRDiagnosticsPipeline,
-		&m_RTTracePipeline, &m_RTShadePipeline, &m_ReusePipeline, &m_ClearComposePipeline, &m_TemporalPipeline, &m_BlitToComposePipeline, &m_BlitToBlur0Pipeline })
+		&m_RTTracePipeline, &m_RTShadePipeline, &m_RTTranslucentPipeline, &m_ReusePipeline, &m_ClearComposePipeline, &m_TemporalPipeline, &m_BlitToComposePipeline, &m_BlitToBlur0Pipeline })
 	{
 		if (*p && !(*p)->Reload(true)) return false;
 		Retire(*p);
@@ -1090,6 +1141,34 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 	{
 		DispatchRTBatches(commandList, *camera, rtScene, frame, mainView, historyColorValid);
 
+		if (m_RTTranslucentPipeline && rtScene->HasTranslucentInstances() &&
+			(m_DebugView == REFLECTION_DEBUG_NONE || m_DebugView == REFLECTION_DEBUG_RAW_LI))
+		{
+			commandList.BeginDebugMarker("Reflection_RTTranslucent", glm::vec4(0.35f, 0.85f, 1.0f, 1.0f));
+			RTTranslucentParamsGPU params;
+			const float maxPBRLod = float(KRenderGlobal::CubeMap.GetSpecularIrradiance()->GetFrameBuffer()->GetMipmaps() - 1);
+			params.sunLightDirAndMaxPBRLod = glm::vec4(KRenderGlobal::CascadedShadowMap.GetCamera().GetForward(), maxPBRLod);
+			params.sunRadianceAndShadowMaxT = glm::vec4(1.0f, 1.0f, 1.0f, std::max(camera->GetFar(), 100.0f));
+			const KAABBBox& bound = rtScene->GetTranslucentWorldBound();
+			const bool hasFiniteBound = bound.IsDefault();
+			params.boundsMinAndHasBounds = glm::vec4(hasFiniteBound ? bound.GetMin() : glm::vec3(0.0f), hasFiniteBound ? 1.0f : 0.0f);
+			params.boundsMaxAndIBLFactor = glm::vec4(hasFiniteBound ? bound.GetMax() : glm::vec3(0.0f), 0.1f);
+			params.countsAndFlags = glm::uvec4(
+				m_Width,
+				m_Height,
+				(m_RTUnshadowed ? RT_SHADE_FLAG_UNSHADOWED : 0u) |
+				(m_ForceMirror ? RT_SHADE_FLAG_FORCE_MIRROR : 0u),
+				rtScene->GetInstanceMappingCount());
+			params.frame = frame;
+
+			KDynamicConstantBufferUsage usage;
+			usage.binding = 20;
+			usage.range = sizeof(params);
+			KRenderGlobal::DynamicConstantBufferManager.Alloc(&params, usage);
+			commandList.Execute(m_RTTranslucentPipeline, rayGroupsX, rayGroupsY, 1u, &usage);
+			commandList.EndDebugMarker();
+		}
+
 		if (m_CollectDiagnostics)
 		{
 			CompactParamsGPU params{ m_Width, m_Height, 3u, 1u, glm::uvec4(m_IntersectionCapacity, m_MaxRTBatches, 0u, 0u) };
@@ -1139,12 +1218,14 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 		const uint64_t curRTMapRev = runRT ? rtScene->GetMappingRevision() : m_HistoryRTMappingRevision;
 		const uint64_t curRTOpacityRev = runRT ? rtScene->GetOpacityRevision() : m_HistoryRTOpacityRevision;
 
+		const bool curTAAActive = KRenderGlobal::Renderer.GetViewFrameState().taaActive;
 		const bool historyValid =
 			(m_HistoryCamera == camera) &&
 			(m_HistoryMode == effectiveMode) &&
 			(m_HistoryForceSSRMiss == m_ForceSSRMiss) &&
 			(m_HistoryForceMirror == m_ForceMirror) &&
 			(m_HistoryRTShadeQuality == m_RTShadeQuality) &&
+			(m_HistoryTAAActive == curTAAActive) &&
 			(!runRT || (m_HistoryGPUSceneRevision == curGPUSceneRev &&
 				m_HistoryRTMappingRevision == curRTMapRev &&
 				m_HistoryRTOpacityRevision == curRTOpacityRev)) &&
@@ -1177,6 +1258,7 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 		m_HistoryRTMappingRevision = curRTMapRev;
 		m_HistoryRTOpacityRevision = curRTOpacityRev;
 		m_HistoryDebug = m_DebugView != REFLECTION_DEBUG_NONE;
+		m_HistoryTAAActive = curTAAActive;
 
 		commandList.EndDebugMarker();
 	}

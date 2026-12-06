@@ -13,27 +13,43 @@ void main()
 {
 	vec3 N = normalize(uvw);
 
+	// Preserve razor-sharp source cubemap at Mip 0 (avoid pbr.h ImportanceSampleGGX min-roughness blur).
+	if (roughness <= 1e-4)
+	{
+		outColor = vec4(textureLod(samplerEnvMap, N, 0.0).rgb, 1.0);
+		return;
+	}
+
 	vec3 R = N;
 	vec3 V = R;
 
 	const uint SAMPLE_COUNT = 64;
+	float envRes = max(float(textureSize(samplerEnvMap, 0).x), 1.0);
+	float saTexel = 4.0 * PI / (6.0 * envRes * envRes);
 	float totalWeight = 0.0;   
 	vec3 prefilteredColor = vec3(0.0);     
 	for(uint i = 0u; i < SAMPLE_COUNT; ++i)
 	{
 		vec2 Xi = Hammersley(i, SAMPLE_COUNT);
-		vec3 H  = ImportanceSampleGGX(Xi, N, roughness).xyz;
+		vec4 Hpdf = ImportanceSampleGGX(Xi, N, roughness);
+		vec3 H  = Hpdf.xyz;
 		vec3 L  = normalize(2.0 * dot(V, H) * H - V);
 
 		float NdotL = max(dot(N, L), 0.0);
 		if(NdotL > 0.0)
 		{
-			vec3 color = TextureCubeFixed(samplerEnvMap, L).rgb;
+			// Karis 2013 solid-angle explicit mip selection (V == N => HdotV == NdotH => pdfL = D / 4).
+			float NdotH = max(dot(N, H), 1e-4);
+			float pdfL = max(Hpdf.w / (4.0 * NdotH), 1e-5);
+			float saSample = 1.0 / (float(SAMPLE_COUNT) * pdfL);
+			float mipLevel = max(0.5 * log2(saSample / saTexel), 0.0);
+
+			vec3 color = textureLod(samplerEnvMap, L, mipLevel).rgb;
 			prefilteredColor += color * NdotL;
 			totalWeight      += NdotL;
 		}
 	}
-	prefilteredColor = prefilteredColor / totalWeight;
+	prefilteredColor = prefilteredColor / max(totalWeight, 1e-5);
 
 	outColor = vec4(prefilteredColor, 1.0);
 }

@@ -1240,7 +1240,9 @@ void KGPUScene::UpdateInstanceDataBuffer(KRHICommandList& commandList, const KMe
 			for (const auto& subMesh : entity->subMeshes)
 			{
 				auto& instance = m_Instances[instanceIndex++];
-				instance.prevTransform = entity->prevTransform;
+				// Transform notifications contain the current pose. The component owns
+				// the previous scene-frame pose, also when a secondary view is rendered.
+				instance.prevTransform = transform ? transform->GetPrevFinal_RenderThread() : entity->prevTransform;
 				instance.transform = entity->transform;
 				instance.boundMin = glm::vec4(entity->worldBound.GetMin(), isStatic ? 1.0f : 0.0f);
 				instance.boundMax = glm::vec4(entity->worldBound.GetMax(), 0);

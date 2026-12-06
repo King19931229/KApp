@@ -104,6 +104,9 @@ void KDeferredRenderer::UnInit()
 	SAFE_UNINIT(m_DrawFinalPipeline);
 
 	SAFE_UNINIT(m_EmptyAORenderPass);
+	SAFE_UNINIT(m_ClearTemporalReactivePass);
+	SAFE_UNINIT(m_StableDebugPass);
+	SAFE_UNINIT(m_StableForegroundPass);
 
 	for (uint32_t i = 0; i < DRS_STAGE_COUNT; ++i)
 	{
@@ -200,6 +203,8 @@ void KDeferredRenderer::RecreateRenderPass(uint32_t width, uint32_t height)
 		{
 			renderPass->SetColorAttachment(0, KRenderGlobal::GBuffer.GetSceneColor()->GetFrameBuffer());
 			renderPass->SetOpColor(0, LO_LOAD, SO_STORE);
+			renderPass->SetColorAttachment(1, KRenderGlobal::GBuffer.GetTemporalReactive()->GetFrameBuffer());
+			renderPass->SetOpColor(1, LO_LOAD, SO_STORE);
 			renderPass->SetDepthStencilAttachment(KRenderGlobal::GBuffer.GetDepthStencilTarget()->GetFrameBuffer());
 			renderPass->SetOpDepthStencil(LO_LOAD, SO_STORE, LO_LOAD, SO_STORE);
 			ASSERT_RESULT(renderPass->Init());
@@ -249,6 +254,24 @@ void KDeferredRenderer::RecreateRenderPass(uint32_t width, uint32_t height)
 			ASSERT_RESULT(renderPass->Init());
 		}
 	}
+	EnsureRenderPass(m_ClearTemporalReactivePass);
+	m_ClearTemporalReactivePass->SetColorAttachment(0, KRenderGlobal::GBuffer.GetTemporalReactive()->GetFrameBuffer());
+	m_ClearTemporalReactivePass->SetOpColor(0, LO_CLEAR, SO_STORE);
+	m_ClearTemporalReactivePass->SetClearColor(0, { 0.0f, 0.0f, 0.0f, 0.0f });
+	ASSERT_RESULT(m_ClearTemporalReactivePass->Init());
+	const auto stableDepth = KRenderGlobal::TemporalAntiAliasing.IsReady() ? KRenderGlobal::TemporalAntiAliasing.GetOverlayDepth() : nullptr;
+	for (auto* pass : { &m_StableDebugPass, &m_StableForegroundPass })
+	{
+		EnsureRenderPass(*pass);
+		(*pass)->SetColorAttachment(0, m_FinalTarget->GetFrameBuffer());
+		(*pass)->SetOpColor(0, LO_LOAD, SO_STORE);
+		(*pass)->SetDepthStencilAttachment((stableDepth ? stableDepth : KRenderGlobal::GBuffer.GetDepthStencilTarget())->GetFrameBuffer());
+		(*pass)->SetClearDepthStencil({ 1.0f, 0 });
+		const auto op = pass == &m_StableForegroundPass ? LO_CLEAR : LO_LOAD;
+		(*pass)->SetOpDepthStencil(op, SO_STORE, op, SO_STORE);
+		ASSERT_RESULT((*pass)->Init());
+	}
+
 }
 
 void KDeferredRenderer::RecreatePipeline()
@@ -682,15 +705,16 @@ void KDeferredRenderer::EmptyAO(KRHICommandList& commandList)
 	commandList.EndDebugMarker();
 }
 
-void KDeferredRenderer::Foreground(KRHICommandList& commandList)
+void KDeferredRenderer::Foreground(KRHICommandList& commandList, bool stableDepth)
 {
+	const auto renderPass = stableDepth ? m_StableForegroundPass : m_RenderPass[DRS_STATE_FOREGROUND];
 	commandList.BeginDebugMarker(GDeferredRenderStageDescription[DRS_STATE_FOREGROUND].debugMarker, glm::vec4(1));
-	commandList.BeginRenderPass(m_RenderPass[DRS_STATE_FOREGROUND], SUBPASS_CONTENTS_INLINE, m_DrawStatsStages[DRS_STATE_FOREGROUND]);
-	commandList.SetViewport(m_RenderPass[DRS_STATE_FOREGROUND]->GetViewPort());
+	commandList.BeginRenderPass(renderPass, SUBPASS_CONTENTS_INLINE, m_DrawStatsStages[DRS_STATE_FOREGROUND]);
+	commandList.SetViewport(renderPass->GetViewPort());
 
-	std::for_each(m_RenderCallFuncs[DRS_STATE_FOREGROUND].begin(), m_RenderCallFuncs[DRS_STATE_FOREGROUND].end(), [this, &commandList](RenderPassCallFuncType* func)
+	std::for_each(m_RenderCallFuncs[DRS_STATE_FOREGROUND].begin(), m_RenderCallFuncs[DRS_STATE_FOREGROUND].end(), [this, &commandList, renderPass](RenderPassCallFuncType* func)
 	{
-		(*func)(m_RenderPass[DRS_STATE_FOREGROUND], commandList);
+		(*func)(renderPass, commandList);
 	});
 
 	commandList.EndRenderPass();
@@ -724,6 +748,8 @@ void KDeferredRenderer::PostProcessResult(KRHICommandList& commandList)
 	command.pipeline->GetHandle(m_RenderPass[DRS_STATE_POSTPROCESS_RESULT], command.pipelineHandle);
 	command.indexDraw = true;
 	commandList.Render(command);
+	if (KRenderGlobal::Renderer.GetViewFrameState().taaActive)
+		KRenderGlobal::TemporalAntiAliasing.DrawDiagnostics(m_RenderPass[DRS_STATE_POSTPROCESS_RESULT], commandList);
 
 	commandList.EndRenderPass();
 	commandList.EndDebugMarker();
@@ -775,6 +801,13 @@ void KDeferredRenderer::CopyOpaqueColor(KRHICommandList& commandList)
 
 void KDeferredRenderer::ForwardTransprant(KRHICommandList& commandList, const std::vector<IKEntity*>& cullRes)
 {
+	commandList.BeginDebugMarker("ClearTemporalReactive", glm::vec4(1));
+	commandList.BeginRenderPass(m_ClearTemporalReactivePass, SUBPASS_CONTENTS_INLINE);
+	commandList.EndRenderPass();
+	commandList.Transition(KRenderGlobal::GBuffer.GetTemporalReactive()->GetFrameBuffer(),
+		PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+		IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_COLOR_ATTACHMENT);
+	commandList.EndDebugMarker();
 	if (KRenderGlobal::EnablePeeling)
 	{
 		KScopedDrawStatsStage statsStage(commandList, m_DrawStatsStages[DRS_STAGE_FORWARD_TRANSPRANT]);
@@ -794,17 +827,18 @@ void KDeferredRenderer::ForwardTransprant(KRHICommandList& commandList, const st
 	}
 }
 
-void KDeferredRenderer::DebugObject(KRHICommandList& commandList, const std::vector<IKEntity*>& cullRes)
+void KDeferredRenderer::DebugObject(KRHICommandList& commandList, const std::vector<IKEntity*>& cullRes, bool stableDepth)
 {
+	const auto renderPass = stableDepth ? m_StableDebugPass : m_RenderPass[DRS_STATE_DEBUG_OBJECT];
 	commandList.BeginDebugMarker(GDeferredRenderStageDescription[DRS_STATE_DEBUG_OBJECT].debugMarker, glm::vec4(1));
-	commandList.BeginRenderPass(m_RenderPass[DRS_STATE_DEBUG_OBJECT], SUBPASS_CONTENTS_INLINE, m_DrawStatsStages[DRS_STATE_DEBUG_OBJECT]);
-	commandList.SetViewport(m_RenderPass[DRS_STATE_DEBUG_OBJECT]->GetViewPort());
+	commandList.BeginRenderPass(renderPass, SUBPASS_CONTENTS_INLINE, m_DrawStatsStages[DRS_STATE_DEBUG_OBJECT]);
+	commandList.SetViewport(renderPass->GetViewPort());
 
 	std::vector<KRenderCommand> commands;
 	std::vector<glm::vec3> positions;
 	std::vector<size_t> sortedIndices;
 
-	auto BuildCommand = [&commands, &sortedIndices, &positions, this](const std::vector<KMaterialSubMeshPtr>& materialSubMeshes, const KConstantDefinition::DEBUG& objectData)
+	auto BuildCommand = [&commands, &sortedIndices, &positions, this, renderPass](const std::vector<KMaterialSubMeshPtr>& materialSubMeshes, const KConstantDefinition::DEBUG& objectData)
 	{
 		glm::vec3 position = KMath::ExtractPosition(objectData.MODEL.MODEL);
 
@@ -821,7 +855,7 @@ void KDeferredRenderer::DebugObject(KRHICommandList& commandList, const std::vec
 
 				command.dynamicConstantUsages.push_back(objectUsage);
 
-				command.pipeline->GetHandle(m_RenderPass[DRS_STATE_DEBUG_OBJECT], command.pipelineHandle);
+				command.pipeline->GetHandle(renderPass, command.pipelineHandle);
 
 				if (command.Complete())
 				{
@@ -840,7 +874,7 @@ void KDeferredRenderer::DebugObject(KRHICommandList& commandList, const std::vec
 
 				command.dynamicConstantUsages.push_back(objectUsage);
 
-				command.pipeline->GetHandle(m_RenderPass[DRS_STATE_DEBUG_OBJECT], command.pipelineHandle);
+				command.pipeline->GetHandle(renderPass, command.pipelineHandle);
 
 				if (command.Complete())
 				{
@@ -906,15 +940,15 @@ void KDeferredRenderer::DebugObject(KRHICommandList& commandList, const std::vec
 	{
 		KRenderCommand& command = commands[index];
 		IKPipelineHandlePtr handle = nullptr;
-		if (command.pipeline->GetHandle(m_RenderPass[DRS_STATE_DEBUG_OBJECT], handle))
+		if (command.pipeline->GetHandle(renderPass, handle))
 		{
 			commandList.Render(command);
 		}
 	}
 
-	std::for_each(m_RenderCallFuncs[DRS_STATE_DEBUG_OBJECT].begin(), m_RenderCallFuncs[DRS_STATE_DEBUG_OBJECT].end(), [this, &commandList](RenderPassCallFuncType* func)
+	std::for_each(m_RenderCallFuncs[DRS_STATE_DEBUG_OBJECT].begin(), m_RenderCallFuncs[DRS_STATE_DEBUG_OBJECT].end(), [this, &commandList, renderPass](RenderPassCallFuncType* func)
 	{
-		(*func)(m_RenderPass[DRS_STATE_DEBUG_OBJECT], commandList);
+		(*func)(renderPass, commandList);
 	});
 
 	commandList.EndRenderPass();

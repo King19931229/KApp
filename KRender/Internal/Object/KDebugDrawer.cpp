@@ -15,10 +15,14 @@ KRTDebugDrawer::~KRTDebugDrawer()
 
 void KRTDebugDrawer::Move(KRTDebugDrawer&& rhs)
 {
+	m_Rect = rhs.m_Rect;
 	m_Clip = rhs.m_Clip;
 	m_Pipeline = std::move(rhs.m_Pipeline);
 	m_FrameBuffer = std::move(rhs.m_FrameBuffer);
 	m_Enable = rhs.m_Enable;
+	m_VSShader = std::move(rhs.m_VSShader);
+	m_FSShader = std::move(rhs.m_FSShader);
+	m_Sampler = std::move(rhs.m_Sampler);
 }
 
 KRTDebugDrawer::KRTDebugDrawer(KRTDebugDrawer&& rhs)
@@ -28,7 +32,11 @@ KRTDebugDrawer::KRTDebugDrawer(KRTDebugDrawer&& rhs)
 
 KRTDebugDrawer& KRTDebugDrawer::operator=(KRTDebugDrawer&& rhs)
 {
-	Move(std::move(rhs));
+	if (this != &rhs)
+	{
+		UnInit();
+		Move(std::move(rhs));
+	}
 	return *this;
 }
 

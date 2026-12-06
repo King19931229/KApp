@@ -54,6 +54,7 @@ bool KGBuffer::UnInit()
 	SAFE_UNINIT(m_OpaqueColorCopyTarget);
 	SAFE_UNINIT(m_SceneColorTarget);
 	SAFE_UNINIT(m_ReflectionHistoryColorTarget);
+	SAFE_UNINIT(m_TemporalReactiveTarget);
 	SAFE_UNINIT(m_DepthStencilTarget);
 	SAFE_UNINIT(m_AOTarget);
 	SAFE_UNINIT(m_GBufferSampler);
@@ -103,6 +104,9 @@ bool KGBuffer::Resize(uint32_t width, uint32_t height)
 		m_SceneColorTarget->GetFrameBuffer()->SetDebugName("SceneColor");
 
 		EnsureRenderTarget(m_ReflectionHistoryColorTarget);
+		EnsureRenderTarget(m_TemporalReactiveTarget);
+		ASSERT_RESULT(m_TemporalReactiveTarget->InitFromColor(width, height, 1, 1, PF_R8_UNORM));
+		m_TemporalReactiveTarget->GetFrameBuffer()->SetDebugName("TemporalReactive");
 		ASSERT_RESULT(m_ReflectionHistoryColorTarget->InitFromColor(width, height, 1, 1, PF_R16G16B16A16_FLOAT, true));
 		IKFrameBufferPtr historyColor = m_ReflectionHistoryColorTarget->GetFrameBuffer();
 		historyColor->SetDebugName("ReflectionHistoryColor");

@@ -97,6 +97,7 @@ protected:
 	IKComputePipelinePtr m_ClearComposePipeline;
 	IKComputePipelinePtr m_RTTracePipeline;
 	IKComputePipelinePtr m_RTShadePipeline;
+	IKComputePipelinePtr m_RTTranslucentPipeline;
 	IKComputePipelinePtr m_ReusePipeline;
 	IKComputePipelinePtr m_TemporalPipeline;
 	IKComputePipelinePtr m_BlitToComposePipeline;
@@ -163,6 +164,7 @@ protected:
 	bool m_WriteVariance;
 	bool m_DiagnosticsReadable;
 	bool m_HistoryDebug;
+	bool m_HistoryTAAActive;
 	struct SurfaceColorHistory
 	{
 		IKFrameBufferPtr image;

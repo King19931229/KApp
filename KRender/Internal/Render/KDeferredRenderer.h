@@ -15,6 +15,9 @@ protected:
 	KDrawStatsStageId		m_DrawStatsStages[DRS_STAGE_COUNT] = {};
 	RenderPassCallFuncList	m_RenderCallFuncs[DRS_STAGE_COUNT];
 	IKRenderPassPtr			m_EmptyAORenderPass;
+	IKRenderPassPtr m_ClearTemporalReactivePass;
+	IKRenderPassPtr m_StableDebugPass;
+	IKRenderPassPtr m_StableForegroundPass;
 
 	IKRenderTargetPtr m_FinalTarget;
 
@@ -63,8 +66,8 @@ public:
 	void ForwardTransprant(KRHICommandList& commandList, const std::vector<IKEntity*>& cullRes);
 	void SkyPass(KRHICommandList& commandList);
 	void PostProcessResult(KRHICommandList& commandList);
-	void DebugObject(KRHICommandList& commandList, const std::vector<IKEntity*>& cullRes);
-	void Foreground(KRHICommandList& commandList);
+	void DebugObject(KRHICommandList& commandList, const std::vector<IKEntity*>& cullRes, bool stableDepth = false);
+	void Foreground(KRHICommandList& commandList, bool stableDepth = false);
 	void EmptyAO(KRHICommandList& commandList);
 
 	void DrawFinalResult(IKRenderPassPtr renderPass, KRHICommandList& commandList);

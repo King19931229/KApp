@@ -11,15 +11,7 @@
 layout(binding = BINDING_CAMERA)
 uniform CameraInfo
 {
-	mat4 view;
-	mat4 proj;
-	mat4 viewInv;
-	mat4 projInv;
-	mat4 viewProj;
-	mat4 prevViewProj;
-	// near, far, fov, aspect
-	vec4 parameters;
-	vec4 frustumPlanes[6];
+#include "camera_fields.h"
 } camera;
 
 layout(binding = BINDING_SHADOW)

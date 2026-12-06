@@ -212,6 +212,8 @@ bool KRenderCore::InitController()
 			{
 				FLUSH_INFLIGHT_RENDER_JOB();
 				KRenderGlobal::PipelineManager.Reload();
+				KRenderGlobal::TemporalAntiAliasing.Reload();
+				KRenderGlobal::Renderer.InvalidateTemporalHistory();
 			}
 		});
 	};
@@ -489,6 +491,8 @@ void KRenderCore::Render()
 
 	if (m_MainWindow->IsMinimized())
 	{
+		// Simulation poses may advance while no scene frame is submitted.
+		KRenderGlobal::Renderer.InvalidateTemporalHistory();
 		return;
 	}
 
@@ -529,6 +533,7 @@ void KRenderCore::Render()
 	SwapChainAcquireResult acquireResult = mainSwapChain->AcquireNextImage(chainImageIndex);
 	if (acquireResult != SCAR_SUCCESS)
 	{
+		KRenderGlobal::Renderer.InvalidateTemporalHistory();
 		if (acquireResult == SCAR_OUT_OF_DATE)
 		{
 			m_bSwapChainResized = m_Device->RecreateSwapChain(mainSwapChain);
@@ -685,6 +690,7 @@ bool KRenderCore::Tick()
 			ENQUEUE_RENDER_COMMAND(KRenderCore_Render)([this, dt]()
 			{
 				KRenderGlobal::DepthOfField.SetFrameDeltaTime(dt);
+				KRenderGlobal::TemporalAntiAliasing.SetFrameDeltaTime(dt);
 				KRenderGlobal::MaterialManager.Tick();
 				Render();
 			});

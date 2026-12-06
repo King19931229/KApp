@@ -68,9 +68,7 @@ layout(std140, binding = 19) uniform RTShadeParams
 
 layout(std140, binding = 24) uniform CameraInfo
 {
-	mat4 view; mat4 proj; mat4 viewInv; mat4 projInv;
-	mat4 viewProj; mat4 prevViewProj;
-	vec4 parameters; vec4 frustumPlanes[6];
+#include "camera_fields.h"
 } camera;
 layout(binding = 22) uniform sampler2D GBuffer0;
 layout(binding = 23) uniform sampler2D HiZMin;
@@ -357,7 +355,7 @@ bool TraceSecondaryClosestHit(vec3 worldPos, vec3 geometricNormal, vec3 dir, uin
 		specRQ,
 		TopLevelAS,
 		gl_RayFlagsNoneEXT,
-		0x01u,
+		0x05u,
 		origin,
 		1e-4,
 		dir,
@@ -397,7 +395,7 @@ float TraceSunVisibilityRayQuery(vec3 worldPos, vec3 geometricNormal, vec3 sunDi
 		shadowRQ,
 		TopLevelAS,
 		gl_RayFlagsTerminateOnFirstHitEXT,
-		0x01u,
+		0x05u,
 		shadowOrigin,
 		1e-4,
 		sunDir,

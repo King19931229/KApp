@@ -15,16 +15,17 @@ layout(location = 4) out vec4 RT4;
 #define VIRTUAL_GEOMETRY
 /* Shader compiler will replace this into the texcode of the material */
 #include "material_generate_code.h"
+#include "temporal_motion.h"
 
 void EncodeGBuffer(vec3 pos, vec3 normal, vec2 motion, vec3 baseColor, vec3 emissive, float metal, float roughness, float ao)
 {
 	vec4 viewPos = worldToView * vec4(pos, 1.0);
-	float near = worldToClip[3][2] / worldToClip[2][2];
-	float far = -worldToClip[3][2] / (worldToClip[2][3] - worldToClip[2][2]);
+	float near = camera.parameters.x;
+	float far = camera.parameters.y;
 	float depth = (-viewPos.z - near) / (far - near);
 	RT0.xyz = normalize(normal);
 	RT0.w = depth;
-	RT1.xy = vec2(motion.x, motion.y);
+	RT1 = EncodeTemporalMotion(motion, prevWorldPos);
 	RT2.xyz = baseColor;
 	RT2.w = ao;
 	RT3.x = metal;

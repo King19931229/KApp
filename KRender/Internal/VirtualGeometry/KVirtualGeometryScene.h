@@ -30,6 +30,7 @@ protected:
 
 	struct Instance
 	{
+		IKEntity* entity = nullptr;
 		uint32_t index = 0;
 		glm::mat4 prevTransform;
 		glm::mat4 transform;

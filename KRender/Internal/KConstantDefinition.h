@@ -47,6 +47,17 @@ namespace KConstantDefinition
 		glm::mat4 PREV_VIEW_PROJ = glm::mat4(1.0f);
 		glm::vec4 PARAMETERS = glm::vec4(0.0f);
 		glm::vec4 FRUSTUM_PLANES[6] = {};
+		glm::mat4 PREV_VIEW = glm::mat4(1.0f);
+		glm::mat4 UNJITTERED_PROJ = glm::mat4(1.0f);
+		glm::mat4 UNJITTERED_VIEW_PROJ = glm::mat4(1.0f);
+		glm::mat4 PREV_UNJITTERED_VIEW_PROJ = glm::mat4(1.0f);
+		// Current xy / previous zw framebuffer UV displacement, right/down positive.
+		glm::vec4 JITTER_UV = glm::vec4(0.0f);
+		glm::vec4 PREV_PARAMETERS = glm::vec4(0.0f);
+		// width, height, 1/width, 1/height
+		glm::vec4 RENDER_SIZE = glm::vec4(0.0f);
+		// TAA active, camera history valid, reserved, reserved
+		glm::vec4 TEMPORAL_PARAMETERS = glm::vec4(0.0f);
 	};
 
 	struct SHADOW

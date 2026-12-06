@@ -119,6 +119,8 @@ void main()
 	Binning binning = GetBinning(materialBinningIndex, workIndex);
 
 	uint batchIndex = binning.batchIndex;
+	CandidateCluster selected = UnpackCandidateCluster(SelectedClusterBatch[batchIndex]);
+	mat4 previousLocalToWorld = InstanceData[selected.instanceId].prevTransform;
 	uint batchTriangleBegin = binning.rangeBegin;
 	uint batchTriangleNum = binning.rangeNum;
 	uint batchTriangleEnd = batchTriangleBegin + batchTriangleNum;
@@ -160,7 +162,7 @@ void main()
 		DecodeClusterBatchDataVertex(index, batchIndex, localToWorld, position, normal, uv);
 
 		outWorldPos[vertexIndex] = (localToWorld * vec4(position, 1.0)).xyz;
-		outPrevWorldPos[vertexIndex] = (localToWorld * vec4(position, 1.0)).xyz;
+		outPrevWorldPos[vertexIndex] = (previousLocalToWorld * vec4(position, 1.0)).xyz;
 		outTexCoord[vertexIndex] = uv;
 		outWorldNormal[vertexIndex] = normalize(mat3(localToWorld) * normal);
 
@@ -196,7 +198,7 @@ void main()
 		DecodeClusterBatchDataVertex(index, batchIndex, localToWorld, position, normal, uv);
 
 		outWorldPos[laneIndex] = (localToWorld * vec4(position, 1.0)).xyz;
-		outPrevWorldPos[laneIndex] = (localToWorld * vec4(position, 1.0)).xyz;
+		outPrevWorldPos[laneIndex] = (previousLocalToWorld * vec4(position, 1.0)).xyz;
 		outTexCoord[laneIndex] = uv;
 		outWorldNormal[laneIndex] = normalize(mat3(localToWorld) * normal);
 

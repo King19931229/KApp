@@ -282,7 +282,9 @@ bool KVulkanAccelerationStructure::BuildTopDown(const std::vector<BottomASTransf
 			instance.instanceCustomIndex = customIndex & 0x00FFFFFFu;
 			instance.mask = asTuple.mask & 0xFFu;
 			instance.instanceShaderBindingTableRecordOffset = 0;
+			const float linearDet = glm::determinant(glm::mat3(transform));
 			instance.flags = VK_GEOMETRY_INSTANCE_TRIANGLE_FACING_CULL_DISABLE_BIT_KHR |
+				(linearDet >= 0.0f ? VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR : 0u) |
 				(asTuple.opaque ? VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR : VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR);
 			instance.accelerationStructureReference = vulkanAS->GetBottomUp().deviceAddress;
 

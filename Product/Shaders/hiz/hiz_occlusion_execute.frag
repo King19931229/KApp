@@ -15,6 +15,9 @@ uniform Object_DYN_UNIFORM
 {
 	int dimX;
 	int dimY;
+	uint historyValid;
+	uint padding;
+	mat4 hizViewProj;
 } object;
 
 void main()
@@ -22,6 +25,11 @@ void main()
 	ivec2 coord = ivec2(round(inUV * (vec2(object.dimX, object.dimY) - vec2(1.0))));
 	vec4 pos = texelFetch(posTex, coord, 0);
 	vec4 extent = texelFetch(extentTex, coord, 0);
+	if (object.historyValid == 0u)
+	{
+		resultTarget = vec4(1, 0, 0, 0);
+		return;
+	}
 
 	if (extent.w == 0)
 	{
@@ -29,7 +37,7 @@ void main()
 		return;
 	}
 
-	FrustumCullData cull = BoxCullFrustumGeneral(pos.xyz, extent.xyz, mat4(1.0), camera.viewProj, true, false);
+	FrustumCullData cull = BoxCullFrustumGeneral(pos.xyz, extent.xyz, mat4(1.0), object.hizViewProj, true, false);
 
 	if (cull.bIsVisible && !cull.bCrossesNearPlane)
 	{

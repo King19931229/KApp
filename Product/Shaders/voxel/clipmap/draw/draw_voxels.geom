@@ -87,7 +87,7 @@ void main()
 			vec3 worldPos = VoxelToWorld(vertex.xyz, voxelSize);
 			// worldPos -= bias * global.sunLightDirAndMaxPBRLod.xyz * voxelSize;
 			worldPos += bias * normal * voxelSize;
-			projectedVertices[i] = camera.viewProj * vec4(worldPos, 1.0);
+			projectedVertices[i] = (camera.temporalParameters.x > 0.5 ? camera.unjitteredViewProj : camera.viewProj) * vec4(worldPos, 1.0);
 		}
 	}
 	else
@@ -95,7 +95,7 @@ void main()
 		for(int i = 0; i < 8; ++i)
 		{
 			vec4 vertex = gl_in[0].gl_Position + cubeVertices[i];
-			projectedVertices[i] = camera.viewProj * vec4(VoxelToWorld(vertex.xyz, voxelSize), 1.0);
+			projectedVertices[i] = (camera.temporalParameters.x > 0.5 ? camera.unjitteredViewProj : camera.viewProj) * vec4(VoxelToWorld(vertex.xyz, voxelSize), 1.0);
 		}
 	}
 

@@ -4,14 +4,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(std140, binding = 0) uniform CameraInfo
 {
-	mat4 view;
-	mat4 proj;
-	mat4 viewInv;
-	mat4 projInv;
-	mat4 viewProj;
-	mat4 prevViewProj;
-	vec4 parameters;
-	vec4 frustumPlanes[6];
+#include "camera_fields.h"
 } camera;
 
 #ifndef PUBLIC_H
@@ -326,7 +319,7 @@ void main()
 		// On rough surfaces, rays that miss scene geometry (RT_ENV) represent unoccluded GGX lobe visibility:
 		// blend toward the pre-integrated GGX SpecularIrradianceMap along R to eliminate 1-spp HDR skybox boiling
 		// while preserving sharp directional sky reflections on glossy/mirror surfaces and exact local RT_SURF occlusion.
-		if (!isSurface && envPrefilterBlend > 0.0)
+		if (!isSurface && envPrefilterBlend > 0.0 && !HasReflectionTranslucentFlag(s.state))
 		{
 			if (!hasPrefilteredEnv)
 			{

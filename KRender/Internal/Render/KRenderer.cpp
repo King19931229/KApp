@@ -148,8 +148,8 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 	static const auto hiZStage = KRenderGlobal::Statistics.RegisterDrawStatsStage("Hi-Z");
 	static const auto postProcessStage = KRenderGlobal::Statistics.RegisterDrawStatsStage("PostProcess");
 
-	const bool cameraOutdate = m_CameraOutdate;
 	UpdateCamera();
+	const bool cameraOutdate = m_ViewFrame.resetHistory;
 
 	if (m_PrevEnableAsyncCompute != KRenderGlobal::EnableAsyncCompute)
 	{
@@ -169,7 +169,7 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 	RemoveUnreferenced();
 
 	std::vector<IKEntity*> cullRes;
-	m_Scene->GetVisibleEntities(*m_Camera, cullRes);
+	m_Scene->GetVisibleEntities(m_CullCamera, cullRes);
 
 	IKRenderWindow* window = m_SwapChain->GetWindow();
 	const bool mainView = window == KRenderGlobal::MainWindow;
@@ -186,7 +186,7 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 	m_RHICommandList.BeginRecord();
 	{
 		KRenderGlobal::VirtualTextureManager.Update(m_RHICommandList, cullRes, view.selection);
-		gpuScene = KRenderGlobal::GPUScene.Execute(m_RHICommandList, m_Scene, *m_Camera, view.selection);
+		gpuScene = KRenderGlobal::GPUScene.Execute(m_RHICommandList, m_Scene, m_CullCamera, view.selection);
 		if (window == KRenderGlobal::MainWindow)
 		{
 			m_MainUsesGPUScene = gpuScene;
@@ -314,8 +314,8 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 		}
 
 		// 转换 GBufferRT 到 Attachment
-		KRenderGlobal::GBuffer.TransitionGBuffer(m_RHICommandList, m_PostGraphics.queue, m_PostGraphics.queue, PIPELINE_STAGE_FRAGMENT_SHADER, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_COLOR_ATTACHMENT);
-		KRenderGlobal::GBuffer.TransitionDepthStencil(m_RHICommandList, m_PostGraphics.queue, m_PostGraphics.queue, PIPELINE_STAGE_FRAGMENT_SHADER, PIPELINE_STAGE_EARLY_FRAGMENT_TESTS, IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT);
+		KRenderGlobal::GBuffer.TransitionGBuffer(m_RHICommandList, m_PostGraphics.queue, m_PostGraphics.queue, PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_COLOR_ATTACHMENT);
+		KRenderGlobal::GBuffer.TransitionDepthStencil(m_RHICommandList, m_PostGraphics.queue, m_PostGraphics.queue, PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_EARLY_FRAGMENT_TESTS | PIPELINE_STAGE_LATE_FRAGMENT_TESTS, IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT);
 
 		m_RHICommandList.SetThreadCommandPools(m_PostGraphics.threadPools);
 		m_RHICommandList.SetMultiThreadPool(&m_RenderJobExecuteThreadPool);
@@ -328,16 +328,30 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 		//
 		{
 			KScopedDrawStatsStage statsStage(m_RHICommandList, postProcessStage);
-			KRenderGlobal::DepthOfField.Execute(m_RHICommandList);
+			if (m_ViewFrame.taaActive)
+			{
+				KRenderGlobal::TemporalAntiAliasing.Execute(m_RHICommandList, m_ViewFrame);
+			}
+			KRenderGlobal::DepthOfField.Execute(m_RHICommandList,
+				m_ViewFrame.taaActive ? KRenderGlobal::TemporalAntiAliasing.GetFinal() : nullptr,
+				m_ViewFrame.taaActive ? KRenderGlobal::TemporalAntiAliasing.GetDepth() : nullptr);
 			KRenderGlobal::DepthOfField.SetFrameCompletionFence(presentFence);
 		}
 		KRenderGlobal::DeferredRenderer.PostProcessResult(m_RHICommandList);
 
-		KRenderGlobal::DeferredRenderer.DebugObject(m_RHICommandList, cullRes);
+		if (m_ViewFrame.taaActive)
+		{
+			KRenderGlobal::TemporalAntiAliasing.ResolveOverlayDepth(m_RHICommandList);
+		}
+		KRenderGlobal::DeferredRenderer.DebugObject(m_RHICommandList, cullRes, m_ViewFrame.taaActive);
 		// Foreground clears and writes depth as an attachment. Keep depth and
 		// stencil in the same layout and order its writes after DebugObject.
-		KRenderGlobal::GBuffer.TransitionDepthStencil(m_RHICommandList, m_PostGraphics.queue, m_PostGraphics.queue, PIPELINE_STAGE_EARLY_FRAGMENT_TESTS | PIPELINE_STAGE_LATE_FRAGMENT_TESTS, PIPELINE_STAGE_EARLY_FRAGMENT_TESTS | PIPELINE_STAGE_LATE_FRAGMENT_TESTS, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT);
-		KRenderGlobal::DeferredRenderer.Foreground(m_RHICommandList);
+		m_RHICommandList.Transition((m_ViewFrame.taaActive ? KRenderGlobal::TemporalAntiAliasing.GetOverlayDepth() :
+			KRenderGlobal::GBuffer.GetDepthStencilTarget())->GetFrameBuffer(),
+			PIPELINE_STAGE_EARLY_FRAGMENT_TESTS | PIPELINE_STAGE_LATE_FRAGMENT_TESTS,
+			PIPELINE_STAGE_EARLY_FRAGMENT_TESTS | PIPELINE_STAGE_LATE_FRAGMENT_TESTS,
+			IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT);
+		KRenderGlobal::DeferredRenderer.Foreground(m_RHICommandList, m_ViewFrame.taaActive);
 
 		// 绘制Final
 		{
@@ -359,6 +373,10 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 
 	m_RHICommandList.QueueSubmit(m_PostGraphics.queue, { { m_Compute.finish, PIPELINE_STAGE_ALL_COMMANDS }, { m_SwapChain->GetImageAvailableSemaphore(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT } }, { m_SwapChain->GetRenderFinishSemaphore() }, presentFence);
 	KRenderGlobal::Renderer.GetRHICommandList().Flush(RHICommandFlush::DispatchToRHIThread);
+	m_TemporalViews[window].Commit(m_ViewFrame, m_Camera, m_Scene,
+		KRenderGlobal::TemporalAntiAliasing.GetGeneration() + (m_Scene->GetTemporalHistoryRevision() << 32));
+	if (mainView && m_ViewFrame.taaActive)
+		KRenderGlobal::TemporalAntiAliasing.CommitSubmittedFrame(presentFence);
 
 	return true;
 }
@@ -411,6 +429,7 @@ bool KRenderer::Init(const KRendererInitContext& initContext)
 	ASSERT_RESULT(KRenderGlobal::WorldDiffuseGICache.Init());
 	KRenderGlobal::ScreenSpaceReflection.Init(width, height, 0.5f, false);
 
+	KRenderGlobal::TemporalAntiAliasing.Init(width, height);
 	KRenderGlobal::DepthOfField.Init(width, height, 0.5f);
 
 	KRenderGlobal::DeferredRenderer.Init(camera, width, height);
@@ -561,6 +580,8 @@ bool KRenderer::UnInit()
 	KRenderGlobal::ClipmapVoxilzer.UnInit();
 	KRenderGlobal::VolumetricFog.UnInit();
 	KRenderGlobal::DepthOfField.UnInit();
+	KRenderGlobal::TemporalAntiAliasing.UnInit();
+	m_TemporalViews.clear();
 
 	KRenderGlobal::RayTraceManager.UnInit();
 	KRenderGlobal::HiZOcclusion.UnInit();
@@ -661,6 +682,7 @@ bool KRenderer::RemoveCallback(IKRenderWindow* window)
 	if (window)
 	{
 		m_LODViews.erase(window);
+		m_TemporalViews.erase(window);
 		if (m_WindowRenderCB.erase(window))
 		{
 			return true;
@@ -669,56 +691,52 @@ bool KRenderer::RemoveCallback(IKRenderWindow* window)
 	return false;
 }
 
+void KRenderer::InvalidateTemporalHistory()
+{
+	for (auto& view : m_TemporalViews) view.second.Invalidate();
+	KRenderGlobal::TemporalAntiAliasing.InvalidateHistory();
+	KRenderGlobal::RTAO.InvalidateHistory();
+	m_CameraOutdate = true;
+}
+
 bool KRenderer::UpdateCamera()
 {
 	KRenderGlobal::RayTraceManager.UpdateCamera();
-
-	if (m_Camera)
+	if (!m_Camera || !m_Scene || !m_SwapChain) return false;
+	auto& taa = KRenderGlobal::TemporalAntiAliasing;
+	const bool mainView = m_SwapChain->GetWindow() == KRenderGlobal::MainWindow;
+	const bool active = mainView && taa.GetEnable() && taa.IsReady() &&
+		KRenderGlobal::DeferredRenderer.GetDebugOption() == DRD_NONE;
+	const uint32_t width = KRenderGlobal::GBuffer.GetWidth(), height = KRenderGlobal::GBuffer.GetHeight();
+	m_ViewFrame = m_TemporalViews[m_SwapChain->GetWindow()].Prepare(*m_Camera, m_Scene,
+		KRenderGlobal::CurrentFrameNum, width, height, active,
+		taa.GetGeneration() + (m_Scene->GetTemporalHistoryRevision() << 32), m_CameraOutdate);
+	// Culling encloses every sample in the jitter sequence; physical LOD uses m_Camera.
+	m_CullCamera = *m_Camera;
+	if (active && m_Camera->GetProjectiveMode() == KCamera::PM_PERSPECTIVE)
 	{
-		IKUniformBufferPtr cameraBuffer = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_CAMERA);
-		if (cameraBuffer)
-		{
-			glm::mat4 view = m_Camera->GetViewMatrix();
-			glm::mat4 proj = m_Camera->GetProjectiveMatrix();
-			glm::mat4 viewInv = glm::inverse(view);
-			glm::mat4 projInv = glm::inverse(proj);
-			glm::vec4 parameters = glm::vec4(m_Camera->GetNear(), m_Camera->GetFar(), m_Camera->GetFov(), m_Camera->GetAspect());
-			glm::mat4 viewProj = m_Camera->GetProjectiveMatrix() * m_Camera->GetViewMatrix();
-			glm::mat4 prevViewProj = glm::mat4(0.0f);
-
-			glm::vec4 frustumPlanes[6];
-			for (uint32_t i = 0; i < 6; ++i) frustumPlanes[i] = m_Camera->GetPlane((KCamera::FrustumPlane)i).GetVec4();
-
-			if (m_CameraOutdate)
-			{
-				prevViewProj = viewProj;
-				m_CameraOutdate = false;
-			}
-			else
-			{
-				prevViewProj = m_PrevViewProj;
-			}
-
-			m_PrevViewProj = viewProj;
-
-			KConstantDefinition::CAMERA CAMERA;
-			CAMERA.VIEW = view;
-			CAMERA.VIEW_INV = viewInv;
-			CAMERA.PROJ = proj;
-			CAMERA.PROJ_INV = projInv;
-			CAMERA.VIEW_PROJ = viewProj;
-			CAMERA.PREV_VIEW_PROJ = prevViewProj;
-			CAMERA.PARAMETERS = parameters;
-			for (uint32_t i = 0; i < ARRAY_SIZE(frustumPlanes); ++i)
-			{
-				CAMERA.FRUSTUM_PLANES[i] = frustumPlanes[i];
-			}
-
-			m_RHICommandList.UpdateUniformBuffer(cameraBuffer, &CAMERA, 0, sizeof(CAMERA));
-			return true;
-		}
+		const float expandX = 1.0f + 1.0f / float(width);
+		const float expandY = 1.0f + 1.0f / float(height);
+		m_CullCamera.SetPerspective(2.0f * std::atan(std::tan(m_Camera->GetFov() * 0.5f) * expandY),
+			m_Camera->GetAspect() * expandX / expandY, m_Camera->GetNear(), m_Camera->GetFar());
 	}
-	return false;
+	if (active && m_Camera->GetProjectiveMode() == KCamera::PM_ORTHO)
+		m_CullCamera.SetOrtho(m_Camera->GetWidth() * (1.0f + 1.0f / float(width)),
+			m_Camera->GetHeight() * (1.0f + 1.0f / float(height)), m_Camera->GetNear(), m_Camera->GetFar());
+	for (uint32_t i = 0; i < 6; ++i)
+		m_ViewFrame.camera.FRUSTUM_PLANES[i] = m_CullCamera.GetPlane((KCamera::FrustumPlane)i).GetVec4();
+	if (m_ViewFrame.resetHistory)
+	{
+		KRenderGlobal::RTAO.InvalidateHistory();
+		KRenderGlobal::DepthOfField.NotifyCameraCut(m_Camera);
+		KRenderGlobal::VolumetricFog.InvalidateHistory();
+	}
+	m_PrevViewProj = m_ViewFrame.camera.VIEW_PROJ;
+	m_CameraOutdate = false;
+	auto buffer = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_CAMERA);
+	if (!buffer) return false;
+	m_RHICommandList.UpdateUniformBuffer(buffer, &m_ViewFrame.camera, 0, sizeof(m_ViewFrame.camera));
+	return true;
 }
 
 bool KRenderer::UpdateGlobal()
@@ -758,6 +776,7 @@ void KRenderer::OnSwapChainRecreate(uint32_t width, uint32_t height)
 	ResizePeelingResources(width, height);
 	KRenderGlobal::HiZBuffer.Resize(width, height);
 	KRenderGlobal::HiZOcclusion.Resize();
+	KRenderGlobal::TemporalAntiAliasing.Resize(width, height);
 	KRenderGlobal::DeferredRenderer.Resize(width, height);
 	if (KRenderGlobal::GIMethod == KRenderGlobal::SVO_GI)
 	{
@@ -783,6 +802,7 @@ void KRenderer::ReleaseFrameResources(uint32_t frameNum)
 
 bool KRenderer::Update()
 {
+	KRenderGlobal::TemporalAntiAliasing.ApplySettings();
 	KRenderGlobal::DepthOfField.ApplySettings();
 	if (m_PrevPeelingMethod != GetActiveDepthPeelingMethod())
 	{
@@ -807,6 +827,8 @@ bool KRenderer::Execute(uint32_t chainImageIndex, const IKFencePtr& presentFence
 	const KCamera* previousCamera = m_Camera;
 	bool previousCameraCube = m_DisplayCameraCube;
 	bool previousCameraOutdate = m_CameraOutdate;
+	const KViewFrameState previousFrame = m_ViewFrame;
+	const KCamera previousCullCamera = m_CullCamera;
 	glm::mat4 previousViewProj = m_CameraOutdate ? glm::mat4(1.0f) : m_PrevViewProj;
 
 	uint32_t windowWidth = 0, windowHeight = 0;
@@ -846,6 +868,8 @@ bool KRenderer::Execute(uint32_t chainImageIndex, const IKFencePtr& presentFence
 		m_DisplayCameraCube = previousCameraCube;
 		m_PrevViewProj = previousViewProj;
 		m_CameraOutdate = previousCameraOutdate;
+		m_ViewFrame = previousFrame;
+		m_CullCamera = previousCullCamera;
 	}
 	return rendered;
 }

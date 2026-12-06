@@ -316,9 +316,16 @@ void KHiZOcclusion::PushCandidatesInformation(KRHICommandList& commandList, Batc
 		{
 			int dimX;
 			int dimY;
+			uint32_t historyValid;
+			uint32_t padding = 0;
+			glm::mat4 hizViewProj;
 		} objectData;
 		objectData.dimX = dimensionX;
 		objectData.dimY = dimensionY;
+		objectData.historyValid = KRenderGlobal::Renderer.GetViewFrameState().historyValid &&
+			KRenderGlobal::HiZBuffer.MatchesPreviousView(KRenderGlobal::Renderer.GetCamera(),
+				KRenderGlobal::Renderer.GetScene(), KRenderGlobal::CurrentFrameNum) ? 1u : 0u;
+		objectData.hizViewProj = KRenderGlobal::HiZBuffer.GetViewProjection();
 
 		KDynamicConstantBufferUsage objectUsage;
 		objectUsage.binding = SHADER_BINDING_OBJECT;
@@ -349,9 +356,16 @@ void KHiZOcclusion::PushCandidatesInformation(KRHICommandList& commandList, Batc
 		{
 			int dimX;
 			int dimY;
+			uint32_t historyValid;
+			uint32_t padding = 0;
+			glm::mat4 hizViewProj;
 		} objectData;
 		objectData.dimX = dimensionX;
 		objectData.dimY = dimensionY;
+		objectData.historyValid = KRenderGlobal::Renderer.GetViewFrameState().historyValid &&
+			KRenderGlobal::HiZBuffer.MatchesPreviousView(KRenderGlobal::Renderer.GetCamera(),
+				KRenderGlobal::Renderer.GetScene(), KRenderGlobal::CurrentFrameNum) ? 1u : 0u;
+		objectData.hizViewProj = KRenderGlobal::HiZBuffer.GetViewProjection();
 
 		KDynamicConstantBufferUsage objectUsage;
 		objectUsage.binding = SHADER_BINDING_OBJECT;

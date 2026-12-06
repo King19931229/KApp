@@ -1,4 +1,4 @@
-﻿<?xml version="1.0" encoding="utf-8"?>
+<?xml version="1.0" encoding="utf-8"?>
 <Project DefaultTargets="Build" ToolsVersion="14.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup Label="ProjectConfigurations">
     <ProjectConfiguration Include="Debug|Win32">
@@ -113,6 +113,8 @@
     <ClInclude Include="Internal\Manager\KTextureManager.h" />
     <ClInclude Include="Internal\Object\KABufferDepthPeeling.h" />
     <ClInclude Include="Internal\Object\KDepthOfField.h" />
+    <ClInclude Include="Internal\Object\KTemporalAntiAliasing.h" />
+    <ClInclude Include="Internal\Render\KViewFrameState.h" />
     <ClInclude Include="Internal\Object\KDepthPeeling.h" />
     <ClInclude Include="Internal\Object\KGBuffer.h" />
     <ClInclude Include="Internal\Object\KHiZBuffer.h" />
@@ -253,6 +255,7 @@
     <ClCompile Include="Internal\Manager\KTextureManager.cpp" />
     <ClCompile Include="Internal\Object\KABufferDepthPeeling.cpp" />
     <ClCompile Include="Internal\Object\KDepthOfField.cpp" />
+    <ClCompile Include="Internal\Object\KTemporalAntiAliasing.cpp" />
     <ClCompile Include="Internal\Object\KDepthPeeling.cpp" />
     <ClCompile Include="Internal\Object\KGBuffer.cpp" />
     <ClCompile Include="Internal\Object\KHiZBuffer.cpp" />

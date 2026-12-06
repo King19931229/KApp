@@ -173,6 +173,12 @@ void KShaderMap::EnsureMacroMap(const bool* macrosToEnable)
 				vsInstanceMacros.push_back({ PERMUTATING_MACRO[i].macro, pEnableOrDisable });
 				vsNoninstanceMacros.push_back({ PERMUTATING_MACRO[i].macro, pEnableOrDisable });
 				vsGPUSceneMacros.push_back({ PERMUTATING_MACRO[i].macro, pEnableOrDisable });
+				if (PERMUTATING_MACRO[i].vertexFormat == VF_BLEND_WEIGHTS_INDICES)
+				{
+					// Temporal motion validity also depends on the deformation stream.
+					fsMacros.push_back({ PERMUTATING_MACRO[i].macro, pEnableOrDisable });
+					fsGPUSceneMacros.push_back({ PERMUTATING_MACRO[i].macro, pEnableOrDisable });
+				}
 			}
 			else
 			{

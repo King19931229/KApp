@@ -134,6 +134,7 @@ namespace KVulkanInitializer
 
 	void GenerateMipmaps(VkImage image, VkFormat format, int32_t texWidth, int32_t texHeight, int32_t texDepth, uint32_t baseLayer, uint32_t layers, uint32_t mipLevels);
 
+	// Pair Begin/End on the same thread; the shared pool remains locked between them.
 	void BeginSingleTimeCommand(VkCommandPool commandPool, VkCommandBuffer& commandBuffer);
 	void EndSingleTimeCommand(VkCommandPool commandPool, VkCommandBuffer& commandBuffer);
 

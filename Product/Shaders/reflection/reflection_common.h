@@ -9,10 +9,13 @@
 #define REFLECTION_STATE_SURFACE_HIT        3u
 #define REFLECTION_STATE_ENVIRONMENT_HIT    4u
 
-// Backend source (bits 8..15 of ReflectionSample::state)
+// Backend source (bits 8..11 of ReflectionSample::state)
 #define REFLECTION_BACKEND_NONE             0u
 #define REFLECTION_BACKEND_SSR              1u
 #define REFLECTION_BACKEND_RT               2u
+
+// Extra sample flags (bits 12..15 of ReflectionSample::state)
+#define REFLECTION_SAMPLE_FLAG_TRANSLUCENT  (1u << 12u)
 
 // ReflectionMode (must match KScreenSpaceReflection::ReflectionMode)
 #define REFLECTION_MODE_DISABLED            0u
@@ -62,7 +65,7 @@
 
 uint PackReflectionState(uint sampleState, uint backend)
 {
-	return (sampleState & 0xFFu) | ((backend & 0xFFu) << 8u);
+	return (sampleState & 0xFFu) | ((backend & 0x0Fu) << 8u);
 }
 
 uint UnpackReflectionSampleState(uint packedState)
@@ -72,7 +75,12 @@ uint UnpackReflectionSampleState(uint packedState)
 
 uint UnpackReflectionBackend(uint packedState)
 {
-	return (packedState >> 8u) & 0xFFu;
+	return (packedState >> 8u) & 0x0Fu;
+}
+
+bool HasReflectionTranslucentFlag(uint packedState)
+{
+	return (packedState & REFLECTION_SAMPLE_FLAG_TRANSLUCENT) != 0u;
 }
 
 // Compute ray cone spread angle incorporating origin roughness (for RT texture LOD).

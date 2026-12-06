@@ -786,7 +786,7 @@ bool KDepthOfField::RebuildWorkingResources(uint32_t width, uint32_t height, uin
 		ConfigureBlurPipeline(newPreprocessPipeline, m_PreprocessFS,
 			KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0)->GetFrameBuffer(),
 			KRenderGlobal::GBuffer.GetSceneColor()->GetFrameBuffer(),
-			nullptr, nullptr, nullptr, newPreprocessPass, false, m_AutoFocusBuffer) &&
+			nullptr, nullptr, nullptr, newPreprocessPass, true, m_AutoFocusBuffer) &&
 		ConfigureBlurPipeline(newNearHorizontalPipeline, nearHFS,
 			newNearColor->GetFrameBuffer(), nullptr, nullptr, nullptr, nullptr,
 			newNearHorizontalPass, false) &&
@@ -1408,7 +1408,7 @@ bool KDepthOfField::DebugRender(IKRenderPassPtr renderPass, KRHICommandList& com
 	return m_DebugDrawer.Render(renderPass, commandList);
 }
 
-bool KDepthOfField::Execute(KRHICommandList& commandList)
+bool KDepthOfField::Execute(KRHICommandList& commandList, IKRenderTargetPtr sceneColor, IKRenderTargetPtr stableDepth)
 {
 	const KCamera* camera = KRenderGlobal::Renderer.GetCamera();
 	const bool wantAutoFocus = (m_FocusMode == KDOFFocusMode::AutoFocusGPU);
@@ -1651,6 +1651,26 @@ bool KDepthOfField::Execute(KRHICommandList& commandList)
 	const PipelineStages sceneReadStages = useCompute
 		? (PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER)
 		: PIPELINE_STAGE_FRAGMENT_SHADER;
+
+	// Rebind in command order, after previous draws have captured their descriptors.
+	// The graphics/compute descriptor allocators allocate a distinct set per use.
+	const auto colorInput = sceneColor ? sceneColor : KRenderGlobal::GBuffer.GetSceneColor();
+	const auto depthInput = stableDepth ? stableDepth : KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0);
+	const auto sampler = KRenderGlobal::GBuffer.GetSampler();
+	commandList.SetSampler(m_PreprocessPipeline, SHADER_BINDING_TEXTURE0, depthInput->GetFrameBuffer(), sampler);
+	commandList.SetSampler(m_PreprocessPipeline, SHADER_BINDING_TEXTURE1, colorInput->GetFrameBuffer(), sampler);
+	commandList.SetSampler(m_CompositePipeline, SHADER_BINDING_TEXTURE0, colorInput->GetFrameBuffer(), sampler);
+	commandList.SetSampler(m_CompositePipeline, SHADER_BINDING_TEXTURE1, depthInput->GetFrameBuffer(), sampler);
+	if (m_AutoFocusPipeline)
+		commandList.SetSampler(m_AutoFocusPipeline, SHADER_BINDING_TEXTURE0, depthInput->GetFrameBuffer(), sampler);
+	if (m_NearTileMaxPipeline)
+		commandList.SetSampler(m_NearTileMaxPipeline, SHADER_BINDING_TEXTURE0, depthInput->GetFrameBuffer(), sampler);
+	for (auto pipeline : { m_PreprocessComputePipeline, m_PreprocessComputeTilePipeline })
+	{
+		if (!pipeline) continue;
+		commandList.SetSampler(pipeline, SHADER_BINDING_TEXTURE0, depthInput->GetFrameBuffer(), sampler);
+		commandList.SetSampler(pipeline, SHADER_BINDING_TEXTURE1, colorInput->GetFrameBuffer(), sampler);
+	}
 
 	commandList.BeginDebugMarker("DOF", glm::vec4(1));
 	commandList.Transition(KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0)->GetFrameBuffer(),

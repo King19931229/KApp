@@ -89,6 +89,7 @@ void KHiZBuffer::InitializePipeline()
 
 bool KHiZBuffer::Resize(uint32_t width, uint32_t height)
 {
+	m_ViewValid = false;
 	m_HiZWidth = width;
 	m_HiZHeight = height;
 
@@ -192,6 +193,11 @@ bool KHiZBuffer::UnInit()
 
 bool KHiZBuffer::Construct(KRHICommandList& commandList)
 {
+	m_ViewCamera = KRenderGlobal::Renderer.GetCamera();
+	m_ViewScene = KRenderGlobal::Renderer.GetScene();
+	m_ViewProjection = KRenderGlobal::Renderer.GetViewFrameState().camera.VIEW_PROJ;
+	m_ViewFrameNumber = KRenderGlobal::CurrentFrameNum;
+	m_ViewValid = true;
 	commandList.BeginDebugMarker("HiZMinBuild", glm::vec4(1));
 	for (uint32_t i = 0; i < m_NumMips; ++i)
 	{

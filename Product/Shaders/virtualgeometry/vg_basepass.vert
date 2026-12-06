@@ -35,7 +35,7 @@ void main()
 		// DecodeClusterBatchData(triangleIndex, localVertexIndex, batchIndex, localToWorld, position, normal, uv);
 
 		outWorldPos = (localToWorld * vec4(position, 1.0)).xyz;
-		outPrevWorldPos = (localToWorld * vec4(position, 1.0)).xyz;
+		outPrevWorldPos = (InstanceData[UnpackCandidateCluster(SelectedClusterBatch[batchIndex]).instanceId].prevTransform * vec4(position, 1.0)).xyz;
 		outTexCoord = uv;
 		outWorldNormal = normalize(mat3(localToWorld) * normal);
 

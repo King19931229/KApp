@@ -1,4 +1,5 @@
 #include "vg_define.h"
+#include "temporal_culling.h"
 #include "culling.h"
 #include "wave.h"
 
@@ -37,7 +38,7 @@ void ProcessClusterBatch(uint groupIndex, uint batchStart, uint batchSize)
 		vec3 boundHalfExtend = clusterBatch.lodBoundHalfExtendRadius.xyz;
 		float boundRadius = clusterBatch.lodBoundHalfExtendRadius.w;
 
-		FrustumCullData cullData = BoxCullFrustumGeneral(boundCenter, boundHalfExtend, localToWorld, worldToClip, true, false);
+		FrustumCullData cullData = CullTemporalBox(boundCenter, boundHalfExtend, localToWorld);
 
 		if (enableConeCull != 0 && cullData.bIsVisible)
 		{
@@ -70,9 +71,7 @@ void ProcessClusterBatch(uint groupIndex, uint batchStart, uint batchSize)
 #if INSTANCE_CULL_MODE == INSTANCE_CULL_MAIN || INSTANCE_CULL_MODE == INSTANCE_CULL_POST
 		if (cullData.bIsVisible)
 		{
-			ivec2 hzbSize = textureSize(hiZTex, 0);
-			ScreenRect rect = GetScreenRect(ivec4(0, 0, hzbSize * 2), cullData, 4);
-			cullData.bIsVisible = IsVisibleHZB(rect, hzbSize, true);
+			cullData.bIsVisible = TemporalHZBVisible(boundCenter, boundHalfExtend, localToWorld, InstanceData[instanceId].prevTransform);
 		}
 #if INSTANCE_CULL_MODE == INSTANCE_CULL_MAIN
 		if (!cullData.bIsVisible)
@@ -143,7 +142,7 @@ void ProcessNodeBatch(uint groupIndex, uint batchStart, uint batchSize)
 				vec3 boundHalfExtend = childHierarchy.lodBoundHalfExtendRadius.xyz;
 				float radius = childHierarchy.lodBoundHalfExtendRadius.w;
 
-				FrustumCullData cullData = BoxCullFrustumGeneral(boundCenter, boundHalfExtend, localToWorld, worldToClip, true, false);
+				FrustumCullData cullData = CullTemporalBox(boundCenter, boundHalfExtend, localToWorld);
 
 #if CULL_CLUSTER_ALONG_BVH
 				if (cullData.bIsVisible)
@@ -159,9 +158,7 @@ void ProcessNodeBatch(uint groupIndex, uint batchStart, uint batchSize)
 #if INSTANCE_CULL_MODE == INSTANCE_CULL_MAIN || INSTANCE_CULL_MODE == INSTANCE_CULL_POST
 				if (cullData.bIsVisible)
 				{
-					ivec2 hzbSize = textureSize(hiZTex, 0);
-					ScreenRect rect = GetScreenRect(ivec4(0, 0, hzbSize * 2), cullData, 4);
-					cullData.bIsVisible = IsVisibleHZB(rect, hzbSize, true);
+					cullData.bIsVisible = TemporalHZBVisible(boundCenter, boundHalfExtend, localToWorld, InstanceData[instanceId].prevTransform);
 #if INSTANCE_CULL_MODE == INSTANCE_CULL_MAIN
 					if (!cullData.bIsVisible)
 					{

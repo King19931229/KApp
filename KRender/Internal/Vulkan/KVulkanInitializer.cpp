@@ -3,9 +3,13 @@
 #include "KVulkanGlobal.h"
 #include "KBase/Publish/KNumerical.h"
 #include <algorithm>
+#include <mutex>
 
 namespace KVulkanInitializer
 {
+	// Resource creation and RHI uploads share the transient graphics pool.
+	// Vulkan requires host synchronization for its entire recording/recycle scope.
+	static std::mutex singleTimeCommandMutex;
 	void SetupResourceSharing(VkBufferCreateInfo& createInfo)
 	{
 		const std::vector<uint32_t>& families = KVulkanGlobal::resourceSharingFamilyIndices;
@@ -886,6 +890,7 @@ namespace KVulkanInitializer
 
 	void BeginSingleTimeCommand(VkCommandPool commandPool, VkCommandBuffer& commandBuffer)
 	{
+		singleTimeCommandMutex.lock();
 		VkCommandBufferAllocateInfo allocInfo = KVulkanInitializer::CommandBufferAllocateInfo(commandPool);
 
 		VK_ASSERT_RESULT(vkAllocateCommandBuffers(KVulkanGlobal::device, &allocInfo, &commandBuffer));
@@ -922,6 +927,8 @@ namespace KVulkanInitializer
 		vkDestroyFence(KVulkanGlobal::device, fence, nullptr);
 
 		vkFreeCommandBuffers(KVulkanGlobal::device, commandPool, 1, &commandBuffer);
+		commandBuffer = VK_NULL_HANDLE;
+		singleTimeCommandMutex.unlock();
 	}
 
 	void CreateStorageBuffer(VkDeviceSize size, const void* pSrcData, VkBuffer& vkBuffer, KVulkanHeapAllocator::AllocInfo& heapAllocInfo)

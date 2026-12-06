@@ -1,4 +1,5 @@
 #include "vg_define.h"
+#include "temporal_culling.h"
 #include "culling.h"
 #include "wave.h"
 
@@ -20,14 +21,12 @@ void main()
 		vec4 boundCenter = ResourceData[resourceIndex].boundCenter;
 		vec4 boundHalfExtend = ResourceData[resourceIndex].boundHalfExtend;
 
-		FrustumCullData cullData = BoxCullFrustumGeneral(boundCenter.xyz, boundHalfExtend.xyz, localToWorld, worldToClip, true, false);
+		FrustumCullData cullData = CullTemporalBox(boundCenter.xyz, boundHalfExtend.xyz, localToWorld);
 
 #if INSTANCE_CULL_MODE == INSTANCE_CULL_MAIN || INSTANCE_CULL_MODE == INSTANCE_CULL_POST
 		if (cullData.bIsVisible)
 		{
-			ivec2 hzbSize = textureSize(hiZTex, 0);
-			ScreenRect rect = GetScreenRect(ivec4(0, 0, hzbSize * 2), cullData, 4);
-			cullData.bIsVisible = IsVisibleHZB(rect, hzbSize, true);
+			cullData.bIsVisible = TemporalHZBVisible(boundCenter.xyz, boundHalfExtend.xyz, localToWorld, InstanceData[instanceId].prevTransform);
 		}
 #if INSTANCE_CULL_MODE == INSTANCE_CULL_MAIN
 		if (!cullData.bIsVisible)

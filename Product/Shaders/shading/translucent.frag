@@ -47,6 +47,9 @@ layout(std430, binding = BINDING_TEXTURE19) buffer LinkDepthBuffer { float LinkD
 #endif
 
 layout(location = 0) out vec4 outColor;
+#if !defined(DEPTH_PEELING_TRANSRPANT_PASS) && !defined(DEPTH_PEELING_OUTPUT_TO_ABUFFER)
+layout(location = 1) out vec4 outReactive;
+#endif
 
 /* Shader compiler will replace this into the texcode of the material */
 #include "material_generate_code.h"
@@ -201,13 +204,15 @@ void main()
 	{
 		discard;
 	}
-	uint oldHeaderIndex = imageLoad(LinkHeader, pixelCoord).x;
+	uint oldHeaderIndex = imageAtomicExchange(LinkHeader, pixelCoord, newHeaderIndex);
 	LinkNext[newHeaderIndex] = oldHeaderIndex;
 	LinkResult[newHeaderIndex] = finalColor;
 	LinkDepth[newHeaderIndex] = gl_FragCoord.z;
-	imageStore(LinkHeader, pixelCoord, uvec4(newHeaderIndex));
 	discard;
 #else
 	outColor = finalColor;
+#ifndef DEPTH_PEELING_TRANSRPANT_PASS
+	outReactive = finalColor.a > 0.0 ? vec4(1.0, 1.0, 1.0, sqrt(clamp(finalColor.a, 0.0, 1.0))) : vec4(0.0);
+#endif
 #endif
 }

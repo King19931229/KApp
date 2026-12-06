@@ -96,6 +96,7 @@ struct IKRenderScene
 
 	virtual IKRayTraceScenePtr GetRayTraceScene() = 0;
 	virtual IKVirtualGeometryScenePtr GetVirtualGeometryScene() = 0;
+	virtual uint64_t GetTemporalHistoryRevision() const { return 0; }
 };
 
 typedef std::unique_ptr<IKRenderScene> IKRenderScenePtr;

@@ -245,7 +245,9 @@ public:
 
 	bool& GetDebugDrawEnable() { return m_DebugDrawer.GetEnable(); }
 	bool DebugRender(IKRenderPassPtr renderPass, KRHICommandList& commandList);
-	bool Execute(KRHICommandList& commandList);
+	// Optional TAA inputs are stable-grid HDR color and positive view-depth R32F.
+	// Their encoding is declared by the current KViewFrameState camera snapshot.
+	bool Execute(KRHICommandList& commandList, IKRenderTargetPtr sceneColor = nullptr, IKRenderTargetPtr stableDepth = nullptr);
 
 	inline IKRenderTargetPtr GetFinal() { return m_Final; }
 };

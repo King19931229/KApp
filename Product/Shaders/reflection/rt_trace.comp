@@ -44,9 +44,7 @@ layout(std140, binding = 4) uniform RTTraceParams
 
 layout(std140, binding = 5) uniform CameraInfo
 {
-	mat4 view; mat4 proj; mat4 viewInv; mat4 projInv;
-	mat4 viewProj; mat4 prevViewProj;
-	vec4 parameters; vec4 frustumPlanes[6];
+#include "camera_fields.h"
 } camera;
 layout(binding = 6) uniform sampler2D GBuffer0;
 layout(binding = 7) uniform sampler2D HiZMin;

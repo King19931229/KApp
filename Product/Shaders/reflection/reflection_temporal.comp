@@ -8,14 +8,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout(std140, binding = 0) uniform CameraInfo
 {
-	mat4 view;
-	mat4 proj;
-	mat4 viewInv;
-	mat4 projInv;
-	mat4 viewProj;
-	mat4 prevViewProj;
-	vec4 parameters;
-	vec4 frustumPlanes[6];
+#include "camera_fields.h"
 } camera;
 
 #include "shading/gbuffer.h"
@@ -26,7 +19,7 @@ layout(binding = 3) uniform sampler2D GBuffer3;
 
 layout(binding = 4, rgba16f) uniform readonly image2D CurrentResolvedColor;
 layout(binding = 5, REFLECTION_HIT_INFO_FORMAT) uniform readonly REFLECTION_HIT_INFO_IMAGE CurrentResolvedHitInfo;
-layout(binding = 6, rgba16f) uniform readonly image2D PrevHistoryColor;
+layout(binding = 6) uniform sampler2D PrevHistoryColor;
 layout(binding = 7, rgba16f) uniform readonly image2D PrevHistoryMoments; // rgb = squaredMean, a = tspp / 255
 layout(binding = 8, rgba16f) uniform readonly image2D PrevHistoryNormalDepth;
 
@@ -43,6 +36,8 @@ layout(std140, binding = 12) uniform TemporalParams
 	uvec4 sizeAndFlags; // x = fullWidth, y = fullHeight, z = historyValid, w = debugBypass
 } temporalParams;
 
+layout(binding = 13) uniform sampler2D HiZMin;
+
 const float kMaxHalfMoment = 65504.0;
 
 vec3 SafeSquaredRGB(vec3 c)
@@ -51,7 +46,47 @@ vec3 SafeSquaredRGB(vec3 c)
 	return min(pos * pos, vec3(kMaxHalfMoment));
 }
 
-// 2x2 bilateral-validated bilinear fetch from previous history.
+// 5-tap Catmull-Rom history filter (matches taa/resolve.comp) to prevent recursive 2x2 bilinear diffusion
+// under TAA sub-pixel jitter on glossy/smooth reflectors.
+vec4 SampleHistoryCatmullRom(vec2 uv, vec2 size, vec4 fallback)
+{
+	vec2 invSize = 1.0 / size;
+	vec2 samplePos = uv * size;
+	vec2 texPos1 = floor(samplePos - 0.5) + 0.5;
+	vec2 f = samplePos - texPos1;
+	vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+	vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+	vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+	vec2 w3 = f * f * (-0.5 + 0.5 * f);
+	vec2 w12 = w1 + w2;
+	vec2 offset12 = w2 / max(w12, vec2(1e-5));
+	vec2 texPos0 = clamp((texPos1 - 1.0) * invSize, 0.5 * invSize, 1.0 - 0.5 * invSize);
+	vec2 texPos3 = clamp((texPos1 + 2.0) * invSize, 0.5 * invSize, 1.0 - 0.5 * invSize);
+	vec2 texPos12 = clamp((texPos1 + offset12) * invSize, 0.5 * invSize, 1.0 - 0.5 * invSize);
+	vec4 s0 = textureLod(PrevHistoryColor, vec2(texPos12.x, texPos0.y), 0.0);
+	vec4 s1 = textureLod(PrevHistoryColor, vec2(texPos0.x, texPos12.y), 0.0);
+	vec4 s2 = textureLod(PrevHistoryColor, vec2(texPos12.x, texPos12.y), 0.0);
+	vec4 s3 = textureLod(PrevHistoryColor, vec2(texPos3.x, texPos12.y), 0.0);
+	vec4 s4 = textureLod(PrevHistoryColor, vec2(texPos12.x, texPos3.y), 0.0);
+	if (any(isnan(s0)) || any(isinf(s0)) || s0.a <= 1e-4 ||
+		any(isnan(s1)) || any(isinf(s1)) || s1.a <= 1e-4 ||
+		any(isnan(s2)) || any(isinf(s2)) || s2.a <= 1e-4 ||
+		any(isnan(s3)) || any(isinf(s3)) || s3.a <= 1e-4 ||
+		any(isnan(s4)) || any(isinf(s4)) || s4.a <= 1e-4)
+	{
+		return fallback;
+	}
+	float cw0 = w12.x * w0.y;
+	float cw1 = w0.x * w12.y;
+	float cw2 = w12.x * w12.y;
+	float cw3 = w3.x * w12.y;
+	float cw4 = w12.x * w3.y;
+	vec4 result = s0 * cw0 + s1 * cw1 + s2 * cw2 + s3 * cw3 + s4 * cw4;
+	float weightSum = cw0 + cw1 + cw2 + cw3 + cw4;
+	return max(result / max(weightSum, 1e-5), vec4(0.0));
+}
+
+// 2x2 bilateral-validated history fetch with 5-tap Catmull-Rom upgrade on smooth interiors.
 // Rejects cross-edge/disoccluded taps individually and normalizes quality across accepted taps
 // so edges/bevels and normal-mapped metallic panels never falsely collapse tspp while rotating.
 void SampleHistoryBilateral(
@@ -89,11 +124,14 @@ void SampleHistoryBilateral(
 	float sumTspp = 0.0;
 	float wSum = 0.0;
 	float qualitySum = 0.0;
+	int validTapCount = 0;
+	vec4 minColor4 = vec4(1e30);
+	vec4 maxColor4 = vec4(-1e30);
 
 	for (int i = 0; i < 4; ++i)
 	{
 		ivec2 c = clamp(p0 + offs[i], ivec2(0), imgSize - ivec2(1));
-		vec4 hc = imageLoad(PrevHistoryColor, c);
+		vec4 hc = texelFetch(PrevHistoryColor, c, 0);
 		if (hc.a <= 1e-4 || any(isnan(hc)) || any(isinf(hc)))
 		{
 			continue;
@@ -142,6 +180,9 @@ void SampleHistoryBilateral(
 		sumTspp += (hmTspp * 255.0) * w;
 		wSum += w;
 		qualitySum += w * tapGeom;
+		++validTapCount;
+		minColor4 = min(minColor4, hc);
+		maxColor4 = max(maxColor4, hc);
 	}
 
 	if (wSum > 1e-4)
@@ -150,6 +191,11 @@ void SampleHistoryBilateral(
 		outSquared = vec4(sumSq / wSum, outColor.a * outColor.a);
 		outTspp = sumTspp / wSum;
 		outGeomWeight = clamp(qualitySum / wSum, 0.0, 1.0);
+		if (validTapCount == 4 && outGeomWeight > 0.95)
+		{
+			vec4 cr = SampleHistoryCatmullRom(uv, vec2(imgSize), outColor);
+			outColor = clamp(cr, minColor4, maxColor4);
+		}
 		outValid = true;
 	}
 	else
@@ -162,9 +208,26 @@ void SampleHistoryBilateral(
 	}
 }
 
-float ProjectPrevLinearDepth(vec4 g0, vec2 uv, mat4 prevProj)
+vec3 ReconstructWorldPosFromHiZ(ivec2 gbPixel, ivec2 gbSize, ivec2 hiZSize, vec4 g0, vec2 uv)
 {
-	vec4 prevClip = camera.prevViewProj * vec4(DecodePosition(g0, uv), 1.0);
+	ivec2 hiZPixel = (hiZSize == gbSize) ? gbPixel : clamp(ivec2(uv * vec2(hiZSize)), ivec2(0), hiZSize - ivec2(1));
+	float hiZDepth = texelFetch(HiZMin, hiZPixel, 0).r;
+	if (hiZDepth > 0.0 && hiZDepth < 0.999999)
+	{
+		vec2 hiZUV = (vec2(hiZPixel) + vec2(0.5)) / vec2(hiZSize);
+		vec4 wpH = camera.viewInv * camera.projInv * vec4(hiZUV * 2.0 - vec2(1.0), hiZDepth, 1.0);
+		if (abs(wpH.w) > 1e-6)
+		{
+			return wpH.xyz / wpH.w;
+		}
+	}
+	return DecodePosition(g0, uv);
+}
+
+float ProjectPrevLinearDepth(ivec2 gbPixel, ivec2 gbSize, ivec2 hiZSize, vec4 g0, vec2 uv, mat4 prevProj)
+{
+	vec3 worldPos = ReconstructWorldPosFromHiZ(gbPixel, gbSize, hiZSize, g0, uv);
+	vec4 prevClip = camera.prevViewProj * vec4(worldPos, 1.0);
 	return (prevClip.w > 1e-5) ? NonLinearDepthToLinearDepth(prevProj, prevClip.z / prevClip.w) : 0.0;
 }
 
@@ -205,14 +268,27 @@ void main()
 	vec4 currentSquared = vec4(SafeSquaredRGB(current.rgb), current.a * current.a);
 	float currentTspp = (current.a > 1e-4) ? 1.0 : 0.0;
 
-	// Co-locate worldPos with the exact GBuffer texel gbUV (eliminates +0.5px systematic reprojection drift).
-	vec3 curWorldPos = DecodePosition(currentGeometry, gbUV);
+	// Co-locate worldPos with the exact GBuffer texel gbUV using R32F HiZMin (eliminates FP16 staircase jitter).
+	ivec2 hiZSize = textureSize(HiZMin, 0);
+	vec3 curWorldPos = ReconstructWorldPosFromHiZ(gbPixel, gbSize, hiZSize, currentGeometry, gbUV);
 	vec3 curNormal = currentGeometry.xyz * inversesqrt(nLenSq);
 	vec3 cameraPos = (camera.viewInv * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
 	vec3 prevCameraPos = temporalParams.prevCameraPos.xyz;
 
 	float roughness = ReflectionRoughness(DecodeRoughness(texelFetch(GBuffer3, gbPixel, 0)), 0.03);
 	bool hasSurfaceHit = hitT > 1e-3;
+	// Pure mirror rays are deterministic (no VNDF noise; translucent uses deterministic K-Buffer).
+	// Under TAA jitter, recursive 2x2 bilinear temporal accumulation blurs mirrors over time;
+	// bypass temporal filtering on mirrors and let Catmull-Rom TAA handle subpixel AA.
+	if (roughness <= 0.04 && camera.temporalParameters.x > 0.5)
+	{
+		imageStore(OutFinalColor, coord, current);
+		imageStore(OutFinalMoments, coord, vec4(SafeSquaredRGB(current.rgb), currentTspp / 255.0));
+#if WRITE_VARIANCE
+		imageStore(OutVariance, coord, vec4(0.0));
+#endif
+		return;
+	}
 
 	// -------------------------------------------------------------------------
 	// Depth threshold & surface curvature at history-buffer texel stride.
@@ -228,8 +304,8 @@ void main()
 	ivec2 gbD = min(gbPixel + ivec2(0, gbStride.y), gbSize - ivec2(1));
 	vec4 g0R = texelFetch(GBuffer0, gbR, 0);
 	vec4 g0D = texelFetch(GBuffer0, gbD, 0);
-	float prevDepthR = ProjectPrevLinearDepth(g0R, (vec2(gbR) + 0.5) / vec2(gbSize), temporalParams.prevProj);
-	float prevDepthD = ProjectPrevLinearDepth(g0D, (vec2(gbD) + 0.5) / vec2(gbSize), temporalParams.prevProj);
+	float prevDepthR = ProjectPrevLinearDepth(gbR, gbSize, hiZSize, g0R, (vec2(gbR) + 0.5) / vec2(gbSize), temporalParams.prevProj);
+	float prevDepthD = ProjectPrevLinearDepth(gbD, gbSize, hiZSize, g0D, (vec2(gbD) + 0.5) / vec2(gbSize), temporalParams.prevProj);
 	float depthThreshold = abs(prevDepthR - previousDepth) + abs(prevDepthD - previousDepth);
 
 	float nRLenSq = dot(g0R.xyz, g0R.xyz);
@@ -415,7 +491,10 @@ void main()
 	//     prompt anti-ghosting without collapsing clamping to noisy 1.0-sigma!
 	// -------------------------------------------------------------------------
 	float resScale = max(float(fullSize.y) / 1080.0, 1.0);
-	float screenPixelMotion = max(length(motion * vec2(fullSize)), length(surfaceMotion * vec2(fullSize))) / resScale;
+	vec2 jitterDelta = camera.jitterUV.xy - camera.jitterUV.zw;
+	vec2 unjitteredMotion = motion + jitterDelta;
+	vec2 unjitteredSurfaceMotion = surfaceMotion + jitterDelta;
+	float screenPixelMotion = max(length(unjitteredMotion * vec2(fullSize)), length(unjitteredSurfaceMotion * vec2(fullSize))) / resScale;
 	float reflParallax1080 = reflParallaxPx / resScale;
 
 	float parallaxFactor = 0.0;
@@ -437,15 +516,17 @@ void main()
 		}
 	}
 
-	float maxAccumFrames = 255.0;
+	float maxAccumFrames = (camera.temporalParameters.x > 0.5)
+		? mix(1.0, 255.0, smoothstep(0.04, 0.35, roughness))
+		: 255.0;
 	if (parallaxFactor > 1e-3)
 	{
 		float minFrames = mix(8.0, 14.0, smoothstep(0.05, 0.40, roughness));
-		maxAccumFrames = mix(48.0, minFrames, parallaxFactor);
+		maxAccumFrames = min(maxAccumFrames, mix(48.0, minFrames, parallaxFactor));
 	}
 	else if (screenPixelMotion > 0.25)
 	{
-		maxAccumFrames = usedVirtual ? 28.0 : 48.0;
+		maxAccumFrames = min(maxAccumFrames, usedVirtual ? 28.0 : 48.0);
 	}
 
 	float weight = hasHistory ? geomWeight : 0.0;

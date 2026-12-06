@@ -27,6 +27,11 @@ vec2 DofMultComplex(vec2 p, vec2 q)
 
 float DofViewDepth(vec4 gbuffer0Data)
 {
+	if (camera.temporalParameters.x > 0.5)
+	{
+		// TAA supplies stable-grid R32F view depth; a negative value denotes sky.
+		return gbuffer0Data.r > 0.0 ? gbuffer0Data.r : camera.parameters.y;
+	}
 	// 右手视空间朝前为负 Z；光学公式使用正的轴向深度，而非到相机的欧氏距离。
 	return -LinearDepthToViewZ(camera.proj, DecodeDepth(gbuffer0Data));
 }

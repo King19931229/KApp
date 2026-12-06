@@ -467,6 +467,42 @@ void KRHICommandList::UpdateUniformBuffer(IKUniformBufferPtr uniformBuffer, void
 	ExecuteOrInsertNextCommand(command);
 }
 
+namespace
+{
+	struct KSetGraphicsSamplerCommand : KRHICommandBase
+	{
+		IKPipelinePtr pipeline;
+		uint32_t binding;
+		IKFrameBufferPtr image;
+		IKSamplerPtr sampler;
+		KSetGraphicsSamplerCommand(IKPipelinePtr p, uint32_t b, IKFrameBufferPtr i, IKSamplerPtr s)
+			: pipeline(p), binding(b), image(i), sampler(s) {}
+		const char* GetName() override { return "SetGraphicsSampler"; }
+		void Execute(KRHICommandList&) override { pipeline->SetSampler(binding, image, sampler, true); }
+	};
+	struct KSetComputeSamplerCommand : KRHICommandBase
+	{
+		IKComputePipelinePtr pipeline;
+		uint32_t binding;
+		IKFrameBufferPtr image;
+		IKSamplerPtr sampler;
+		KSetComputeSamplerCommand(IKComputePipelinePtr p, uint32_t b, IKFrameBufferPtr i, IKSamplerPtr s)
+			: pipeline(p), binding(b), image(i), sampler(s) {}
+		const char* GetName() override { return "SetComputeSampler"; }
+		void Execute(KRHICommandList&) override { pipeline->BindSampler(binding, image, sampler, true); }
+	};
+}
+
+void KRHICommandList::SetSampler(IKPipelinePtr pipeline, uint32_t binding, IKFrameBufferPtr image, IKSamplerPtr sampler)
+{
+	ExecuteOrInsertNextCommand(KRHICommandBasePtr(KNEW KSetGraphicsSamplerCommand(pipeline, binding, image, sampler)));
+}
+
+void KRHICommandList::SetSampler(IKComputePipelinePtr pipeline, uint32_t binding, IKFrameBufferPtr image, IKSamplerPtr sampler)
+{
+	ExecuteOrInsertNextCommand(KRHICommandBasePtr(KNEW KSetComputeSamplerCommand(pipeline, binding, image, sampler)));
+}
+
 void KRHICommandList::UpdateStorageBuffer(IKStorageBufferPtr storageBuffer, const void* data, uint64_t offset, uint64_t size)
 {
 	KRHICommandBasePtr command = KRHICommandBasePtr(KNEW KUpdateStorageBufferCmd(storageBuffer, data, offset, size));

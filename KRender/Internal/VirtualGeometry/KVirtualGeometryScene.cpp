@@ -487,12 +487,21 @@ bool KVirtualGeometryScene::UpdateInstanceData(KRHICommandList& commandList)
 	{
 		KVirtualGeometryGlobal globalData;
 
-		globalData.worldToClip = m_Camera ? (m_Camera->GetProjectiveMatrix() * m_Camera->GetViewMatrix()) : glm::mat4(1);
-		globalData.prevWorldToClip = m_PrevViewProj;
-		globalData.worldToView = m_Camera ? m_Camera->GetViewMatrix() : glm::mat4(1);
-		globalData.worldToTranslateView = m_Camera ? m_Camera->GetTranslateViewMatrix() : glm::mat4(1);
-		globalData.misc.x = m_Camera ? m_Camera->GetNear() : 0.0f;
-		globalData.misc.y = m_Camera ? m_Camera->GetAspect() : 1.0f;
+		const auto& frame = KRenderGlobal::Renderer.GetViewFrameState();
+		const bool rendererView = KRenderGlobal::Renderer.GetCamera() && KRenderGlobal::Renderer.GetScene() == m_Scene;
+		const KCamera* viewCamera = rendererView ? KRenderGlobal::Renderer.GetCamera() : m_Camera;
+		globalData.worldToClip = rendererView ? frame.camera.VIEW_PROJ :
+			(viewCamera ? viewCamera->GetProjectiveMatrix() * viewCamera->GetViewMatrix() : glm::mat4(1));
+		globalData.unjitteredWorldToClip = rendererView ? frame.camera.UNJITTERED_VIEW_PROJ : globalData.worldToClip;
+		globalData.cullWorldToClip = rendererView ?
+			KRenderGlobal::Renderer.GetCullingCamera().GetProjectiveMatrix() * viewCamera->GetViewMatrix() : globalData.worldToClip;
+		globalData.misc.w = rendererView && frame.historyValid && KRenderGlobal::HiZBuffer.MatchesPreviousView(
+			viewCamera, KRenderGlobal::Renderer.GetScene(), KRenderGlobal::CurrentFrameNum) ? 1.0f : 0.0f;
+		globalData.prevWorldToClip = rendererView ? frame.camera.PREV_VIEW_PROJ : m_PrevViewProj;
+		globalData.worldToView = viewCamera ? viewCamera->GetViewMatrix() : glm::mat4(1);
+		globalData.worldToTranslateView = viewCamera ? viewCamera->GetTranslateViewMatrix() : glm::mat4(1);
+		globalData.misc.x = viewCamera ? viewCamera->GetNear() : 0.0f;
+		globalData.misc.y = viewCamera ? viewCamera->GetAspect() : 1.0f;
 
 		globalData.misc2.x = (uint32_t)m_Instances.size();
 		globalData.misc2.y = (uint32_t)m_BinningMaterials.size();
@@ -501,7 +510,7 @@ bool KVirtualGeometryScene::UpdateInstanceData(KRHICommandList& commandList)
 		uint32_t sceneWidth = 0;
 		uint32_t sceneHeight = 0;
 		KRenderGlobal::GBuffer.GetSceneColor()->GetSize(sceneWidth, sceneHeight);
-		globalData.misc.z = m_Camera ? (sceneHeight / m_Camera->GetHeight()) : 1.0f;
+		globalData.misc.z = viewCamera ? (sceneHeight / viewCamera->GetHeight()) : 1.0f;
 
 		commandList.UpdateUniformBuffer(m_GlobalDataBuffer, &globalData, 0, sizeof(globalData));
 
@@ -526,6 +535,13 @@ bool KVirtualGeometryScene::UpdateInstanceData(KRHICommandList& commandList)
 		KVirtualGeometryResourceRef resource = m_Instances[i]->resource;
 		instanceData[i].resourceIndex = resource->resourceIndex;
 		instanceData[i].prevTransform = m_Instances[i]->prevTransform;
+		IKTransformComponent* transformComponent = nullptr;
+		if (m_Instances[i]->entity && m_Instances[i]->entity->GetComponent(CT_TRANSFORM, &transformComponent))
+		{
+			// Main and post-occlusion draws, and secondary views, share the scene's
+			// authoritative previous pose. Updating this cache once per pass loses motion.
+			instanceData[i].prevTransform = transformComponent->GetPrevFinal_RenderThread();
+		}
 		instanceData[i].transform = m_Instances[i]->transform;
 
 		uint32_t materialBaseIndex = resource->materialBaseIndex;
@@ -643,6 +659,7 @@ bool KVirtualGeometryScene::UpdateInstanceData(KRHICommandList& commandList)
 
 				pipeline->SetConstantBuffer(VG_BASEPASS_BINDING_OFFSET + BINDING_GLOBAL_DATA, ST_VERTEX | ST_FRAGMENT, m_GlobalDataBuffer);
 				pipeline->SetConstantBuffer(SHADER_BINDING_GLOBAL, ST_FRAGMENT, KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_GLOBAL));
+				pipeline->SetConstantBuffer(SHADER_BINDING_CAMERA, ST_FRAGMENT, KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_CAMERA));
 
 				pipeline->SetConstantBuffer(VG_BASEPASS_BINDING_OFFSET + BINDING_STREAMING_DATA, ST_VERTEX, KRenderGlobal::VirtualGeometryManager.GetStreamingDataBuffer());
 				pipeline->SetStorageBuffer(VG_BASEPASS_BINDING_OFFSET + BINDING_PAGE_DATA, ST_VERTEX, KRenderGlobal::VirtualGeometryManager.GetPageDataBuffer());
@@ -1113,6 +1130,7 @@ KVirtualGeometryScene::InstancePtr KVirtualGeometryScene::CreateInstance(IKEntit
 	else
 	{
 		InstancePtr instance(KNEW Instance());
+		instance->entity = entity;
 		instance->index = (uint32_t)m_Instances.size();
 		instance->transform = glm::mat4(0.0f);
 		m_Instances.push_back(instance);

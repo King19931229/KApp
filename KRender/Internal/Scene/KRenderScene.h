@@ -16,6 +16,7 @@ protected:
 	IKRayTraceScenePtr m_RayTraceScene;
 	IKVirtualGeometryScenePtr m_VGScene;
 	IKTerrainPtr m_Terrain;
+	uint64_t m_TemporalHistoryRevision = 0;
 
 	void OnEntityChange(EntitySceneOp op, IKEntity* entity);
 public:
@@ -55,6 +56,7 @@ public:
 	bool CloestRayPick(const glm::vec3& origin, const glm::vec3& dir, IKEntity*& result) override;
 
 	bool GetAllEntities(std::vector<IKEntity*>& result) override;
+	uint64_t GetTemporalHistoryRevision() const override { return m_TemporalHistoryRevision; }
 
 	IKRayTraceScenePtr GetRayTraceScene() override;
 	IKVirtualGeometryScenePtr GetVirtualGeometryScene() override;

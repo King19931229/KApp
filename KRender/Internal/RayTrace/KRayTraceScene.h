@@ -71,6 +71,8 @@ protected:
 	uint64_t m_GPUSceneRevision;
 	uint64_t m_MappingRevision;
 	uint64_t m_OpacityRevision;
+	bool m_HasTranslucentInstances;
+	KAABBBox m_TranslucentWorldBound;
 
 	IKUniformBufferPtr m_CameraBuffer;
 
@@ -151,6 +153,8 @@ public:
 	const std::vector<IKFrameBufferPtr>& GetOpacityTextureImages() const { return m_OpacityTextureImages; }
 	const std::vector<IKSamplerPtr>& GetOpacityTextureSamplers() const { return m_OpacityTextureSamplers; }
 	uint64_t GetOpacityRevision() const { return m_OpacityRevision; }
+	bool HasTranslucentInstances() const { return m_HasTranslucentInstances; }
+	const KAABBBox& GetTranslucentWorldBound() const { return m_TranslucentWorldBound; }
 
 	void UpdateSize();
 	void Reload();

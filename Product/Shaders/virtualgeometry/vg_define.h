@@ -185,6 +185,8 @@ uniform GlobalData
 	mat4 worldToTranslateView;
 	vec4 misc;
  	uvec4 misc2;
+	mat4 unjitteredWorldToClip;
+	mat4 cullWorldToClip;
 };
 
 // Match with KVirtualGeometryMaterial

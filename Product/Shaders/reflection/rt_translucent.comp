@@ -1,0 +1,459 @@
+#extension GL_EXT_ray_query : require
+#extension GL_EXT_nonuniform_qualifier : require
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+#define BINDING_RT_INSTANCE_MAPPING              4
+#define BINDING_RT_INSTANCE_DATA                 5
+#define BINDING_RT_MESH_STATE                    6
+#define BINDING_RT_INDEX_DATA                    7
+#define BINDING_RT_POINT_NORMAL_UV               8
+#define BINDING_RT_TANGENT_BINORMAL              9
+
+#define BINDING_GLOBAL_MATERIAL_RECORD           10
+#define BINDING_GLOBAL_MATERIAL_PARAMS           11
+#define BINDING_GLOBAL_MATERIAL_TEXTURE_BINDING  12
+#define BINDING_GLOBAL_MATERIAL_TEXTURES         13
+
+#include "reflection/reflection_common.h"
+#include "raytrace/rt_opacity.h"
+#include "material/material_access.h"
+#include "material/material_evaluate.h"
+#include "reflection/rt_surface.h"
+#include "shading/lighting_evaluate.h"
+
+layout(binding = 0) uniform accelerationStructureEXT TopLevelAS;
+
+layout(std430, binding = 1) readonly buffer ReflectionRayBuffer
+{
+	PackedReflectionRay Rays[];
+};
+
+layout(std430, binding = 2) buffer ReflectionSampleBuffer
+{
+	PackedReflectionSample Samples[];
+};
+
+layout(std140, binding = 3) uniform CameraInfo
+{
+#include "camera_fields.h"
+} camera;
+
+layout(binding = 14) uniform samplerCube DiffuseIrradianceMap;
+layout(binding = 15) uniform samplerCube SpecularIrradianceMap;
+layout(binding = 16) uniform sampler2D IntegrateBRDFMap;
+layout(binding = 17) uniform sampler2D GBuffer0;
+layout(binding = 18) uniform sampler2D GBuffer3;
+layout(binding = 19) uniform sampler2D HiZMin;
+
+layout(std140, binding = 20) uniform RTTranslucentParams
+{
+	vec4 sunLightDirAndMaxPBRLod;  // xyz = sun light travel dir, w = maxPBRLod
+	vec4 sunRadianceAndShadowMaxT; // xyz = sun radiance, w = shadow ray maxT
+	vec4 boundsMinAndHasBounds;    // xyz = translucent union AABB min, w > 0.5 if finite
+	vec4 boundsMaxAndIBLFactor;    // xyz = translucent union AABB max, w = iblDiffuseFactor
+	uvec4 countsAndFlags;          // x = rayWidth, y = rayHeight, z = shadeFlags, w = instanceMappingCount
+	ReflectionFrameParams frame;
+} translucentParams;
+
+#define REFLECTION_PACKING_DIAGNOSTICS_BINDING 21
+#include "reflection/reflection_packing_diagnostics.h"
+#include "reflection/reflection_reconstruct.h"
+
+const int K_TRANSLUCENT_LAYERS = 4;
+
+struct TranslucentHit
+{
+	float t;
+	uint instanceCustomIndex;
+	uint geometryIndex;
+	uint primitiveID;
+	vec2 barycentrics;
+};
+
+vec3 SanitizeRadiance(vec3 c)
+{
+	if (any(isnan(c)) || any(isinf(c)))
+	{
+		return vec3(0.0);
+	}
+	return max(c, vec3(0.0));
+}
+
+float ComputeConeConvolvedRoughness(float roughness, float coneSpreadAngle)
+{
+	float coneRoughness = sqrt(clamp(coneSpreadAngle * 2.0, 0.0, 1.0));
+	return clamp(sqrt(roughness * roughness + coneRoughness * coneRoughness), roughness, 1.0);
+}
+
+ivec2 ResolveMaterialPrimaryTextureSize(uint materialID)
+{
+	if (materialID == REFLECTION_INVALID_ID)
+	{
+		return ivec2(1);
+	}
+	MaterialRecordStruct record = GlobalMaterialRecords[materialID];
+	uint flags = record.featureFlags;
+	if ((flags & GPUSCENE_MAT_FLAG_HAS_TEX0) != 0u) return MaterialAccessGetTextureSize(materialID, 0u, 0);
+	if ((flags & GPUSCENE_MAT_FLAG_HAS_TEX1) != 0u) return MaterialAccessGetTextureSize(materialID, 1u, 0);
+	if ((flags & GPUSCENE_MAT_FLAG_HAS_TEX2) != 0u) return MaterialAccessGetTextureSize(materialID, 2u, 0);
+	if ((flags & GPUSCENE_MAT_FLAG_HAS_TEX3) != 0u) return MaterialAccessGetTextureSize(materialID, 3u, 0);
+	if ((flags & GPUSCENE_MAT_FLAG_HAS_TEX4) != 0u) return MaterialAccessGetTextureSize(materialID, 4u, 0);
+	return ivec2(1);
+}
+
+bool RTShouldConfirmShadowCandidate(in rayQueryEXT rq, uint mappingCount, inout uint seed)
+{
+	uint instIdx = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false));
+	if (instIdx >= mappingCount)
+	{
+		return true;
+	}
+	RTInstanceMapping mapping = RTInstanceMappings[instIdx];
+	if (mapping.meshStateIndex == REFLECTION_INVALID_ID || mapping.materialID == REFLECTION_INVALID_ID)
+	{
+		return true;
+	}
+
+	uint featureFlags = GlobalMaterialRecords[mapping.materialID].featureFlags;
+	bool isBlend = (featureFlags & GPUSCENE_MAT_FLAG_ALPHA_BLEND) != 0u;
+	bool isMaskedFlag = (featureFlags & GPUSCENE_MAT_FLAG_ALPHA_MASK) != 0u;
+	if (!isBlend && !isMaskedFlag)
+	{
+		return true;
+	}
+
+	MeshStateStruct meshState = RTMeshState[mapping.meshStateIndex];
+	uint indexCount = meshState.miscs[0u];
+	uint indexOffset = meshState.miscs[2u];
+	uint vfMask = meshState.miscs[GPUSCENE_MESH_STATE_VERTEX_FORMAT_MASK_INDEX];
+	uint primID = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
+	uint triBase = primID * 3u;
+
+	vec2 uv = vec2(0.0);
+	if ((vfMask & RT_VF_BIT_POINT_NORMAL_UV) != 0u && triBase + 2u < indexCount)
+	{
+		uint i0 = RTIndexData[indexOffset + triBase + 0u];
+		uint i1 = RTIndexData[indexOffset + triBase + 1u];
+		uint i2 = RTIndexData[indexOffset + triBase + 2u];
+		uint vOffset0 = meshState.miscs[3u + 0u];
+		uint b0 = (vOffset0 + i0) * 8u + 6u;
+		uint b1 = (vOffset0 + i1) * 8u + 6u;
+		uint b2 = (vOffset0 + i2) * 8u + 6u;
+		vec2 uv0 = vec2(RTPointNormalUVData[b0], RTPointNormalUVData[b0 + 1u]);
+		vec2 uv1 = vec2(RTPointNormalUVData[b1], RTPointNormalUVData[b1 + 1u]);
+		vec2 uv2 = vec2(RTPointNormalUVData[b2], RTPointNormalUVData[b2 + 1u]);
+		vec2 bary2 = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+		vec3 bary = vec3(1.0 - bary2.x - bary2.y, bary2.x, bary2.y);
+		uv = uv0 * bary.x + uv1 * bary.y + uv2 * bary.z;
+	}
+
+	bool alphaMasked = false;
+	float alphaCutoff = 0.5;
+	float alpha = EvaluateMaterialOpacity(mapping.materialID, uv, MakeExplicitLodSampleContext(0.0), alphaMasked, alphaCutoff);
+	return RTShouldConfirmOpacityAlpha(alpha, isBlend, (!isBlend) && alphaMasked, alphaCutoff, seed);
+}
+
+float TraceSunVisibility(vec3 worldPos, vec3 geometricNormal, vec3 sunDir, uint mappingCount, inout uint seed)
+{
+	if ((translucentParams.countsAndFlags.z & RT_SHADE_FLAG_UNSHADOWED) != 0u)
+	{
+		return 1.0;
+	}
+	if (dot(geometricNormal, sunDir) <= 0.0)
+	{
+		return 0.0;
+	}
+
+	vec3 shadowOrigin = ComputeAdaptiveOriginOffset(worldPos, geometricNormal, sunDir);
+	float shadowMaxT = max(translucentParams.sunRadianceAndShadowMaxT.w, 1.0);
+
+	rayQueryEXT shadowRQ;
+	rayQueryInitializeEXT(
+		shadowRQ,
+		TopLevelAS,
+		gl_RayFlagsTerminateOnFirstHitEXT,
+		0x05u,
+		shadowOrigin,
+		1e-4,
+		sunDir,
+		shadowMaxT);
+	RT_PROCEED_RAY_QUERY_WITH_TEST(shadowRQ, RTShouldConfirmShadowCandidate(shadowRQ, mappingCount, seed));
+
+	return (rayQueryGetIntersectionTypeEXT(shadowRQ, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.0;
+}
+
+bool IntersectRayAABB(vec3 origin, vec3 dir, vec3 boxMin, vec3 boxMax, float tMin, float tMax)
+{
+	vec3 invDir = vec3(
+		abs(dir.x) > 1e-8 ? (1.0 / dir.x) : 1e8,
+		abs(dir.y) > 1e-8 ? (1.0 / dir.y) : 1e8,
+		abs(dir.z) > 1e-8 ? (1.0 / dir.z) : 1e8);
+	vec3 t0 = (boxMin - origin) * invDir;
+	vec3 t1 = (boxMax - origin) * invDir;
+	vec3 tSmall = min(t0, t1);
+	vec3 tBig = max(t0, t1);
+	float tEnter = max(max(tSmall.x, tSmall.y), tSmall.z);
+	float tExit = min(min(tBig.x, tBig.y), tBig.z);
+	return tExit >= max(tEnter, tMin) && tEnter <= tMax;
+}
+
+void main()
+{
+	uint rayWidth = translucentParams.countsAndFlags.x;
+	uint rayHeight = translucentParams.countsAndFlags.y;
+	if (gl_GlobalInvocationID.x >= rayWidth || gl_GlobalInvocationID.y >= rayHeight)
+	{
+		return;
+	}
+
+	uint rayIndex = gl_GlobalInvocationID.y * rayWidth + gl_GlobalInvocationID.x;
+	PackedReflectionSample packedSample = Samples[rayIndex];
+	uint packedState = ReflectionSamplePackedState(packedSample.packedLiBState);
+	uint sampleState = UnpackReflectionSampleState(packedState);
+	uint backend = UnpackReflectionBackend(packedState);
+	if (sampleState != REFLECTION_STATE_SURFACE_HIT && sampleState != REFLECTION_STATE_ENVIRONMENT_HIT)
+	{
+		return;
+	}
+
+	ReflectionRay ray = DecodeSourceReflectionRay(Rays[rayIndex], rayIndex, translucentParams.frame);
+	if ((ray.flags & REFLECTION_RAY_FLAG_VALID) == 0u)
+	{
+		return;
+	}
+	ray.origin = ReconstructReflectionOrigin(ray, rayIndex, translucentParams.frame);
+	vec3 rayDir = ReflectionTraceDirection(ray);
+
+	ReflectionSample s = DecodeReflectionSample(packedSample);
+	float tOpaque = ray.tMax;
+	if (sampleState == REFLECTION_STATE_SURFACE_HIT)
+	{
+		if (backend == REFLECTION_BACKEND_SSR)
+		{
+			vec3 hitPos = ReconstructReflectionSamplePosition(s, ray, rayIndex, translucentParams.frame);
+			tOpaque = ReconstructReflectionSSRHitT(hitPos, ray, rayIndex, translucentParams.frame);
+		}
+		else if (backend == REFLECTION_BACKEND_RT)
+		{
+			tOpaque = s.hitT;
+		}
+	}
+
+	float tMin = max(ray.tMin, 1e-4);
+	if (tOpaque <= tMin || isnan(tOpaque) || isinf(tOpaque))
+	{
+		return;
+	}
+
+	if (translucentParams.boundsMinAndHasBounds.w > 0.5)
+	{
+		if (!IntersectRayAABB(ray.origin, rayDir,
+			translucentParams.boundsMinAndHasBounds.xyz,
+			translucentParams.boundsMaxAndIBLFactor.xyz,
+			tMin, tOpaque))
+		{
+			return;
+		}
+	}
+
+	// Single-traversal inline register K-Buffer over translucent-only instances (cullMask 0x04u).
+	// Never call rayQueryConfirmIntersectionEXT here so closer hits cannot prune farther layers < kBuf[K-1].t.
+	TranslucentHit kBuf[K_TRANSLUCENT_LAYERS];
+	int hitCount = 0;
+
+	rayQueryEXT rq;
+	rayQueryInitializeEXT(rq, TopLevelAS, gl_RayFlagsNoneEXT, 0x04u, ray.origin, tMin, rayDir, tOpaque);
+	while (rayQueryProceedEXT(rq))
+	{
+		if (rayQueryGetIntersectionTypeEXT(rq, false) != gl_RayQueryCandidateIntersectionTriangleEXT)
+		{
+			continue;
+		}
+		float candT = rayQueryGetIntersectionTEXT(rq, false);
+		if (candT <= tMin || candT >= tOpaque)
+		{
+			continue;
+		}
+		if (hitCount == K_TRANSLUCENT_LAYERS && candT >= kBuf[K_TRANSLUCENT_LAYERS - 1].t)
+		{
+			continue;
+		}
+
+		TranslucentHit h;
+		h.t = candT;
+		h.instanceCustomIndex = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false));
+		h.geometryIndex = uint(rayQueryGetIntersectionGeometryIndexEXT(rq, false));
+		h.primitiveID = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
+		h.barycentrics = rayQueryGetIntersectionBarycentricsEXT(rq, false);
+
+		int insertPos = min(hitCount, K_TRANSLUCENT_LAYERS - 1);
+		if (hitCount < K_TRANSLUCENT_LAYERS)
+		{
+			++hitCount;
+		}
+		while (insertPos > 0 && candT < kBuf[insertPos - 1].t)
+		{
+			kBuf[insertPos] = kBuf[insertPos - 1];
+			--insertPos;
+		}
+		kBuf[insertPos] = h;
+	}
+
+	if (hitCount == 0)
+	{
+		return;
+	}
+
+	ivec2 sourcePixel = ReflectionSourcePixel(ray.pixelIndex);
+	float sourceRoughness = ReflectionRoughness(DecodeRoughness(texelFetch(GBuffer3, sourcePixel, 0)),
+		translucentParams.frame.roughnessParams.w);
+	ray.coneSpreadAngle = ReflectionConeSpread(translucentParams.frame.sizeFrameFlags.y, sourceRoughness);
+
+	uint mappingCount = translucentParams.countsAndFlags.w;
+	bool forceMirror = (translucentParams.countsAndFlags.z & RT_SHADE_FLAG_FORCE_MIRROR) != 0u;
+	vec3 sunDir = RTSafeNormalize(-translucentParams.sunLightDirAndMaxPBRLod.xyz, vec3(0.0, 1.0, 0.0));
+	float maxPBRLod = translucentParams.sunLightDirAndMaxPBRLod.w;
+	float iblDiffuseFactor = translucentParams.boundsMaxAndIBLFactor.w;
+	uint frameIndex = translucentParams.frame.sizeFrameFlags.z;
+	uint shadowSeed = TEA(ray.pixelIndex, frameIndex ^ 0x6A09E667u);
+
+	vec3 accumColor = vec3(0.0);
+	float transmittance = 1.0;
+	bool hasFirstGlass = false;
+	float firstGlassHitT = tOpaque;
+	vec3 firstGlassNormal = -rayDir;
+	int shadedLayers = 0;
+
+	for (int i = 0; i < hitCount; ++i)
+	{
+		RTIntersection hit;
+		hit.instanceCustomIndex = kBuf[i].instanceCustomIndex;
+		hit.geometryIndex = kBuf[i].geometryIndex;
+		hit.primitiveID = kBuf[i].primitiveID;
+		hit.flags = RT_INTERSECTION_FLAG_HIT;
+		hit.barycentrics = kBuf[i].barycentrics;
+		hit.hitT = kBuf[i].t;
+		hit.padding = 0u;
+
+		ReconstructedRTSurface recon = ReconstructRTSurface(ray, hit, mappingCount);
+		if (!recon.valid)
+		{
+			continue;
+		}
+
+		// Use geometric outward-normal facing from ReconstructRTSurface (immune to hardware CW/CCW flags & mirrored det<0).
+		uint featureFlags = GlobalMaterialRecords[recon.materialInput.materialID].featureFlags;
+		bool doubleSided = (featureFlags & GPUSCENE_MAT_FLAG_DOUBLE_SIDED) != 0u;
+		if (!doubleSided && !recon.materialInput.frontFacing)
+		{
+			continue;
+		}
+
+		ivec2 texSize = ResolveMaterialPrimaryTextureSize(recon.materialInput.materialID);
+		float texLod = ComputeRayConeTextureLOD(
+			rayDir,
+			recon.materialInput.geometricNormal,
+			ray.coneSpreadAngle,
+			hit.hitT,
+			recon.triangleLODConstant,
+			texSize);
+
+		MaterialSurface material = EvaluateMaterial(recon.materialInput, MakeExplicitLodSampleContext(texLod), forceMirror);
+		float alpha = clamp(material.opacity, 0.0, 1.0);
+		if (alpha <= 1e-3)
+		{
+			continue;
+		}
+
+		vec3 V_hit = -rayDir;
+		vec3 N_hit = RTSafeNormalize(material.normal, recon.materialInput.geometricNormal);
+		material.normal = N_hit;
+
+		float sunVisibility = (shadedLayers == 0 || alpha > 0.2)
+			? TraceSunVisibility(recon.materialInput.worldPos, recon.materialInput.geometricNormal, sunDir, mappingCount, shadowSeed)
+			: 1.0;
+
+		float NdotV = clamp(dot(N_hit, V_hit), 0.0, 1.0);
+		vec3 R_hit = normalize(reflect(-V_hit, N_hit));
+		float specIBLRoughness = ComputeConeConvolvedRoughness(material.roughness, ray.coneSpreadAngle);
+
+		LightingInputs lighting;
+		lighting.sunDirection = sunDir;
+		lighting.sunRadiance = translucentParams.sunRadianceAndShadowMaxT.xyz;
+		lighting.sunVisibility = sunVisibility;
+		lighting.diffuseIrradiance = TextureCubeFixedLod(DiffuseIrradianceMap, CUBEMAP_UVW(N_hit), 0.0).rgb;
+		lighting.prefilteredRadiance = (dot(recon.materialInput.geometricNormal, R_hit) > 0.0)
+			? textureLod(SpecularIrradianceMap, CUBEMAP_UVW(R_hit), specIBLRoughness * maxPBRLod).rgb
+			: vec3(0.0);
+		lighting.integratedBRDF = textureLod(IntegrateBRDFMap, vec2(NdotV, material.roughness), 0.0).rg;
+		lighting.indirectGI = vec3(0.0);
+		lighting.ao = material.ao;
+		lighting.iblDiffuseFactor = iblDiffuseFactor;
+
+		vec3 glassLi = SanitizeRadiance(EvaluateSurfaceLighting(material, V_hit, lighting));
+		accumColor += transmittance * alpha * glassLi;
+		transmittance *= (1.0 - alpha);
+
+		if (!hasFirstGlass)
+		{
+			hasFirstGlass = true;
+			firstGlassHitT = hit.hitT;
+			firstGlassNormal = recon.materialInput.geometricNormal;
+		}
+		++shadedLayers;
+		if (transmittance < 0.05)
+		{
+			break;
+		}
+	}
+
+	if (!hasFirstGlass || (1.0 - transmittance) <= 1e-3)
+	{
+		return;
+	}
+
+	vec3 bgLi = max(s.Li, vec3(0.0));
+	vec3 finalLi = accumColor + transmittance * bgLi;
+	float glassLuma = dot(accumColor, vec3(0.2126, 0.7152, 0.0722));
+	float bgLuma = dot(transmittance * bgLi, vec3(0.2126, 0.7152, 0.0722));
+	float glassShare = glassLuma / max(glassLuma + bgLuma, 1e-5);
+
+	ReflectionSample outSample = s;
+	outSample.Li = finalLi;
+	if (sampleState == REFLECTION_STATE_ENVIRONMENT_HIT)
+	{
+		if (glassShare > 0.5)
+		{
+			outSample.hitT = firstGlassHitT;
+			outSample.hitNormal = firstGlassNormal;
+			outSample.state = PackReflectionState(REFLECTION_STATE_SURFACE_HIT, REFLECTION_BACKEND_RT) | REFLECTION_SAMPLE_FLAG_TRANSLUCENT;
+		}
+		else
+		{
+			outSample.state = PackReflectionState(REFLECTION_STATE_ENVIRONMENT_HIT, REFLECTION_BACKEND_RT) | REFLECTION_SAMPLE_FLAG_TRANSLUCENT;
+		}
+	}
+	else if (backend == REFLECTION_BACKEND_RT)
+	{
+		outSample.hitT = mix(tOpaque, firstGlassHitT, glassShare);
+		outSample.hitNormal = (glassShare > 0.5) ? firstGlassNormal : ReconstructReflectionSampleNormal(packedSample, s);
+		outSample.state = PackReflectionState(REFLECTION_STATE_SURFACE_HIT, REFLECTION_BACKEND_RT) | REFLECTION_SAMPLE_FLAG_TRANSLUCENT;
+	}
+	else
+	{
+		if (glassShare > 0.5)
+		{
+			outSample.hitT = firstGlassHitT;
+			outSample.hitNormal = firstGlassNormal;
+			outSample.state = PackReflectionState(REFLECTION_STATE_SURFACE_HIT, REFLECTION_BACKEND_RT) | REFLECTION_SAMPLE_FLAG_TRANSLUCENT;
+		}
+		else
+		{
+			outSample.state = PackReflectionState(REFLECTION_STATE_SURFACE_HIT, REFLECTION_BACKEND_SSR) | REFLECTION_SAMPLE_FLAG_TRANSLUCENT;
+		}
+	}
+
+	RecordReflectionPackingIssues(outSample, translucentParams.frame.rayRange.z > 0.5);
+	Samples[rayIndex] = EncodeReflectionSample(outSample);
+}

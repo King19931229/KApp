@@ -357,7 +357,7 @@ IKPipelinePtr KMaterial::CreatePipelineInternal(const PipelineCreateContext& con
 			pipeline->SetCullMode(CM_BACK);
 		}
 
-		pipeline->SetFrontFace(FF_CLOCKWISE);
+		pipeline->SetFrontFace(context.frontFace);
 		pipeline->SetPolygonMode(PM_FILL);
 
 		pipeline->SetColorWrite(true, true, true, true);
@@ -488,6 +488,7 @@ IKPipelinePtr KMaterial::CreateCSMPipeline(const VertexFormat* formats, uint32_t
 	{
 		PipelineCreateContext context;
 		context.depthBiasEnable = true;
+		context.frontFace = FF_CLOCKWISE;
 		return CreatePipelineImpl(staticCSM ? m_StaticCSMShaderMap : m_DynamicCSMShaderMap, context, formats, count);
 	}
 	return nullptr;
@@ -499,6 +500,7 @@ IKPipelinePtr KMaterial::CreateCSMInstancePipeline(const VertexFormat* formats, 
 	{
 		PipelineCreateContext context;
 		context.depthBiasEnable = true;
+		context.frontFace = FF_CLOCKWISE;
 		return CreateInstancePipelineImpl(staticCSM ? m_StaticCSMShaderMap : m_DynamicCSMShaderMap, context, formats, count);
 	}
 	return nullptr;
