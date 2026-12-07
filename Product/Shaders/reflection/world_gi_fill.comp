@@ -1,12 +1,12 @@
 #include "binding_generate_code.h"
 #include "reflection/world_gi_common.h"
 
-layout(local_size_x = 8, local_size_y = 4, local_size_z = 4) in;
+layout(local_size_x = WORLD_GI_VOLUME_GROUP_X, local_size_y = WORLD_GI_VOLUME_GROUP_Y, local_size_z = WORLD_GI_VOLUME_GROUP_Z) in;
 
-layout(rgba16f, binding = BINDING_TEXTURE0) readonly uniform image3D HistoryVolume[6];
-layout(rgba16f, binding = BINDING_TEXTURE1) writeonly uniform image3D RenderVolume[6];
+layout(rgba16f, binding = BINDING_TEXTURE0) readonly uniform image3D HistoryVolume[WORLD_GI_FACE_COUNT];
+layout(rgba16f, binding = BINDING_TEXTURE1) writeonly uniform image3D RenderVolume[WORLD_GI_FACE_COUNT];
 
-const ivec3 WORLD_GI_FACE_DIRS[6] = ivec3[6](
+const ivec3 WORLD_GI_FACE_DIRS[WORLD_GI_FACE_COUNT] = ivec3[WORLD_GI_FACE_COUNT](
 	ivec3( 1,  0,  0), // 0: +X
 	ivec3(-1,  0,  0), // 1: -X
 	ivec3( 0,  1,  0), // 2: +Y
@@ -25,7 +25,7 @@ const ivec3 WORLD_GI_FACE_DIRS[6] = ivec3[6](
 			float confidence = 0.0; \
 			float minLuma = 16.0; \
 			float maxLuma = 0.0; \
-			for (int i = 0; i < 6; ++i) \
+			for (int i = 0; i < WORLD_GI_FACE_COUNT; ++i) \
 			{ \
 				/* Reject neighbor i == F (wall facing away from this receiver cell). */ \
 				if (i == (F) || !neighborValid[i]) continue; \
@@ -51,9 +51,9 @@ void main()
 	ivec3 cell = ivec3(gl_GlobalInvocationID);
 	ivec3 worldCell = WorldGIAbsoluteCell(cell);
 
-	ivec3 neighborPhys[6];
-	bool neighborValid[6];
-	for (int i = 0; i < 6; ++i)
+	ivec3 neighborPhys[WORLD_GI_FACE_COUNT];
+	bool neighborValid[WORLD_GI_FACE_COUNT];
+	for (int i = 0; i < WORLD_GI_FACE_COUNT; ++i)
 	{
 		ivec3 neighbor = worldCell + WORLD_GI_FACE_DIRS[i];
 		neighborValid[i] = WorldGIContains(neighbor, worldGI.originAndPhase.xyz);

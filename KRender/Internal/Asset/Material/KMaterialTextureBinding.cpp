@@ -77,6 +77,7 @@ bool KMaterialTextureBinding::SetTextureVirtual(uint8_t slot, const std::string&
 			if (KRenderGlobal::TextureManager.Acquire(path.c_str(), tileNum, m_VirtualTextures[slot], KRenderGlobal::EnableAsyncLoad))
 			{
 				m_SamplerDescs[slot] = sampler;
+				KRenderGlobal::NotifyMaterialChanged();
 				return true;
 			}
 			else
@@ -99,6 +100,7 @@ bool KMaterialTextureBinding::SetTexture(uint8_t slot, const std::string& path, 
 			if (KRenderGlobal::TextureManager.Acquire(path.c_str(), m_Textures[slot], KRenderGlobal::EnableAsyncLoad))
 			{
 				m_SamplerDescs[slot] = sampler;
+				KRenderGlobal::NotifyMaterialChanged();
 				return true;
 			}
 			else
@@ -126,6 +128,7 @@ bool KMaterialTextureBinding::SetTexture(uint8_t slot, const std::string& name, 
 				result.eFormat, result.bCubemap, true, m_Textures[slot], KRenderGlobal::EnableAsyncLoad))
 			{
 				m_SamplerDescs[slot] = sampler;
+				KRenderGlobal::NotifyMaterialChanged();
 				return true;
 			}
 			else
@@ -145,6 +148,7 @@ bool KMaterialTextureBinding::SetErrorTexture(uint8_t slot)
 		UnsetTextrue(slot);
 		KRenderGlobal::TextureManager.GetErrorTexture(m_Textures[slot]);
 		KRenderGlobal::SamplerManager.GetErrorSampler(m_Samplers[slot]);
+		KRenderGlobal::NotifyMaterialChanged();
 		KLog::Logger->Log(LL_WARNING, "Assign an error texture to slot [%d]", slot);
 		return true;
 	}
@@ -155,9 +159,11 @@ bool KMaterialTextureBinding::UnsetTextrue(uint8_t slot)
 {
 	if (slot < GetNumSlot())
 	{
+		const bool changed = m_Textures[slot] || m_VirtualTextures[slot] || m_Samplers[slot];
 		m_Textures[slot].Release();
 		m_VirtualTextures[slot].Release();
 		m_Samplers[slot].Release();
+		if (changed) KRenderGlobal::NotifyMaterialChanged();
 		return true;
 	}
 	return false;
@@ -309,19 +315,9 @@ bool KMaterialTextureBinding::IsResourceReady() const
 
 bool KMaterialTextureBinding::Clear()
 {
-	for (size_t i = 0; i < ARRAY_SIZE(m_Textures); ++i)
+	for (uint8_t slot = 0; slot < GetNumSlot(); ++slot)
 	{
-		m_Textures[i].Release();
-	}
-
-	for (size_t i = 0; i < ARRAY_SIZE(m_VirtualTextures); ++i)
-	{
-		m_VirtualTextures[i].Release();
-	}
-
-	for (size_t i = 0; i < ARRAY_SIZE(m_Samplers); ++i)
-	{
-		m_Samplers[i].Release();
+		UnsetTextrue(slot);
 	}
 
 	return true;

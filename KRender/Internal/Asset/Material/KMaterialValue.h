@@ -1,6 +1,8 @@
 #pragma once
 #include "Interface/IKMaterial.h"
 
+namespace KRenderGlobal { void NotifyMaterialChanged(); }
+
 template<typename T, uint8_t VecSize>
 class KMaterialValue : public IKMaterialValue
 {
@@ -64,16 +66,12 @@ public:
 
 	void SetData(const void* data) override
 	{
-		if (data)
+		const T zero[VecSize] = {};
+		const void* next = data ? data : zero;
+		if (memcmp(m_Value, next, sizeof(m_Value)) != 0)
 		{
-			memcpy(m_Value, data, sizeof(m_Value));
-		}
-		else
-		{
-			for (uint8_t i = 0; i < VecSize; ++i)
-			{
-				m_Value[i] = static_cast<T>(0);
-			}
+			memcpy(m_Value, next, sizeof(m_Value));
+			KRenderGlobal::NotifyMaterialChanged();
 		}
 	}
 };

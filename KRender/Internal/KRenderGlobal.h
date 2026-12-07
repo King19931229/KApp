@@ -78,6 +78,8 @@ namespace KRenderGlobal
 	extern KTextureManager TextureManager;
 	extern KSamplerManager SamplerManager;
 	extern KMaterialManager MaterialManager;
+	void NotifyMaterialChanged();
+	uint64_t GetMaterialRevision();
 	extern KDynamicConstantBufferManager DynamicConstantBufferManager;
 	extern KInstanceBufferManager InstanceBufferManager;
 	extern KPipelineManager PipelineManager;

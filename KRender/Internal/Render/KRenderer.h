@@ -154,6 +154,7 @@ public:
 	const KViewFrameState& GetViewFrameState() const { return m_ViewFrame; }
 	const KCamera& GetCullingCamera() const { return m_CullCamera; }
 	void InvalidateTemporalHistory();
+	void ReloadTemporalAntiAliasing();
 
 	KRHICommandList& GetRHICommandList() { return m_RHICommandList; }
 

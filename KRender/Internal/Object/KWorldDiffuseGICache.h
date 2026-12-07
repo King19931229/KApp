@@ -1,6 +1,7 @@
 #pragma once
 #include "Interface/IKRenderScene.h"
 #include "Interface/IKSampler.h"
+#include "Product/Shaders/reflection/reflection_config.h"
 #include <array>
 
 class KRHICommandList;
@@ -8,7 +9,7 @@ class KRHICommandList;
 class KWorldDiffuseGICache
 {
 public:
-	static constexpr uint32_t FACE_COUNT = 6;
+	static constexpr uint32_t FACE_COUNT = WORLD_GI_FACE_COUNT;
 
 	struct ScreenInput
 	{
@@ -35,7 +36,7 @@ public:
 	static ScreenInput GetScreenInput();
 	bool Init();
 	void UnInit();
-	void Update(KRHICommandList& commandList, const IKRenderScene* scene, const KCamera& camera, bool enabled);
+	void Update(KRHICommandList& commandList, const IKRenderScene* scene, const KCamera& camera, bool enabled, uint64_t materialRevision);
 
 	// The provider publishes 6 sampled 3D images (+X,-X,+Y,-Y,+Z,-Z) of (irradiance * confidence, confidence).
 	// Their origin is cell-aligned and each image uses absolute world cells modulo its dimensions.
@@ -64,8 +65,10 @@ private:
 	const IKRenderScene* m_Scene = nullptr;
 	const KCamera* m_Camera = nullptr;
 	EntityObserverFunc m_SceneObserver;
+	uint64_t m_MaterialRevision = 0;
 	bool m_Reinhard = false;
 	bool m_HistoryValid = false;
 
+	bool AcquireVolumeSampler();
 	void BindInjectImages(const std::array<IKFrameBufferPtr, 4>& images);
 };

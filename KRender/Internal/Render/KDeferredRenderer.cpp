@@ -260,19 +260,23 @@ void KDeferredRenderer::RecreateRenderPass(uint32_t width, uint32_t height)
 	m_ClearTemporalReactivePass->SetOpColor(0, LO_CLEAR, SO_STORE);
 	m_ClearTemporalReactivePass->SetClearColor(0, { 0.0f, 0.0f, 0.0f, 0.0f });
 	ASSERT_RESULT(m_ClearTemporalReactivePass->Init());
-	const auto stableDepth = KRenderGlobal::TemporalAntiAliasing.IsReady() ? KRenderGlobal::TemporalAntiAliasing.GetOverlayDepth() : nullptr;
+}
+
+void KDeferredRenderer::BindOverlayDepth(const IKRenderTargetPtr& target)
+{
 	for (auto* pass : { &m_StableDebugPass, &m_StableForegroundPass })
 	{
-		EnsureRenderPass(*pass);
+		if (*pass) (*pass)->UnInit();
+		if (!target) continue;
+		if (!*pass) ASSERT_RESULT(KRenderGlobal::RenderDevice->CreateRenderPass(*pass));
 		(*pass)->SetColorAttachment(0, m_FinalTarget->GetFrameBuffer());
 		(*pass)->SetOpColor(0, LO_LOAD, SO_STORE);
-		(*pass)->SetDepthStencilAttachment((stableDepth ? stableDepth : KRenderGlobal::GBuffer.GetDepthStencilTarget())->GetFrameBuffer());
+		(*pass)->SetDepthStencilAttachment(target->GetFrameBuffer());
 		(*pass)->SetClearDepthStencil({ 1.0f, 0 });
 		const auto op = pass == &m_StableForegroundPass ? LO_CLEAR : LO_LOAD;
 		(*pass)->SetOpDepthStencil(op, SO_STORE, op, SO_STORE);
 		ASSERT_RESULT((*pass)->Init());
 	}
-
 }
 
 void KDeferredRenderer::RecreatePipeline()

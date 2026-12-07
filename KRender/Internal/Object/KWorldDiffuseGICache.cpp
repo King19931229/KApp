@@ -8,11 +8,13 @@
 
 namespace
 {
-	constexpr uint32_t GRID_X = 48;
-	constexpr uint32_t GRID_Y = 24;
-	constexpr uint32_t GRID_Z = 48;
+	constexpr uint32_t GRID_X = WORLD_GI_GRID_X;
+	constexpr uint32_t GRID_Y = WORLD_GI_GRID_Y;
+	constexpr uint32_t GRID_Z = WORLD_GI_GRID_Z;
 	constexpr uint32_t FACE_COUNT = KWorldDiffuseGICache::FACE_COUNT;
-	constexpr float CELL_SIZE = 32.0f;
+	constexpr float CELL_SIZE = WORLD_GI_CELL_SIZE;
+	static_assert(GRID_X % WORLD_GI_VOLUME_GROUP_X == 0 && GRID_Y % WORLD_GI_VOLUME_GROUP_Y == 0 &&
+		GRID_Z % WORLD_GI_VOLUME_GROUP_Z == 0, "World GI volume dispatch must cover whole workgroups");
 	constexpr PixelFormat VOLUME_FORMAT = PF_R16G16B16A16_FLOAT;
 
 	struct WorldGIUpdateGPU
@@ -78,14 +80,19 @@ bool KWorldDiffuseGICache::Init()
 
 	KSamplerDescription sampler;
 	sampler.minFilter = sampler.magFilter = FM_LINEAR;
-	sampler.addressU = sampler.addressV = sampler.addressW = AM_REPEAT;
-	KRenderGlobal::SamplerManager.Acquire(sampler, m_VolumeSampler);
 	sampler.addressU = sampler.addressV = sampler.addressW = AM_CLAMP_TO_EDGE;
-	KRenderGlobal::SamplerManager.Acquire(sampler, m_ScreenSampler);
+	if (!AcquireVolumeSampler() || !KRenderGlobal::SamplerManager.Acquire(sampler, m_ScreenSampler))
+	{
+		UnInit();
+		return false;
+	}
 
-	device->CreateComputePipeline(m_InjectPipeline);
-	device->CreateComputePipeline(m_ResolvePipeline);
-	device->CreateComputePipeline(m_FillPipeline);
+	if (!device->CreateComputePipeline(m_InjectPipeline) || !device->CreateComputePipeline(m_ResolvePipeline) ||
+		!device->CreateComputePipeline(m_FillPipeline))
+	{
+		UnInit();
+		return false;
+	}
 
 	auto screen = GetScreenInput();
 	auto material = KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET2)->GetFrameBuffer();
@@ -122,7 +129,7 @@ bool KWorldDiffuseGICache::Init()
 	m_FillPipeline->SetDebugName("WorldGI_Fill");
 	m_SceneObserver = [this](EntitySceneOp op, IKEntity*)
 	{
-		if (op == ESO_ADD || op == ESO_REMOVE) m_HistoryValid = false;
+		if (op == ESO_ADD || op == ESO_REMOVE || op == ESO_TRANSFORM) m_HistoryValid = false;
 	};
 	KRenderGlobal::Scene.RegisterEntityObserver(&m_SceneObserver);
 	return true;
@@ -151,6 +158,15 @@ void KWorldDiffuseGICache::UnInit()
 	m_Scene = nullptr;
 	m_Camera = nullptr;
 	m_HistoryValid = false;
+}
+
+bool KWorldDiffuseGICache::AcquireVolumeSampler()
+{
+	if (m_VolumeSampler) return true;
+	KSamplerDescription sampler;
+	sampler.minFilter = sampler.magFilter = FM_LINEAR;
+	sampler.addressU = sampler.addressV = sampler.addressW = AM_REPEAT;
+	return KRenderGlobal::SamplerManager.Acquire(sampler, m_VolumeSampler);
 }
 
 void KWorldDiffuseGICache::BindInjectImages(const std::array<IKFrameBufferPtr, 4>& images)
@@ -198,6 +214,7 @@ bool KWorldDiffuseGICache::SetProviderVolume(const Volume& volume)
 			}
 		}
 	}
+	if (anyImage && !AcquireVolumeSampler()) return false;
 	if (volume.images != m_ProviderVolume.images)
 	{
 		m_HistoryValid = false;
@@ -222,7 +239,7 @@ KWorldDiffuseGICache::Volume KWorldDiffuseGICache::GetVolume() const
 	return volume;
 }
 
-void KWorldDiffuseGICache::Update(KRHICommandList& commandList, const IKRenderScene* scene, const KCamera& camera, bool enabled)
+void KWorldDiffuseGICache::Update(KRHICommandList& commandList, const IKRenderScene* scene, const KCamera& camera, bool enabled, uint64_t materialRevision)
 {
 	auto screen = GetScreenInput();
 	if (!enabled || !m_InjectPipeline || !screen.image || m_ProviderVolume.IsValid())
@@ -235,6 +252,7 @@ void KWorldDiffuseGICache::Update(KRHICommandList& commandList, const IKRenderSc
 	const auto forward = camera.GetForward();
 	const auto delta = position - m_CameraPosition;
 	const bool reset = !m_HistoryValid || m_Scene != scene || m_Camera != &camera || m_Reinhard != screen.reinhard ||
+		m_MaterialRevision != materialRevision ||
 		glm::dot(delta, delta) > (4 * CELL_SIZE) * (4 * CELL_SIZE) || glm::dot(forward, m_CameraForward) < 0.707107f;
 	const auto origin = glm::ivec3(glm::floor(position / CELL_SIZE)) - glm::ivec3(GRID_X / 2, GRID_Y / 2, GRID_Z / 2);
 
@@ -250,15 +268,15 @@ void KWorldDiffuseGICache::Update(KRHICommandList& commandList, const IKRenderSc
 		BindInjectImages(images);
 	}
 
-	const uint32_t width = DivideRoundUp(images[0]->GetWidth(), 4);
-	const uint32_t height = DivideRoundUp(images[0]->GetHeight(), 4);
+	const uint32_t width = DivideRoundUp(images[0]->GetWidth(), WORLD_GI_INJECT_STRIDE);
+	const uint32_t height = DivideRoundUp(images[0]->GetHeight(), WORLD_GI_INJECT_STRIDE);
 	const uint64_t maximumSamples = uint64_t(width) * height;
 	if (maximumSamples == 0) return;
 	// Even a single cell receiving the whole frame cannot overflow a channel.
 	const uint32_t fixedScale = uint32_t(std::min(uint64_t(512), std::numeric_limits<uint32_t>::max() / (maximumSamples * 16)));
 	if (fixedScale == 0) return;
 	const WorldGIUpdateGPU params{
-		glm::ivec4(origin, int(KRenderGlobal::CurrentFrameNum % 16)),
+		glm::ivec4(origin, int(KRenderGlobal::CurrentFrameNum % (WORLD_GI_INJECT_STRIDE * WORLD_GI_INJECT_STRIDE))),
 		glm::ivec4(m_OriginCell, reset ? 1 : 0),
 		glm::uvec4(fixedScale, screen.reinhard ? 1u : 0u, 0, 0)
 	};
@@ -268,9 +286,11 @@ void KWorldDiffuseGICache::Update(KRHICommandList& commandList, const IKRenderSc
 	if (!KRenderGlobal::DynamicConstantBufferManager.Alloc(&params, usage)) return;
 
 	commandList.BeginDebugMarker("WorldGI", glm::vec4(0.4f, 0.8f, 0.4f, 1.0f));
-	commandList.Execute(m_InjectPipeline, DivideRoundUp(width, 8), DivideRoundUp(height, 8), 1, &usage);
-	commandList.Execute(m_ResolvePipeline, GRID_X / 8, GRID_Y / 4, GRID_Z / 4, &usage);
-	commandList.Execute(m_FillPipeline, GRID_X / 8, GRID_Y / 4, GRID_Z / 4, &usage);
+	commandList.Execute(m_InjectPipeline, DivideRoundUp(width, WORLD_GI_INJECT_GROUP_SIZE), DivideRoundUp(height, WORLD_GI_INJECT_GROUP_SIZE), 1, &usage);
+	commandList.Execute(m_ResolvePipeline, GRID_X / WORLD_GI_VOLUME_GROUP_X, GRID_Y / WORLD_GI_VOLUME_GROUP_Y,
+		GRID_Z / WORLD_GI_VOLUME_GROUP_Z, &usage);
+	commandList.Execute(m_FillPipeline, GRID_X / WORLD_GI_VOLUME_GROUP_X, GRID_Y / WORLD_GI_VOLUME_GROUP_Y,
+		GRID_Z / WORLD_GI_VOLUME_GROUP_Z, &usage);
 	commandList.EndDebugMarker();
 
 	m_OriginCell = origin;
@@ -279,5 +299,6 @@ void KWorldDiffuseGICache::Update(KRHICommandList& commandList, const IKRenderSc
 	m_Camera = &camera;
 	m_Scene = scene;
 	m_Reinhard = screen.reinhard;
+	m_MaterialRevision = materialRevision;
 	m_HistoryValid = true;
 }

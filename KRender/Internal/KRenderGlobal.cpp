@@ -1,4 +1,5 @@
 #include "KRenderGlobal.h"
+#include <atomic>
 
 namespace KRenderGlobal
 {
@@ -11,6 +12,19 @@ namespace KRenderGlobal
 	KTextureManager TextureManager;
 	KSamplerManager SamplerManager;
 	KMaterialManager MaterialManager;
+
+	static std::atomic<uint64_t> MaterialRevision{0};
+
+	void NotifyMaterialChanged()
+	{
+		MaterialRevision.fetch_add(1, std::memory_order_release);
+	}
+
+	uint64_t GetMaterialRevision()
+	{
+		return MaterialRevision.load(std::memory_order_acquire);
+	}
+
 	KDynamicConstantBufferManager DynamicConstantBufferManager;
 	KInstanceBufferManager InstanceBufferManager;
 	KPipelineManager PipelineManager;

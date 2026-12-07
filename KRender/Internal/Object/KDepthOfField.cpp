@@ -1408,7 +1408,7 @@ bool KDepthOfField::DebugRender(IKRenderPassPtr renderPass, KRHICommandList& com
 	return m_DebugDrawer.Render(renderPass, commandList);
 }
 
-bool KDepthOfField::Execute(KRHICommandList& commandList, IKRenderTargetPtr sceneColor, IKRenderTargetPtr stableDepth)
+bool KDepthOfField::Execute(KRHICommandList& commandList, Input sceneColor, Input stableDepth)
 {
 	const KCamera* camera = KRenderGlobal::Renderer.GetCamera();
 	const bool wantAutoFocus = (m_FocusMode == KDOFFocusMode::AutoFocusGPU);
@@ -1654,31 +1654,42 @@ bool KDepthOfField::Execute(KRHICommandList& commandList, IKRenderTargetPtr scen
 
 	// Rebind in command order, after previous draws have captured their descriptors.
 	// The graphics/compute descriptor allocators allocate a distinct set per use.
-	const auto colorInput = sceneColor ? sceneColor : KRenderGlobal::GBuffer.GetSceneColor();
-	const auto depthInput = stableDepth ? stableDepth : KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0);
+	if (!sceneColor.target)
+		sceneColor = { KRenderGlobal::GBuffer.GetSceneColor(), IMAGE_LAYOUT_COLOR_ATTACHMENT, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT };
+	if (!stableDepth.target)
+		stableDepth = { KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0), IMAGE_LAYOUT_COLOR_ATTACHMENT, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT };
+	const auto colorInput = sceneColor.target->GetFrameBuffer();
+	const auto depthInput = stableDepth.target->GetFrameBuffer();
 	const auto sampler = KRenderGlobal::GBuffer.GetSampler();
-	commandList.SetSampler(m_PreprocessPipeline, SHADER_BINDING_TEXTURE0, depthInput->GetFrameBuffer(), sampler);
-	commandList.SetSampler(m_PreprocessPipeline, SHADER_BINDING_TEXTURE1, colorInput->GetFrameBuffer(), sampler);
-	commandList.SetSampler(m_CompositePipeline, SHADER_BINDING_TEXTURE0, colorInput->GetFrameBuffer(), sampler);
-	commandList.SetSampler(m_CompositePipeline, SHADER_BINDING_TEXTURE1, depthInput->GetFrameBuffer(), sampler);
+	commandList.SetSampler(m_PreprocessPipeline, SHADER_BINDING_TEXTURE0, depthInput, sampler);
+	commandList.SetSampler(m_PreprocessPipeline, SHADER_BINDING_TEXTURE1, colorInput, sampler);
+	commandList.SetSampler(m_CompositePipeline, SHADER_BINDING_TEXTURE0, colorInput, sampler);
+	commandList.SetSampler(m_CompositePipeline, SHADER_BINDING_TEXTURE1, depthInput, sampler);
 	if (m_AutoFocusPipeline)
-		commandList.SetSampler(m_AutoFocusPipeline, SHADER_BINDING_TEXTURE0, depthInput->GetFrameBuffer(), sampler);
+		commandList.SetSampler(m_AutoFocusPipeline, SHADER_BINDING_TEXTURE0, depthInput, sampler);
 	if (m_NearTileMaxPipeline)
-		commandList.SetSampler(m_NearTileMaxPipeline, SHADER_BINDING_TEXTURE0, depthInput->GetFrameBuffer(), sampler);
+		commandList.SetSampler(m_NearTileMaxPipeline, SHADER_BINDING_TEXTURE0, depthInput, sampler);
 	for (auto pipeline : { m_PreprocessComputePipeline, m_PreprocessComputeTilePipeline })
 	{
 		if (!pipeline) continue;
-		commandList.SetSampler(pipeline, SHADER_BINDING_TEXTURE0, depthInput->GetFrameBuffer(), sampler);
-		commandList.SetSampler(pipeline, SHADER_BINDING_TEXTURE1, colorInput->GetFrameBuffer(), sampler);
+		commandList.SetSampler(pipeline, SHADER_BINDING_TEXTURE0, depthInput, sampler);
+		commandList.SetSampler(pipeline, SHADER_BINDING_TEXTURE1, colorInput, sampler);
 	}
 
+	const PipelineStages depthReadStages = PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER;
+	const auto transitionInput = [&](const Input& input, PipelineStages readStages, bool toRead)
+	{
+		const auto frameBuffer = input.target->GetFrameBuffer();
+		const ImageLayout readLayout = frameBuffer->IsStorageImage() ? IMAGE_LAYOUT_GENERAL : IMAGE_LAYOUT_SHADER_READ_ONLY;
+		if (input.layout == IMAGE_LAYOUT_SHADER_READ_ONLY && input.layout == readLayout) return;
+		if (toRead)
+			commandList.Transition(frameBuffer, input.stages, readStages, input.layout, readLayout);
+		else
+			commandList.Transition(frameBuffer, readStages, input.stages, readLayout, input.layout);
+	};
 	commandList.BeginDebugMarker("DOF", glm::vec4(1));
-	commandList.Transition(KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0)->GetFrameBuffer(),
-		PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER,
-		IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
-	commandList.Transition(KRenderGlobal::GBuffer.GetSceneColor()->GetFrameBuffer(),
-		PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, sceneReadStages,
-		IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
+	transitionInput(stableDepth, depthReadStages, true);
+	transitionInput(sceneColor, sceneReadStages, true);
 
 	auto InitializeReadOnly = [&](IKRenderTargetPtr& target)
 	{
@@ -1876,12 +1887,8 @@ bool KDepthOfField::Execute(KRHICommandList& commandList, IKRenderTargetPtr scen
 	commandList.Transition(m_Final->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
 		finalReadStages, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
 
-	commandList.Transition(KRenderGlobal::GBuffer.GetSceneColor()->GetFrameBuffer(),
-		sceneReadStages, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
-		IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_COLOR_ATTACHMENT);
-	commandList.Transition(KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0)->GetFrameBuffer(),
-		PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
-		IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_COLOR_ATTACHMENT);
+	transitionInput(sceneColor, sceneReadStages, false);
+	transitionInput(stableDepth, depthReadStages, false);
 	commandList.EndDebugMarker();
 
 	return true;

@@ -1,6 +1,7 @@
 #pragma once
 #include "Internal/Object/KDebugDrawer.h"
 #include "Product/Shaders/dof/autofocus_config.h"
+#include "Product/Shaders/dof/debug_config.h"
 #include <string>
 #include <vector>
 
@@ -29,18 +30,18 @@ public:
 	// 与 Composite 的诊断分支对应；只复用 Final，不额外分配 CoC 或诊断 RT。
 	enum DebugView
 	{
-		DV_FINAL = 0,
-		DV_OPTICAL_COC,
-		DV_RADIUS_FULL,
-		DV_RADIUS_WORK,
-		DV_SIGNED_COC,
-		DV_NEAR_COC,
-		DV_NEAR_WEIGHT,
-		DV_NEAR_ALPHA,
-		DV_NEAR_RESULT,
-		DV_BASE,
-		DV_NEAR_TILE_COC,
-		DV_COUNT
+		DV_FINAL = DOF_DEBUG_FINAL,
+		DV_OPTICAL_COC = DOF_DEBUG_OPTICAL_COC,
+		DV_RADIUS_FULL = DOF_DEBUG_RADIUS_FULL,
+		DV_RADIUS_WORK = DOF_DEBUG_RADIUS_WORK,
+		DV_SIGNED_COC = DOF_DEBUG_SIGNED_COC,
+		DV_NEAR_COC = DOF_DEBUG_NEAR_COC,
+		DV_NEAR_WEIGHT = DOF_DEBUG_NEAR_WEIGHT,
+		DV_NEAR_ALPHA = DOF_DEBUG_NEAR_ALPHA,
+		DV_NEAR_RESULT = DOF_DEBUG_NEAR_RESULT,
+		DV_BASE = DOF_DEBUG_BASE,
+		DV_NEAR_TILE_COC = DOF_DEBUG_NEAR_TILE_COC,
+		DV_COUNT = DOF_DEBUG_COUNT
 	};
 protected:
 	// 焦距、对焦距离和 view-space 深度使用同一场景长度单位；FStop 无量纲。
@@ -247,7 +248,14 @@ public:
 	bool DebugRender(IKRenderPassPtr renderPass, KRHICommandList& commandList);
 	// Optional TAA inputs are stable-grid HDR color and positive view-depth R32F.
 	// Their encoding is declared by the current KViewFrameState camera snapshot.
-	bool Execute(KRHICommandList& commandList, IKRenderTargetPtr sceneColor = nullptr, IKRenderTargetPtr stableDepth = nullptr);
+	struct Input
+	{
+		IKRenderTargetPtr target;
+		ImageLayout layout;
+		PipelineStages stages;
+	};
+	// A shader-read input is already visible to the fragment and compute stages.
+	bool Execute(KRHICommandList& commandList, Input sceneColor = {}, Input stableDepth = {});
 
 	inline IKRenderTargetPtr GetFinal() { return m_Final; }
 };

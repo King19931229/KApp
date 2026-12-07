@@ -113,7 +113,7 @@ public:
 	virtual const KShaderInformation* GetFSInformation();
 
 	virtual MaterialShadingMode GetShadingMode() const { return m_ShadingMode; }
-	virtual void SetShadingMode(MaterialShadingMode mode) { m_ShadingMode = mode; }
+	void SetShadingMode(MaterialShadingMode mode) override;
 
 	virtual IKPipelinePtr CreatePipeline(const VertexFormat* formats, uint32_t count);
 	virtual IKPipelinePtr CreateInstancePipeline(const VertexFormat* formats, uint32_t count);

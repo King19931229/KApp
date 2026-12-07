@@ -62,6 +62,6 @@ public:
 	const std::string& GetStatus() const { return m_Status; }
 	IKRenderTargetPtr GetFinal() const { return m_Resources.color[m_OutputIndex]; }
 	IKRenderTargetPtr GetDepth() const { return m_Resources.depth[m_OutputIndex]; }
-	IKRenderTargetPtr GetOverlayDepth() const { return m_Resources.overlayDepth; }
+	IKRenderTargetPtr GetOverlayDepth() const { return m_Ready ? m_Resources.overlayDepth : nullptr; }
 	IKRenderTargetPtr GetDiagnostics() const { return m_Resources.diagnostics; }
 };

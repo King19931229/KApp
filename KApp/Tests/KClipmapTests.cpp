@@ -2,6 +2,7 @@
 #include "KEngine/Interface/IKEngine.h"
 #include "KRender/Internal/KRenderGlobal.h"
 #include "KRender/Internal/KConstantDefinition.h"
+#include "KRender/Internal/ECS/Component/KRenderComponent.h"
 #include "KRender/Publish/KRenderApplication.h"
 #include "KBase/Interface/Entity/IKEntityManager.h"
 #include "KBase/Interface/Component/IKTransformComponent.h"
@@ -9,6 +10,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fstream>
 #include <random>
 #include <stdexcept>
@@ -357,7 +359,89 @@ static void Tick(IKEngine& engine)
 	engine.Wait();
 }
 
-static void TestScene(IKEngine& engine, const std::string& path)
+static void TestWorldGIHistory(IKEngine& engine, IKTransformComponent& transform, KRenderComponent& render)
+{
+	KRenderDeviceProperties* properties = nullptr;
+	if (!engine.GetRenderCore()->GetRenderDevice()->QueryProperty(&properties) || !properties || !properties->raytraceSupport)
+	{
+		std::printf("[ClipmapTests] SKIP WGI history: ray query unavailable\n");
+		return;
+	}
+
+	auto& reflection = KRenderGlobal::ScreenSpaceReflection;
+	const bool gpuScene = KRenderGlobal::EnableGPUScene;
+	const bool enabled = reflection.GetEnable();
+	const int mode = reflection.GetReflectionMode();
+	const int quality = reflection.GetRTShadeQuality();
+	KRenderGlobal::EnableGPUScene = true;
+	reflection.GetEnable() = true;
+	reflection.GetReflectionMode() = KScreenSpaceReflection::REFLECTION_MODE_RTR;
+	reflection.GetRTShadeQuality() = KScreenSpaceReflection::RT_SHADE_QUALITY_1BOUNCE_GI;
+
+	const auto confidence = [&]()
+	{
+		const auto& cache = KRenderGlobal::WorldDiffuseGICache;
+		const auto volume = cache.GetVolume();
+		Check(cache.IsReady() && volume.IsValid(), "World GI volume must be ready");
+		const auto values = Read(volume.images[2]); // +Y, the fixture floor
+		return std::max_element(values.begin(), values.end(), [](const glm::vec4& a, const glm::vec4& b) { return a.a < b.a; })->a;
+	};
+	const auto warm = [&]()
+	{
+		for (unsigned phase = 0; phase < WORLD_GI_INJECT_STRIDE * WORLD_GI_INJECT_STRIDE; ++phase) Tick(engine);
+		Check(confidence() > 0.25f, "World GI must accumulate visible floor samples");
+	};
+
+	warm();
+	const auto position = transform.GetPosition();
+	transform.SetPosition(position + glm::vec3(4096, 0, 0));
+	Tick(engine);
+	Check(confidence() == 0.0f, "World GI must clear unsampled cells after a transform");
+	transform.SetPosition(position);
+	warm();
+
+	std::vector<std::pair<IKMaterialValuePtr, glm::vec4>> colors;
+	for (const auto& submesh : render.GetMaterialSubMeshs())
+	{
+		const auto material = submesh->GetMaterial();
+		const auto parameters = material ? material->GetParameter() : nullptr;
+		if (!parameters) continue;
+		for (const auto* name : { "baseColorFactor", "diffuseFactor" })
+		{
+			const auto value = parameters->GetValue(name);
+			if (!value || value->GetType() != MaterialValueType::FLOAT || value->GetVecSize() != 4) continue;
+			if (std::any_of(colors.begin(), colors.end(), [&](const auto& entry) { return entry.first == value; })) continue;
+			glm::vec4 original;
+			memcpy(&original[0], value->GetData(), sizeof(original));
+			colors.emplace_back(value, original);
+		}
+	}
+	Check(!colors.empty(), "Fixture must expose material color parameters");
+
+	const auto revision = KRenderGlobal::GetMaterialRevision();
+	const float warmed = confidence();
+	for (const auto& entry : colors) entry.first->SetData(&entry.second[0]);
+	Check(KRenderGlobal::GetMaterialRevision() == revision, "Identical material values must preserve the revision");
+	Tick(engine);
+	Check(confidence() >= warmed, "An identical material write must preserve WGI history");
+
+	for (const auto& entry : colors)
+	{
+		const glm::vec4 dark(0, 0, 0, entry.second.a);
+		entry.first->SetData(&dark[0]);
+	}
+	Tick(engine);
+	Check(confidence() == 0.0f, "World GI must clear unsampled cells after a material edit");
+	for (const auto& entry : colors) entry.first->SetData(&entry.second[0]);
+
+	reflection.GetEnable() = enabled;
+	reflection.GetReflectionMode() = mode;
+	reflection.GetRTShadeQuality() = quality;
+	KRenderGlobal::EnableGPUScene = gpuScene;
+	std::printf("[ClipmapTests] PASS fixed-camera World GI history invalidation\n");
+}
+
+static void TestScene(IKEngine& engine, const std::string& path, bool worldGIOnly = false)
 {
 	std::ofstream fixture(path);
 	fixture << "v -512 0 -512\nv 512 0 -512\nv 512 0 512\nv -512 0 512\n"
@@ -373,17 +457,27 @@ static void TestScene(IKEngine& engine, const std::string& path)
 	camera->SetPerspective(glm::radians(60.0f), 128.0f / 96.0f, 0.1f, 1000.0f);
 	camera->LookAt(glm::vec3(0), glm::vec3(0, 1, 0));
 	auto& clipmap = KRenderGlobal::ClipmapVoxilzer;
-	Check(clipmap.Init(engine.GetRenderCore()->GetRenderScene(), camera, 16, 7, 1, 128, 96, 1), "Initialize seven-level scene fixture");
-	// Rebind consumers through the renderer's normal resize path.
-	KRenderGlobal::Renderer.OnSwapChainRecreate(127, 95);
-	KRenderGlobal::Renderer.OnSwapChainRecreate(128, 96);
+	if (!worldGIOnly)
+	{
+		Check(clipmap.Init(engine.GetRenderCore()->GetRenderScene(), camera, 16, 7, 1, 128, 96, 1), "Initialize seven-level scene fixture");
+		// Rebind consumers through the renderer's normal resize path.
+		KRenderGlobal::Renderer.OnSwapChainRecreate(127, 95);
+		KRenderGlobal::Renderer.OnSwapChainRecreate(128, 96);
+	}
 	auto entity = KECS::EntityManager->CreateEntity();
 	IKTransformComponent* transform = nullptr;
 	Check(entity->RegisterComponent(CT_TRANSFORM, &transform), "Register fixture transform");
-	transform->SetStatic(true);
-	IKRenderComponent* render = nullptr;
+	transform->SetStatic(!worldGIOnly);
+	KRenderComponent* render = nullptr;
 	Check(entity->RegisterComponent(CT_RENDER, &render) && render->InitAsAsset("./clipmap-fixture.obj", false), "Load geometry fixture");
 	Check(engine.GetScene()->Add(entity), "Add geometry fixture");
+	if (worldGIOnly)
+	{
+		TestWorldGIHistory(engine, *transform, *render);
+		engine.GetScene()->Clear();
+		engine.Wait();
+		return;
+	}
 	Tick(engine);
 	const auto initialized = Read(clipmap.GetVoxelAlbedo());
 	const auto image = clipmap.GetVoxelAlbedo();
@@ -753,8 +847,9 @@ int main(int argc, char** argv)
 	try
 	{
 		TestPlanning();
-		Check(argc == 2 || argc == 3, "Pass the absolute fixture path and an optional production scene");
-		const bool productionScene = argc == 3;
+		Check(argc == 2 || argc == 3, "Pass the absolute fixture path and an optional production scene or --world-gi");
+		const bool worldGIOnly = argc == 3 && std::strcmp(argv[2], "--world-gi") == 0;
+		const bool productionScene = argc == 3 && !worldGIOnly;
 		KRenderGlobal::EnableAsyncShaderCompile = false;
 		KEngineGlobal::CreateEngine();
 		auto engine = KEngineGlobal::Engine;
@@ -762,16 +857,20 @@ int main(int argc, char** argv)
 		options.window.type = KEngineOptions::WindowInitializeInformation::TYPE_DEFAULT;
 		options.window.width = productionScene ? 640 : 128;
 		options.window.height = productionScene ? 360 : 96;
-		auto window = CreateRenderWindow(productionScene ? RENDER_WINDOW_HEADLESS : RENDER_WINDOW_GLFW);
+		auto window = CreateRenderWindow(productionScene || worldGIOnly ? RENDER_WINDOW_HEADLESS : RENDER_WINDOW_GLFW);
 		auto windowPointer = window.get();
 		Check(engine->Init(std::move(window), options), "Initialize test engine");
-		if (!productionScene) ShowWindow(static_cast<HWND>(windowPointer->GetHWND()), SW_HIDE);
+		if (!productionScene && !worldGIOnly) ShowWindow(static_cast<HWND>(windowPointer->GetHWND()), SW_HIDE);
 		engine->Wait();
 		KRenderGlobal::EnableGPUScene = false;
 		KRenderGlobal::Renderer.SetCameraCubeDisplay(false);
 		KRenderGlobal::RTAO.GetEnable() = false;
 		KRenderGlobal::ScreenSpaceReflection.GetEnable() = false;
-		if (productionScene)
+		if (worldGIOnly)
+		{
+			TestScene(*engine, argv[1], true);
+		}
+		else if (productionScene)
 		{
 			CaptureScene(*engine, argv[2], argv[1]);
 		}

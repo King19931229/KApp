@@ -1,6 +1,7 @@
-param([switch]$SkipBuild, [switch]$Validation, [ValidateSet('Debug', 'Release')][string]$Configuration = 'Release', [string]$Scene = '')
+param([switch]$SkipBuild, [switch]$Validation, [ValidateSet('Debug', 'Release')][string]$Configuration = 'Release', [string]$Scene = '', [switch]$WorldGI)
 
 $ErrorActionPreference = 'Stop'
+if ($Scene -and $WorldGI) { throw '-Scene and -WorldGI select separate fixtures' }
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 if (-not $SkipBuild)
 {
@@ -17,6 +18,7 @@ if (-not $SkipBuild)
 $binaryDir = Join-Path $repoRoot ("Product\Binaries\x64\" + $Configuration)
 $logDir = Join-Path $PSScriptRoot ("bin\Clipmap\" + $Configuration)
 if ($Scene) { $Scene = (Resolve-Path -LiteralPath $Scene).Path; $logDir = Join-Path $logDir ('production-' + [System.IO.Path]::GetFileNameWithoutExtension($Scene)) }
+if ($WorldGI) { $logDir = Join-Path $logDir 'world-gi' }
 New-Item -ItemType Directory -Force -Path $logDir | Out-Null
 $stdout = Join-Path $logDir 'stdout.log'
 $stderr = Join-Path $logDir 'stderr.log'
@@ -32,7 +34,8 @@ try
 {
     $env:KAPP_VULKAN_VALIDATION = if ($Validation) { '1' } else { '0' }
     $testArguments = '"' + $fixture + '"'
-    if ($Scene) { $testArguments += ' "' + $Scene + '"' }
+    if ($WorldGI) { $testArguments += ' --world-gi' }
+    elseif ($Scene) { $testArguments += ' "' + $Scene + '"' }
     $test = Start-Process -FilePath (Join-Path $binaryDir 'KClipmapTests.exe') -ArgumentList $testArguments -WorkingDirectory $binaryDir -WindowStyle Hidden -PassThru -RedirectStandardOutput $stdout -RedirectStandardError $stderr
     while (-not $test.WaitForExit(1000))
     {

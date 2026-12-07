@@ -93,7 +93,7 @@ bool KTemporalAntiAliasing::CreateResolvePipelines(IKComputePipelinePtr (&pipeli
 bool KTemporalAntiAliasing::ApplySettings()
 {
 	ReleaseRetired();
-	if (!m_Ready || m_DebugView <= 0 || m_FullDiagnostics) return true;
+	if (!m_Ready || m_DebugView <= TAA_DEBUG_FINAL || m_FullDiagnostics) return true;
 	Resources next;
 	KRenderGlobal::RenderDevice->CreateRenderTarget(next.diagnostics);
 	bool ok = next.diagnostics && next.diagnostics->InitFromColor(m_Width, m_Height, 1, 1, PF_R16G16B16A16_FLOAT, true) &&
@@ -102,7 +102,7 @@ bool KTemporalAntiAliasing::ApplySettings()
 	if (!ok)
 	{
 		next.UnInit();
-		m_DebugView = 0;
+		m_DebugView = TAA_DEBUG_FINAL;
 		KG_LOGW(LM_RENDER, "TAA diagnostic allocation failed; retaining working resolve");
 		return false;
 	}
@@ -125,7 +125,7 @@ bool KTemporalAntiAliasing::ApplySettings()
 
 void KTemporalAntiAliasing::DrawDiagnostics(IKRenderPassPtr pass, KRHICommandList& commandList)
 {
-	if (m_DebugView > 0 && m_FullDiagnostics && m_Pending)
+	if (m_DebugView > TAA_DEBUG_FINAL && m_FullDiagnostics && m_Pending)
 	{
 		m_Resources.debugDrawer.GetEnable() = true;
 		m_Resources.debugDrawer.Render(pass, commandList);
@@ -195,7 +195,7 @@ bool KTemporalAntiAliasing::Resize(uint32_t width, uint32_t height)
 			return fail("Overlay depth pipeline failed");
 	}
 	device->CreateRenderTarget(next.diagnostics);
-	const bool fullDiagnostics = m_DebugView > 0;
+	const bool fullDiagnostics = m_DebugView > TAA_DEBUG_FINAL;
 	if (!next.diagnostics || !next.diagnostics->InitFromColor(fullDiagnostics ? width : 1,
 		fullDiagnostics ? height : 1, 1, 1, PF_R16G16B16A16_FLOAT, true) ||
 		!CreateResolvePipelines(next.resolve, next, next.diagnostics))
@@ -220,6 +220,10 @@ bool KTemporalAntiAliasing::Resize(uint32_t width, uint32_t height)
 
 bool KTemporalAntiAliasing::Reload()
 {
+	const auto& gbuffer = KRenderGlobal::GBuffer;
+	if (!m_Resources.color[0] || m_Width != gbuffer.GetWidth() || m_Height != gbuffer.GetHeight())
+		return Resize(gbuffer.GetWidth(), gbuffer.GetHeight());
+
 	// The pipeline manager has reloaded source shaders at a completed-GPU boundary.
 	// Preserve attachments referenced by DeferredRenderer's overlay render passes.
 	InvalidateHistory();

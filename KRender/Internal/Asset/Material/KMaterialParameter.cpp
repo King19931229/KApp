@@ -122,7 +122,7 @@ bool KMaterialParameter::CreateValue(const std::string& name, MaterialValueType 
 		m_ParameterKey.insert(it, ref);
 
 		ASSERT_RESULT(m_ParameterKey.size() == m_ParameterValue.size());
-
+		KRenderGlobal::NotifyMaterialChanged();
 		return true;
 	}
 
@@ -162,7 +162,7 @@ bool KMaterialParameter::RemoveValue(const std::string& name)
 		m_ParameterKey.erase(it);
 
 		ASSERT_RESULT(m_ParameterKey.size() == m_ParameterValue.size());
-
+		KRenderGlobal::NotifyMaterialChanged();
 		return true;
 	}
 
@@ -171,8 +171,10 @@ bool KMaterialParameter::RemoveValue(const std::string& name)
 
 bool KMaterialParameter::RemoveAllValues()
 {
+	if (m_ParameterValue.empty()) return true;
 	m_ParameterKey.clear();
 	m_ParameterValue.clear();
+	KRenderGlobal::NotifyMaterialChanged();
 	return true;
 }
 
@@ -193,6 +195,7 @@ bool KMaterialParameter::Paste(const IKMaterialParameterPtr& parameter)
 	{
 		m_ParameterKey = ((KMaterialParameter*)parameter.get())->m_ParameterKey;
 		m_ParameterValue = ((KMaterialParameter*)parameter.get())->m_ParameterValue;
+		KRenderGlobal::NotifyMaterialChanged();
 		return true;
 	}
 	return false;

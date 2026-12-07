@@ -150,6 +150,7 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 
 	UpdateCamera();
 	const bool cameraOutdate = m_ViewFrame.resetHistory;
+	const uint64_t materialRevision = KRenderGlobal::GetMaterialRevision();
 
 	if (m_PrevEnableAsyncCompute != KRenderGlobal::EnableAsyncCompute)
 	{
@@ -283,7 +284,8 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 		}
 		if (mainView)
 		{
-			KRenderGlobal::WorldDiffuseGICache.Update(m_RHICommandList, m_Scene, *m_Camera, KRenderGlobal::ScreenSpaceReflection.UsesPrimaryGI());
+			KRenderGlobal::WorldDiffuseGICache.Update(m_RHICommandList, m_Scene, *m_Camera,
+				KRenderGlobal::ScreenSpaceReflection.UsesPrimaryGI(), materialRevision);
 		}
 		KRenderGlobal::CascadedShadowMap.UpdateMask(m_RHICommandList);
 		{
@@ -329,13 +331,16 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 		bool hdrExecuted = false;
 		{
 			KScopedDrawStatsStage statsStage(m_RHICommandList, postProcessStage);
+			KDepthOfField::Input color{}, depth{};
 			if (m_ViewFrame.taaActive)
 			{
-				KRenderGlobal::TemporalAntiAliasing.Execute(m_RHICommandList, m_ViewFrame);
+				auto& taa = KRenderGlobal::TemporalAntiAliasing;
+				taa.Execute(m_RHICommandList, m_ViewFrame);
+				const auto readStages = PIPELINE_STAGE_COMPUTE_SHADER | PIPELINE_STAGE_FRAGMENT_SHADER;
+				color = { taa.GetFinal(), IMAGE_LAYOUT_SHADER_READ_ONLY, readStages };
+				depth = { taa.GetDepth(), IMAGE_LAYOUT_SHADER_READ_ONLY, readStages };
 			}
-			KRenderGlobal::DepthOfField.Execute(m_RHICommandList,
-				m_ViewFrame.taaActive ? KRenderGlobal::TemporalAntiAliasing.GetFinal() : nullptr,
-				m_ViewFrame.taaActive ? KRenderGlobal::TemporalAntiAliasing.GetDepth() : nullptr);
+			KRenderGlobal::DepthOfField.Execute(m_RHICommandList, color, depth);
 			KRenderGlobal::DepthOfField.SetFrameCompletionFence(presentFence);
 			const bool hdrDebugBypass =
 				(KRenderGlobal::DeferredRenderer.GetDebugOption() != DRD_NONE) ||
@@ -437,7 +442,10 @@ bool KRenderer::Init(const KRendererInitContext& initContext)
 
 	KRenderGlobal::VolumetricFog.Init(64, 64, 128, (camera->GetFar() - camera->GetNear()) * 0.5f, width, height, camera);
 
-	ASSERT_RESULT(KRenderGlobal::WorldDiffuseGICache.Init());
+	if (!KRenderGlobal::WorldDiffuseGICache.Init())
+	{
+		KG_LOGW(LM_RENDER, "World GI initialization failed. RTR can still use screen-space GI.");
+	}
 	KRenderGlobal::ScreenSpaceReflection.Init(width, height, 0.5f, false);
 
 	KRenderGlobal::TemporalAntiAliasing.Init(width, height);
@@ -445,6 +453,7 @@ bool KRenderer::Init(const KRendererInitContext& initContext)
 	KRenderGlobal::HDRPostProcess.Init(width, height);
 
 	KRenderGlobal::DeferredRenderer.Init(camera, width, height);
+	KRenderGlobal::DeferredRenderer.BindOverlayDepth(KRenderGlobal::TemporalAntiAliasing.GetOverlayDepth());
 
 	KRenderGlobal::RTAO.Init(KRenderGlobal::Scene.GetRayTraceScene().get());
 
@@ -704,6 +713,17 @@ bool KRenderer::RemoveCallback(IKRenderWindow* window)
 	return false;
 }
 
+void KRenderer::ReloadTemporalAntiAliasing()
+{
+	auto& taa = KRenderGlobal::TemporalAntiAliasing;
+	const auto previousDepth = taa.GetOverlayDepth();
+	taa.Reload();
+	const auto overlayDepth = taa.GetOverlayDepth();
+	if (overlayDepth != previousDepth)
+		KRenderGlobal::DeferredRenderer.BindOverlayDepth(overlayDepth);
+	InvalidateTemporalHistory();
+}
+
 void KRenderer::InvalidateTemporalHistory()
 {
 	for (auto& view : m_TemporalViews) view.second.Invalidate();
@@ -798,6 +818,7 @@ void KRenderer::OnSwapChainRecreate(uint32_t width, uint32_t height)
 	KRenderGlobal::DepthOfField.Resize(width, height);
 	KRenderGlobal::HDRPostProcess.Resize(width, height);
 	KRenderGlobal::DeferredRenderer.Resize(width, height);
+	KRenderGlobal::DeferredRenderer.BindOverlayDepth(KRenderGlobal::TemporalAntiAliasing.GetOverlayDepth());
 	if (KRenderGlobal::GIMethod == KRenderGlobal::SVO_GI)
 	{
 		KRenderGlobal::Voxilzer.Resize(width, height);

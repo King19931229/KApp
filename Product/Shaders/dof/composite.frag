@@ -1,3 +1,5 @@
+#include "dof/debug_config.h"
+
 #include "dof/common.h"
 #include "dof/autofocus_common.h"
 #include "dof/tile_config.h"
@@ -108,25 +110,25 @@ void main()
 		result = base;
 	}
 	int debugView = int(object.dofParams2.y);
-	if (debugView == 1)
+	if (debugView == DOF_DEBUG_OPTICAL_COC)
 		result = DofSignedDebug(DofDefocus(distance, effectiveParams, object.dofParams2) * effectiveParams.y);
-	else if (debugView == 2)
+	else if (debugView == DOF_DEBUG_RADIUS_FULL)
 		result = DofSignedDebug(DofSignedRadiusFull(distance, effectiveParams, object.dofParams2));
-	else if (debugView == 3)
+	else if (debugView == DOF_DEBUG_RADIUS_WORK)
 		result = DofSignedDebug(DofSignedRadiusFull(distance, effectiveParams, object.dofParams2) * effectiveParams.w);
-	else if (debugView == 4)
+	else if (debugView == DOF_DEBUG_SIGNED_COC)
 		result = vec3(max(signedCoC, 0.0), 0.0, max(-signedCoC, 0.0));
-	else if (debugView == 5)
+	else if (debugView == DOF_DEBUG_NEAR_COC)
 		result = vec3(max(-signedCoC, 0.0));
-	else if (debugView == 6)
+	else if (debugView == DOF_DEBUG_NEAR_WEIGHT)
 		result = DofSignedDebug(nearValue.a);
-	else if (debugView == 7)
+	else if (debugView == DOF_DEBUG_NEAR_ALPHA)
 		result = vec3(nearAlpha);
-	else if (debugView == 8)
+	else if (debugView == DOF_DEBUG_NEAR_RESULT)
 		result = DofStorable(nearResult) ? nearResult : vec3(1.0, 0.0, 1.0);
-	else if (debugView == 9)
+	else if (debugView == DOF_DEBUG_BASE)
 		result = base;
-	else if (debugView == 10)
+	else if (debugView == DOF_DEBUG_NEAR_TILE_COC)
 	{
 		ivec2 workPixel = pixel / int(round(1.0 / effectiveParams.w));
 		ivec2 tile = workPixel / DOF_TILE_SIZE;

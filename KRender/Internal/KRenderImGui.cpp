@@ -3,6 +3,21 @@
 #include "KBase/Interface/IKJson.h"
 #include "Internal/Vulkan/KVulkanGlobal.h"
 #include "imgui.h"
+#include "Product/Shaders/taa/resolve_config.h"
+#include <array>
+#include <initializer_list>
+#include <utility>
+
+namespace
+{
+	template <std::size_t Count>
+	std::array<const char*, Count> MakeComboLabels(std::initializer_list<std::pair<std::size_t, const char*>> labels)
+	{
+		std::array<const char*, Count> result{};
+		for (const auto& label : labels) result[label.first] = label.second;
+		return result;
+	}
+}
 
 KRenderImGui GRenderImGui;
 
@@ -251,14 +266,31 @@ void KRenderImGui::Run()
 				refl.GetReflectionMode() = modeIdx + 1;
 			}
 			ImGui::Text("Ray Grid: %u x %u", refl.GetRayWidth(), refl.GetRayHeight());
+			if (!KRenderGlobal::WorldDiffuseGICache.GetVolume().IsValid())
+			{
+				ImGui::TextDisabled("World GI unavailable (RTR can use screen-space GI)");
+			}
 			if (!KRenderGlobal::EnableRayTrace || !KRenderGlobal::EnableGPUScene)
 			{
 				ImGui::TextDisabled("RT unavailable (EnableRayTrace/GPUScene off -> SSR fallback)");
 			}
 
-			ImGui::Combo("DebugView", &refl.GetDebugView(), "None\0Backend\0Confidence\0HitT\0RayPDF\0RawLi\0RTSunVis\0");
-			static const char* rtQualityItems[] = { "1-Bounce (No GI)", "1-Bounce + GI", "2-Bounce + 1-GI" };
-			ImGui::Combo("RTQuality", &refl.GetRTShadeQuality(), rtQualityItems, 3);
+			static const auto reflectionViews = MakeComboLabels<REFLECTION_DEBUG_ID_COUNT>({
+				{ REFLECTION_DEBUG_ID_NONE, "None" },
+				{ REFLECTION_DEBUG_ID_BACKEND, "Backend" },
+				{ REFLECTION_DEBUG_ID_CONFIDENCE, "Confidence" },
+				{ REFLECTION_DEBUG_ID_HIT_T, "HitT" },
+				{ REFLECTION_DEBUG_ID_RAY_PDF, "RayPDF" },
+				{ REFLECTION_DEBUG_ID_RAW_LI, "RawLi" },
+				{ REFLECTION_DEBUG_ID_RT_SUN_VIS, "RTSunVis" }
+			});
+			ImGui::Combo("DebugView", &refl.GetDebugView(), reflectionViews.data(), int(reflectionViews.size()));
+			static const auto rtQualityItems = MakeComboLabels<RT_SHADE_QUALITY_ID_COUNT>({
+				{ RT_SHADE_QUALITY_ID_1BOUNCE_NO_GI, "1-Bounce (No GI)" },
+				{ RT_SHADE_QUALITY_ID_1BOUNCE_GI, "1-Bounce + GI" },
+				{ RT_SHADE_QUALITY_ID_2BOUNCE_1GI, "2-Bounce + 1-GI" }
+			});
+			ImGui::Combo("RTQuality", &refl.GetRTShadeQuality(), rtQualityItems.data(), int(rtQualityItems.size()));
 			ImGui::Checkbox("DebugDraw", &refl.GetDebugDrawEnable());
 			ImGui::SliderInt("RayReuse", &refl.GetRayReuseCount(), 1, 9);
 			ImGui::SliderInt("Atrous", &refl.GetAtrousLevel(), 0, 5);
@@ -300,9 +332,19 @@ void KRenderImGui::Run()
 			ImGui::Checkbox("Enable (main view)", &taa.GetEnable());
 			ImGui::SliderFloat("Variance gamma", &taa.GetVarianceGamma(), 0.5f, 2.5f);
 			ImGui::SliderFloat("Minimum current weight", &taa.GetMinCurrentWeight(), 0.02f, 0.5f);
-			ImGui::Combo("Diagnostic", &taa.GetDebugView(), "Final\0Unjittered motion\0History UV\0Depth error\0History rejection\0Reactive coverage\0Current weight\0History length\0");
+			static const auto taaViews = MakeComboLabels<TAA_DEBUG_COUNT>({
+				{ TAA_DEBUG_FINAL, "Final" },
+				{ TAA_DEBUG_MOTION, "Unjittered motion" },
+				{ TAA_DEBUG_HISTORY_UV, "History UV" },
+				{ TAA_DEBUG_DEPTH_ERROR, "Depth error" },
+				{ TAA_DEBUG_HISTORY_REJECTION, "History rejection" },
+				{ TAA_DEBUG_REACTIVE, "Reactive coverage" },
+				{ TAA_DEBUG_CURRENT_WEIGHT, "Current weight" },
+				{ TAA_DEBUG_HISTORY_LENGTH, "History length" }
+			});
+			ImGui::Combo("Diagnostic", &taa.GetDebugView(), taaViews.data(), int(taaViews.size()));
 			ImGui::Text("History: %s", taa.IsHistoryValid() ? "valid" : "reset");
-			if (taa.GetDebugView() == 4) ImGui::TextDisabled("Green: valid; gray: reset; blue: motion; yellow: UV; red: depth; magenta: reactive; cyan: numeric");
+			if (taa.GetDebugView() == TAA_DEBUG_HISTORY_REJECTION) ImGui::TextDisabled("Green: valid; gray: reset; blue: motion; yellow: UV; red: depth; magenta: reactive; cyan: numeric");
 			ImGui::TextDisabled("%s", taa.GetStatus().c_str());
 			if (ImGui::Button("Reset history")) KRenderGlobal::Renderer.InvalidateTemporalHistory();
 			ImGui::End();
@@ -387,8 +429,20 @@ void KRenderImGui::Run()
 				}
 			}
 			ImGui::Checkbox("DebugDraw", &KRenderGlobal::DepthOfField.GetDebugDrawEnable());
-			ImGui::Combo("View", &KRenderGlobal::DepthOfField.GetDebugView(),
-				"Final\0Optical CoC\0Full pixel radius\0Work pixel radius\0Signed CoC\0Near CoC\0Near weight\0Near alpha\0Near result\0Base\0Near TileCoC\0");
+			static const auto dofViews = MakeComboLabels<DOF_DEBUG_COUNT>({
+				{ DOF_DEBUG_FINAL, "Final" },
+				{ DOF_DEBUG_OPTICAL_COC, "Optical CoC" },
+				{ DOF_DEBUG_RADIUS_FULL, "Full pixel radius" },
+				{ DOF_DEBUG_RADIUS_WORK, "Work pixel radius" },
+				{ DOF_DEBUG_SIGNED_COC, "Signed CoC" },
+				{ DOF_DEBUG_NEAR_COC, "Near CoC" },
+				{ DOF_DEBUG_NEAR_WEIGHT, "Near weight" },
+				{ DOF_DEBUG_NEAR_ALPHA, "Near alpha" },
+				{ DOF_DEBUG_NEAR_RESULT, "Near result" },
+				{ DOF_DEBUG_BASE, "Base" },
+				{ DOF_DEBUG_NEAR_TILE_COC, "Near TileCoC" }
+			});
+			ImGui::Combo("View", &KRenderGlobal::DepthOfField.GetDebugView(), dofViews.data(), int(dofViews.size()));
 			if (KRenderGlobal::DepthOfField.GetDebugView() == KDepthOfField::DV_NEAR_TILE_COC && !KRenderGlobal::DepthOfField.GetNearTileActive())
 				ImGui::TextUnformatted("Enable Near TileMAX to inspect TileCoC.");
 			const int dofView = KRenderGlobal::DepthOfField.GetDebugView();

@@ -54,6 +54,7 @@ public:
 	void Init(const KCamera* camera, uint32_t width, uint32_t height);
 	void UnInit();
 	void Resize(uint32_t width, uint32_t height);
+	void BindOverlayDepth(const IKRenderTargetPtr& target);
 
 	void AddCallFunc(DeferredRenderStage stage, RenderPassCallFuncType* func);
 	void RemoveCallFunc(DeferredRenderStage stage, RenderPassCallFuncType* func);

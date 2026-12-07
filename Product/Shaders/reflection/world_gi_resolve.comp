@@ -1,13 +1,13 @@
 #include "binding_generate_code.h"
 #include "reflection/world_gi_common.h"
 
-layout(local_size_x = 8, local_size_y = 4, local_size_z = 4) in;
+layout(local_size_x = WORLD_GI_VOLUME_GROUP_X, local_size_y = WORLD_GI_VOLUME_GROUP_Y, local_size_z = WORLD_GI_VOLUME_GROUP_Z) in;
 
 layout(std430, binding = BINDING_TEXTURE0) buffer WorldGIAccumulation
 {
 	uvec4 cells[];
 } accumulation;
-layout(rgba16f, binding = BINDING_TEXTURE1) uniform image3D HistoryVolume[6];
+layout(rgba16f, binding = BINDING_TEXTURE1) uniform image3D HistoryVolume[WORLD_GI_FACE_COUNT];
 
 #define WORLD_GI_RESOLVE_FACE(F) \
 	do { \

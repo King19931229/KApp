@@ -1024,6 +1024,15 @@ bool KMaterial::SaveAsFile(const std::string& path)
 	return false;
 }
 
+void KMaterial::SetShadingMode(MaterialShadingMode mode)
+{
+	if (m_ShadingMode != mode)
+	{
+		m_ShadingMode = mode;
+		KRenderGlobal::NotifyMaterialChanged();
+	}
+}
+
 bool KMaterial::Reload()
 {
 	// TODO
@@ -1059,6 +1068,7 @@ bool KMaterial::Reload()
 
 			m_ParameterNeedRebuild = false;
 
+			KRenderGlobal::NotifyMaterialChanged();
 			return true;
 		}
 	}

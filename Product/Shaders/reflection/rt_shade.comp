@@ -1,7 +1,9 @@
 #extension GL_EXT_ray_query : require
 #extension GL_EXT_nonuniform_qualifier : require
 
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+#include "reflection/reflection_config.h"
+
+layout(local_size_x = REFLECTION_RT_GROUP_SIZE, local_size_y = 1, local_size_z = 1) in;
 
 #define BINDING_RT_INSTANCE_MAPPING              4
 #define BINDING_RT_INSTANCE_DATA                 5
@@ -76,8 +78,10 @@ layout(binding = 21) uniform sampler2D GBuffer3;
 layout(binding = 25) uniform sampler2D ReflectionHistoryColor;
 layout(binding = 26) uniform sampler2D GBuffer1;
 
-layout(binding = 27) uniform sampler2D DiffuseGI;
-layout(binding = 28) uniform sampler3D WorldDiffuseGI[6];
+layout(binding = RT_SHADE_SCREEN_GI_BINDING) uniform sampler2D DiffuseGI;
+#ifndef REFLECTION_SCREEN_GI_ONLY
+layout(binding = RT_SHADE_WORLD_GI_BINDING) uniform sampler3D WorldDiffuseGI[WORLD_GI_FACE_COUNT];
+#endif
 #include "reflection/reflection_reconstruct.h"
 
 const uint WORLD_GI_ENABLED = 1u << 0u;
@@ -164,6 +168,7 @@ vec3 SampleDiffuseGICache(vec3 worldPos, vec3 geoNormal)
 	return SanitizeRadiance(texelFetch(DiffuseGI, giPx, 0).rgb);
 }
 
+#ifndef REFLECTION_SCREEN_GI_ONLY
 vec4 SampleWorldDiffuseGI(vec3 worldPos, vec3 geoNormal)
 {
 	float cellSize = shadeParams.worldGIOriginAndCellSize.w;
@@ -215,10 +220,14 @@ vec4 SampleWorldDiffuseGI(vec3 worldPos, vec3 geoNormal)
 	float worldWeight = smoothstep(0.0, 0.25, wSum) * coverageFade;
 	return vec4(irrSum / wSum, worldWeight);
 }
+#endif
 
 void ApplyPrimaryDiffuseGI(vec3 worldPos, vec3 geoNormal, MaterialSurface material, inout LightingInputs lighting)
 {
 	if (material.metallic >= 0.99) return;
+#ifdef REFLECTION_SCREEN_GI_ONLY
+	lighting.indirectGI = SampleDiffuseGICache(worldPos, geoNormal);
+#else
 	uint flags = uint(shadeParams.worldGIInvExtentAndFlags.w);
 	if ((flags & WORLD_GI_ENABLED) == 0u)
 	{
@@ -251,6 +260,7 @@ void ApplyPrimaryDiffuseGI(vec3 worldPos, vec3 geoNormal, MaterialSurface materi
 	lighting.indirectGI = mix(worldGI * world.a, screenGI, screenWeight);
 	float giConf = clamp(screenWeight + (1.0 - screenWeight) * world.a, 0.0, 1.0);
 	lighting.iblDiffuseFactor = mix(shadeParams.worldGIOptions.x, lighting.iblDiffuseFactor, giConf);
+#endif
 }
 
 bool TrySampleSceneColorCache(vec3 worldPos, vec3 geoNormal, out vec3 outRadiance)

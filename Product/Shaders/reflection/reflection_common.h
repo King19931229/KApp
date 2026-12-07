@@ -1,6 +1,8 @@
 #ifndef REFLECTION_COMMON_H
 #define REFLECTION_COMMON_H
 
+#include "reflection/reflection_config.h"
+
 #define REFLECTION_INVALID_ID 0xFFFFFFFFu
 
 // ReflectionSampleState (low 8 bits of ReflectionSample::state)
@@ -18,19 +20,19 @@
 #define REFLECTION_SAMPLE_FLAG_TRANSLUCENT  (1u << 12u)
 
 // ReflectionMode (must match KScreenSpaceReflection::ReflectionMode)
-#define REFLECTION_MODE_DISABLED            0u
-#define REFLECTION_MODE_SSR                 1u
-#define REFLECTION_MODE_RTR                 2u
-#define REFLECTION_MODE_HYBRID              3u
+#define REFLECTION_MODE_DISABLED            REFLECTION_MODE_ID_DISABLED
+#define REFLECTION_MODE_SSR                 REFLECTION_MODE_ID_SSR
+#define REFLECTION_MODE_RTR                 REFLECTION_MODE_ID_RTR
+#define REFLECTION_MODE_HYBRID              REFLECTION_MODE_ID_HYBRID
 
 // Reflection Debug Views (output in Compose/Reuse)
-#define REFLECTION_DEBUG_NONE               0u
-#define REFLECTION_DEBUG_BACKEND            1u
-#define REFLECTION_DEBUG_CONFIDENCE         2u
-#define REFLECTION_DEBUG_HIT_T              3u
-#define REFLECTION_DEBUG_RAY_PDF            4u
-#define REFLECTION_DEBUG_RAW_LI             5u
-#define REFLECTION_DEBUG_RT_SUN_VIS         6u
+#define REFLECTION_DEBUG_NONE               REFLECTION_DEBUG_ID_NONE
+#define REFLECTION_DEBUG_BACKEND            REFLECTION_DEBUG_ID_BACKEND
+#define REFLECTION_DEBUG_CONFIDENCE         REFLECTION_DEBUG_ID_CONFIDENCE
+#define REFLECTION_DEBUG_HIT_T              REFLECTION_DEBUG_ID_HIT_T
+#define REFLECTION_DEBUG_RAY_PDF            REFLECTION_DEBUG_ID_RAY_PDF
+#define REFLECTION_DEBUG_RAW_LI             REFLECTION_DEBUG_ID_RAW_LI
+#define REFLECTION_DEBUG_RT_SUN_VIS         REFLECTION_DEBUG_ID_RT_SUN_VIS
 
 // ReflectionRay::flags bits
 #define REFLECTION_RAY_FLAG_VALID           (1u << 0u)
@@ -56,9 +58,9 @@
 #define RT_SHADE_FLAG_HISTORY_COLOR_VALID   (1u << 3u)
 
 // RTShadeParams quality tiers (countsAndFlags.y)
-#define RT_SHADE_QUALITY_1BOUNCE_NO_GI      0u
-#define RT_SHADE_QUALITY_1BOUNCE_GI         1u
-#define RT_SHADE_QUALITY_2BOUNCE_1GI        2u
+#define RT_SHADE_QUALITY_1BOUNCE_NO_GI      RT_SHADE_QUALITY_ID_1BOUNCE_NO_GI
+#define RT_SHADE_QUALITY_1BOUNCE_GI         RT_SHADE_QUALITY_ID_1BOUNCE_GI
+#define RT_SHADE_QUALITY_2BOUNCE_1GI        RT_SHADE_QUALITY_ID_2BOUNCE_1GI
 
 // RTShadeParams debug modes
 #define RT_SHADE_DEBUG_NONE                 0u

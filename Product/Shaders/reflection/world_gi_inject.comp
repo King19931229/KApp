@@ -2,7 +2,7 @@
 #include "shading/gbuffer.h"
 #include "reflection/world_gi_common.h"
 
-layout(local_size_x = 8, local_size_y = 8) in;
+layout(local_size_x = WORLD_GI_INJECT_GROUP_SIZE, local_size_y = WORLD_GI_INJECT_GROUP_SIZE) in;
 
 layout(binding = BINDING_TEXTURE0) uniform sampler2D GBuffer0;
 layout(binding = BINDING_TEXTURE1) uniform sampler2D GBuffer2;
@@ -20,8 +20,9 @@ bool WorldGIFinite(vec3 value)
 
 void main()
 {
-	int phase = worldGI.originAndPhase.w;
-	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy) * 4 + ivec2(phase & 3, phase >> 2);
+	uint phase = uint(worldGI.originAndPhase.w);
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy * WORLD_GI_INJECT_STRIDE) +
+		ivec2(phase % WORLD_GI_INJECT_STRIDE, phase / WORLD_GI_INJECT_STRIDE);
 	ivec2 size = textureSize(GBuffer0, 0);
 	if (any(greaterThanEqual(pixel, size))) return;
 

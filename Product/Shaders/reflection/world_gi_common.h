@@ -1,9 +1,9 @@
 #ifndef WORLD_GI_COMMON_H
 #define WORLD_GI_COMMON_H
 
-const ivec3 WORLD_GI_SIZE = ivec3(48, 24, 48);
-const uint WORLD_GI_FACE_COUNT = 6u;
-const float WORLD_GI_CELL_SIZE = 32.0;
+#include "reflection/reflection_config.h"
+
+const ivec3 WORLD_GI_SIZE = ivec3(WORLD_GI_GRID_X, WORLD_GI_GRID_Y, WORLD_GI_GRID_Z);
 const float WORLD_GI_NORMAL_OFFSET = 0.5 * WORLD_GI_CELL_SIZE;
 const vec3 WORLD_GI_LUMA = vec3(0.2126, 0.7152, 0.0722);
 
@@ -16,8 +16,12 @@ layout(std140, binding = BINDING_OBJECT) uniform WorldGIUpdate
 
 ivec3 WorldGIPhysicalCell(ivec3 worldCell)
 {
-	ivec3 rem = worldCell % WORLD_GI_SIZE;
-	return rem + ivec3(lessThan(rem, ivec3(0))) * WORLD_GI_SIZE;
+	const uvec3 size = uvec3(WORLD_GI_SIZE);
+	bvec3 negative = lessThan(worldCell, ivec3(0));
+	uvec3 bits = uvec3(worldCell);
+	// For x < 0, ~uint(x) represents -x - 1 even at INT_MIN.
+	uvec3 remainder = mix(bits, ~bits, negative) % size;
+	return ivec3(mix(remainder, size - 1u - remainder, negative));
 }
 
 ivec3 WorldGIAbsoluteCell(ivec3 physicalCell)

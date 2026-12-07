@@ -31,140 +31,90 @@ KEPropertyBaseView::BasePtr KEMaterialPropertyItem::CreatePropertyView()
 		{
 			MaterialValueType valueType = m_MaterialValue->GetType();
 			uint8_t vecSize = m_MaterialValue->GetVecSize();
+			const auto setValue = [materialValue = m_MaterialValue](const auto& model)
+			{
+				materialValue->SetData(&model[0]);
+			};
 
 			switch (valueType)
 			{
 				case MaterialValueType::BOOL:
 				{
-					bool* value = (bool*)m_MaterialValue->GetData();
+					const auto* value = static_cast<const bool*>(m_MaterialValue->GetData());
 					std::shared_ptr<KEPropertyBaseView> boolView = nullptr;
 					if (vecSize == 1)
 					{
-						boolView = KEditor::MakeCheckBoxView<bool, 1>(value);
-						boolView->Cast<bool, 1>()->AddListener([value](auto newValue)
-						{
-							value[0] = newValue[0];
-						});
+						boolView = KEditor::MakeCheckBoxView<bool, 1>(std::initializer_list<bool>{ value[0] });
+						boolView->Cast<bool, 1>()->AddListener(setValue);
 					}
 					else if (vecSize == 2)
 					{
-						boolView = KEditor::MakeCheckBoxView<bool, 2>(value);
-						boolView->Cast<bool, 2>()->AddListener([value](auto newValue)
-						{
-							value[0] = newValue[0];
-							value[1] = newValue[1];
-						});
+						boolView = KEditor::MakeCheckBoxView<bool, 2>(std::initializer_list<bool>{ value[0], value[1] });
+						boolView->Cast<bool, 2>()->AddListener(setValue);
 					}
 					else if (vecSize == 3)
 					{
-						boolView = KEditor::MakeCheckBoxView<bool, 3>(value);
-						boolView->Cast<bool, 3>()->AddListener([value](auto newValue)
-						{
-							value[0] = newValue[0];
-							value[1] = newValue[1];
-							value[2] = newValue[2];
-						});
+						boolView = KEditor::MakeCheckBoxView<bool, 3>(std::initializer_list<bool>{ value[0], value[1], value[2] });
+						boolView->Cast<bool, 3>()->AddListener(setValue);
 					}
 					else if (vecSize == 4)
 					{
-						boolView = KEditor::MakeCheckBoxView<bool, 4>(value);
-						boolView->Cast<bool, 4>()->AddListener([value](auto newValue)
-						{
-							value[0] = newValue[0];
-							value[1] = newValue[1];
-							value[2] = newValue[2];
-							value[3] = newValue[3];
-						});
+						boolView = KEditor::MakeCheckBoxView<bool, 4>(std::initializer_list<bool>{ value[0], value[1], value[2], value[3] });
+						boolView->Cast<bool, 4>()->AddListener(setValue);
 					}
 					ASSERT_RESULT(boolView);
 					return boolView;
 				}
 				case MaterialValueType::INT:
 				{
-					int* value = (int*)m_MaterialValue->GetData();
+					const auto* value = static_cast<const int*>(m_MaterialValue->GetData());
 					std::shared_ptr<KEPropertyBaseView> intView = nullptr;
 					if (vecSize == 1)
 					{
-						intView = KEditor::MakeLineEditView<int, 1>(value);
-						intView->Cast<int, 1>()->AddListener([value](auto newValue)
-						{
-							value[0] = newValue[0];
-						});
+						intView = KEditor::MakeLineEditView<int, 1>(std::initializer_list<int>{ value[0] });
+						intView->Cast<int, 1>()->AddListener(setValue);
 					}
 					else if (vecSize == 2)
 					{
-						intView = KEditor::MakeLineEditView<int, 2>(value);
-						intView->Cast<int, 2>()->AddListener([value](auto newValue)
-						{
-							value[0] = newValue[0];
-							value[1] = newValue[1];
-						});
+						intView = KEditor::MakeLineEditView<int, 2>(std::initializer_list<int>{ value[0], value[1] });
+						intView->Cast<int, 2>()->AddListener(setValue);
 					}
 					else if (vecSize == 3)
 					{
-						intView = KEditor::MakeLineEditView<int, 3>(value);
-						intView->Cast<int, 3>()->AddListener([value](auto newValue)
-						{
-							value[0] = newValue[0];
-							value[1] = newValue[1];
-							value[2] = newValue[2];
-						});
+						intView = KEditor::MakeLineEditView<int, 3>(std::initializer_list<int>{ value[0], value[1], value[2] });
+						intView->Cast<int, 3>()->AddListener(setValue);
 					}
 					else if (vecSize == 4)
 					{
-						intView = KEditor::MakeLineEditView<int, 4>(value);
-						intView->Cast<int, 4>()->AddListener([value](auto newValue)
-						{
-							value[0] = newValue[0];
-							value[1] = newValue[1];
-							value[2] = newValue[2];
-							value[3] = newValue[3];
-						});
+						intView = KEditor::MakeLineEditView<int, 4>(std::initializer_list<int>{ value[0], value[1], value[2], value[3] });
+						intView->Cast<int, 4>()->AddListener(setValue);
 					}
 					ASSERT_RESULT(intView);
 					return intView;
 				}
 				case MaterialValueType::FLOAT:
 				{
-					float* value = (float*)m_MaterialValue->GetData();
+					const auto* value = static_cast<const float*>(m_MaterialValue->GetData());
 					std::shared_ptr<KEPropertyBaseView> floatView = nullptr;
 					if (vecSize == 1)
 					{
-						floatView = KEditor::MakeLineEditView<float, 1>(value);
-						floatView->Cast<float, 1>()->AddListener([value](auto newValue)
-						{
-							value[0] = newValue[0];
-						});
+						floatView = KEditor::MakeLineEditView<float, 1>(std::initializer_list<float>{ value[0] });
+						floatView->Cast<float, 1>()->AddListener(setValue);
 					}
 					else if (vecSize == 2)
 					{
-						floatView = KEditor::MakeLineEditView<float, 2>(value);
-						floatView->Cast<float, 2>()->AddListener([value](auto newValue)
-						{
-							value[0] = newValue[0];
-							value[1] = newValue[1];
-						});
+						floatView = KEditor::MakeLineEditView<float, 2>(std::initializer_list<float>{ value[0], value[1] });
+						floatView->Cast<float, 2>()->AddListener(setValue);
 					}
 					else if (vecSize == 3)
 					{
-						floatView = KEditor::MakeLineEditView<float, 3>(value);
-						floatView->Cast<float, 3>()->AddListener([value](auto newValue)
-						{
-							value[0] = newValue[0];
-							value[1] = newValue[1];
-							value[2] = newValue[2];
-						});
+						floatView = KEditor::MakeLineEditView<float, 3>(std::initializer_list<float>{ value[0], value[1], value[2] });
+						floatView->Cast<float, 3>()->AddListener(setValue);
 					}
 					else if (vecSize == 4)
 					{
-						floatView = KEditor::MakeLineEditView<float, 4>(value);
-						floatView->Cast<float, 4>()->AddListener([value](auto newValue)
-						{
-							value[0] = newValue[0];
-							value[1] = newValue[1];
-							value[2] = newValue[2];
-							value[3] = newValue[3];
-						});
+						floatView = KEditor::MakeLineEditView<float, 4>(std::initializer_list<float>{ value[0], value[1], value[2], value[3] });
+						floatView->Cast<float, 4>()->AddListener(setValue);
 					}
 					ASSERT_RESULT(floatView);
 					return floatView;

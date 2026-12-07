@@ -1,6 +1,8 @@
 #include "KScreenSpaceReflection.h"
 #include "Internal/KRenderGlobal.h"
 #include "Internal/RayTrace/KRayTraceScene.h"
+#include "KBase/Interface/IKLog.h"
+#include "Product/Shaders/reflection/reflection_layout.h"
 #include <algorithm>
 #include <cstddef>
 #include <cstring>
@@ -8,9 +10,12 @@
 
 namespace
 {
-	constexpr uint32_t REFLECTION_RAY_SIZE = 12;
-	constexpr uint32_t REFLECTION_SAMPLE_SIZE = 16;
-	constexpr uint32_t RT_INTERSECTION_SIZE = 24;
+	constexpr uint32_t REFLECTION_RAY_SIZE = sizeof(PackedReflectionRay);
+	static_assert(REFLECTION_RAY_SIZE == 12, "Reflection packed stride mismatch");
+	constexpr uint32_t REFLECTION_SAMPLE_SIZE = sizeof(PackedReflectionSample);
+	static_assert(REFLECTION_SAMPLE_SIZE == 16, "Reflection packed stride mismatch");
+	constexpr uint32_t RT_INTERSECTION_SIZE = sizeof(PackedRTIntersection);
+	static_assert(RT_INTERSECTION_SIZE == 24, "Reflection packed stride mismatch");
 	constexpr uint32_t RT_BATCH_CAPACITY = 262144;
 
 	constexpr uint32_t REFLECTION_RAYGEN_FLAG_USE_VNDF = (1u << 0u);
@@ -367,7 +372,7 @@ bool KScreenSpaceReflection::CanUseRayQuery(KGPUSceneComputeView& outView, std::
 	{
 		return false;
 	}
-	if (!KRenderGlobal::EnableRayTrace || !KRenderGlobal::EnableGPUScene || !KRenderGlobal::WorldDiffuseGICache.GetVolume().IsValid())
+	if (!KRenderGlobal::EnableRayTrace || !KRenderGlobal::EnableGPUScene)
 	{
 		return false;
 	}
@@ -446,17 +451,18 @@ void KScreenSpaceReflection::BindRTResources(const KGPUSceneComputeView& view, c
 	auto& cache = KRenderGlobal::WorldDiffuseGICache;
 	const auto screen = cache.GetScreenInput();
 	const auto volume = cache.GetVolume();
-	if (m_BoundWorldDiffuseGI != volume.images || m_BoundDiffuseGI != screen.image)
+	if (!m_RTPipelinesInitialized || m_BoundDiffuseGI != screen.image)
 	{
-		m_RTShadePipeline->BindSampler(27, screen.image ? screen.image : KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET2)->GetFrameBuffer(), cache.GetScreenSampler(), true);
+		m_RTShadePipeline->BindSampler(RT_SHADE_SCREEN_GI_BINDING,
+			screen.image ? screen.image : KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET2)->GetFrameBuffer(), gbSampler, true);
 		m_BoundDiffuseGI = screen.image;
 	}
-	if (m_BoundWorldDiffuseGI != volume.images)
+	if (volume.IsValid() && m_BoundWorldDiffuseGI != volume.images)
 	{
 		m_BoundWorldDiffuseGI = volume.images;
 		std::vector<IKFrameBufferPtr> volumeImages(volume.images.begin(), volume.images.end());
 		std::vector<IKSamplerPtr> volumeSamplers(volumeImages.size(), cache.GetVolumeSampler());
-		m_RTShadePipeline->BindSamplers(28, volumeImages, volumeSamplers, false);
+		m_RTShadePipeline->BindSamplers(RT_SHADE_WORLD_GI_BINDING, volumeImages, volumeSamplers, false);
 	}
 
 	if (m_RTTranslucentPipeline)
@@ -496,7 +502,9 @@ void KScreenSpaceReflection::BindRTResources(const KGPUSceneComputeView& view, c
 bool KScreenSpaceReflection::EnsureRTPipelines(const KGPUSceneComputeView& view, const std::shared_ptr<KRayTraceScene>& rtScene)
 {
 	const uint32_t rayCount = m_Width * m_Height;
-	const bool worldVolumeChanged = m_BoundWorldDiffuseGI != KRenderGlobal::WorldDiffuseGICache.GetVolume().images;
+	const auto volume = KRenderGlobal::WorldDiffuseGICache.GetVolume();
+	const bool hasWorldGI = volume.IsValid();
+	const bool worldVolumeChanged = m_BoundWorldDiffuseGI != volume.images;
 	if (m_RTPipelinesInitialized &&
 		(m_BoundRTTextureCount != view.materialTextureImages->size() ||
 			m_BoundRTOpacityTextureCount != rtScene->GetOpacityTextureImages().size() ||
@@ -505,55 +513,59 @@ bool KScreenSpaceReflection::EnsureRTPipelines(const KGPUSceneComputeView& view,
 		if (worldVolumeChanged) m_HistoryCamera = nullptr;
 		RetireRTResources(false);
 	}
-	if (!m_RTPipelinesInitialized)
+
+	const bool initBase = !m_RTPipelinesInitialized;
+	const bool initTranslucent = !m_RTTranslucentPipeline && !m_RTTranslucentInitializationFailed;
+	auto baseFailed = [&]()
 	{
-		KRenderGlobal::RenderDevice->CreateComputePipeline(m_RTTracePipeline);
-		KRenderGlobal::RenderDevice->CreateComputePipeline(m_RTShadePipeline);
-		KRenderGlobal::RenderDevice->CreateComputePipeline(m_RTTranslucentPipeline);
-		BindRTResources(view, rtScene);
+		RetireRTResources(false);
+		m_RTInitializationFailed = true;
+		m_FailedRTTextureCount = view.materialTextureImages->size();
+		m_FailedRTOpacityTextureCount = rtScene->GetOpacityTextureImages().size();
+		m_FailedRTWithWorldGI = hasWorldGI;
+		return false;
+	};
 
-		KShaderCompileEnvironment rtEnv;
-		rtEnv.enableSourceDebug = false;
-		if (!m_RTTracePipeline->Init("reflection/rt_trace.comp", rtEnv, false))
-		{
-			RetireRTResources(false);
-			m_RTInitializationFailed = true;
-			m_FailedRTTextureCount = view.materialTextureImages->size();
-			m_FailedRTOpacityTextureCount = rtScene->GetOpacityTextureImages().size();
-			return false;
-		}
-		m_RTTracePipeline->SetDebugName("Reflection_RTTrace");
-
-		if (!m_RTShadePipeline->Init("reflection/rt_shade.comp", rtEnv, false))
-		{
-			RetireRTResources(false);
-			m_RTInitializationFailed = true;
-			m_FailedRTTextureCount = view.materialTextureImages->size();
-			m_FailedRTOpacityTextureCount = rtScene->GetOpacityTextureImages().size();
-			return false;
-		}
-		m_RTShadePipeline->SetDebugName("Reflection_RTShade");
-
-		if (!m_RTTranslucentPipeline->Init("reflection/rt_translucent.comp", rtEnv, false))
-		{
-			RetireRTResources(false);
-			m_RTInitializationFailed = true;
-			m_FailedRTTextureCount = view.materialTextureImages->size();
-			m_FailedRTOpacityTextureCount = rtScene->GetOpacityTextureImages().size();
-			return false;
-		}
-		m_RTTranslucentPipeline->SetDebugName("Reflection_RTTranslucent");
-
-		m_RTPipelinesInitialized = true;
-		return true;
-	}
-
-	if (m_BoundGPUSceneRevision != view.snapshotRevision ||
+	auto* device = KRenderGlobal::RenderDevice;
+	if (initBase && (!device->CreateComputePipeline(m_RTTracePipeline) || !device->CreateComputePipeline(m_RTShadePipeline)))
+		return baseFailed();
+	if (initTranslucent) device->CreateComputePipeline(m_RTTranslucentPipeline);
+	if (initBase || initTranslucent ||
+		m_BoundGPUSceneRevision != view.snapshotRevision ||
 		m_BoundRTMappingRevision != rtScene->GetMappingRevision() ||
 		m_BoundRTOpacityRevision != rtScene->GetOpacityRevision() ||
 		m_BoundRayCount != rayCount)
 	{
 		BindRTResources(view, rtScene);
+	}
+
+	KShaderCompileEnvironment rtEnv;
+	rtEnv.enableSourceDebug = false;
+	if (initBase)
+	{
+		if (!m_RTTracePipeline->Init("reflection/rt_trace.comp", rtEnv, false)) return baseFailed();
+		m_RTTracePipeline->SetDebugName("Reflection_RTTrace");
+
+		auto shadeEnv = rtEnv;
+		if (!hasWorldGI) shadeEnv.macros.push_back({ "REFLECTION_SCREEN_GI_ONLY", "1" });
+		if (!m_RTShadePipeline->Init("reflection/rt_shade.comp", shadeEnv, false)) return baseFailed();
+		m_RTShadePipeline->SetDebugName("Reflection_RTShade");
+		m_RTPipelinesInitialized = true;
+	}
+
+	if (initTranslucent)
+	{
+		if (m_RTTranslucentPipeline && m_RTTranslucentPipeline->Init("reflection/rt_translucent.comp", rtEnv, false))
+		{
+			m_RTTranslucentPipeline->SetDebugName("Reflection_RTTranslucent");
+			m_HistoryCamera = nullptr;
+		}
+		else
+		{
+			Retire(m_RTTranslucentPipeline);
+			m_RTTranslucentInitializationFailed = true;
+			KG_LOGW(LM_RENDER, "RTR translucent pipeline unavailable. Opaque RTR remains active.");
+		}
 	}
 	return true;
 }
@@ -608,6 +620,7 @@ void KScreenSpaceReflection::RetireRTResources(bool buffers)
 	Retire(m_RTTracePipeline);
 	Retire(m_RTShadePipeline);
 	Retire(m_RTTranslucentPipeline);
+	m_RTTranslucentInitializationFailed = false;
 	m_BoundDiffuseGI.reset();
 	m_BoundWorldDiffuseGI = {};
 	if (buffers)
@@ -726,7 +739,7 @@ bool KScreenSpaceReflection::PrepareResources(bool active, bool runSSR, bool run
 			KRenderDeviceProperties* limits = nullptr;
 			if (!device->QueryProperty(&limits) || !limits) return false;
 			const uint64_t capacity = std::min({ rayCount, uint64_t(RT_BATCH_CAPACITY),
-				uint64_t(limits->maxComputeWorkGroupCountX) * 64u, uint64_t(limits->storageBufferMaxRange) / RT_INTERSECTION_SIZE });
+				uint64_t(limits->maxComputeWorkGroupCountX) * REFLECTION_RT_GROUP_SIZE, uint64_t(limits->storageBufferMaxRange) / RT_INTERSECTION_SIZE });
 			if (!capacity) return false;
 			m_IntersectionCapacity = uint32_t(capacity);
 			m_MaxRTBatches = uint32_t((rayCount + capacity - 1u) / capacity);
@@ -755,13 +768,16 @@ void KScreenSpaceReflection::DispatchRTBatches(KRHICommandList& commandList, con
 	if (screen.image != m_BoundDiffuseGI)
 	{
 		commandList.Flush(RHICommandFlush::FlushRHIThread);
-		m_RTShadePipeline->BindSampler(27, screen.image ? screen.image : KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET2)->GetFrameBuffer(), cache.GetScreenSampler(), true);
+		m_RTShadePipeline->BindSampler(RT_SHADE_SCREEN_GI_BINDING,
+			screen.image ? screen.image : KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET2)->GetFrameBuffer(), KRenderGlobal::GBuffer.GetSampler(), true);
 		m_BoundDiffuseGI = screen.image;
 		m_HistoryCamera = nullptr;
 	}
-	const bool useWorldGI = mainView && cache.IsReady();
 	const auto volume = cache.GetVolume();
-	const glm::vec3 extent = volume.cellSize * glm::vec3(volume.images[0]->GetWidth(), volume.images[0]->GetHeight(), volume.images[0]->GetDepth());
+	const bool hasWorldGI = volume.IsValid();
+	const bool useWorldGI = mainView && hasWorldGI && cache.IsReady();
+	const glm::vec3 extent = hasWorldGI ? volume.cellSize * glm::vec3(volume.images[0]->GetWidth(),
+		volume.images[0]->GetHeight(), volume.images[0]->GetDepth()) : glm::vec3(0.0f);
 	const uint32_t worldFlags = (useWorldGI ? WORLD_GI_ENABLED : 0u) |
 		(screen.reinhard ? WORLD_GI_REINHARD : 0u) |
 		(screen.image ? WORLD_GI_SCREEN_ENABLED : 0u);
@@ -779,7 +795,7 @@ void KScreenSpaceReflection::DispatchRTBatches(KRHICommandList& commandList, con
 	shade.lodAndIBLParams = glm::vec4(-1.0f, 0.1f, 1.0f, float(rtScene->GetInstanceMappingCount()));
 	shade.frame = frame;
 	shade.worldGIOriginAndCellSize = glm::vec4(volume.origin, volume.cellSize);
-	shade.worldGIInvExtentAndFlags = glm::vec4(1.0f / extent, float(worldFlags));
+	shade.worldGIInvExtentAndFlags = glm::vec4(hasWorldGI ? 1.0f / extent : glm::vec3(0.0f), float(worldFlags));
 	shade.worldGIOptions = glm::vec4(0.22f, volume.origin + extent);
 	for (uint32_t batch = 0; batch < m_MaxRTBatches; ++batch)
 	{
@@ -810,7 +826,7 @@ void KScreenSpaceReflection::DispatchClearCompose(KRHICommandList& commandList)
 	if (m_ComposeCleared) return;
 	m_LastUseFence = commandList.RegisterFrameCompletionFence();
 	commandList.PipelineMemoryBarrier(PIPELINE_STAGE_FRAGMENT_SHADER, PIPELINE_STAGE_COMPUTE_SHADER);
-	commandList.Execute(m_ClearComposePipeline, DivRoundUp(m_FullWidth, 8u), DivRoundUp(m_FullHeight, 8u), 1u);
+	commandList.Execute(m_ClearComposePipeline, DivRoundUp(m_FullWidth, REFLECTION_SCREEN_GROUP_SIZE), DivRoundUp(m_FullHeight, REFLECTION_SCREEN_GROUP_SIZE), 1u);
 	commandList.PipelineMemoryBarrier(PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_FRAGMENT_SHADER);
 	m_ComposeCleared = true;
 }
@@ -846,29 +862,34 @@ bool KScreenSpaceReflection::Reload()
 {
 	FLUSH_INFLIGHT_RENDER_JOB();
 	KRenderGlobal::ShaderManager.ClearSourceCache();
-	for (IKComputePipelinePtr* p : { &m_RayGenPipeline, &m_SSRTracePipeline, &m_RTCompactPipeline, &m_SSRDiagnosticsPipeline,
-		&m_RTTracePipeline, &m_RTShadePipeline, &m_RTTranslucentPipeline, &m_ReusePipeline, &m_ClearComposePipeline, &m_TemporalPipeline, &m_BlitToComposePipeline, &m_BlitToBlur0Pipeline })
+	bool success = true;
+	auto reload = [&](IKComputePipelinePtr& pipeline)
 	{
-		if (*p && !(*p)->Reload(true)) return false;
-		Retire(*p);
+		if (pipeline) success = pipeline->Reload(true) && success;
+		Retire(pipeline);
+	};
+	for (IKComputePipelinePtr* p : { &m_RayGenPipeline, &m_SSRTracePipeline, &m_RTCompactPipeline, &m_SSRDiagnosticsPipeline,
+		&m_RTTracePipeline, &m_RTShadePipeline, &m_ReusePipeline, &m_ClearComposePipeline, &m_TemporalPipeline, &m_BlitToComposePipeline, &m_BlitToBlur0Pipeline })
+	{
+		reload(*p);
 	}
 	for (uint32_t i = 0; i < 2; ++i)
 		for (IKComputePipelinePtr* p : { &m_AtrousPingPongPipeline[i], &m_AtrousComposeFromBlurPipeline[i] })
-		{
-			if (*p && !(*p)->Reload(true)) return false;
-			Retire(*p);
-		}
-	m_RTPipelinesInitialized = false;
-	m_RTInitializationFailed = false;
-	m_BoundGPUSceneRevision = 0;
-	m_BoundRTMappingRevision = 0;
-	m_BoundRTOpacityRevision = 0;
-	m_BoundRayCount = 0;
-	m_BoundRTTextureCount = 0;
-	m_BoundRTOpacityTextureCount = 0;
-	m_HistoryCamera = nullptr;
+			reload(*p);
+
+	if (m_RTTranslucentPipeline) m_RTTranslucentPipeline->Reload(true);
+	RetireRTResources(false);
+	OnShadersReloaded();
 	m_DiagnosticsReadable = false;
-	return true;
+	return success;
+}
+
+void KScreenSpaceReflection::OnShadersReloaded()
+{
+	Retire(m_RTTranslucentPipeline);
+	m_RTTranslucentInitializationFailed = false;
+	m_RTInitializationFailed = false;
+	m_HistoryCamera = nullptr;
 }
 
 bool KScreenSpaceReflection::Resize(uint32_t width, uint32_t height)
@@ -881,6 +902,7 @@ bool KScreenSpaceReflection::Resize(uint32_t width, uint32_t height)
 	if (uint64_t(rayWidth) * rayHeight > std::numeric_limits<uint32_t>::max()) return false;
 	m_SurfaceColorHistory = {};
 	m_RTInitializationFailed = false;
+	m_RTTranslucentInitializationFailed = false;
 	m_HistoryCamera = nullptr;
 	m_HistoryMode = REFLECTION_MODE_DISABLED;
 	m_DiagnosticsReadable = false;
@@ -960,6 +982,7 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 	if (requestedMode != m_LastRequestedMode)
 	{
 		m_RTInitializationFailed = false;
+		m_RTTranslucentInitializationFailed = false;
 		m_LastRequestedMode = requestedMode;
 	}
 	if (requestedMode == REFLECTION_MODE_DISABLED)
@@ -1001,9 +1024,11 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 	auto queryRT = [&]()
 	{
 		bool available = wantsRT && CanUseRayQuery(gpuSceneView, rtScene, rtSupported);
-		if (!rtSupported || (available &&
+		if (!rtSupported) m_RTTranslucentInitializationFailed = false;
+		if (!rtSupported || (m_RTInitializationFailed && available &&
 			(m_FailedRTTextureCount != gpuSceneView.materialTextureImages->size() ||
-				m_FailedRTOpacityTextureCount != rtScene->GetOpacityTextureImages().size())))
+				m_FailedRTOpacityTextureCount != rtScene->GetOpacityTextureImages().size() ||
+				m_FailedRTWithWorldGI != KRenderGlobal::WorldDiffuseGICache.GetVolume().IsValid())))
 		{
 			m_RTInitializationFailed = false;
 		}
@@ -1016,6 +1041,7 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 	const bool needsPreparation = !m_RayBuffer || !m_TemporalPipeline || m_WriteVariance != (effectiveAtrous > 0) ||
 		(runSSR && (!m_SSRTracePipeline || (m_CollectDiagnostics && !m_SSRDiagnosticsPipeline))) ||
 		(rtAvailable && (!m_RTIntersectionBuffer || !m_RTPipelinesInitialized ||
+			(!m_RTTranslucentPipeline && !m_RTTranslucentInitializationFailed) ||
 			m_BoundRTTextureCount != gpuSceneView.materialTextureImages->size() ||
 			m_BoundRTOpacityTextureCount != rtScene->GetOpacityTextureImages().size() ||
 			m_BoundGPUSceneRevision != gpuSceneView.snapshotRevision ||
@@ -1032,11 +1058,21 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 	}
 	m_RTUnavailableFrames = rtAvailable ? 0u : std::min(m_RTUnavailableFrames + 1u, 3u);
 	const bool retainRT = rtSupported && m_RTUnavailableFrames < 3u;
-	if (!PrepareResources(requestedMode != REFLECTION_MODE_RTR || rtAvailable, runSSR, rtAvailable, effectiveAtrous > 0, retainRT)) return false;
-	if (rtAvailable && !EnsureRTPipelines(gpuSceneView, rtScene))
+	bool prepared = PrepareResources(requestedMode != REFLECTION_MODE_RTR || rtAvailable, runSSR, rtAvailable, effectiveAtrous > 0, retainRT);
+	if (rtAvailable && (!prepared || !EnsureRTPipelines(gpuSceneView, rtScene)))
 	{
+		m_RTInitializationFailed = true;
+		m_FailedRTTextureCount = gpuSceneView.materialTextureImages->size();
+		m_FailedRTOpacityTextureCount = rtScene->GetOpacityTextureImages().size();
+		m_FailedRTWithWorldGI = KRenderGlobal::WorldDiffuseGICache.GetVolume().IsValid();
+		KG_LOGW(LM_RENDER, "RTR resource or pipeline initialization failed.");
 		rtAvailable = false;
-		if (!PrepareResources(requestedMode != REFLECTION_MODE_RTR, runSSR, false, effectiveAtrous > 0, false)) return false;
+		prepared = PrepareResources(requestedMode != REFLECTION_MODE_RTR, runSSR, false, effectiveAtrous > 0, false);
+	}
+	if (!prepared)
+	{
+		DispatchClearCompose(commandList);
+		return false;
 	}
 	if (requestedMode == REFLECTION_MODE_RTR && !rtAvailable)
 	{
@@ -1047,10 +1083,10 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 	const bool runRT = wantsRT && rtAvailable;
 	m_LastUseFence = commandList.RegisterFrameCompletionFence();
 
-	const uint32_t rayGroupsX = DivRoundUp(m_Width, 8u);
-	const uint32_t rayGroupsY = DivRoundUp(m_Height, 8u);
-	const uint32_t fullGroupsX = DivRoundUp(m_FullWidth, 8u);
-	const uint32_t fullGroupsY = DivRoundUp(m_FullHeight, 8u);
+	const uint32_t rayGroupsX = DivRoundUp(m_Width, REFLECTION_SCREEN_GROUP_SIZE);
+	const uint32_t rayGroupsY = DivRoundUp(m_Height, REFLECTION_SCREEN_GROUP_SIZE);
+	const uint32_t fullGroupsX = DivRoundUp(m_FullWidth, REFLECTION_SCREEN_GROUP_SIZE);
+	const uint32_t fullGroupsY = DivRoundUp(m_FullHeight, REFLECTION_SCREEN_GROUP_SIZE);
 
 	uint32_t raygenFlags = 0u;
 	if (m_UseVNDF) raygenFlags |= REFLECTION_RAYGEN_FLAG_USE_VNDF;
@@ -1129,9 +1165,9 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 			commandList.Execute(runRT ? m_RTCompactPipeline : m_SSRDiagnosticsPipeline, gx, gy, 1u, &usage);
 		};
 
-		dispatchCompactPhase(0u, 1u, 1u);
-		dispatchCompactPhase(1u, rayGroupsX, rayGroupsY);
-		if (runRT) dispatchCompactPhase(2u, 1u, 1u);
+		dispatchCompactPhase(REFLECTION_COMPACT_RESET, 1u, 1u);
+		dispatchCompactPhase(REFLECTION_COMPACT_UNRESOLVED, rayGroupsX, rayGroupsY);
+		if (runRT) dispatchCompactPhase(REFLECTION_COMPACT_BUILD_ARGS, 1u, 1u);
 
 		commandList.EndDebugMarker();
 	}
@@ -1173,7 +1209,7 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 
 		if (m_CollectDiagnostics)
 		{
-			CompactParamsGPU params{ m_Width, m_Height, 3u, 1u, glm::uvec4(m_IntersectionCapacity, m_MaxRTBatches, 0u, 0u) };
+			CompactParamsGPU params{ m_Width, m_Height, REFLECTION_COMPACT_STATS, 1u, glm::uvec4(m_IntersectionCapacity, m_MaxRTBatches, 0u, 0u) };
 			KDynamicConstantBufferUsage usage;
 			usage.binding = 4;
 			usage.range = sizeof(params);

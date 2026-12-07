@@ -1,6 +1,7 @@
 #pragma once
 #include "KHiZBuffer.h"
 #include "Internal/Object/KDebugDrawer.h"
+#include "Product/Shaders/reflection/reflection_config.h"
 #include <array>
 
 class KCamera;
@@ -22,28 +23,28 @@ class KScreenSpaceReflection
 public:
 	enum ReflectionMode : int32_t
 	{
-		REFLECTION_MODE_DISABLED = 0,
-		REFLECTION_MODE_SSR = 1,
-		REFLECTION_MODE_RTR = 2,
-		REFLECTION_MODE_HYBRID = 3
+		REFLECTION_MODE_DISABLED = REFLECTION_MODE_ID_DISABLED,
+		REFLECTION_MODE_SSR = REFLECTION_MODE_ID_SSR,
+		REFLECTION_MODE_RTR = REFLECTION_MODE_ID_RTR,
+		REFLECTION_MODE_HYBRID = REFLECTION_MODE_ID_HYBRID
 	};
 
 	enum ReflectionDebugView : int32_t
 	{
-		REFLECTION_DEBUG_NONE = 0,
-		REFLECTION_DEBUG_BACKEND = 1,
-		REFLECTION_DEBUG_CONFIDENCE = 2,
-		REFLECTION_DEBUG_HIT_T = 3,
-		REFLECTION_DEBUG_RAY_PDF = 4,
-		REFLECTION_DEBUG_RAW_LI = 5,
-		REFLECTION_DEBUG_RT_SUN_VIS = 6
+		REFLECTION_DEBUG_NONE = REFLECTION_DEBUG_ID_NONE,
+		REFLECTION_DEBUG_BACKEND = REFLECTION_DEBUG_ID_BACKEND,
+		REFLECTION_DEBUG_CONFIDENCE = REFLECTION_DEBUG_ID_CONFIDENCE,
+		REFLECTION_DEBUG_HIT_T = REFLECTION_DEBUG_ID_HIT_T,
+		REFLECTION_DEBUG_RAY_PDF = REFLECTION_DEBUG_ID_RAY_PDF,
+		REFLECTION_DEBUG_RAW_LI = REFLECTION_DEBUG_ID_RAW_LI,
+		REFLECTION_DEBUG_RT_SUN_VIS = REFLECTION_DEBUG_ID_RT_SUN_VIS
 	};
 
 	enum RTShadeQuality : int32_t
 	{
-		RT_SHADE_QUALITY_1BOUNCE_NO_GI = 0,
-		RT_SHADE_QUALITY_1BOUNCE_GI = 1,
-		RT_SHADE_QUALITY_2BOUNCE_1GI = 2
+		RT_SHADE_QUALITY_1BOUNCE_NO_GI = RT_SHADE_QUALITY_ID_1BOUNCE_NO_GI,
+		RT_SHADE_QUALITY_1BOUNCE_GI = RT_SHADE_QUALITY_ID_1BOUNCE_GI,
+		RT_SHADE_QUALITY_2BOUNCE_1GI = RT_SHADE_QUALITY_ID_2BOUNCE_1GI
 	};
 
 	struct Diagnostics
@@ -143,9 +144,11 @@ protected:
 	uint32_t m_MaxRTBatches;
 	bool m_RTPipelinesInitialized;
 	bool m_RTInitializationFailed;
+	bool m_RTTranslucentInitializationFailed = false;
 	int32_t m_LastRequestedMode;
 	size_t m_FailedRTTextureCount;
 	size_t m_FailedRTOpacityTextureCount;
+	bool m_FailedRTWithWorldGI = false;
 	PixelFormat m_ResolvedHitInfoFormat;
 
 	struct RetiredResources
@@ -175,7 +178,7 @@ protected:
 	} m_SurfaceColorHistory;
 	IKFrameBufferPtr m_BoundHistoryColor;
 	IKFrameBufferPtr m_BoundDiffuseGI;
-	std::array<IKFrameBufferPtr, 6> m_BoundWorldDiffuseGI;
+	std::array<IKFrameBufferPtr, WORLD_GI_FACE_COUNT> m_BoundWorldDiffuseGI;
 	KRTDebugDrawer m_DebugDrawer;
 
 	IKRenderTargetPtr GetBlurTarget(uint32_t index) const { return index == 0 ? m_ResolvedColorTarget : m_TempFinalMomentsTarget; }
@@ -228,6 +231,7 @@ public:
 	IKRenderTargetPtr GetResolvedHitInfoTarget() const { return m_ResolvedHitInfoTarget; }
 
 	bool Reload();
+	void OnShadersReloaded();
 	bool Resize(uint32_t width, uint32_t height);
 
 	bool DebugRender(IKRenderPassPtr renderPass, KRHICommandList& commandList);

@@ -1,6 +1,8 @@
 #ifndef REFLECTION_PACKING_H
 #define REFLECTION_PACKING_H
 
+#include "reflection/reflection_layout.h"
+
 const uint REFLECTION_ZERO_VECTOR = 0x80008000u;
 const float REFLECTION_HALF_MAX = 65504.0;
 
@@ -30,13 +32,6 @@ vec3 UnpackReflectionUnitVector(uint p)
 	return normalize(n);
 }
 
-struct PackedReflectionRay
-{
-	uint packedDirection;
-	float pdf;
-	uint packedNg;
-};
-
 PackedReflectionRay EncodeReflectionRay(ReflectionRay r)
 {
 	PackedReflectionRay p;
@@ -62,14 +57,6 @@ ReflectionRay DecodeReflectionRay(PackedReflectionRay p, vec2 rayRange)
 	r.tMax = valid ? rayRange.y : 0.0;
 	return r;
 }
-
-struct PackedReflectionSample
-{
-	uint packedLiRG;
-	uint packedLiBState;
-	uint payload0;
-	uint payload1;
-};
 
 uint ReflectionSamplePackedState(uint packedLiBState)
 {
@@ -132,16 +119,6 @@ ReflectionSample DecodeReflectionSample(PackedReflectionSample p)
 	s.hitNormal = vec3(0.0);
 	return s;
 }
-
-struct PackedRTIntersection
-{
-	uint instanceCustomIndex;
-	uint geometryIndex;
-	uint primitiveID;
-	uint flags;
-	uint packedBarycentrics;
-	float hitT;
-};
 
 PackedRTIntersection EncodeRTIntersection(RTIntersection h)
 {
