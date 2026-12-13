@@ -268,7 +268,7 @@ bool TrySampleSceneColorCache(vec3 worldPos, vec3 geoNormal, out vec3 outRadianc
 		return false;
 	}
 
-	return TrySampleReflectionHistoryColor(ReflectionHistoryColor, prevUV, outRadiance);
+	return TrySampleReflectionHistoryColor(ReflectionHistoryColor, prevUV, 0.75, outRadiance);
 }
 
 bool IsMaterialAlphaBlend(uint materialID)

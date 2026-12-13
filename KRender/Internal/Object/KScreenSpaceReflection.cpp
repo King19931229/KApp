@@ -17,6 +17,7 @@ namespace
 	constexpr uint32_t REFLECTION_RAYGEN_FLAG_ENABLE_JITTER = (1u << 1u);
 	constexpr uint32_t REFLECTION_SSR_FLAG_FORCE_MISS = (1u << 0u);
 	constexpr uint32_t REFLECTION_SSR_FLAG_HISTORY_COLOR_VALID = (1u << 1u);
+	constexpr uint32_t REFLECTION_SSR_FLAG_HYBRID = (1u << 2u);
 	constexpr uint32_t RT_SHADE_FLAG_UNSHADOWED = (1u << 0u);
 	constexpr uint32_t RT_SHADE_FLAG_FORCE_MIRROR = (1u << 1u);
 	constexpr uint32_t RT_SHADE_FLAG_ENABLE_GI = (1u << 2u);
@@ -129,7 +130,7 @@ KScreenSpaceReflection::KScreenSpaceReflection()
 	, m_DebugView(REFLECTION_DEBUG_NONE)
 	, m_RTShadeQuality(RT_SHADE_QUALITY_1BOUNCE_GI)
 	, m_Ratio(1.0f)
-	, m_DepthThickness(5.0f)
+	, m_DepthThickness(0.20f)
 	, m_Enable(true)
 	, m_ResolveInFullResolution(true)
 	, m_UseVNDF(true)
@@ -1090,6 +1091,7 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 		uint32_t ssrFlags = 0u;
 		if (m_ForceSSRMiss) ssrFlags |= REFLECTION_SSR_FLAG_FORCE_MISS;
 		if (historyColorValid) ssrFlags |= REFLECTION_SSR_FLAG_HISTORY_COLOR_VALID;
+		if (runRT) ssrFlags |= REFLECTION_SSR_FLAG_HYBRID;
 
 		const uint32_t maxHiZMip = (KRenderGlobal::HiZBuffer.GetNumMips() > 0) ? (KRenderGlobal::HiZBuffer.GetNumMips() - 1u) : 0u;
 		const float mostDetailMip = 0.0f;

@@ -42,6 +42,7 @@
 // SSR flags
 #define REFLECTION_SSR_FLAG_FORCE_MISS          (1u << 0u)
 #define REFLECTION_SSR_FLAG_HISTORY_COLOR_VALID (1u << 1u)
+#define REFLECTION_SSR_FLAG_HYBRID              (1u << 2u)
 
 // RTIntersection::flags bits
 #define RT_INTERSECTION_FLAG_HIT            (1u << 0u)
@@ -178,15 +179,16 @@ struct ReflectionDiagnostics
 	uint unresolvedAfterAll;
 };
 
-bool TrySampleReflectionHistoryColor(sampler2D history, vec2 uv, out vec3 radiance)
+bool TrySampleReflectionHistoryColor(sampler2D history, vec2 uv, float minAlpha, out vec3 radiance)
 {
 	vec4 sampleColor = textureLod(history, uv, 0.0);
-	if (sampleColor.a < 0.999 || any(isnan(sampleColor)) || any(isinf(sampleColor)))
+	if (sampleColor.a < minAlpha || any(isnan(sampleColor)) || any(isinf(sampleColor)))
 	{
 		radiance = vec3(0.0);
 		return false;
 	}
-	radiance = max(sampleColor.rgb, vec3(0.0));
+	// deferred.frag writes premultiplied surface=(final, 1) and sky=(0, 0), so rgb/a recovers exact valid surface radiance.
+	radiance = max(sampleColor.rgb / sampleColor.a, vec3(0.0));
 	return true;
 }
 

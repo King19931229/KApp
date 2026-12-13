@@ -170,7 +170,7 @@ void main()
 	vec2 invCurrentMipResolution = vec2(1.0) / currentMipResolution;
 
 	vec2 floorOffset = vec2(reflectDir.x > 0.0 ? 1.0 : 0.0, reflectDir.y > 0.0 ? 1.0 : 0.0);
-	vec2 uvOffset = 0.05 / baseMipResolution;
+	vec2 uvOffset = 0.005 / baseMipResolution;
 	uvOffset.x = reflectDir.x < 0.0 ? -uvOffset.x : uvOffset.x;
 	uvOffset.y = reflectDir.y < 0.0 ? -uvOffset.y : uvOffset.y;
 
@@ -208,7 +208,7 @@ void main()
 	{
 		return;
 	}
-	if (any(lessThan(position.xy, vec2(0.0))) || any(greaterThan(position.xy, vec2(1.0))))
+	if (any(lessThan(position.xy, vec2(1.0) / hiZSize0)) || any(greaterThanEqual(position.xy, vec2(1.0) - vec2(1.0) / hiZSize0)))
 	{
 		return;
 	}
@@ -218,7 +218,7 @@ void main()
 		return;
 	}
 
-	vec2 clampedUV = clamp(position.xy, vec2(1.5) / hiZSize0, vec2(1.0) - vec2(1.5) / hiZSize0);
+	vec2 clampedUV = position.xy;
 
 	ivec2 hitHiZPixel = clamp(ivec2(clampedUV * hiZSize0), ivec2(0), hiZSize0Int - ivec2(1));
 	float surfaceZ = texelFetch(HiZMin, hitHiZPixel, 0).r;
@@ -244,11 +244,38 @@ void main()
 
 	vec3 hitVSPos = ScreenPosToViewPos(vec3(clampedUV, position.z));
 	vec3 surfaceVSPos = ScreenPosToViewPos(vec3(clampedUV, surfaceZ));
-	float thicknessErr = length(hitVSPos - surfaceVSPos);
-	float depthThickness = max(ssrParams.traceParams.x, abs(surfaceVSPos.z) * 0.025);
-	if (thicknessErr > depthThickness)
+	// View-space -Z is forward: positive signedBehind means ray passed behind the Hi-Z surface.
+	float signedBehind = surfaceVSPos.z - hitVSPos.z;
+	bool isHybrid = (flags & REFLECTION_SSR_FLAG_HYBRID) != 0u;
+	float depthThickness = isHybrid
+		? max(min(ssrParams.traceParams.x, 0.12), abs(surfaceVSPos.z) * 0.012)
+		: max(ssrParams.traceParams.x, abs(surfaceVSPos.z) * 0.025);
+	float frontTol = max(0.02, abs(surfaceVSPos.z) * 0.005);
+	if (signedBehind < -frontTol || signedBehind > depthThickness)
 	{
 		return;
+	}
+
+	// In Hybrid mode, rays entering laterally behind a thin silhouette (signedBehind > 0) hand off to RT.
+	if (isHybrid && signedBehind > max(0.02, abs(surfaceVSPos.z) * 0.004))
+	{
+		ivec2 nOffs[4] = { ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1) };
+		float silhouetteJump = depthThickness * 2.0;
+		for (int i = 0; i < 4; ++i)
+		{
+			ivec2 nPx = clamp(hitHiZPixel + nOffs[i], ivec2(0), hiZSize0Int - ivec2(1));
+			float nz = texelFetch(HiZMin, nPx, 0).r;
+			if (nz >= 0.999999 || nz <= 0.0)
+			{
+				return;
+			}
+			vec2 nUV = (vec2(nPx) + vec2(0.5)) / hiZSize0;
+			float nVSZ = ScreenPosToViewPos(vec3(nUV, nz)).z;
+			if ((surfaceVSPos.z - nVSZ) > silhouetteJump)
+			{
+				return;
+			}
+		}
 	}
 
 	vec2 hitMotion = DecodeMotion(texelFetch(GBuffer1, hitGbPixel, 0));
@@ -260,7 +287,7 @@ void main()
 	}
 
 	vec3 hitLi;
-	if (!TrySampleReflectionHistoryColor(ReflectionHistoryColor, prevHitUV, hitLi))
+	if (!TrySampleReflectionHistoryColor(ReflectionHistoryColor, prevHitUV, 0.1, hitLi))
 	{
 		return;
 	}
