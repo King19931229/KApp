@@ -38,12 +38,44 @@ layout(std140, binding = 12) uniform TemporalParams
 
 layout(binding = 13) uniform sampler2D HiZMin;
 
+#include "reflection/reflection_reconstruct.h"
+#include "taa/common.h"
+
 const float kMaxHalfMoment = 65504.0;
+const float kMinGrazingCos = 0.15;
+const float kPerceptualFloor = 0.02;
+const float kTaaHaltonPeriod = 8.0;
+const float kBiasVarianceSNR = 1.8;
 
 vec3 SafeSquaredRGB(vec3 c)
 {
 	vec3 pos = max(c, vec3(0.0));
 	return min(pos * pos, vec3(kMaxHalfMoment));
+}
+
+bool ReconstructPrevViewPos(ivec2 tapCoord, ivec2 imgSize, ivec2 gbSize, float hDepth, out vec3 outPos, out float outTapZ)
+{
+	if (abs(temporalParams.prevProj[2][3] + 1.0) >= 0.01 ||
+		abs(temporalParams.prevProj[0][0]) <= 1e-6 ||
+		abs(temporalParams.prevProj[1][1]) <= 1e-6 ||
+		camera.prevParameters.y <= camera.prevParameters.x)
+	{
+		outPos = vec3(0.0);
+		outTapZ = 0.0;
+		return false;
+	}
+	// Match reflection_blit.comp: OutHistoryNormalDepth[tapCoord] stores GBuffer0 at tapGbPx.
+	vec2 tapUV = (vec2(tapCoord) + vec2(0.5)) / vec2(imgSize);
+	ivec2 tapGbPx = clamp(ivec2(tapUV * vec2(gbSize)), ivec2(0), gbSize - ivec2(1));
+	vec2 tapGbUV = (vec2(tapGbPx) + vec2(0.5)) / vec2(gbSize);
+	vec2 tapNDC = (tapGbUV - camera.jitterUV.zw) * 2.0 - vec2(1.0);
+	float prevRange = camera.prevParameters.y - camera.prevParameters.x;
+	outTapZ = camera.prevParameters.x + hDepth * prevRange;
+	outPos = vec3(
+		(tapNDC.x + temporalParams.prevProj[2][0]) * outTapZ / temporalParams.prevProj[0][0],
+		(tapNDC.y + temporalParams.prevProj[2][1]) * outTapZ / temporalParams.prevProj[1][1],
+		-outTapZ);
+	return true;
 }
 
 // 5-tap Catmull-Rom history filter (matches taa/resolve.comp) to prevent recursive 2x2 bilinear diffusion
@@ -87,20 +119,26 @@ vec4 SampleHistoryCatmullRom(vec2 uv, vec2 size, vec4 fallback)
 }
 
 // 2x2 bilateral-validated history fetch with 5-tap Catmull-Rom upgrade on smooth interiors.
-// Rejects cross-edge/disoccluded taps individually and normalizes quality across accepted taps
-// so edges/bevels and normal-mapped metallic panels never falsely collapse tspp while rotating.
+// Validates tangent-plane distance in previous view space for both surface and virtual planar reprojection,
+// rejecting cross-height beams/occluders and curved-surface sagitta automatically.
 void SampleHistoryBilateral(
 	vec2 uv,
 	ivec2 imgSize,
+	ivec2 gbSize,
 	bool validateDepth,
+	bool usePlaneCheck,
 	float expectedPrevDepth,
 	float depthTolerance,
 	float depthFloatPrecision,
 	vec3 curNormal,
+	vec3 planePrevViewPos,
+	vec3 planePrevViewN,
+	float basePlaneTol,
 	out vec4 outColor,
 	out vec4 outSquared,
 	out float outTspp,
 	out float outGeomWeight,
+	out vec3 outNormal,
 	out bool outValid)
 {
 	vec2 fCoord = uv * vec2(imgSize) - vec2(0.5);
@@ -115,13 +153,14 @@ void SampleHistoryBilateral(
 
 	ivec2 offs[4] = { ivec2(0, 0), ivec2(1, 0), ivec2(0, 1), ivec2(1, 1) };
 
-	const float depthWeightCutoff = 0.5;
 	const float normalSigma = 1.08;
 	const float normalSigmaExponent = 16.0;
+	float prevRange = max(camera.prevParameters.y - camera.prevParameters.x, 1e-5);
 
 	vec4 sumColor = vec4(0.0);
 	vec3 sumSq = vec3(0.0);
 	float sumTspp = 0.0;
+	vec3 sumNormal = vec3(0.0);
 	float wSum = 0.0;
 	float qualitySum = 0.0;
 	int validTapCount = 0;
@@ -140,7 +179,7 @@ void SampleHistoryBilateral(
 		vec4 hg = imageLoad(PrevHistoryNormalDepth, c);
 		float hDepth = DecodeDepth(hg);
 		float hNLenSq = dot(hg.xyz, hg.xyz);
-		if (hDepth >= 0.9999 || hNLenSq <= 1e-6)
+		if (any(isnan(hg)) || any(isinf(hg)) || hDepth < 0.0 || hDepth >= 0.9999 || hNLenSq <= 1e-6)
 		{
 			continue;
 		}
@@ -150,18 +189,42 @@ void SampleHistoryBilateral(
 		{
 			continue;
 		}
-		// Virtual planar reprojection shifts across normal-map ripples on the same macro plane:
-		// keep the nDot < 0.78 macro-plane rejection, but use a gentler ripple falloff so normal-map
-		// crests do not falsely collapse tspp during translation.
+		// Virtual planar taps allow wider normal-map tolerance across flat reflectors (1.18^6); surface taps use 1.08^16.
 		float nWeight = validateDepth
 			? pow(clamp(normalSigma * nDot, 0.0, 1.0), normalSigmaExponent)
 			: pow(clamp(1.18 * nDot, 0.0, 1.0), 6.0);
 
 		float dWeight = 1.0;
+		if (usePlaneCheck)
+		{
+			vec3 tapPrevViewPos;
+			float tapZ;
+			bool hasPrevPos = ReconstructPrevViewPos(c, imgSize, gbSize, hDepth, tapPrevViewPos, tapZ);
+			if (!hasPrevPos)
+			{
+				if (!validateDepth)
+				{
+					continue;
+				}
+			}
+			else
+			{
+				float fp16PlaneErr = 2.0 * FloatPrecisionR16(hDepth) * prevRange *
+					abs(dot(tapPrevViewPos, planePrevViewN)) / max(tapZ, 1e-4);
+				float planeDist = abs(dot(tapPrevViewPos - planePrevViewPos, planePrevViewN));
+				float planeFlat = fp16PlaneErr + 0.5 * basePlaneTol;
+				dWeight = 1.0 - smoothstep(planeFlat, fp16PlaneErr + basePlaneTol, planeDist);
+				if (dWeight <= 0.0)
+				{
+					continue;
+				}
+			}
+		}
 		if (validateDepth)
 		{
-			dWeight = min(depthTolerance / (abs(hDepth - expectedPrevDepth) + depthFloatPrecision), 1.0);
-			dWeight *= float(dWeight >= depthWeightCutoff);
+			float depthDelta = abs(hDepth - expectedPrevDepth);
+			float depthW = 1.0 - smoothstep(0.5 * depthTolerance, depthTolerance + depthFloatPrecision, depthDelta);
+			dWeight = min(dWeight, depthW);
 			if (dWeight <= 0.0)
 			{
 				continue;
@@ -178,6 +241,7 @@ void SampleHistoryBilateral(
 		sumColor += hc * w;
 		sumSq += hmSq * w;
 		sumTspp += (hmTspp * 255.0) * w;
+		sumNormal += hNormal * w;
 		wSum += w;
 		qualitySum += w * tapGeom;
 		++validTapCount;
@@ -191,6 +255,8 @@ void SampleHistoryBilateral(
 		outSquared = vec4(sumSq / wSum, outColor.a * outColor.a);
 		outTspp = sumTspp / wSum;
 		outGeomWeight = clamp(qualitySum / wSum, 0.0, 1.0);
+		float avgNLenSq = dot(sumNormal, sumNormal);
+		outNormal = (avgNLenSq > 1e-6) ? (sumNormal * inversesqrt(avgNLenSq)) : curNormal;
 		if (validTapCount == 4 && outGeomWeight > 0.95)
 		{
 			vec4 cr = SampleHistoryCatmullRom(uv, vec2(imgSize), outColor);
@@ -204,29 +270,17 @@ void SampleHistoryBilateral(
 		outSquared = vec4(0.0);
 		outTspp = 0.0;
 		outGeomWeight = 0.0;
+		outNormal = curNormal;
 		outValid = false;
 	}
 }
 
-vec3 ReconstructWorldPosFromHiZ(ivec2 gbPixel, ivec2 gbSize, ivec2 hiZSize, vec4 g0, vec2 uv)
-{
-	ivec2 hiZPixel = (hiZSize == gbSize) ? gbPixel : clamp(ivec2(uv * vec2(hiZSize)), ivec2(0), hiZSize - ivec2(1));
-	float hiZDepth = texelFetch(HiZMin, hiZPixel, 0).r;
-	if (hiZDepth > 0.0 && hiZDepth < 0.999999)
-	{
-		vec2 hiZUV = (vec2(hiZPixel) + vec2(0.5)) / vec2(hiZSize);
-		vec4 wpH = camera.viewInv * camera.projInv * vec4(hiZUV * 2.0 - vec2(1.0), hiZDepth, 1.0);
-		if (abs(wpH.w) > 1e-6)
-		{
-			return wpH.xyz / wpH.w;
-		}
-	}
-	return DecodePosition(g0, uv);
-}
-
 float ProjectPrevLinearDepth(ivec2 gbPixel, ivec2 gbSize, ivec2 hiZSize, vec4 g0, vec2 uv, mat4 prevProj)
 {
-	vec3 worldPos = ReconstructWorldPosFromHiZ(gbPixel, gbSize, hiZSize, g0, uv);
+	ivec2 hiZPixel = (hiZSize == gbSize) ? gbPixel : clamp(ivec2(uv * vec2(hiZSize)), ivec2(0), hiZSize - ivec2(1));
+	float rawDepth;
+	bool hasPreciseDepth;
+	vec3 worldPos = ReflectionDepthPosition(gbPixel, hiZPixel, g0, rawDepth, hasPreciseDepth);
 	vec4 prevClip = camera.prevViewProj * vec4(worldPos, 1.0);
 	return (prevClip.w > 1e-5) ? NonLinearDepthToLinearDepth(prevProj, prevClip.z / prevClip.w) : 0.0;
 }
@@ -246,7 +300,6 @@ void main()
 	vec2 uv = (vec2(coord) + vec2(0.5)) * invScreenSize;
 
 	vec4 current = imageLoad(CurrentResolvedColor, coord);
-	float hitT = DecodeResolvedHitT(imageLoad(CurrentResolvedHitInfo, coord));
 
 	ivec2 gbSize = textureSize(GBuffer0, 0);
 	ivec2 gbPixel = clamp(ivec2(uv * vec2(gbSize)), ivec2(0), gbSize - ivec2(1));
@@ -268,31 +321,26 @@ void main()
 	vec4 currentSquared = vec4(SafeSquaredRGB(current.rgb), current.a * current.a);
 	float currentTspp = (current.a > 1e-4) ? 1.0 : 0.0;
 
-	// Co-locate worldPos with the exact GBuffer texel gbUV using R32F HiZMin (eliminates FP16 staircase jitter).
+	// Co-locate worldPos and macro geometric normal Ng with exact GBuffer texel gbUV via R32F HiZMin.
 	ivec2 hiZSize = textureSize(HiZMin, 0);
-	vec3 curWorldPos = ReconstructWorldPosFromHiZ(gbPixel, gbSize, hiZSize, currentGeometry, gbUV);
+	ivec2 hiZPixel = (hiZSize == gbSize) ? gbPixel : clamp(ivec2(gbUV * vec2(hiZSize)), ivec2(0), hiZSize - ivec2(1));
+	float curRawDepth;
+	bool curHasPreciseDepth;
+	vec3 curWorldPos = ReflectionDepthPosition(gbPixel, hiZPixel, currentGeometry, curRawDepth, curHasPreciseDepth);
 	vec3 curNormal = currentGeometry.xyz * inversesqrt(nLenSq);
 	vec3 cameraPos = (camera.viewInv * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
 	vec3 prevCameraPos = temporalParams.prevCameraPos.xyz;
+	vec3 toCam = cameraPos - curWorldPos;
+	float distToP = length(toCam);
+	vec3 V_curr = (distToP > 1e-5) ? (toCam / distToP) : vec3(0.0, 0.0, 1.0);
+	vec3 curGeoNormal = curHasPreciseDepth
+		? ReconstructGeometricNormal(hiZPixel, hiZSize, curWorldPos, curRawDepth, V_curr, curNormal)
+		: curNormal;
 
 	float roughness = ReflectionRoughness(DecodeRoughness(texelFetch(GBuffer3, gbPixel, 0)), 0.03);
-	bool hasSurfaceHit = hitT > 1e-3;
-	// Pure mirror rays are deterministic (no VNDF noise; translucent uses deterministic K-Buffer).
-	// Under TAA jitter, recursive 2x2 bilinear temporal accumulation blurs mirrors over time;
-	// bypass temporal filtering on mirrors and let Catmull-Rom TAA handle subpixel AA.
-	if (roughness <= 0.04 && camera.temporalParameters.x > 0.5)
-	{
-		imageStore(OutFinalColor, coord, current);
-		imageStore(OutFinalMoments, coord, vec4(SafeSquaredRGB(current.rgb), currentTspp / 255.0));
-#if WRITE_VARIANCE
-		imageStore(OutVariance, coord, vec4(0.0));
-#endif
-		return;
-	}
 
 	// -------------------------------------------------------------------------
-	// Depth threshold & surface curvature at history-buffer texel stride.
-	// Guard against FP16 GBuffer0.w quantization staircases with 4x FP16 precision + 1.5% relative depth floor.
+	// Symmetric min-sided depth gradient & physical pixel footprint (eliminates silhouette explosion).
 	// -------------------------------------------------------------------------
 	vec4 previousPosition = camera.prevViewProj * vec4(curWorldPos, 1.0);
 	float previousDepth = (previousPosition.w > 1e-5)
@@ -301,135 +349,212 @@ void main()
 
 	ivec2 gbStride = max(gbSize / fullSize, ivec2(1));
 	ivec2 gbR = min(gbPixel + ivec2(gbStride.x, 0), gbSize - ivec2(1));
+	ivec2 gbL = max(gbPixel - ivec2(gbStride.x, 0), ivec2(0));
 	ivec2 gbD = min(gbPixel + ivec2(0, gbStride.y), gbSize - ivec2(1));
-	vec4 g0R = texelFetch(GBuffer0, gbR, 0);
-	vec4 g0D = texelFetch(GBuffer0, gbD, 0);
-	float prevDepthR = ProjectPrevLinearDepth(gbR, gbSize, hiZSize, g0R, (vec2(gbR) + 0.5) / vec2(gbSize), temporalParams.prevProj);
-	float prevDepthD = ProjectPrevLinearDepth(gbD, gbSize, hiZSize, g0D, (vec2(gbD) + 0.5) / vec2(gbSize), temporalParams.prevProj);
-	float depthThreshold = abs(prevDepthR - previousDepth) + abs(prevDepthD - previousDepth);
+	ivec2 gbU = max(gbPixel - ivec2(0, gbStride.y), ivec2(0));
+	float prevDepthR = ProjectPrevLinearDepth(gbR, gbSize, hiZSize, texelFetch(GBuffer0, gbR, 0), (vec2(gbR) + 0.5) / vec2(gbSize), temporalParams.prevProj);
+	float prevDepthL = ProjectPrevLinearDepth(gbL, gbSize, hiZSize, texelFetch(GBuffer0, gbL, 0), (vec2(gbL) + 0.5) / vec2(gbSize), temporalParams.prevProj);
+	float prevDepthD = ProjectPrevLinearDepth(gbD, gbSize, hiZSize, texelFetch(GBuffer0, gbD, 0), (vec2(gbD) + 0.5) / vec2(gbSize), temporalParams.prevProj);
+	float prevDepthU = ProjectPrevLinearDepth(gbU, gbSize, hiZSize, texelFetch(GBuffer0, gbU, 0), (vec2(gbU) + 0.5) / vec2(gbSize), temporalParams.prevProj);
+	float depthThreshold = min(abs(prevDepthR - previousDepth), abs(prevDepthL - previousDepth)) +
+	                       min(abs(prevDepthD - previousDepth), abs(prevDepthU - previousDepth));
 
-	float nRLenSq = dot(g0R.xyz, g0R.xyz);
-	float nDLenSq = dot(g0D.xyz, g0D.xyz);
-	vec3 nR = (nRLenSq > 1e-6) ? (g0R.xyz * inversesqrt(nRLenSq)) : curNormal;
-	vec3 nD = (nDLenSq > 1e-6) ? (g0D.xyz * inversesqrt(nDLenSq)) : curNormal;
-	float surfaceCurvature = (1.0 - clamp(dot(curNormal, nR), -1.0, 1.0)) +
-	                         (1.0 - clamp(dot(curNormal, nD), -1.0, 1.0));
-
-	vec4 precisionPosition = camera.prevViewProj * vec4(DecodePosition(vec4(0.0, 0.0, 0.0, currentDepth + FloatPrecision(currentDepth, 5, 10)), gbUV), 1.0);
+	vec4 precisionPosition = camera.prevViewProj * vec4(DecodePosition(vec4(0.0, 0.0, 0.0, currentDepth + FloatPrecisionR16(currentDepth)), gbUV), 1.0);
 	float depthFloatPrecision = (precisionPosition.w > 1e-5)
-		? (abs(NonLinearDepthToLinearDepth(temporalParams.prevProj, precisionPosition.z / precisionPosition.w) - previousDepth) + FloatPrecision(previousDepth, 5, 10))
-		: FloatPrecision(previousDepth, 5, 10);
+		? (abs(NonLinearDepthToLinearDepth(temporalParams.prevProj, precisionPosition.z / precisionPosition.w) - previousDepth) + FloatPrecisionR16(previousDepth))
+		: FloatPrecisionR16(previousDepth);
 	const float depthSigma = 2.0;
 	float depthTolerance = max(depthSigma * depthThreshold + 4.0 * depthFloatPrecision, max(previousDepth, 1e-4) * 0.015);
 
-	vec2 surfaceMotion = DecodeMotion(texelFetch(GBuffer1, gbPixel, 0));
-	vec2 surfaceHistoryUV = gbUV + surfaceMotion;
+	vec4 g1Center = texelFetch(GBuffer1, gbPixel, 0);
+	vec2 surfaceHistoryUV = gbUV + DecodeMotion(g1Center);
+	float dynObjTexelMotion = 0.0;
 	bool emitterMovedDynamically = false;
 	if (previousPosition.w > 1e-5)
 	{
 		vec2 cameraUV = 0.5 * previousPosition.xy / previousPosition.w + vec2(0.5);
-		emitterMovedDynamically = (length((surfaceHistoryUV - cameraUV) * vec2(fullSize)) > 0.75);
+		dynObjTexelMotion = length((surfaceHistoryUV - cameraUV) * vec2(fullSize));
+		emitterMovedDynamically = (dynObjTexelMotion > 0.75);
 		if (!emitterMovedDynamically)
 		{
 			surfaceHistoryUV = cameraUV;
-			surfaceMotion = cameraUV - gbUV;
+			dynObjTexelMotion = 0.0;
+		}
+		else if (g1Center.w > 1.5)
+		{
+			previousDepth = g1Center.z;
 		}
 	}
 	vec2 historyOffsetFromGB = uv - gbUV;
 	vec2 surfHistGridUV = surfaceHistoryUV + historyOffsetFromGB;
 
 	// True view-vector parallax: 0 under rigid camera rotation at fixed position, >0 under translation/orbit.
-	vec3 V_curr = normalize(cameraPos - curWorldPos);
-	vec3 V_prev = normalize(prevCameraPos - curWorldPos);
+	vec3 toPrevCam = prevCameraPos - curWorldPos;
+	float prevDistToP = length(toPrevCam);
+	vec3 V_prev = (prevDistToP > 1e-5) ? (toPrevCam / prevDistToP) : V_curr;
 	float parallaxSin = length(cross(V_curr, V_prev));
 
-	// Current-frame 3x3 neighborhood moments + spatially smoothed hitT (prevents noisy rough hitT jumping!).
+	float fovY = (camera.parameters.z > 0.01 && camera.parameters.z < 3.1) ? camera.parameters.z : (3.14159265 * 0.25);
+	float thetaPx = (2.0 * tan(0.5 * fovY)) / max(float(fullSize.y), 1.0);
+	float curPixelWorldSize = max(distToP * thetaPx, 1e-4);
+
+	// -------------------------------------------------------------------------
+	// Same-surface bilateral 3x3 neighborhood moments (linear + Max3-Reinhard) and occluder hitT.
+	// Prevents sky/cross-beam neighbors from polluting variance boxes or hijacking skybox hitT.
+	// -------------------------------------------------------------------------
 	vec4 spatialMean = vec4(0.0);
 	vec4 spatialSqMean = vec4(0.0);
 	vec3 spatialTmMean = vec3(0.0);
-	float sumHitT = 0.0;
+	vec3 spatialTmSqMean = vec3(0.0);
+	float spatialWeightSum = 0.0;
+	float sumInvHitT = 0.0;
 	float cntHitT = 0.0;
-	const float invN9 = 1.0 / 9.0;
+	float curNdotV = max(abs(dot(curGeoNormal, V_curr)), kMinGrazingCos);
+	float curPlaneTol = max((2.0 * curPixelWorldSize) / curNdotV, 1e-3);
 	for (int dy = -1; dy <= 1; ++dy)
 	{
 		for (int dx = -1; dx <= 1; ++dx)
 		{
-			ivec2 nc = clamp(coord + ivec2(dx, dy), ivec2(0), fullSize - ivec2(1));
+			ivec2 nc = coord + ivec2(dx, dy);
+			if (nc.x < 0 || nc.y < 0 || nc.x >= fullSize.x || nc.y >= fullSize.y)
+			{
+				continue;
+			}
 			vec4 v = imageLoad(CurrentResolvedColor, nc);
 			if (any(isnan(v)) || any(isinf(v)))
 			{
 				v = vec4(0.0);
 			}
-			spatialMean += v * invN9;
-			spatialSqMean += vec4(SafeSquaredRGB(v.rgb), v.a * v.a) * invN9;
-			vec3 vPos = max(v.rgb, vec3(0.0));
-			spatialTmMean += (vPos / (vec3(1.0) + vPos)) * invN9;
+			bool isCenter = (dx == 0 && dy == 0);
+			if (!isCenter)
+			{
+				if (v.a <= 1e-4)
+				{
+					continue;
+				}
+				vec2 nUV = (vec2(nc) + vec2(0.5)) * invScreenSize;
+				ivec2 nGbPx = clamp(ivec2(nUV * vec2(gbSize)), ivec2(0), gbSize - ivec2(1));
+				vec4 nG0 = texelFetch(GBuffer0, nGbPx, 0);
+				float nDepth = DecodeDepth(nG0);
+				float nNLen = dot(nG0.xyz, nG0.xyz);
+				if (nDepth >= 0.9999 || nNLen <= 1e-6)
+				{
+					continue;
+				}
+				vec3 nNormal = nG0.xyz * inversesqrt(nNLen);
+				if (dot(curNormal, nNormal) < 0.70)
+				{
+					continue;
+				}
+				ivec2 nHiZPx = (hiZSize == gbSize) ? nGbPx : clamp(ivec2(nUV * vec2(hiZSize)), ivec2(0), hiZSize - ivec2(1));
+				float nRawDepth;
+				bool nHasPreciseDepth;
+				vec3 nWorldPos = ReflectionDepthPosition(nGbPx, nHiZPx, nG0, nRawDepth, nHasPreciseDepth);
+				if (abs(dot(nWorldPos - curWorldPos, curGeoNormal)) > curPlaneTol)
+				{
+					continue;
+				}
+			}
+
+			spatialMean += v;
+			spatialSqMean += vec4(SafeSquaredRGB(v.rgb), v.a * v.a);
+			vec3 vTm = TaaTonemap(v.rgb);
+			spatialTmMean += vTm;
+			spatialTmSqMean += vTm * vTm;
+			spatialWeightSum += 1.0;
+
 			float nh = DecodeResolvedHitT(imageLoad(CurrentResolvedHitInfo, nc));
 			if (nh > 1e-3)
 			{
-				sumHitT += nh;
+				sumInvHitT += 1.0 / nh;
 				cntHitT += 1.0;
 			}
 		}
 	}
-	const float bessel9 = 9.0 / 8.0;
-	vec4 spatialVariance = max(vec4(0.0), bessel9 * (spatialSqMean - spatialMean * spatialMean));
-	vec4 spatialStdDev = sqrt(spatialVariance);
-	float smoothHitT = (cntHitT > 0.5) ? (sumHitT / cntHitT) : hitT;
-	bool hasSmoothHit = (cntHitT > 0.5) || hasSurfaceHit;
+	float invSpatialN = 1.0 / max(spatialWeightSum, 1.0);
+	spatialMean *= invSpatialN;
+	spatialSqMean *= invSpatialN;
+	spatialTmMean *= invSpatialN;
+	spatialTmSqMean *= invSpatialN;
+	float bessel = (spatialWeightSum > 1.5) ? (spatialWeightSum / (spatialWeightSum - 1.0)) : 1.0;
+	vec4 spatialVariance = max(vec4(0.0), bessel * (spatialSqMean - spatialMean * spatialMean));
+	vec3 spatialTmVariance = max(vec3(0.0), bessel * (spatialTmSqMean - spatialTmMean * spatialTmMean));
+	vec3 spatialTmStdDev = sqrt(spatialTmVariance);
+	float spatialDf = max(spatialWeightSum - 1.0, 1.0);
+	float studentTScale = (spatialDf > 2.5) ? sqrt(spatialDf / (spatialDf - 2.0)) : sqrt(3.0);
+	vec3 spatialTmSigma = spatialTmStdDev * studentTScale;
+	// Harmonic mean of finite hits anchors planar virtual reprojection to the nearest occluder silhouette
+	// across mixed RT_SURF / RT_ENV penumbras without a 50/50 binary jump to infinity.
+	bool hasOccluderHit = (cntHitT > 0.5);
+	float occluderHitT = hasOccluderHit ? (cntHitT / max(sumInvHitT, 1e-6)) : 0.0;
+	float hitFrac = cntHitT * invSpatialN;
 
 	// -------------------------------------------------------------------------
-	// Compute exact virtual-point screen displacement in pixels (reflParallaxPx):
-	//   - Strictly 0.0 px under fixed-position camera rotation (view-invariant reflection).
-	//   - Exact pixel shift of reflected virtual image under camera translation/strafe/zoom!
-	//   - Handles BOTH finite surface hits (curWorldPos + viewDir * smoothHitT, w=1) AND
-	//     infinite skybox environment hits (RT_ENV: lim t->inf -> homogeneous vec4(viewDir, 0)).
+	// Compute planar virtual-point reprojection in previous view space and verify
+	// that the previous ray intersects the reflector plane in front of prevCamera.
 	// -------------------------------------------------------------------------
 	bool canReproject = (temporalParams.sizeAndFlags.z != 0u) && (previousPosition.w > 1e-5);
+	vec3 planePrevViewPos = (camera.prevView * vec4(curWorldPos, 1.0)).xyz;
+	vec3 planePrevViewN = normalize(mat3(camera.prevView) * curGeoNormal);
+	float prevPixelWorldSize = max(abs(planePrevViewPos.z) * thetaPx, 1e-4);
+	float prevViewDist = max(length(planePrevViewPos), 1e-4);
+	float prevNdotV = max(abs(dot(planePrevViewN, -planePrevViewPos / prevViewDist)), kMinGrazingCos);
+	float surfPlaneTol = (2.0 * prevPixelWorldSize) / prevNdotV;
+
 	vec2 virtualHistoryUV = surfHistGridUV;
 	bool virtCoordValid = false;
-	float reflParallaxPx = 0.0;
-	bool hasAnyReflection = hasSmoothHit || (current.a > 1e-4);
+	bool hasAnyReflection = hasOccluderHit || (current.a > 1e-4);
 
-	if (canReproject && hasAnyReflection && !emitterMovedDynamically && parallaxSin > 1e-5)
+	if (canReproject && hasAnyReflection && roughness < 0.40 && !emitterMovedDynamically && parallaxSin > 1e-5 && distToP > 1e-5)
 	{
-		vec3 viewToP = curWorldPos - cameraPos;
-		float distToP = length(viewToP);
-		if (distToP > 1e-5)
+		vec3 viewDir = -V_curr;
+		vec3 virtRayPrevView = hasOccluderHit
+			? (camera.prevView * vec4(curWorldPos + viewDir * occluderHitT, 1.0)).xyz
+			: (mat3(camera.prevView) * viewDir);
+		float denom = dot(virtRayPrevView, planePrevViewN);
+		float numer = dot(planePrevViewPos, planePrevViewN);
+		bool planeRayValid = (abs(denom) > 1e-4);
+		if (planeRayValid)
 		{
-			vec3 viewDir = viewToP / distToP;
-			vec4 prevVirtClip = hasSmoothHit
-				? (camera.prevViewProj * vec4(curWorldPos + viewDir * smoothHitT, 1.0))
+			float s = numer / denom;
+			planeRayValid = (s > 0.0) && ((s * virtRayPrevView.z) < -camera.prevParameters.x);
+		}
+		if (planeRayValid)
+		{
+			vec4 prevVirtClip = hasOccluderHit
+				? (camera.prevViewProj * vec4(curWorldPos + viewDir * occluderHitT, 1.0))
 				: (camera.prevViewProj * vec4(viewDir, 0.0));
 			if (prevVirtClip.w > 1e-5)
 			{
 				vec2 candUV = 0.5 * (prevVirtClip.xy / prevVirtClip.w) + vec2(0.5) + historyOffsetFromGB;
-				if (!any(isnan(candUV)))
+				if (!any(isnan(candUV)) &&
+					all(greaterThanEqual(candUV, vec2(0.0))) &&
+					all(lessThanEqual(candUV, vec2(1.0))))
 				{
-					reflParallaxPx = length((candUV - surfHistGridUV) * vec2(fullSize));
-					if (all(greaterThanEqual(candUV, vec2(0.0))) &&
-						all(lessThanEqual(candUV, vec2(1.0))))
-					{
-						virtualHistoryUV = candUV;
-						virtCoordValid = true;
-					}
+					virtualHistoryUV = candUV;
+					virtCoordValid = true;
 				}
 			}
 		}
 	}
 
 	// -------------------------------------------------------------------------
-	// Dual-candidate reprojection:
-	//   1) Always evaluate 2x2 bilateral-validated surface history.
-	//   2) On flat/normal-mapped planar reflectors (surfaceCurvature < 0.015, roughness < 0.40) under
-	//      translation parallax, also evaluate virtual-point history and pick whichever agrees closer with spatialMean!
+	// Dual-candidate reprojection with exact tangent-plane & reflection-law validation:
+	//   1) Surface history validated by tangent-plane + symmetric depth tolerance.
+	//   2) Planar virtual history validated by tight tangent-plane tolerance (0.5 px);
+	//      ties within 2-sigma Student-t uncertainty are broken deterministically by
+	//      angular reflection lag (lagVirt = 2*dThetaN / thetaLobe vs lagSurf).
 	// -------------------------------------------------------------------------
+	float alpha = max(roughness * roughness, 1e-3);
+	float thetaLobe = max(2.0 * alpha, thetaPx);
+	float dThetaV = asin(clamp(parallaxSin, 0.0, 1.0));
+
 	vec4 history = vec4(0.0);
 	vec4 historySquared = vec4(0.0);
 	float historyTspp = 0.0;
 	float geomWeight = 0.0;
+	vec3 historyNormal = curNormal;
 	bool hasHistory = false;
-	vec2 motion = surfaceMotion;
 	bool usedVirtual = false;
 
 	bool surfInBounds = canReproject && !any(isnan(surfHistGridUV)) &&
@@ -439,94 +564,89 @@ void main()
 	if (surfInBounds)
 	{
 		SampleHistoryBilateral(
-			surfHistGridUV, fullSize, true, previousDepth, depthTolerance, depthFloatPrecision, curNormal,
-			history, historySquared, historyTspp, geomWeight, hasHistory);
+			surfHistGridUV, fullSize, gbSize, true, !emitterMovedDynamically,
+			previousDepth, depthTolerance, depthFloatPrecision, curNormal,
+			planePrevViewPos, planePrevViewN, surfPlaneTol,
+			history, historySquared, historyTspp, geomWeight, historyNormal, hasHistory);
 	}
 
-	if (virtCoordValid && roughness < 0.40 && surfaceCurvature < 0.015)
+	float lagSurf = 0.0;
+	if (dThetaV > 1e-5)
+	{
+		float lobeLag = dThetaV / thetaLobe;
+		if (hasOccluderHit)
+		{
+			float pixelLag = (dThetaV * occluderHitT) / max(distToP * thetaPx, 1e-5);
+			lagSurf = mix(lobeLag, min(lobeLag, pixelLag), hitFrac);
+		}
+		else
+		{
+			lagSurf = lobeLag;
+		}
+	}
+	if (emitterMovedDynamically)
+	{
+		float dThetaNDyn = hasHistory ? acos(clamp(dot(curNormal, historyNormal), 0.0, 1.0)) : 0.0;
+		float dynLag = max((dynObjTexelMotion * thetaPx) / thetaLobe, (2.0 * dThetaNDyn) / thetaLobe);
+		lagSurf = max(lagSurf, dynLag);
+	}
+
+	float lagVirt = 0.0;
+	if (virtCoordValid)
 	{
 		vec4 vHist, vSq;
 		float vTspp, vGeom;
+		vec3 vNormal;
 		bool vValid;
 		SampleHistoryBilateral(
-			virtualHistoryUV, fullSize, false, previousDepth, depthTolerance, depthFloatPrecision, curNormal,
-			vHist, vSq, vTspp, vGeom, vValid);
+			virtualHistoryUV, fullSize, gbSize, false, true,
+			previousDepth, depthTolerance, depthFloatPrecision, curNormal,
+			planePrevViewPos, planePrevViewN, 0.5 * prevPixelWorldSize,
+			vHist, vSq, vTspp, vGeom, vNormal, vValid);
 
 		if (vValid)
 		{
-			// Compare candidates in Reinhard-compressed [0, 1] space so linear HDR sky/sun spikes
-			// cannot destabilize selection or override an accurate surfaceHistory on curved bevels.
-			vec3 hPos = max(history.rgb, vec3(0.0));
-			vec3 vPos = max(vHist.rgb, vec3(0.0));
-			vec3 tmSurf = hPos / (vec3(1.0) + hPos);
-			vec3 tmVirt = vPos / (vec3(1.0) + vPos);
-			float errSurf = hasHistory ? length(tmSurf - spatialTmMean) : 1e6;
-			float errVirt = length(tmVirt - spatialTmMean);
-			// For infinite skybox (!hasSmoothHit) on a planar reflector, virtualHistoryUV is noise-free and exact:
-			// use a bounded 0.22 tonemapped hysteresis margin so 1-frame VNDF noise along high-contrast sky edges
-			// cannot flip pixels back and forth, while curved bevels/rails (errVirt - errSurf ~ 0.5..0.8) stay on surfaceHistory.
+			float dThetaN = acos(clamp(dot(curNormal, vNormal), 0.0, 1.0));
+			float candLagVirt = (2.0 * dThetaN) / thetaLobe;
+			float errSurf = hasHistory ? length(TaaTonemap(history.rgb) - spatialTmMean) : 1e6;
+			float errVirt = length(TaaTonemap(vHist.rgb) - spatialTmMean);
+			// Student-t 2-sigma significance margin: prefer the physically lower-lag candidate unless
+			// the alternative is statistically closer to the current 3x3 neighborhood.
+			float sigMargin = 2.0 * length(spatialTmSigma) + kPerceptualFloor;
 			bool pickVirtual = !hasHistory ||
-				(!hasSmoothHit ? (errVirt <= errSurf + 0.22) : (errVirt < errSurf));
+				((abs(errVirt - errSurf) <= sigMargin) ? (candLagVirt < lagSurf) : (errVirt < errSurf));
 			if (pickVirtual)
 			{
 				history = vHist;
 				historySquared = vSq;
 				historyTspp = vTspp;
 				geomWeight = vGeom;
+				historyNormal = vNormal;
 				hasHistory = true;
-				motion = virtualHistoryUV - uv;
 				usedVirtual = true;
+				lagVirt = candLagVirt;
 			}
 		}
 	}
 
 	// -------------------------------------------------------------------------
-	// Physically-scaled, resolution-independent parallax responsiveness:
-	//   - Static / rigid rotation (parallaxFactor == 0): high accumulation (48..255) -> silky smooth!
-	//   - Virtual-tracked planar reflector (usedVirtual): reflected motion is already compensated -> keep
-	//     smooth accumulation (28 frames) & temporalMean clamping so 2x2 VNDF noise never boils!
-	//   - Non-virtual skybox (!hasSmoothHit) on curved/rough surfaces (e.g. zoom on curved metal): driven by
-	//     true view-vector angular change (parallaxSin) relative to specular lobe width, NOT flat-plane UV shift!
-	//   - Non-virtual finite hits (hasSmoothHit) on curved reflectors: 1080p-normalized pixel parallax drives
-	//     prompt anti-ghosting without collapsing clamping to noisy 1.0-sigma!
+	// Unified MSE-optimal bias-variance temporal memory bound:
+	//   Minimizing MSE(N) = ((N-1)*bias)^2 + sigma_MC^2 / (2N-1) yields N_opt = 1 + (c * sigma_MC / lagRatio)^(2/3).
+	//   - Static / rigid rotation (dThetaV == 0) & flat virtual planes (lagVirt == 0): lagRatio == 0 -> staticMaxFrames.
+	//   - Mirrors (roughFactor == 0): static cap matches the 8-sample TAA Halton cycle; on nonzero parallax N_opt -> 1.
 	// -------------------------------------------------------------------------
-	float resScale = max(float(fullSize.y) / 1080.0, 1.0);
-	vec2 jitterDelta = camera.jitterUV.xy - camera.jitterUV.zw;
-	vec2 unjitteredMotion = motion + jitterDelta;
-	vec2 unjitteredSurfaceMotion = surfaceMotion + jitterDelta;
-	float screenPixelMotion = max(length(unjitteredMotion * vec2(fullSize)), length(unjitteredSurfaceMotion * vec2(fullSize))) / resScale;
-	float reflParallax1080 = reflParallaxPx / resScale;
+	bool isMirror = (roughness <= 0.04);
+	float roughFactor = isMirror ? 0.0 : clamp(roughness / 0.35, 0.0, 1.0);
+	float staticMaxFrames = mix(kTaaHaltonPeriod, 255.0, roughFactor);
 
-	float parallaxFactor = 0.0;
-	if (emitterMovedDynamically)
+	float maxAccumFrames = staticMaxFrames;
+	float lagRatio = usedVirtual ? lagVirt : lagSurf;
+	if (lagRatio > 1e-5)
 	{
-		parallaxFactor = clamp(screenPixelMotion / 2.5, 0.0, 1.0);
-	}
-	else if (!usedVirtual)
-	{
-		if (hasSmoothHit)
-		{
-			float parallaxScalePx = mix(1.5, 5.5, smoothstep(0.04, 0.40, roughness));
-			parallaxFactor = clamp(reflParallax1080 / parallaxScalePx, 0.0, 1.0);
-		}
-		else if (parallaxSin > 0.004)
-		{
-			float lobeAngle = mix(0.05, 0.35, smoothstep(0.04, 0.45, roughness));
-			parallaxFactor = clamp((parallaxSin - 0.004) / lobeAngle, 0.0, 1.0);
-		}
-	}
-
-	float maxAccumFrames = (camera.temporalParameters.x > 0.5)
-		? mix(1.0, 255.0, smoothstep(0.04, 0.35, roughness))
-		: 255.0;
-	if (parallaxFactor > 1e-3)
-	{
-		float minFrames = mix(8.0, 14.0, smoothstep(0.05, 0.40, roughness));
-		maxAccumFrames = min(maxAccumFrames, mix(48.0, minFrames, parallaxFactor));
-	}
-	else if (screenPixelMotion > 0.25)
-	{
-		maxAccumFrames = min(maxAccumFrames, usedVirtual ? 28.0 : 48.0);
+		float mseOptFrames = (roughFactor > 0.0)
+			? (1.0 + pow((kBiasVarianceSNR * roughFactor) / lagRatio, 2.0 / 3.0))
+			: 1.0;
+		maxAccumFrames = min(maxAccumFrames, mseOptFrames);
 	}
 
 	float weight = hasHistory ? geomWeight : 0.0;
@@ -537,46 +657,29 @@ void main()
 	}
 
 	// -------------------------------------------------------------------------
-	// Dual-regime clamping:
-	//   1) Static, rigid rotation, & virtual-tracked planar reflections: recursive tssp > 4 temporalMean box +
-	//      wide 3.2-sigma spatial safety guard during motion.
-	//   2) Untracked curved-surface parallax / dynamic objects: smoothly transition clamp box toward spatialMean
-	//      with >=1.5-sigma radius (>=1.85-sigma guard) so ghosts vanish cleanly without 1-frame 2x2 boiling.
+	// Spatial Student-t variance ray-clipping (via taa/common.h):
+	//   - Static / rigid rotation (lagRatio == 0 && !usedVirtual): pure unbiased Monte Carlo
+	//     accumulation (avoids heavy-tailed 1-spp all-miss 3x3 highlight clipping).
+	//   - Under parallax (lagRatio > 0 or multi-depth virtual reprojection) or dynamic motion:
+	//     continuous [3.0 -> 1.25..2.0]-sigma clipping with proportional tssp decay.
+	//   - Blending remains strictly in linear HDR space to preserve unbiased energy.
 	// -------------------------------------------------------------------------
-	vec4 temporalMean = spatialMean;
-	vec4 temporalVariance = spatialVariance;
-	if (tssp > 4.0)
+	vec4 historyVariance = max(vec4(0.0), historySquared - history * history);
+	if (hasHistory && history.a > 1e-4 && (lagRatio > 1e-4 || usedVirtual || emitterMovedDynamically))
 	{
-		float factor = weight * 0.95;
-		temporalMean = mix(current, history, factor);
-		vec4 temporalSqMean = mix(currentSquared, historySquared, factor);
-		temporalVariance = max(vec4(0.0), temporalSqMean - temporalMean * temporalMean);
-	}
-
-	vec4 clampCenter = mix(temporalMean, spatialMean, parallaxFactor);
-	vec4 clampVar = mix(temporalVariance, spatialVariance, parallaxFactor);
-	float stdDevGamma = mix(1.0, mix(1.8, 1.5, parallaxFactor), step(1e-3, parallaxFactor));
-	float minStdTol = mix(0.05, 0.02, parallaxFactor);
-	vec4 localStdDev = max(stdDevGamma * sqrt(clampVar), vec4(minStdTol));
-	vec4 minColor = max(clampCenter - localStdDev, vec4(0.0));
-	vec4 maxColor = clampCenter + localStdDev;
-
-	// Wide spatial safety guard during screen motion (catches RT<->SSR backend switch & disocclusion streaks).
-	if (screenPixelMotion > 0.25)
-	{
-		float guardGamma = mix(3.2, 1.85, parallaxFactor);
-		vec4 guardRadius = max(guardGamma * spatialStdDev, vec4(mix(0.04, 0.02, parallaxFactor)));
-		minColor = max(minColor, max(spatialMean - guardRadius, vec4(0.0)));
-		maxColor = min(maxColor, spatialMean + guardRadius);
-		if (any(greaterThan(minColor, maxColor)))
+		float minMovingGamma = mix(1.25, 2.0, roughFactor);
+		float gamma = mix(3.0, minMovingGamma, clamp(lagRatio, 0.0, 1.0));
+		vec3 histTm = TaaTonemap(history.rgb);
+		vec3 extent = max(gamma * spatialTmSigma, vec3(kPerceptualFloor));
+		vec3 clippedTm = TaaClipHistory(histTm, spatialTmMean - extent, spatialTmMean + extent);
+		vec3 clipDiff = histTm - clippedTm;
+		if (dot(clipDiff, clipDiff) > 1e-10)
 		{
-			minColor = max(spatialMean - guardRadius, vec4(0.0));
-			maxColor = spatialMean + guardRadius;
+			history.rgb = min(TaaInvTonemap(clippedTm), vec3(kMaxHalfMoment));
+			float clipDist = length(clipDiff) / (length(spatialTmSigma) + kPerceptualFloor);
+			tssp = max(1.0, tssp / (1.0 + clipDist));
 		}
 	}
-
-	vec4 historyVariance = max(vec4(0.0), historySquared - history * history);
-	history = clamp(history, minColor, maxColor);
 	historySquared = vec4(min(historyVariance.rgb + SafeSquaredRGB(history.rgb), vec3(kMaxHalfMoment)), history.a * history.a);
 
 	const float minSmoothingFactor = 0.008;

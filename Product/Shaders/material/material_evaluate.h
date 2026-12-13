@@ -35,9 +35,11 @@ MaterialSurface EvaluatePBRMaterialCore(
 		surface.opacity = params.baseColorFactor.a;
 	}
 
+	float normalLength = 1.0;
 	if (inputData.hasTangentBasis && samples.hasNormal)
 	{
 		vec3 normalmap = 2.0 * samples.normalSample.rgb - vec3(1.0);
+		normalLength = clamp(length(normalmap), 0.0, 1.0);
 		surface.normal = normalize(
 			inputData.tangent * normalmap.r +
 			inputData.bitangent * normalmap.g +
@@ -89,6 +91,16 @@ MaterialSurface EvaluatePBRMaterialCore(
 	}
 
 	surface.roughness = clamp(surface.roughness, MATERIAL_MIN_ROUGHNESS, 1.0);
+
+	// Online Toksvig specular AA from mip-filtered normal map shortening (0.01 deadzone avoids 8-bit UNORM quantization).
+	if (normalLength < 0.99)
+	{
+		float normalLoss = 0.99 - normalLength;
+		float toksvigAlpha2 = min(normalLoss / max(normalLength, 1e-4), 0.18);
+		float alpha = surface.roughness * surface.roughness;
+		float filteredAlpha2 = clamp(alpha * alpha + toksvigAlpha2, 0.0, 1.0);
+		surface.roughness = clamp(sqrt(sqrt(filteredAlpha2)), MATERIAL_MIN_ROUGHNESS, 1.0);
+	}
 
 	if (samples.hasEmissive)
 	{

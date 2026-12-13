@@ -194,7 +194,8 @@ void main()
 	float sumHitTWeight = 0.0;
 
 	float maxPBRLod = max(reuseParams.roughnessParams.x, 0.0);
-	float envPrefilterBlend = (maxPBRLod > 0.0) ? smoothstep(0.12, 0.35, roughness) : 0.0;
+	// Align split-sum SpecularIrradianceMap pre-integration with reflection_raygen.comp's r > 0.04 stochastic VNDF turn-on.
+	float envPrefilterBlend = (maxPBRLod > 0.0) ? smoothstep(0.04, 0.08, roughness) : 0.0;
 	bool hasPrefilteredEnv = false;
 	vec3 prefilteredEnvLi = vec3(0.0);
 
@@ -357,7 +358,9 @@ void main()
 	}
 
 	float finalCoverage = resolvedConfidence;
-	float representativeHitT = (sumHitTWeight > 1e-6) ? (sumHitT / sumHitTWeight) : 0.0;
+	float representativeHitT = (sumHitTWeight > 1e-6 && sumHitTWeight >= 0.5 * sumWeight)
+		? (sumHitT / sumHitTWeight)
+		: 0.0;
 
 	imageStore(OutResolvedColor, fullCoord, vec4(resolvedLi, finalCoverage));
 	imageStore(OutResolvedHitInfo, fullCoord, EncodeResolvedHitT(representativeHitT));
