@@ -27,6 +27,7 @@ protected:
 	IKPipelinePtr m_DrawSceneColorPipeline;
 	IKPipelinePtr m_DrawProcessResultPipeline;
 	IKPipelinePtr m_DrawFinalPipeline;
+	IKFrameBufferPtr m_BoundProcessResultTarget;
 
 	KShaderRef m_QuadVS;
 	KShaderRef m_DeferredLightingFS;
@@ -65,7 +66,7 @@ public:
 	void CopyOpaqueColor(KRHICommandList& commandList);
 	void ForwardTransprant(KRHICommandList& commandList, const std::vector<IKEntity*>& cullRes);
 	void SkyPass(KRHICommandList& commandList);
-	void PostProcessResult(KRHICommandList& commandList);
+	void PostProcessResult(KRHICommandList& commandList, IKRenderTargetPtr processResult = nullptr);
 	void DebugObject(KRHICommandList& commandList, const std::vector<IKEntity*>& cullRes, bool stableDepth = false);
 	void Foreground(KRHICommandList& commandList, bool stableDepth = false);
 	void EmptyAO(KRHICommandList& commandList);

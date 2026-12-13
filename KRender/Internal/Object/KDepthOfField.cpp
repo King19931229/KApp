@@ -1700,9 +1700,11 @@ bool KDepthOfField::Execute(KRHICommandList& commandList, IKRenderTargetPtr scen
 		InitializeReadOnly(m_HorizontalColorMean);
 		m_ColorMeanNeedsInitialTransition = false;
 	}
+	const PipelineStages finalReadStages = PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER;
 	if (m_FinalNeedsInitialTransition)
 	{
-		InitializeReadOnly(m_Final);
+		commandList.Transition(m_Final->GetFrameBuffer(), PIPELINE_STAGE_TOP_OF_PIPE, finalReadStages,
+			IMAGE_LAYOUT_UNDEFINED, IMAGE_LAYOUT_SHADER_READ_ONLY);
 		m_FinalNeedsInitialTransition = false;
 	}
 	if (m_NearTileCoC && m_TileNeedsInitialTransition)
@@ -1868,9 +1870,11 @@ bool KDepthOfField::Execute(KRHICommandList& commandList, IKRenderTargetPtr scen
 		ToReadOnly(m_FarColor);
 	}
 
-	ToColorAttachment(m_Final);
+	commandList.Transition(m_Final->GetFrameBuffer(), finalReadStages,
+		PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_COLOR_ATTACHMENT);
 	DrawPass("DOF_Composite", m_CompositePass, m_CompositePipeline, true);
-	ToReadOnly(m_Final);
+	commandList.Transition(m_Final->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+		finalReadStages, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
 
 	commandList.Transition(KRenderGlobal::GBuffer.GetSceneColor()->GetFrameBuffer(),
 		sceneReadStages, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,

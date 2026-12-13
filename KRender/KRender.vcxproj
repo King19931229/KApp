@@ -113,6 +113,7 @@
     <ClInclude Include="Internal\Manager\KTextureManager.h" />
     <ClInclude Include="Internal\Object\KABufferDepthPeeling.h" />
     <ClInclude Include="Internal\Object\KDepthOfField.h" />
+    <ClInclude Include="Internal\Object\KHDRPostProcess.h" />
     <ClInclude Include="Internal\Object\KTemporalAntiAliasing.h" />
     <ClInclude Include="Internal\Render\KViewFrameState.h" />
     <ClInclude Include="Internal\Object\KDepthPeeling.h" />
@@ -255,6 +256,7 @@
     <ClCompile Include="Internal\Manager\KTextureManager.cpp" />
     <ClCompile Include="Internal\Object\KABufferDepthPeeling.cpp" />
     <ClCompile Include="Internal\Object\KDepthOfField.cpp" />
+    <ClCompile Include="Internal\Object\KHDRPostProcess.cpp" />
     <ClCompile Include="Internal\Object\KTemporalAntiAliasing.cpp" />
     <ClCompile Include="Internal\Object\KDepthPeeling.cpp" />
     <ClCompile Include="Internal\Object\KGBuffer.cpp" />

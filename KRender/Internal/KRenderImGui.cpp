@@ -12,6 +12,7 @@ const char* KRenderImGui::SettingMenuName[] =
 	"Reflection",
 	"TAA",
 	"DOF",
+	"HDR",
 	"RTAO",
 	"SVOGI",
 	"ClipmapGI",
@@ -405,6 +406,52 @@ void KRenderImGui::Run()
 			ImGui::SliderFloat("FocalLength", &KRenderGlobal::DepthOfField.GetFocalLength(), 1.0f, 50.0f);
 			ImGui::SliderFloat("FocusDistance", &KRenderGlobal::DepthOfField.GetFocusDistance(), 1.0f, 5000.0f);
 
+			ImGui::End();
+		}
+
+		if (m_SettingMenuEnable[HDR])
+		{
+			ImGui::Begin(SettingMenuName[HDR], nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+			auto& hdr = KRenderGlobal::HDRPostProcess;
+			ImGui::Checkbox("Enable", &hdr.GetEnable());
+			ImGui::Combo("ToneMap", &hdr.GetToneMapOperator(), "Linear Bypass\0ACES Fitted\0AgX\0PBR Neutral\0Reinhard\0");
+			ImGui::SliderFloat("Exposure Bias (EV)", &hdr.GetExposureBiasEV(), -6.0f, 6.0f);
+			ImGui::Checkbox("sRGB Encode", &hdr.GetEncodeSRGB());
+			ImGui::SameLine();
+			ImGui::Checkbox("8-bit Dither", &hdr.GetDitherEnable());
+
+			ImGui::Separator();
+			ImGui::Checkbox("Auto Exposure (Log-Average)", &hdr.GetAutoExposureEnable());
+			if (hdr.GetAutoExposureEnable())
+			{
+				ImGui::SliderFloat("Key Value", &hdr.GetKeyValue(), 0.04f, 0.50f);
+				ImGui::SliderFloat("Min Log2 Lum", &hdr.GetMinLogLum(), -12.0f, 0.0f);
+				ImGui::SliderFloat("Max Log2 Lum", &hdr.GetMaxLogLum(), 0.0f, 14.0f);
+				ImGui::SliderFloat("Min EV", &hdr.GetMinEV(), -8.0f, 0.0f);
+				ImGui::SliderFloat("Max EV", &hdr.GetMaxEV(), 0.0f, 8.0f);
+				ImGui::SliderFloat("Center Weight", &hdr.GetCenterWeight(), 0.0f, 1.0f);
+				ImGui::SliderFloat("Speed Up", &hdr.GetSpeedUp(), 0.1f, 12.0f);
+				ImGui::SliderFloat("Speed Down", &hdr.GetSpeedDown(), 0.1f, 12.0f);
+				if (ImGui::Button("Snap Exposure"))
+				{
+					hdr.InvalidateExposureHistory();
+				}
+			}
+
+			ImGui::Separator();
+			ImGui::Checkbox("RCAS Sharpen", &hdr.GetRcasEnable());
+			if (hdr.GetRcasEnable())
+			{
+				ImGui::SliderFloat("RCAS Sharpness", &hdr.GetRcasSharpness(), 0.0f, 1.0f);
+			}
+
+			ImGui::Separator();
+			ImGui::Combo("Diagnostic", &hdr.GetDebugView(), "Final\0Split A/B (Legacy | HDR)\0Clipped Heatmap (>1.0)\0Exposure Meter\0");
+			if (hdr.GetDebugView() == KHDRPostProcess::DV_SPLIT_AB)
+			{
+				ImGui::SliderFloat("Split X", &hdr.GetSplitPosition(), 0.0f, 1.0f);
+			}
+			ImGui::TextDisabled("%s", hdr.GetStatus().c_str());
 			ImGui::End();
 		}
 

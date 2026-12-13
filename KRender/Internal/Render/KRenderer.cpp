@@ -326,6 +326,7 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 		KRenderGlobal::DeferredRenderer.ForwardTransprant(m_RHICommandList, cullRes);
 
 		//
+		bool hdrExecuted = false;
 		{
 			KScopedDrawStatsStage statsStage(m_RHICommandList, postProcessStage);
 			if (m_ViewFrame.taaActive)
@@ -336,8 +337,18 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 				m_ViewFrame.taaActive ? KRenderGlobal::TemporalAntiAliasing.GetFinal() : nullptr,
 				m_ViewFrame.taaActive ? KRenderGlobal::TemporalAntiAliasing.GetDepth() : nullptr);
 			KRenderGlobal::DepthOfField.SetFrameCompletionFence(presentFence);
+			const bool hdrDebugBypass =
+				(KRenderGlobal::DeferredRenderer.GetDebugOption() != DRD_NONE) ||
+				(KRenderGlobal::DepthOfField.GetDebugView() != KDepthOfField::DV_FINAL);
+			hdrExecuted = KRenderGlobal::HDRPostProcess.Execute(m_RHICommandList,
+				KRenderGlobal::DepthOfField.GetFinal(),
+				m_ViewFrame,
+				mainView,
+				hdrDebugBypass);
+			KRenderGlobal::HDRPostProcess.SetFrameCompletionFence(presentFence);
 		}
-		KRenderGlobal::DeferredRenderer.PostProcessResult(m_RHICommandList);
+		KRenderGlobal::DeferredRenderer.PostProcessResult(m_RHICommandList,
+			hdrExecuted ? KRenderGlobal::HDRPostProcess.GetFinal() : KRenderGlobal::DepthOfField.GetFinal());
 
 		if (m_ViewFrame.taaActive)
 		{
@@ -431,6 +442,7 @@ bool KRenderer::Init(const KRendererInitContext& initContext)
 
 	KRenderGlobal::TemporalAntiAliasing.Init(width, height);
 	KRenderGlobal::DepthOfField.Init(width, height, 0.5f);
+	KRenderGlobal::HDRPostProcess.Init(width, height);
 
 	KRenderGlobal::DeferredRenderer.Init(camera, width, height);
 
@@ -579,6 +591,7 @@ bool KRenderer::UnInit()
 	KRenderGlobal::Voxilzer.UnInit();
 	KRenderGlobal::ClipmapVoxilzer.UnInit();
 	KRenderGlobal::VolumetricFog.UnInit();
+	KRenderGlobal::HDRPostProcess.UnInit();
 	KRenderGlobal::DepthOfField.UnInit();
 	KRenderGlobal::TemporalAntiAliasing.UnInit();
 	m_TemporalViews.clear();
@@ -695,6 +708,7 @@ void KRenderer::InvalidateTemporalHistory()
 {
 	for (auto& view : m_TemporalViews) view.second.Invalidate();
 	KRenderGlobal::TemporalAntiAliasing.InvalidateHistory();
+	KRenderGlobal::HDRPostProcess.InvalidateExposureHistory();
 	KRenderGlobal::RTAO.InvalidateHistory();
 	m_CameraOutdate = true;
 }
@@ -729,6 +743,10 @@ bool KRenderer::UpdateCamera()
 	{
 		KRenderGlobal::RTAO.InvalidateHistory();
 		KRenderGlobal::DepthOfField.NotifyCameraCut(m_Camera);
+		if (mainView)
+		{
+			KRenderGlobal::HDRPostProcess.InvalidateExposureHistory();
+		}
 		KRenderGlobal::VolumetricFog.InvalidateHistory();
 	}
 	m_PrevViewProj = m_ViewFrame.camera.VIEW_PROJ;
@@ -777,6 +795,8 @@ void KRenderer::OnSwapChainRecreate(uint32_t width, uint32_t height)
 	KRenderGlobal::HiZBuffer.Resize(width, height);
 	KRenderGlobal::HiZOcclusion.Resize();
 	KRenderGlobal::TemporalAntiAliasing.Resize(width, height);
+	KRenderGlobal::DepthOfField.Resize(width, height);
+	KRenderGlobal::HDRPostProcess.Resize(width, height);
 	KRenderGlobal::DeferredRenderer.Resize(width, height);
 	if (KRenderGlobal::GIMethod == KRenderGlobal::SVO_GI)
 	{
@@ -788,7 +808,6 @@ void KRenderer::OnSwapChainRecreate(uint32_t width, uint32_t height)
 	}
 	KRenderGlobal::VolumetricFog.Resize(width, height);
 	KRenderGlobal::ScreenSpaceReflection.Resize(width, height);
-	KRenderGlobal::DepthOfField.Resize(width, height);
 	KRenderGlobal::RTAO.Resize(width, height);
 	KRenderGlobal::RayTraceManager.Resize(width, height);
 	KRenderGlobal::VirtualTextureManager.Resize(width, height);
@@ -804,6 +823,7 @@ bool KRenderer::Update()
 {
 	KRenderGlobal::TemporalAntiAliasing.ApplySettings();
 	KRenderGlobal::DepthOfField.ApplySettings();
+	KRenderGlobal::HDRPostProcess.ApplySettings();
 	if (m_PrevPeelingMethod != GetActiveDepthPeelingMethod())
 	{
 		FLUSH_INFLIGHT_RENDER_JOB();

@@ -537,6 +537,9 @@
     <ClInclude Include="Internal\Object\KWorldDiffuseGICache.h">
       <Filter>Internal\Object</Filter>
     </ClInclude>
+    <ClInclude Include="Internal\Object\KHDRPostProcess.h">
+      <Filter>Internal\Object</Filter>
+    </ClInclude>
     <ClInclude Include="Internal\Object\KTemporalAntiAliasing.h"><Filter>Internal\Object</Filter></ClInclude>
     <ClInclude Include="Internal\Render\KViewFrameState.h"><Filter>Internal\Render</Filter></ClInclude>
     <ClInclude Include="Internal\Object\KDepthOfField.h">
@@ -942,6 +945,9 @@
       <Filter>Internal\Object</Filter>
     </ClCompile>
     <ClCompile Include="Internal\Object\KWorldDiffuseGICache.cpp">
+      <Filter>Internal\Object</Filter>
+    </ClCompile>
+    <ClCompile Include="Internal\Object\KHDRPostProcess.cpp">
       <Filter>Internal\Object</Filter>
     </ClCompile>
     <ClCompile Include="Internal\Object\KTemporalAntiAliasing.cpp"><Filter>Internal\Object</Filter></ClCompile>

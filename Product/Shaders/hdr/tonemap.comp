@@ -1,0 +1,162 @@
+#include "hdr/hdr_config.h"
+#include "hdr/common.h"
+
+layout(local_size_x = HDR_GROUP_X, local_size_y = HDR_GROUP_Y, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D InputColor;
+layout(std430, binding = 1) readonly buffer ExposureStateBuffer
+{
+	vec4 exposureData;
+};
+layout(binding = 2, rgba16f) uniform writeonly image2D OutputColor;
+layout(std140, binding = 3) uniform ToneMapParams
+{
+	vec4 exposureParams; // x: manualExposure, y: useAutoExposure (0/1), z: framePhase, w: splitX
+	uvec4 modeParams;    // x: operatorId, y: encodeSRGB (0/1), z: applyDither (0/1), w: debugView
+	vec4 debugParams;    // x: minEV, y: maxEV, z: minLogLum, w: maxLogLum
+} params;
+
+vec3 ApplyToneMap(vec3 color, uint op)
+{
+	if (op == uint(HDR_TONEMAP_ACES_FITTED)) return HdrToneMapACESFitted(color);
+	if (op == uint(HDR_TONEMAP_AGX)) return HdrToneMapAgX(color);
+	if (op == uint(HDR_TONEMAP_PBR_NEUTRAL)) return HdrToneMapPBRNeutral(color);
+	if (op == uint(HDR_TONEMAP_REINHARD)) return HdrToneMapReinhard(color);
+	return clamp(max(color, vec3(0.0)), vec3(0.0), vec3(1.0));
+}
+
+vec3 HeatmapColor(float t)
+{
+	t = clamp(t, 0.0, 1.0);
+	vec3 c0 = vec3(1.0, 0.95, 0.15);
+	vec3 c1 = vec3(1.0, 0.45, 0.05);
+	vec3 c2 = vec3(0.95, 0.05, 0.45);
+	return (t < 0.5) ? mix(c0, c1, t * 2.0) : mix(c1, c2, (t - 0.5) * 2.0);
+}
+
+void main()
+{
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 size = imageSize(OutputColor);
+	if (pixel.x >= size.x || pixel.y >= size.y) return;
+
+	ivec2 srcMax = max(textureSize(InputColor, 0) - ivec2(1), ivec2(0));
+	vec4 raw = texelFetch(InputColor, min(pixel, srcMax), 0);
+	uint op = params.modeParams.x;
+	uint encodeSRGB = params.modeParams.y;
+	uint applyDither = params.modeParams.z;
+	uint debugView = params.modeParams.w;
+
+	// Exact passthrough path when HDR output is disabled or deferred debug view is active.
+	if (op == uint(HDR_TONEMAP_BYPASS) && encodeSRGB == 0u && applyDither == 0u &&
+		debugView == uint(HDR_DEBUG_FINAL) && params.exposureParams.y < 0.5 &&
+		abs(params.exposureParams.x - 1.0) < 1e-6)
+	{
+		imageStore(OutputColor, pixel, raw);
+		return;
+	}
+
+	bool rawFinite = HdrFinite(raw.rgb);
+	vec3 hdr = HdrSafeColor(raw.rgb);
+	float autoExposure = (params.exposureParams.y > 0.5 && exposureData.w > 0.5 && HdrFinite(exposureData.x))
+		? exposureData.x
+		: 1.0;
+	float totalExposure = autoExposure * params.exposureParams.x;
+	vec3 exposed = hdr * totalExposure;
+
+	vec3 mapped = ApplyToneMap(exposed, op);
+	vec3 display = (encodeSRGB != 0u) ? HdrLinearToSRGB(mapped) : mapped;
+	bool allowDither = (applyDither != 0u);
+
+	if (debugView == uint(HDR_DEBUG_SPLIT_AB))
+	{
+		int splitPixel = int(round(clamp(params.exposureParams.w, 0.0, 1.0) * float(size.x)));
+		if (pixel.x == splitPixel)
+		{
+			display = vec3(1.0, 0.9, 0.2);
+			allowDither = false;
+		}
+		else if (pixel.x < splitPixel)
+		{
+			display = clamp(hdr, vec3(0.0), vec3(1.0));
+			allowDither = false;
+		}
+	}
+	else if (debugView == uint(HDR_DEBUG_CLIPPED_HEATMAP))
+	{
+		if (!rawFinite)
+		{
+			display = vec3(0.0, 1.0, 1.0);
+		}
+		else
+		{
+			float peak = max(exposed.r, max(exposed.g, exposed.b));
+			if (peak > 1.0)
+			{
+				float stopsAbove = log2(peak) / 5.0; // 1.0 -> 32.0 maps to [0, 1]
+				display = HeatmapColor(stopsAbove);
+			}
+			else
+			{
+				float gray = HdrLuminance(display) * 0.45;
+				display = vec3(gray);
+			}
+		}
+	}
+	else if (debugView == uint(HDR_DEBUG_EXPOSURE_METER))
+	{
+		// Bottom-left compact HUD showing log2 luminance (bar 0) and adapted EV (bar 1).
+		int barX0 = 16;
+		int barW = clamp(size.x / 4, 96, 320);
+		int barH = 12;
+		int gap = 6;
+		int bar0Y0 = size.y - 16 - barH * 2 - gap;
+		int bar1Y0 = size.y - 16 - barH;
+
+		bool inBg = pixel.x >= barX0 - 6 && pixel.x < barX0 + barW + 6 &&
+			pixel.y >= bar0Y0 - 6 && pixel.y < bar1Y0 + barH + 6;
+		if (inBg)
+		{
+			allowDither = false;
+			display *= 0.25;
+			if (pixel.x >= barX0 && pixel.x < barX0 + barW)
+			{
+				float t = float(pixel.x - barX0) / float(max(barW - 1, 1));
+				if (pixel.y >= bar0Y0 && pixel.y < bar0Y0 + barH)
+				{
+					display = vec3(0.15, 0.18, 0.22);
+					bool autoActive = params.exposureParams.y > 0.5 && exposureData.w > 0.5;
+					if (autoActive)
+					{
+						float minLog = params.debugParams.z;
+						float maxLog = max(params.debugParams.w, minLog + 1e-3);
+						float adaptedLog = (HdrFinite(exposureData.y) && exposureData.y > 0.0) ? log2(exposureData.y) : minLog;
+						float targetLog = (HdrFinite(exposureData.z) && exposureData.z > 0.0) ? log2(exposureData.z) : minLog;
+						float ta = clamp((adaptedLog - minLog) / (maxLog - minLog), 0.0, 1.0);
+						float tt = clamp((targetLog - minLog) / (maxLog - minLog), 0.0, 1.0);
+						if (t <= ta) display = vec3(0.2, 0.65, 0.35);
+						if (abs(t - tt) <= 1.5 / float(barW)) display = vec3(1.0, 0.9, 0.2);
+					}
+				}
+				else if (pixel.y >= bar1Y0 && pixel.y < bar1Y0 + barH)
+				{
+					display = vec3(0.15, 0.18, 0.22);
+					float minEV = params.debugParams.x;
+					float maxEV = max(params.debugParams.y, minEV + 1e-3);
+					float curEV = log2(max(totalExposure, 1e-6));
+					float te = clamp((curEV - minEV) / (maxEV - minEV), 0.0, 1.0);
+					float zeroT = clamp((0.0 - minEV) / (maxEV - minEV), 0.0, 1.0);
+					if (t <= te) display = vec3(0.25, 0.6, 0.95);
+					if (abs(t - zeroT) <= 1.0 / float(barW)) display = vec3(0.95, 0.95, 0.95);
+				}
+			}
+		}
+	}
+
+	if (allowDither)
+	{
+		display = HdrApplyDither(display, vec2(pixel), params.exposureParams.z);
+	}
+
+	imageStore(OutputColor, pixel, vec4(display, 1.0));
+}

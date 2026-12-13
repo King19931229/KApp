@@ -10,6 +10,7 @@ public:
 		SSR,
 		TAA,
 		DOF,
+		HDR,
 		RTAO,
 		SVO_GI,
 		CLIPMAP_GI,

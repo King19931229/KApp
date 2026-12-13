@@ -102,6 +102,7 @@ void KDeferredRenderer::UnInit()
 	SAFE_UNINIT(m_DrawSceneColorPipeline);
 	SAFE_UNINIT(m_DrawProcessResultPipeline);
 	SAFE_UNINIT(m_DrawFinalPipeline);
+	m_BoundProcessResultTarget.reset();
 
 	SAFE_UNINIT(m_EmptyAORenderPass);
 	SAFE_UNINIT(m_ClearTemporalReactivePass);
@@ -426,9 +427,16 @@ void KDeferredRenderer::RecreatePipeline()
 		pipeline->SetDepthFunc(CF_LESS_OR_EQUAL, true, true);
 
 		// TODO PostProcessMgr
-		pipeline->SetSampler(SHADER_BINDING_TEXTURE0, KRenderGlobal::DepthOfField.GetFinal()->GetFrameBuffer(), KRenderGlobal::GBuffer.GetSampler(), true);
+		IKRenderTargetPtr processResult = KRenderGlobal::HDRPostProcess.IsReady()
+			? KRenderGlobal::HDRPostProcess.GetFinal()
+			: KRenderGlobal::DepthOfField.GetFinal();
+		m_BoundProcessResultTarget = processResult ? processResult->GetFrameBuffer() : nullptr;
+		if (m_BoundProcessResultTarget)
+		{
+			pipeline->SetSampler(SHADER_BINDING_TEXTURE0, m_BoundProcessResultTarget, KRenderGlobal::GBuffer.GetSampler(), true);
+		}
 
-		pipeline->SetDebugName("DrawFinalPipeline");
+		pipeline->SetDebugName("DrawProcessResultPipeline");
 		pipeline->Init();
 	}
 
@@ -733,8 +741,21 @@ void KDeferredRenderer::SkyPass(KRHICommandList& commandList)
 	commandList.EndDebugMarker();
 }
 
-void KDeferredRenderer::PostProcessResult(KRHICommandList& commandList)
+void KDeferredRenderer::PostProcessResult(KRHICommandList& commandList, IKRenderTargetPtr processResult)
 {
+	IKRenderTargetPtr activeResult = processResult ? processResult : KRenderGlobal::DepthOfField.GetFinal();
+	IKFrameBufferPtr activeFB = activeResult ? activeResult->GetFrameBuffer() : nullptr;
+	if (activeFB && activeFB != m_BoundProcessResultTarget)
+	{
+		m_BoundProcessResultTarget = activeFB;
+		commandList.AddLowLevelRenderJob([pipeline = m_DrawProcessResultPipeline,
+			target = activeFB,
+			sampler = KRenderGlobal::GBuffer.GetSampler()](IKCommandBufferPtr)
+		{
+			if (pipeline) pipeline->SetSampler(SHADER_BINDING_TEXTURE0, target, sampler, true);
+		});
+	}
+
 	commandList.Transition(KRenderGlobal::GBuffer.GetSceneColor()->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
 
 	commandList.BeginDebugMarker(GDeferredRenderStageDescription[DRS_STATE_POSTPROCESS_RESULT].debugMarker, glm::vec4(1));

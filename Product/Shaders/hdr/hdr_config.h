@@ -1,0 +1,20 @@
+#ifndef HDR_CONFIG_H
+#define HDR_CONFIG_H
+
+// Shared by CPU dispatch and GLSL compute shaders.
+#define HDR_GROUP_X 16
+#define HDR_GROUP_Y 16
+#define HDR_ADAPT_GROUP_SIZE 256
+
+#define HDR_TONEMAP_BYPASS 0
+#define HDR_TONEMAP_ACES_FITTED 1
+#define HDR_TONEMAP_AGX 2
+#define HDR_TONEMAP_PBR_NEUTRAL 3
+#define HDR_TONEMAP_REINHARD 4
+
+#define HDR_DEBUG_FINAL 0
+#define HDR_DEBUG_SPLIT_AB 1
+#define HDR_DEBUG_CLIPPED_HEATMAP 2
+#define HDR_DEBUG_EXPOSURE_METER 3
+
+#endif

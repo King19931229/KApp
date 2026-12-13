@@ -43,6 +43,7 @@ namespace KRenderGlobal
 	KScreenSpaceReflection ScreenSpaceReflection;
 	KWorldDiffuseGICache WorldDiffuseGICache;
 	KDepthOfField DepthOfField;
+	KHDRPostProcess HDRPostProcess;
 	KTemporalAntiAliasing TemporalAntiAliasing;
 
 	KQuadDataProvider QuadDataProvider;

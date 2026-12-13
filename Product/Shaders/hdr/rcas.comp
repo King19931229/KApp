@@ -1,0 +1,80 @@
+#include "hdr/hdr_config.h"
+#include "hdr/common.h"
+
+layout(local_size_x = HDR_GROUP_X, local_size_y = HDR_GROUP_Y, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D InputColor;
+layout(binding = 1, rgba16f) uniform writeonly image2D OutputColor;
+layout(std140, binding = 2) uniform RcasParams
+{
+	vec4 sharpenParams; // x: sharpness [0, 1], y: applyDither (0/1), z: framePhase, w: unused
+} params;
+
+const int RCAS_TILE_W = HDR_GROUP_X + 2;
+const int RCAS_TILE_H = HDR_GROUP_Y + 2;
+const int RCAS_TILE_PIXELS = RCAS_TILE_W * RCAS_TILE_H;
+shared vec3 s_Tile[RCAS_TILE_PIXELS];
+
+float RcasLuma(vec3 c)
+{
+	return 0.5 * c.g + 0.25 * (c.r + c.b);
+}
+
+void main()
+{
+	ivec2 size = imageSize(OutputColor);
+	ivec2 tileOrigin = ivec2(gl_WorkGroupID.xy) * ivec2(HDR_GROUP_X, HDR_GROUP_Y) - ivec2(1);
+
+	for (uint idx = gl_LocalInvocationIndex; idx < uint(RCAS_TILE_PIXELS); idx += uint(HDR_GROUP_X * HDR_GROUP_Y))
+	{
+		ivec2 local = ivec2(int(idx) % RCAS_TILE_W, int(idx) / RCAS_TILE_W);
+		ivec2 p = clamp(tileOrigin + local, ivec2(0), size - ivec2(1));
+		s_Tile[idx] = clamp(HdrSafeColor(texelFetch(InputColor, p, 0).rgb), vec3(0.0), vec3(1.0));
+	}
+	barrier();
+
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	if (pixel.x >= size.x || pixel.y >= size.y) return;
+
+	ivec2 lc = ivec2(gl_LocalInvocationID.xy) + ivec2(1);
+	vec3 e = s_Tile[lc.y * RCAS_TILE_W + lc.x];
+	vec3 b = s_Tile[(lc.y - 1) * RCAS_TILE_W + lc.x];
+	vec3 d = s_Tile[lc.y * RCAS_TILE_W + (lc.x - 1)];
+	vec3 f = s_Tile[lc.y * RCAS_TILE_W + (lc.x + 1)];
+	vec3 h = s_Tile[(lc.y + 1) * RCAS_TILE_W + lc.x];
+
+	float sharpness = clamp(params.sharpenParams.x, 0.0, 1.0);
+	vec3 result = e;
+
+	if (sharpness > 0.0)
+	{
+		vec3 mn4 = min(min(b, d), min(f, h));
+		vec3 mx4 = max(max(b, d), max(f, h));
+
+		// Maximum negative lobe weight that keeps output strictly within [0, 1] without overshoot.
+		vec3 limitMin = -min(mn4, e) / max(4.0 * mx4, vec3(1e-5));
+		vec3 limitMax = -(vec3(1.0) - max(mx4, e)) / max(4.0 * (vec3(1.0) - mn4), vec3(1e-5));
+		vec3 lobeRGB = max(limitMin, limitMax);
+		float lobe = max(-0.1875, min(max(lobeRGB.r, max(lobeRGB.g, lobeRGB.b)), 0.0));
+
+		// Single-pixel noise suppression per RCAS.
+		float bL = RcasLuma(b);
+		float dL = RcasLuma(d);
+		float eL = RcasLuma(e);
+		float fL = RcasLuma(f);
+		float hL = RcasLuma(h);
+		float nz = 0.25 * (bL + dL + fL + hL) - eL;
+		float rangeL = max(max(max(bL, dL), max(fL, hL)), eL) - min(min(min(bL, dL), min(fL, hL)), eL);
+		float noiseAtten = 1.0 - 0.5 * clamp(abs(nz) / max(rangeL, 1e-5), 0.0, 1.0);
+
+		float w = lobe * sharpness * noiseAtten;
+		result = clamp((e + w * (b + d + f + h)) / (1.0 + 4.0 * w), vec3(0.0), vec3(1.0));
+	}
+
+	if (params.sharpenParams.y > 0.5)
+	{
+		result = HdrApplyDither(result, vec2(pixel), params.sharpenParams.z);
+	}
+
+	imageStore(OutputColor, pixel, vec4(result, 1.0));
+}

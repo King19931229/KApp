@@ -1,0 +1,92 @@
+#include "hdr/hdr_config.h"
+#include "hdr/common.h"
+
+layout(local_size_x = HDR_ADAPT_GROUP_SIZE, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) readonly buffer ReduceBuffer
+{
+	vec2 groupSums[];
+};
+layout(std430, binding = 1) buffer ExposureStateBuffer
+{
+	// x: adaptedExposure, y: adaptedLuminance, z: targetLuminance, w: validFlag
+	vec4 exposureData;
+};
+layout(std140, binding = 2) uniform AdaptParams
+{
+	vec4 timingParams; // x: dt, y: speedUp, z: speedDown, w: keyValue
+	vec4 clampParams;  // x: minEV, y: maxEV, z: minLogLum, w: maxLogLum
+	uvec4 countParams; // x: groupCount, y: resetHistory, z: unused, w: unused
+} params;
+
+shared float s_LogLum[HDR_ADAPT_GROUP_SIZE];
+shared float s_Weight[HDR_ADAPT_GROUP_SIZE];
+
+void main()
+{
+	uint lid = gl_LocalInvocationIndex;
+	uint count = params.countParams.x;
+
+	float localLog = 0.0;
+	float localWeight = 0.0;
+	for (uint i = lid; i < count; i += uint(HDR_ADAPT_GROUP_SIZE))
+	{
+		vec2 entry = groupSums[i];
+		if (HdrFinite(entry) && entry.y > 0.0)
+		{
+			localLog += entry.x;
+			localWeight += entry.y;
+		}
+	}
+
+	s_LogLum[lid] = localLog;
+	s_Weight[lid] = localWeight;
+	barrier();
+
+	for (uint stride = uint(HDR_ADAPT_GROUP_SIZE) >> 1; stride > 0u; stride >>= 1)
+	{
+		if (lid < stride)
+		{
+			s_LogLum[lid] += s_LogLum[lid + stride];
+			s_Weight[lid] += s_Weight[lid + stride];
+		}
+		barrier();
+	}
+
+	if (lid == 0u)
+	{
+		float dt = max(params.timingParams.x, 0.0);
+		float speedUp = max(params.timingParams.y, 0.0);
+		float speedDown = max(params.timingParams.z, 0.0);
+		float keyValue = max(params.timingParams.w, 1e-4);
+
+		float minEV = params.clampParams.x;
+		float maxEV = max(params.clampParams.y, minEV);
+		float minLogLum = params.clampParams.z;
+		float maxLogLum = max(params.clampParams.w, minLogLum);
+
+		float totalWeight = s_Weight[0];
+		float avgLogLum = (totalWeight > 1e-6)
+			? clamp(s_LogLum[0] / totalWeight, minLogLum, maxLogLum)
+			: clamp(log2(keyValue), minLogLum, maxLogLum);
+		float targetLum = exp2(avgLogLum);
+
+		vec4 prev = exposureData;
+		bool reset = (params.countParams.y != 0u) || (prev.w < 0.5) || !HdrFinite(prev.y) || (prev.y <= 0.0);
+
+		float adaptedLum = targetLum;
+		if (!reset)
+		{
+			float prevLog = clamp(log2(max(prev.y, 1e-6)), minLogLum, maxLogLum);
+			float speed = (avgLogLum > prevLog) ? speedUp : speedDown;
+			float factor = 1.0 - exp(-dt * speed);
+			float adaptedLog = mix(prevLog, avgLogLum, clamp(factor, 0.0, 1.0));
+			adaptedLum = exp2(adaptedLog);
+		}
+
+		float minExp = exp2(minEV);
+		float maxExp = exp2(maxEV);
+		float adaptedExposure = clamp(keyValue / max(adaptedLum, 1e-6), minExp, maxExp);
+		exposureData = vec4(adaptedExposure, adaptedLum, targetLum, 1.0);
+	}
+}

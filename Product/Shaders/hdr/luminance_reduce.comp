@@ -1,0 +1,68 @@
+#include "hdr/hdr_config.h"
+#include "hdr/common.h"
+
+layout(local_size_x = HDR_GROUP_X, local_size_y = HDR_GROUP_Y, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D InputColor;
+layout(std430, binding = 1) writeonly buffer ReduceBuffer
+{
+	vec2 groupSums[];
+};
+layout(std140, binding = 2) uniform ReduceParams
+{
+	vec4 lumParams;  // x: minLogLum, y: maxLogLum, z: centerWeight, w: unused
+	uvec4 sizeParams; // x: width, y: height, z: groupCountX, w: groupCountY
+} params;
+
+shared float s_LogLum[HDR_GROUP_X * HDR_GROUP_Y];
+shared float s_Weight[HDR_GROUP_X * HDR_GROUP_Y];
+
+void main()
+{
+	uint lid = gl_LocalInvocationIndex;
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 size = ivec2(params.sizeParams.xy);
+
+	float weightedLogLum = 0.0;
+	float weight = 0.0;
+
+	if (pixel.x < size.x && pixel.y < size.y)
+	{
+		ivec2 srcMax = max(textureSize(InputColor, 0) - ivec2(1), ivec2(0));
+		vec3 color = texelFetch(InputColor, min(pixel, srcMax), 0).rgb;
+		if (HdrFinite(color))
+		{
+			vec3 safe = HdrSafeColor(color);
+			float lum = HdrLuminance(safe);
+			float minLog = params.lumParams.x;
+			float maxLog = params.lumParams.y;
+			float logLum = clamp(log2(max(lum, 1e-6)), minLog, maxLog);
+
+			vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+			vec2 centered = (uv - 0.5) * 2.0;
+			float radial = exp(-2.0 * dot(centered, centered));
+			weight = mix(1.0, radial, clamp(params.lumParams.z, 0.0, 1.0));
+			weightedLogLum = logLum * weight;
+		}
+	}
+
+	s_LogLum[lid] = weightedLogLum;
+	s_Weight[lid] = weight;
+	barrier();
+
+	for (uint stride = (HDR_GROUP_X * HDR_GROUP_Y) >> 1; stride > 0u; stride >>= 1)
+	{
+		if (lid < stride)
+		{
+			s_LogLum[lid] += s_LogLum[lid + stride];
+			s_Weight[lid] += s_Weight[lid + stride];
+		}
+		barrier();
+	}
+
+	if (lid == 0u)
+	{
+		uint groupIndex = gl_WorkGroupID.y * params.sizeParams.z + gl_WorkGroupID.x;
+		groupSums[groupIndex] = vec2(s_LogLum[0], s_Weight[0]);
+	}
+}

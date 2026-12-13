@@ -213,6 +213,7 @@ bool KRenderCore::InitController()
 				FLUSH_INFLIGHT_RENDER_JOB();
 				KRenderGlobal::PipelineManager.Reload();
 				KRenderGlobal::TemporalAntiAliasing.Reload();
+				KRenderGlobal::HDRPostProcess.OnShadersReloaded();
 				KRenderGlobal::Renderer.InvalidateTemporalHistory();
 			}
 		});
@@ -691,6 +692,7 @@ bool KRenderCore::Tick()
 			{
 				KRenderGlobal::DepthOfField.SetFrameDeltaTime(dt);
 				KRenderGlobal::TemporalAntiAliasing.SetFrameDeltaTime(dt);
+				KRenderGlobal::HDRPostProcess.SetFrameDeltaTime(dt);
 				KRenderGlobal::MaterialManager.Tick();
 				Render();
 			});
