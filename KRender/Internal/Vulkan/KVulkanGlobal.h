@@ -30,8 +30,11 @@ namespace KVulkanGlobal
 
 	extern VkQueue presentQueue;
 
-	VkResult QueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* submits, VkFence fence);
+	VkResult QueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* submits, VkFence fence,
+		uint64_t* submissionId = nullptr);
 	VkResult QueuePresent(VkQueue queue, const VkPresentInfoKHR* presentInfo);
+	VkResult WaitForFence(VkFence fence, uint64_t timeout, uint64_t submissionId);
+	VkResult AcquireNextImage(VkSwapchainKHR swapchain, VkSemaphore semaphore, uint32_t* imageIndex);
 	VkResult DeviceWaitIdle(VkDevice device);
 
 	extern VkPhysicalDeviceProperties deviceProperties;

@@ -1,7 +1,9 @@
 #include "KAsyncTaskManager.h"
+#include "Publish/KWaitTrace.h"
 #include "KAsyncTask.h"
 
 KAsyncTaskManager GAsyncTaskManager;
+thread_local KTaskThreadPool* KTaskThreadPool::m_CurrentPool = nullptr;
 
 KAsyncTaskManager::KAsyncTaskManager()
 {
@@ -11,9 +13,9 @@ KAsyncTaskManager::~KAsyncTaskManager()
 {
 }
 
-IKAsyncTaskRef KAsyncTaskManager::CreateAsyncTask(IKTaskWorkPtr work)
+IKAsyncTaskRef KAsyncTaskManager::CreateAsyncTask(IKTaskWorkPtr work, const char* debugResource)
 {
-	IKAsyncTaskRef ref = IKAsyncTaskRef(new KAsyncTask(work));
+	IKAsyncTaskRef ref = IKAsyncTaskRef(new KAsyncTask(work, debugResource));
 	return ref;
 }
 
@@ -22,52 +24,65 @@ IKTaskThreadPool* KAsyncTaskManager::GetThreadPool()
 	return &m_ThreadPool;
 }
 
+struct KParallelForState
+{
+	std::atomic_uint32_t batchIndexCounter{0};
+	std::atomic_uint32_t remainingBatchCount;
+	KEvent finishEvent;
+	KWaitTrace::Task trace{KWaitTrace::Kind::ParallelFor, "ParallelFor"};
+	const uint32_t batchSize;
+	const uint32_t batchCount;
+	const uint32_t taskNum;
+
+	KParallelForState(uint32_t inBatchSize, uint32_t inBatchCount, uint32_t inTaskNum)
+		: remainingBatchCount(inBatchCount)
+		, batchSize(inBatchSize)
+		, batchCount(inBatchCount)
+		, taskNum(inTaskNum)
+	{
+	}
+
+	bool RunBatches(const std::function<void(uint32_t)>& body)
+	{
+		while (true)
+		{
+			const uint32_t batchIndex = batchIndexCounter.fetch_add(1, std::memory_order_relaxed);
+			if (batchIndex >= batchCount)
+			{
+				return false;
+			}
+
+			const uint32_t startIndex = batchIndex * batchSize;
+			const uint32_t endIndex = startIndex + std::min(batchSize, taskNum - startIndex);
+			for (uint32_t index = startIndex; index < endIndex; ++index)
+			{
+				body(index);
+			}
+
+			if (remainingBatchCount.fetch_sub(1, std::memory_order_acq_rel) == 1)
+			{
+				return true;
+			}
+		}
+	}
+};
+
 struct KParallelForTask
 {
 	std::function<void(uint32_t)> body;
-	std::atomic_uint32_t& batchIndexCounter;
-	std::atomic_uint32_t& remainTaskNumCounter;
-	KEvent& finishEvent;
-	uint32_t batchSize;
-	uint32_t taskNum;
+	std::shared_ptr<KParallelForState> state;
 
-	KParallelForTask(std::function<void(uint32_t)>& inBody,
-		std::atomic_uint32_t& inBatchIndexCounter,
-		std::atomic_uint32_t& inRemainTaskNumCounter,
-		KEvent& inFinishEvent,
-		uint32_t inBatchSize,
-		uint32_t inTaskNum)
+	KParallelForTask(const std::function<void(uint32_t)>& inBody, const std::shared_ptr<KParallelForState>& inState)
 		: body(inBody)
-		, batchIndexCounter(inBatchIndexCounter)
-		, remainTaskNumCounter(inRemainTaskNumCounter)
-		, finishEvent(inFinishEvent)
-		, batchSize(inBatchSize)
-		, taskNum(inTaskNum)
+		, state(inState)
 	{
 	}
 
 	void DoWork()
 	{
-		while (true)
+		if (state->RunBatches(body))
 		{
-			uint32_t batchIndex = batchIndexCounter.fetch_add(1);
-			uint32_t startIndex = batchIndex * batchSize;			
-
-			if (startIndex >= taskNum)
-			{
-				return;
-			}
-
-			uint32_t endIndex = std::min(taskNum, (batchIndex + 1) * batchSize);
-
-			for (uint32_t index = startIndex; index < endIndex; ++index)
-			{
-				body(index);
-				if (remainTaskNumCounter.fetch_sub(1) == 1)
-				{
-					finishEvent.Notify();
-				}
-			}
+			state->finishEvent.Notify();
 		}
 	}
 	void Abandon() {}
@@ -94,16 +109,16 @@ void KAsyncTaskManager::ParallelFor(std::function<void(uint32_t)> body, uint32_t
 
 	if (true)
 	{
-		batchSize = std::max(1U, (taskNum + (numWorker / 2)) / numWorker);
-		numBatch = (taskNum + batchSize - 1) / batchSize;
+		batchSize = std::max(1U, static_cast<uint32_t>((uint64_t(taskNum) + numWorker / 2) / numWorker));
+		numBatch = 1 + (taskNum - 1) / batchSize;
 	}
 	else
 	{
 		for (uint32_t i = 6; i >= 1; --i)
 		{
 			uint32_t div = i * numWorker;
-			batchSize = std::max(1U, (taskNum + (div / 2)) / div);
-			numBatch = (taskNum + batchSize - 1) / batchSize;
+			batchSize = std::max(1U, static_cast<uint32_t>((uint64_t(taskNum) + div / 2) / div));
+			numBatch = 1 + (taskNum - 1) / batchSize;
 			if (numBatch >= numWorker)
 			{
 				break;
@@ -111,40 +126,36 @@ void KAsyncTaskManager::ParallelFor(std::function<void(uint32_t)> body, uint32_t
 		}
 	}
 
-	numWorker = std::min(numWorker, numBatch);
-
-	std::atomic_uint32_t batchIndexCounter = 0;
-	std::atomic_uint32_t remainTaskNumCounter = taskNum;
-	KEvent finishEvent;
+	const uint32_t numAsyncWorkers = std::min(numWorker, numBatch) - 1;
+	const auto state = std::make_shared<KParallelForState>(batchSize, numBatch, taskNum);
 
 	std::vector<IKAsyncTaskRef> workerTasks;
-	workerTasks.resize(numWorker);
-
-	for (uint32_t workerIndex = 0; workerIndex < numWorker; ++workerIndex)
+	workerTasks.reserve(numAsyncWorkers);
+	for (uint32_t workerIndex = 0; workerIndex < numAsyncWorkers; ++workerIndex)
 	{
-		IKAsyncTaskRef workerTask = CreateAsyncTask(IKTaskWorkPtr(new KTaskWork<KParallelForTask>(body, batchIndexCounter, remainTaskNumCounter, finishEvent, batchSize, taskNum)));
-		workerTasks[workerIndex] = workerTask;
-
-		if (workerIndex != numWorker - 1)
-		{
-			workerTask->StartAsync();
-		}
-		else
-		{
-			workerTask->StartSync();
-		}
+		IKAsyncTaskRef workerTask(new KAsyncTask(IKTaskWorkPtr(new KTaskWork<KParallelForTask>(body, state)),
+			nullptr, state->trace));
+		workerTask->StartAsync(workerTask);
+		workerTasks.push_back(std::move(workerTask));
 	}
 
-	finishEvent.Wait();
-	for (IKAsyncTaskRef& workerTask : workerTasks)
+	const bool callerFinishedLastBatch = state->RunBatches(body);
+	// 本线程已领完可用批次，尚未开始的辅助任务无需再运行。
+	for (const IKAsyncTaskRef& workerTask : workerTasks)
 	{
-		workerTask->WaitForCompletion();
+		workerTask->Abandon();
+	}
+
+	if (!callerFinishedLastBatch)
+	{
+		state->finishEvent.Wait(state->trace.OnWait("AsyncWorker"));
 	}
 }
 
 void KAsyncTaskManager::Init()
 {
-	m_ThreadPool.StartUp(std::max(2U, std::thread::hardware_concurrency() - 1U));
+	const uint32_t hardware = std::thread::hardware_concurrency();
+	m_ThreadPool.StartUp(hardware > 2 ? hardware - 1 : 2);
 }
 
 void KAsyncTaskManager::UnInit()

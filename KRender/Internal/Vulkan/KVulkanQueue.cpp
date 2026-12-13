@@ -120,7 +120,7 @@ bool KVulkanFence::WaitLocked()
 	{
 		return status == Status::Signaled;
 	}
-	const VkResult result = VK_CHECK_OOM(vkWaitForFences(KVulkanGlobal::device, 1, &m_Handle, VK_TRUE, UINT64_MAX));
+	const VkResult result = KVulkanGlobal::WaitForFence(m_Handle, UINT64_MAX, m_Payload.submissionId);
 	m_Status = result == VK_SUCCESS ? Status::Signaled : Status::Failed;
 	return result == VK_SUCCESS;
 }
@@ -175,12 +175,13 @@ VkResult KVulkanFence::Submit(VkQueue queue, const VkSubmitInfo& info, uint32_t 
 	{
 		return VK_ERROR_INITIALIZATION_FAILED;
 	}
+	uint64_t submissionId = 0;
 	const VkResult result = m_Handle != VK_NULL_HANDLE
-		? KVulkanGlobal::QueueSubmit(queue, 1, &info, m_Handle)
+		? KVulkanGlobal::QueueSubmit(queue, 1, &info, m_Handle, &submissionId)
 		: VK_ERROR_INITIALIZATION_FAILED;
 	if (result == VK_SUCCESS)
 	{
-		m_Payload = { frameNum, true };
+		m_Payload = { frameNum, true, submissionId };
 	}
 	else
 	{

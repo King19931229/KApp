@@ -189,6 +189,7 @@ typedef std::function<void(IKShader*)> ShaderInvalidCallback;
 struct IKShader : public IKResource
 {
 	virtual ~IKShader() {}
+	virtual bool WaitForShaderModule() = 0;
 
 	typedef std::tuple<std::string, std::string> MacroPair;
 	typedef std::tuple<std::string, std::string> IncludeSource;

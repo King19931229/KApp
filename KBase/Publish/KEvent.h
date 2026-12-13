@@ -31,8 +31,18 @@ public:
 
 	bool Wait()
 	{
-		std::unique_lock<std::mutex> lock(m_Mutex);	
-		m_CondVar.wait(lock, [&]() { return m_Signaled; });
+		return Wait([] {});
+	}
+
+	template<typename BeforeWait>
+	bool Wait(BeforeWait&& beforeWait)
+	{
+		std::unique_lock<std::mutex> lock(m_Mutex);
+		if (!m_Signaled)
+		{
+			beforeWait();
+			m_CondVar.wait(lock, [&]() { return m_Signaled; });
+		}
 		return true;
 	}
 

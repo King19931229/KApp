@@ -1,4 +1,5 @@
 #include "KVulkanGlobal.h"
+#include "KBase/Publish/KWaitTrace.h"
 #include <mutex>
 
 namespace KVulkanGlobal
@@ -6,22 +7,82 @@ namespace KVulkanGlobal
 	// Different wrappers can refer to the same VkQueue.
 	static std::mutex queueMutex;
 
-	VkResult QueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* submits, VkFence fence)
+	VkResult QueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* submits, VkFence fence,
+		uint64_t* submissionId)
 	{
 		std::lock_guard<std::mutex> lock(queueMutex);
-		return VK_CHECK_OOM(vkQueueSubmit(queue, submitCount, submits, fence));
+		const VkResult result = vkQueueSubmit(queue, submitCount, submits, fence);
+		const auto kind = KWaitTrace::Kind::GpuSubmission;
+		const uint64_t id = KWaitTrace::QueueOperation(kind, (uint64_t)queue, (uint64_t)fence, result);
+		if (submissionId)
+		{
+			*submissionId = result == VK_SUCCESS ? id : 0;
+		}
+		if (id && result == VK_SUCCESS)
+		{
+			for (uint32_t index = 0; index < submitCount; ++index)
+			{
+				const VkSubmitInfo& submit = submits[index];
+				for (uint32_t i = 0; i < submit.waitSemaphoreCount; ++i)
+				{
+					KWaitTrace::Semaphore(kind, id, (uint64_t)submit.pWaitSemaphores[i], index, false);
+				}
+				for (uint32_t i = 0; i < submit.signalSemaphoreCount; ++i)
+				{
+					KWaitTrace::Semaphore(kind, id, (uint64_t)submit.pSignalSemaphores[i], index, true);
+				}
+			}
+		}
+		return KVulkanCheckOOM(result, "vkQueueSubmit", __FILE__, __LINE__);
 	}
 
 	VkResult QueuePresent(VkQueue queue, const VkPresentInfoKHR* presentInfo)
 	{
 		std::lock_guard<std::mutex> lock(queueMutex);
-		return VK_CHECK_OOM(vkQueuePresentKHR(queue, presentInfo));
+		const VkResult result = vkQueuePresentKHR(queue, presentInfo);
+		const auto kind = KWaitTrace::Kind::GpuPresent;
+		const uint64_t id = KWaitTrace::QueueOperation(kind, (uint64_t)queue, 0, result);
+		if (id)
+		{
+			for (uint32_t i = 0; i < presentInfo->waitSemaphoreCount; ++i)
+			{
+				KWaitTrace::Semaphore(kind, id, (uint64_t)presentInfo->pWaitSemaphores[i], 0, false);
+			}
+		}
+		return KVulkanCheckOOM(result, "vkQueuePresentKHR", __FILE__, __LINE__);
+	}
+
+	VkResult WaitForFence(VkFence fence, uint64_t timeout, uint64_t submissionId)
+	{
+		KWaitTrace::WaitScope trace;
+		trace.Begin({KWaitTrace::Kind::GpuFence, (uint64_t)fence, "Vulkan fence", "GPU"}, submissionId);
+		const VkResult result = vkWaitForFences(device, 1, &fence, VK_TRUE, timeout);
+		trace.End(result);
+		return KVulkanCheckOOM(result, "vkWaitForFences", __FILE__, __LINE__);
+	}
+
+	VkResult AcquireNextImage(VkSwapchainKHR swapchain, VkSemaphore semaphore, uint32_t* imageIndex)
+	{
+		KWaitTrace::WaitScope trace;
+		const auto kind = KWaitTrace::Kind::Swapchain;
+		const uint64_t id = trace.Begin({kind, (uint64_t)swapchain, "Acquire swapchain image", "WSI"});
+		const VkResult result = vkAcquireNextImageKHR(device, swapchain, UINT64_MAX, semaphore, VK_NULL_HANDLE, imageIndex);
+		trace.End(result);
+		if (id && semaphore != VK_NULL_HANDLE && (result == VK_SUCCESS || result == VK_SUBOPTIMAL_KHR))
+		{
+			KWaitTrace::Semaphore(kind, id, (uint64_t)semaphore, 0, true);
+		}
+		return KVulkanCheckOOM(result, "vkAcquireNextImageKHR", __FILE__, __LINE__);
 	}
 
 	VkResult DeviceWaitIdle(VkDevice device)
 	{
 		std::lock_guard<std::mutex> lock(queueMutex);
-		return VK_CHECK_OOM(vkDeviceWaitIdle(device));
+		KWaitTrace::WaitScope trace;
+		trace.Begin({KWaitTrace::Kind::GpuDevice, (uint64_t)device, "Device idle", "GPU"});
+		const VkResult result = vkDeviceWaitIdle(device);
+		trace.End(result);
+		return KVulkanCheckOOM(result, "vkDeviceWaitIdle", __FILE__, __LINE__);
 	}
 
 	std::vector<uint32_t> resourceSharingFamilyIndices;

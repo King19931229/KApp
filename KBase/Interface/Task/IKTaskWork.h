@@ -1,6 +1,7 @@
 #pragma once
 #include <memory>
 #include <functional>
+#include <utility>
 
 struct IKTaskWork
 {
@@ -41,22 +42,29 @@ public:
 
 struct KEmptyTaskWork : public IKTaskWork
 {
-	KEmptyTaskWork() {}
+	const char* name;
+
+	explicit KEmptyTaskWork(const char* taskName = "Empty task")
+		: name(taskName)
+	{}
 	void DoWork() override {}
+	const char* GetDebugInfo() override { return name; }
 };
 
 struct KLambdaTaskWork : public IKTaskWork
 {
 	std::function<void()> function;
-
-	KLambdaTaskWork(std::function<void()> task)
-	: function(task)
+	const char* name;
+	KLambdaTaskWork(std::function<void()> task, const char* taskName = "Lambda task")
+		: function(std::move(task)), name(taskName)
 	{}
 
 	void DoWork() override
 	{
 		function();
 	}
+
+	const char* GetDebugInfo() override { return name; }
 };
 
 IKTaskWorkPtr CreateTaskWork(IKTaskWork* work);

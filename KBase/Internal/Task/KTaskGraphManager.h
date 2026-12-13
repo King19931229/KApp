@@ -2,16 +2,17 @@
 #include "KBase/Interface/Task/IKTaskGraph.h"
 #include "KBase/Publish/KRunableThread.h"
 #include "KTaskGraphExecute.h"
-#include "Internal/Task/KTaskGraphQueue.h"
+#include <unordered_map>
 
 class KTaskGraphManager : public IKTaskGraphManager
 {
 protected:
-	KGraphTaskQueue m_ThreadPriorityTaskQueue[TASK_THREAD_PRIORITY_NUM];
-	std::vector<KTaskGraphExecutePtr> m_ThreadGraphExecute;
+	KGraphTaskQueue m_NamedQueues[NamedThread::NUM_INTERNAL_THREAD];
+	KGraphTaskQueue m_WorkerQueue;
 	std::vector<KRunableThreadPtr> m_TaskThread;
-	uint32_t m_TaskThreadNumPerPriority;
-	uint32_t m_TaskThreadNum;
+	std::atomic_uint32_t m_WorkersPerGroup{0};
+	std::mutex m_HoldLock;
+	std::unordered_map<IKGraphTaskEvent*, IKGraphTaskEventRef> m_HeldTasks;
 	static thread_local NamedThread::Type m_ThreadIdTLS;
 
 	const char* TaskThreadPriorityName(TaskThreadPriority priority)
@@ -30,17 +31,19 @@ protected:
 		}
 	}
 public:
-	KTaskGraphManager();
-	~KTaskGraphManager();
+	bool ReleaseHold(IKGraphTaskEvent* task);
 
 	virtual void Init() override;
 	virtual void UnInit() override;
-	virtual IKGraphTaskEventRef CreateAndDispatch(IKTaskWorkPtr work, NamedThread::Type thread, const std::vector<IKGraphTaskEventRef>& prerequisites) override;
-	virtual IKGraphTaskEventRef CreateAndHold(IKTaskWorkPtr work, NamedThread::Type thread, const std::vector<IKGraphTaskEventRef>& prerequisites) override;
+	virtual IKGraphTaskEventRef CreateAndDispatch(IKTaskWorkPtr work, NamedThread::Type thread,
+		const std::vector<IKGraphTaskEventRef>& prerequisites, const char* debugResource = nullptr) override;
+	virtual IKGraphTaskEventRef CreateAndHold(IKTaskWorkPtr work, NamedThread::Type thread,
+		const std::vector<IKGraphTaskEventRef>& prerequisites, const char* debugResource = nullptr) override;
 	virtual void Dispatch(IKGraphTaskEventRef taskEvent) override;
 	virtual void AddTask(IKGraphTaskRef task, NamedThread::Type thread) override;
 	virtual void AttachToThread(NamedThread::Type thread) override;
 	virtual NamedThread::Type GetThisThreadId() const override;
 	virtual void ProcessTaskUntilIdle(NamedThread::Type thread) override;
 	virtual void ProcessTaskUntilQuit(NamedThread::Type thread) override;
+	virtual void RequestThreadQuit(NamedThread::Type thread) override;
 };

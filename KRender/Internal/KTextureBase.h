@@ -26,14 +26,12 @@ protected:
 	IKGraphTaskEventRef m_MemoryLoadTask;
 
 	bool InitProperty(bool generateMipmap);
-	bool CancelMemoryTask();
-	bool WaitMemoryTask();
-	bool ReleaseMemory();
+	void ReleaseMemory();
 public:
 	KTextureBase();
 	virtual ~KTextureBase();
 
-	virtual void WaitForMemory();
+	virtual void WaitForMemory() override;
 	virtual ResourceState GetResourceState() = 0;
 
 	virtual bool InitMemoryFromFile(const std::string& filePath, bool bGenerateMipmap, bool async);

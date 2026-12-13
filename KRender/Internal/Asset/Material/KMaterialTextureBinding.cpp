@@ -219,6 +219,38 @@ IKSamplerPtr KMaterialTextureBinding::GetSampler(uint8_t slot) const
 	return nullptr;
 }
 
+bool KMaterialTextureBinding::GetTextureForBinding(uint8_t slot, IKTexturePtr& texture, IKSamplerPtr& sampler) const
+{
+	texture = GetTexture(slot);
+	sampler.reset();
+	if (!texture)
+	{
+		return false;
+	}
+
+	const ResourceState state = texture->GetResourceState();
+	if (state == RS_DEVICE_LOADED)
+	{
+		sampler = GetSampler(slot);
+		return sampler != nullptr;
+	}
+	if (IsResourceLoading(state) || GetIsVirtualTexture(slot))
+	{
+		return false;
+	}
+
+	KTextureRef errorTexture;
+	KSamplerRef errorSampler;
+	if (!KRenderGlobal::TextureManager.GetErrorTexture(errorTexture) ||
+		!KRenderGlobal::SamplerManager.GetErrorSampler(errorSampler))
+	{
+		return false;
+	}
+	texture = errorTexture.Get();
+	sampler = errorSampler.Get();
+	return true;
+}
+
 bool KMaterialTextureBinding::GetIsVirtualTexture(uint8_t slot) const
 {
 	if (slot < GetNumSlot())
@@ -267,7 +299,7 @@ bool KMaterialTextureBinding::IsResourceReady() const
 {
 	for (size_t i = 0; i < ARRAY_SIZE(m_Textures); ++i)
 	{
-		if (m_Textures[i] && m_Textures[i]->GetResourceState() != RS_DEVICE_LOADED)
+		if (m_Textures[i] && IsResourceLoading(m_Textures[i]->GetResourceState()))
 		{
 			return false;
 		}

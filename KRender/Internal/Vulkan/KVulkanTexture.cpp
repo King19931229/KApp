@@ -27,34 +27,16 @@ ResourceState KVulkanTexture::GetResourceState()
 	return m_ResourceState;
 }
 
-void KVulkanTexture::WaitForDevice()
-{
-	WaitDeviceTask();
-}
-
-bool KVulkanTexture::CancelDeviceTask()
+void KVulkanTexture::ReleaseDevice()
 {
 	if (m_DeviceLoadTask)
 	{
-		m_DeviceLoadTask->Abandon();
+		if (!m_DeviceLoadTask->IsCompleted())
+		{
+			m_DeviceLoadTask->Abandon();
+		}
 		m_DeviceLoadTask.Release();
 	}
-	return true;
-}
-
-bool KVulkanTexture::WaitDeviceTask()
-{
-	if (m_DeviceLoadTask)
-	{
-		m_DeviceLoadTask->WaitForCompletion();
-		m_DeviceLoadTask.Release();
-	}
-	return true;
-}
-
-bool KVulkanTexture::ReleaseDevice()
-{
-	CancelDeviceTask();
 	if (m_bDeviceInit)
 	{
 		using namespace KVulkanGlobal;
@@ -65,7 +47,6 @@ bool KVulkanTexture::ReleaseDevice()
 		((KVulkanFrameBuffer*)m_FrameBuffer.get())->UnInit();
 		m_bDeviceInit = false;
 	}
-	return true;
 }
 
 bool KVulkanTexture::InitDevice(bool async)
@@ -76,12 +57,12 @@ bool KVulkanTexture::InitDevice(bool async)
 	{
 		if (!m_ImageData.pData)
 		{
+			m_ResourceState = RS_LOAD_FAILED;
 			return false;
 		}
 
 		KRenderGlobal::Renderer.GetRHICommandList().Flush(RHICommandFlush::FlushRHIThread);
 
-		ResourceState previousState = m_ResourceState;
 		m_ResourceState = RS_DEVICE_LOADING;
 
 		using namespace KVulkanGlobal;
@@ -230,26 +211,27 @@ bool KVulkanTexture::InitDevice(bool async)
 			}
 		}
 
-		m_ResourceState = previousState;
+		m_ResourceState = RS_LOAD_FAILED;
 		return false;
 	};
 
 	if (async)
 	{
-		m_DeviceLoadTask = GetTaskGraphManager()->CreateAndDispatch(IKTaskWorkPtr(new KLambdaTaskWork(loadImpl)), NamedThread::RENDER_THREAD, { m_MemoryLoadTask });
+		m_DeviceLoadTask = GetTaskGraphManager()->CreateAndDispatch(
+			IKTaskWorkPtr(new KLambdaTaskWork(loadImpl, "Upload texture")), NamedThread::RENDER_THREAD, { m_MemoryLoadTask }, m_Path.c_str());
 		return true;
 	}
 	else
 	{
-		WaitMemoryTask();
+		WaitForMemory();
 		return loadImpl();
 	}
 }
 
 bool KVulkanTexture::UnInit()
 {
-	KTextureBase::UnInit();
 	ReleaseDevice();
+	KTextureBase::UnInit();
 	return true;
 }
 

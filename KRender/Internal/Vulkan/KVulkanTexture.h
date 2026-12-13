@@ -15,15 +15,12 @@ protected:
 
 	IKGraphTaskEventRef m_DeviceLoadTask;
 
-	bool CancelDeviceTask();
-	bool WaitDeviceTask();
-	bool ReleaseDevice();
+	void ReleaseDevice();
 public:
 	KVulkanTexture();
 	virtual ~KVulkanTexture();
 
 	virtual ResourceState GetResourceState();
-	virtual void WaitForDevice();
 
 	virtual bool InitDevice(bool async);
 	virtual bool UnInit();

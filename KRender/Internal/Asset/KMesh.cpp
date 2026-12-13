@@ -322,20 +322,27 @@ bool KMesh::ImportAsset(const std::string& path, KMeshRawData& result)
 	return loader && loader->Import(path.c_str(), option, result);
 }
 
-bool KMesh::InitFromAsset(const std::string& path)
+bool KMesh::InitFromAsset(const std::string& path, const KMeshRawData* preparedData)
 {
 	UnInit();
 
-	KMeshRawData result;
-	if (!ImportAsset(path, result) ||
-		!InitFromImportResult(result, { AssetVertexFormats.begin(), AssetVertexFormats.end() }, path))
+	KMeshRawData importedData;
+	if (!preparedData)
+	{
+		if (!ImportAsset(path, importedData))
+		{
+			return false;
+		}
+		preparedData = &importedData;
+	}
+	if (!InitFromImportResult(*preparedData, { AssetVertexFormats.begin(), AssetVertexFormats.end() }, path))
 	{
 		UnInit();
 		return false;
 	}
 	m_Path = path;
 	m_Type = MRT_EXTERNAL_ASSET;
-	LoadLODs(result);
+	LoadLODs(*preparedData);
 	return true;
 }
 

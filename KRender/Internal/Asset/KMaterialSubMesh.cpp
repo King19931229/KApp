@@ -497,10 +497,10 @@ bool KMaterialSubMesh::GetRenderCommand(RenderStage stage, KRenderCommand& comma
 					{
 						continue;
 					}
-					IKTexturePtr texture = textureBinding->GetTexture(i);
-					IKSamplerPtr sampler = textureBinding->GetSampler(i);
+					IKTexturePtr texture;
+					IKSamplerPtr sampler;
 					hasVirtualTexture |= textureBinding->GetIsVirtualTexture(i);
-					if (texture && sampler)
+					if (textureBinding->GetTextureForBinding(i, texture, sampler))
 					{
 						uint32_t binding = SHADER_BINDING_TEXTURE0 + i;
 						pipeline->SetSampler(binding, texture->GetFrameBuffer(), sampler, true);

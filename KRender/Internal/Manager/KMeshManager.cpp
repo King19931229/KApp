@@ -1,5 +1,6 @@
 #include "KMeshManager.h"
 #include "Internal/KRenderGlobal.h"
+#include "Internal/KRenderThread.h"
 #include "Interface/IKQuery.h"
 
 KMeshManager::KMeshManager()
@@ -45,14 +46,21 @@ bool KMeshManager::RemoveUnreferenced()
 	return true;
 }
 
-bool KMeshManager::AcquireImpl(const char* path, bool fromAsset, KMeshRef& ref)
+bool KMeshManager::FindCached(const char* path, KMeshRef& ref) const
 {
-	MeshInfo info = { std::string(path) };
-	auto it = m_Meshes.find(info);
-
-	if(it != m_Meshes.end())
+	auto it = m_Meshes.find({path});
+	if (it != m_Meshes.end())
 	{
 		ref = it->second;
+		return true;
+	}
+	return false;
+}
+
+bool KMeshManager::AcquireImpl(const char* path, bool fromAsset, KMeshRef& ref, const KMeshRawData* preparedData)
+{
+	if (FindCached(path, ref))
+	{
 		return true;
 	}
 
@@ -60,7 +68,7 @@ bool KMeshManager::AcquireImpl(const char* path, bool fromAsset, KMeshRef& ref)
 	bool bRetValue = false;
 	if(fromAsset)
 	{
-		bRetValue = ptr->InitFromAsset(path);
+		bRetValue = ptr->InitFromAsset(path, preparedData);
 	}
 	else
 	{
@@ -73,7 +81,7 @@ bool KMeshManager::AcquireImpl(const char* path, bool fromAsset, KMeshRef& ref)
 		{
 			ptr->UnInit();
 		});
-		m_Meshes[info] = ref;
+		m_Meshes[{path}] = ref;
 		return true;
 	}
 
@@ -85,9 +93,54 @@ bool KMeshManager::Acquire(const char* path, KMeshRef& ref)
 	return AcquireImpl(path, false, ref);
 }
 
-bool KMeshManager::AcquireFromAsset(const char* path, KMeshRef& ref)
+void KMeshManager::AcquireFromAsset(const std::string& path, bool async, const std::function<void(const KMeshRef&)>& onLoaded)
 {
-	return AcquireImpl(path, true, ref);
+	auto publish = [&](const KMeshRawData* data)
+	{
+		KMeshRef mesh;
+		if (AcquireImpl(path.c_str(), true, mesh, data))
+		{
+			onLoaded(mesh);
+		}
+	};
+	if (!async || !IsInGameThread())
+	{
+		ENQUEUE_RENDER_COMMAND(KMeshManager_AcquireFromAsset)([&]() { publish(nullptr); });
+		FLUSH_RENDER_COMMAND();
+		return;
+	}
+
+	IKTaskGraphManager* graph = GetTaskGraphManager();
+	bool cached = false;
+	IKGraphTaskEventRef lookup = graph->CreateAndDispatch(IKTaskWorkPtr(new KLambdaTaskWork([&]()
+	{
+		KMeshRef mesh;
+		cached = FindCached(path.c_str(), mesh);
+		if (cached)
+		{
+			onLoaded(mesh);
+		}
+	}, "Look up mesh asset")), NamedThread::RENDER_THREAD, {}, path.c_str());
+	lookup->WaitForCompletion();
+	if (cached)
+	{
+		return;
+	}
+
+	KMeshRawData data;
+	bool imported = false;
+	IKGraphTaskEventRef importTask = graph->CreateAndDispatch(IKTaskWorkPtr(new KLambdaTaskWork([&]()
+	{
+		imported = KMesh::ImportAsset(path, data);
+	}, "Import mesh asset")), NamedThread::ANY_THREAD, {}, path.c_str());
+	IKGraphTaskEventRef publishTask = graph->CreateAndDispatch(IKTaskWorkPtr(new KLambdaTaskWork([&]()
+	{
+		if (imported)
+		{
+			publish(&data);
+		}
+	}, "Publish mesh asset")), NamedThread::RENDER_THREAD, { importTask }, path.c_str());
+	publishTask->WaitForCompletion();
 }
 
 bool KMeshManager::New(KMeshRef& ref)

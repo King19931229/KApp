@@ -7,6 +7,7 @@
 #include "Internal/Asset/KSubMesh.h"
 #include "KBase/Interface/Component/IKRenderComponent.h"
 #include "KBase/Publish/KHandleRetriever.h"
+#include <unordered_set>
 
 struct KRTInstanceMapping
 {
@@ -68,6 +69,7 @@ protected:
 	IKStorageBufferPtr m_OpacityInstanceBuffer;
 	std::vector<IKFrameBufferPtr> m_OpacityTextureImages;
 	std::vector<IKSamplerPtr> m_OpacityTextureSamplers;
+	std::unordered_set<IKTexturePtr> m_PendingOpacityTextures;
 	uint64_t m_GPUSceneRevision;
 	uint64_t m_MappingRevision;
 	uint64_t m_OpacityRevision;

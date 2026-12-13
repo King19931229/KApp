@@ -338,6 +338,7 @@ protected:
 	bool TransformEntity(IKEntity* entity, const KAABBBox& worldBound, const glm::mat4& transform);
 	bool RemoveEntity(IKEntity* entity);
 
+	bool CanRebuildTextureBindings() const;
 	void RebuildDirtyBuffer();
 	void UpdateInstanceDataBuffer(KRHICommandList& commandList, const KMeshLODView& lodView);
 	void UpdateMaterialParameterBuffers(KRHICommandList& commandList);

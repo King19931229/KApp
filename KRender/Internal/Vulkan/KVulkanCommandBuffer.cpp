@@ -785,12 +785,13 @@ bool KVulkanCommandBuffer::Flush()
 
 		VK_ASSERT_RESULT(vkCreateFence(KVulkanGlobal::device, &fenceInfo, nullptr, &fence));
 		// Wait for the fence to signal that command buffer has finished executing
-		const VkResult result = KVulkanGlobal::QueueSubmit(KVulkanGlobal::graphicsQueues[0], 1, &submitInfo, fence);
+		uint64_t submissionId = 0;
+		const VkResult result = KVulkanGlobal::QueueSubmit(KVulkanGlobal::graphicsQueues[0], 1, &submitInfo, fence, &submissionId);
 		VK_ASSERT_RESULT(result);
 		if (result == VK_SUCCESS)
 		{
 			ReportSubmittedDraws();
-			VK_ASSERT_RESULT(vkWaitForFences(KVulkanGlobal::device, 1, &fence, VK_TRUE, DEFAULT_FENCE_TIMEOUT));
+			VK_ASSERT_RESULT(KVulkanGlobal::WaitForFence(fence, DEFAULT_FENCE_TIMEOUT, submissionId));
 		}
 		vkDestroyFence(KVulkanGlobal::device, fence, nullptr);
 

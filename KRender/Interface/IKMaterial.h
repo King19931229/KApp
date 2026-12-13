@@ -69,12 +69,14 @@ struct IKMaterialTextureBinding
 
 	virtual IKTexturePtr GetTexture(uint8_t slot) const = 0;
 	virtual IKSamplerPtr GetSampler(uint8_t slot) const = 0;
+	virtual bool GetTextureForBinding(uint8_t slot, IKTexturePtr& texture, IKSamplerPtr& sampler) const = 0;
 	virtual bool GetIsVirtualTexture(uint8_t slot) const = 0;
 	virtual void* GetVirtualTextureSoul(uint8_t slot) const = 0;
 
 	virtual bool Duplicate(IKMaterialTextureBindingPtr& parameter) = 0;
 	virtual bool Paste(const IKMaterialTextureBindingPtr& parameter) = 0;
 
+	// 失败的普通纹理可以使用错误纹理，仍在加载的纹理需要推迟绑定。
 	virtual bool IsResourceReady() const = 0;
 
 	virtual bool Clear() = 0;

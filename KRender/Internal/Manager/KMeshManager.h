@@ -1,6 +1,7 @@
 #pragma once
 #include "Interface/IKRenderDevice.h"
 #include "Internal/Asset/KMesh.h"
+#include <functional>
 #include <map>
 
 class KMeshManager
@@ -17,7 +18,8 @@ protected:
 	typedef std::map<MeshInfo, KMeshRef> MeshMap;
 
 	MeshMap m_Meshes;
-	bool AcquireImpl(const char* path, bool fromAsset, KMeshRef& ref);
+	bool FindCached(const char* path, KMeshRef& ref) const;
+	bool AcquireImpl(const char* path, bool fromAsset, KMeshRef& ref, const KMeshRawData* preparedData = nullptr);
 public:
 	KMeshManager();
 	~KMeshManager();
@@ -27,7 +29,8 @@ public:
 	bool RemoveUnreferenced();
 
 	bool Acquire(const char* path, KMeshRef& ref);
-	bool AcquireFromAsset(const char* path, KMeshRef& ref);
+	// 即使在 worker 导入，返回前也在渲染线程完成资源和组件的初始化。
+	void AcquireFromAsset(const std::string& path, bool async, const std::function<void(const KMeshRef&)>& onLoaded);
 	bool AcquireFromUserData(const KMeshRawData& userData, const std::string& label, KMeshRef& ref);
 	bool New(KMeshRef& ref);
 

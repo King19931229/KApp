@@ -7,7 +7,6 @@
 #include "Internal/KRenderGlobal.h"
 
 KRHIThread::KRHIThread()
-	: m_Stop(false)
 {
 }
 
@@ -17,21 +16,17 @@ KRHIThread::~KRHIThread()
 
 void KRHIThread::StartUp()
 {
-	m_Stop = false;
 }
 
 void KRHIThread::Run()
 {
 	GetTaskGraphManager()->AttachToThread(NamedThread::RHI_THREAD);
-	while (!m_Stop)
-	{
-		GetTaskGraphManager()->ProcessTaskUntilIdle(NamedThread::RHI_THREAD);
-	}
+	GetTaskGraphManager()->ProcessTaskUntilQuit(NamedThread::RHI_THREAD);
 }
 
 void KRHIThread::ShutDown()
 {
-	m_Stop = true;
+	GetTaskGraphManager()->RequestThreadQuit(NamedThread::RHI_THREAD);
 }
 
 void KBeginDebugMarkerCmd::Execute(KRHICommandList& commandList)

@@ -26,6 +26,7 @@ public:
 	{
 		uint32_t frameNum = 0;
 		bool submitted = false;
+		uint64_t submissionId = 0;
 	};
 protected:
 	mutable std::mutex m_Mutex;

@@ -2,7 +2,7 @@
 
 enum ResourceState
 {
-	// 还没加载或者加载失败
+	// 还没加载或已卸载
 	RS_UNLOADED,
 	// 内存数据加载在提交中
 	RS_MEMORY_PENDING,
@@ -15,13 +15,18 @@ enum ResourceState
 	// 正在加载设备数据
 	RS_DEVICE_LOADING,
 	// 设备数据加载完毕
-	RS_DEVICE_LOADED
+	RS_DEVICE_LOADED,
+	// 加载失败
+	RS_LOAD_FAILED
 };
+
+inline bool IsResourceLoading(ResourceState state)
+{
+	return state >= RS_MEMORY_PENDING && state < RS_DEVICE_LOADED;
+}
 
 struct IKResource
 {
 	virtual ~IKResource() {}
 	virtual ResourceState GetResourceState() = 0;
-	virtual void WaitForMemory() = 0;
-	virtual void WaitForDevice() = 0;
 };

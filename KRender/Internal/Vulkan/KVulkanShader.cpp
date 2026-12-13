@@ -1,4 +1,4 @@
-﻿#include "KVulkanShader.h"
+#include "KVulkanShader.h"
 #include "KVulkanGlobal.h"
 
 #include "KBase/Interface/IKLog.h"
@@ -43,17 +43,13 @@ ResourceState KVulkanShader::GetResourceState()
 	return m_ResourceState;
 }
 
-void KVulkanShader::WaitForMemory()
-{
-}
-
-void KVulkanShader::WaitForDevice()
+bool KVulkanShader::WaitForShaderModule()
 {
 	std::unique_lock<std::mutex> guard(m_LoadTaskLock);
-	WaitForResult();
+	return WaitForResult();
 }
 
-void KVulkanShader::WaitDeviceTask()
+void KVulkanShader::WaitLoadTask()
 {
 	if (m_LoadTask)
 	{
@@ -64,7 +60,7 @@ void KVulkanShader::WaitDeviceTask()
 
 bool KVulkanShader::WaitForResult()
 {
-	WaitDeviceTask();
+	WaitLoadTask();
 #ifdef _WIN32
 	if (m_ResourceState == RS_UNLOADED && !m_Path.empty() && KRenderGlobal::ShaderDevelopmentMode &&
 		(!KRenderGlobal::MainWindow || KRenderGlobal::MainWindow->GetType() != RENDER_WINDOW_HEADLESS))
@@ -133,7 +129,7 @@ void KVulkanShader::LoadFromString(const std::vector<char>& code)
 bool KVulkanShader::SetConstantEntry(uint32_t constantID, uint32_t offset, size_t size, const void* data)
 {
 	std::unique_lock<std::mutex> guard(m_LoadTaskLock);
-	WaitDeviceTask();
+	WaitLoadTask();
 	if(data)
 	{
 		auto it = m_ConstantEntries.find(constantID);
@@ -484,7 +480,7 @@ KVulkanShader::ShaderInitResult KVulkanShader::InitFromStringImpl(const char* co
 bool KVulkanShader::DebugDump()
 {
 	std::unique_lock<std::mutex> guard(m_LoadTaskLock);
-	WaitDeviceTask();
+	WaitLoadTask();
 	const char* annotatedSource = m_SourceFile->GetAnnotatedSource();
 	if (annotatedSource)
 	{
@@ -496,7 +492,7 @@ bool KVulkanShader::DebugDump()
 bool KVulkanShader::AddMacro(const MacroPair& macroPair)
 {
 	std::unique_lock<std::mutex> guard(m_LoadTaskLock);
-	WaitDeviceTask();
+	WaitLoadTask();
 	if (m_ResourceState == RS_UNLOADED)
 	{
 		ASSERT_RESULT(m_SourceFile);
@@ -508,7 +504,7 @@ bool KVulkanShader::AddMacro(const MacroPair& macroPair)
 bool KVulkanShader::RemoveAllMacro()
 {
 	std::unique_lock<std::mutex> guard(m_LoadTaskLock);
-	WaitDeviceTask();
+	WaitLoadTask();
 	if (m_ResourceState == RS_UNLOADED)
 	{
 		ASSERT_RESULT(m_SourceFile);
@@ -520,7 +516,7 @@ bool KVulkanShader::RemoveAllMacro()
 bool KVulkanShader::GetAllMacro(std::vector<MacroPair>& macros)
 {
 	std::unique_lock<std::mutex> guard(m_LoadTaskLock);
-	WaitDeviceTask();
+	WaitLoadTask();
 	ASSERT_RESULT(m_SourceFile);
 	return m_SourceFile->GetAllMacro(macros);
 	return true;
@@ -529,7 +525,7 @@ bool KVulkanShader::GetAllMacro(std::vector<MacroPair>& macros)
 bool KVulkanShader::AddIncludeSource(const IncludeSource& includeSource)
 {
 	std::unique_lock<std::mutex> guard(m_LoadTaskLock);
-	WaitDeviceTask();
+	WaitLoadTask();
 	ASSERT_RESULT(m_SourceFile);
 	return m_SourceFile->AddIncludeSource(includeSource);
 	return true;
@@ -538,7 +534,7 @@ bool KVulkanShader::AddIncludeSource(const IncludeSource& includeSource)
 bool KVulkanShader::RemoveAllIncludeSource()
 {
 	std::unique_lock<std::mutex> guard(m_LoadTaskLock);
-	WaitDeviceTask();
+	WaitLoadTask();
 	ASSERT_RESULT(m_SourceFile);
 	return m_SourceFile->RemoveAllIncludeSource();
 	return true;
@@ -547,7 +543,7 @@ bool KVulkanShader::RemoveAllIncludeSource()
 bool KVulkanShader::GetAllIncludeSource(std::vector<IncludeSource>& includeSource)
 {
 	std::unique_lock<std::mutex> guard(m_LoadTaskLock);
-	WaitDeviceTask();
+	WaitLoadTask();
 	ASSERT_RESULT(m_SourceFile);
 	return m_SourceFile->GetAllIncludeSource(includeSource);
 	return true;
@@ -556,7 +552,7 @@ bool KVulkanShader::GetAllIncludeSource(std::vector<IncludeSource>& includeSourc
 bool KVulkanShader::AddIncludeFile(const IncludeFile& includeFile)
 {
 	std::unique_lock<std::mutex> guard(m_LoadTaskLock);
-	WaitDeviceTask();
+	WaitLoadTask();
 	ASSERT_RESULT(m_SourceFile);
 	return m_SourceFile->AddIncludeFile(includeFile);
 	return true;
@@ -565,7 +561,7 @@ bool KVulkanShader::AddIncludeFile(const IncludeFile& includeFile)
 bool KVulkanShader::RemoveAllIncludeFile()
 {
 	std::unique_lock<std::mutex> guard(m_LoadTaskLock);
-	WaitDeviceTask();
+	WaitLoadTask();
 	ASSERT_RESULT(m_SourceFile);
 	return m_SourceFile->RemoveAllIncludeFile();
 	return true;
@@ -574,7 +570,7 @@ bool KVulkanShader::RemoveAllIncludeFile()
 bool KVulkanShader::GetAllIncludeFile(std::vector<IncludeFile>& includeFile)
 {
 	std::unique_lock<std::mutex> guard(m_LoadTaskLock);
-	WaitDeviceTask();
+	WaitLoadTask();
 	ASSERT_RESULT(m_SourceFile);
 	return m_SourceFile->GetAllIncludeFile(includeFile);
 	return true;
@@ -583,7 +579,7 @@ bool KVulkanShader::GetAllIncludeFile(std::vector<IncludeFile>& includeFile)
 bool KVulkanShader::SetSourceDebugEnable(bool enable)
 {
 	std::unique_lock<std::mutex> guard(m_LoadTaskLock);
-	WaitDeviceTask();
+	WaitLoadTask();
 	m_EnableSourceDebug = enable;
 	return true;
 }
@@ -591,7 +587,7 @@ bool KVulkanShader::SetSourceDebugEnable(bool enable)
 bool KVulkanShader::InitFromFile(ShaderType type, const std::string& path, bool async)
 {
 	std::unique_lock<std::mutex> guard(m_LoadTaskLock);
-	WaitDeviceTask();
+	WaitLoadTask();
 	DestroyDevice(m_ShaderModule);
 	m_Information = {};
 	m_Path = path;
@@ -603,7 +599,7 @@ bool KVulkanShader::InitFromFile(ShaderType type, const std::string& path, bool 
 		m_LoadTask = GetTaskGraphManager()->CreateAndDispatch(IKTaskWorkPtr(new KLambdaTaskWork([this]()
 		{
 			LoadFromFile();
-		})), NamedThread::ANY_THREAD, {});
+		}, "Load shader from file")), NamedThread::ANY_THREAD, {}, m_Path.c_str());
 		if (!m_LoadTask)
 		{
 			m_ResourceState = RS_UNLOADED;
@@ -618,7 +614,7 @@ bool KVulkanShader::InitFromFile(ShaderType type, const std::string& path, bool 
 bool KVulkanShader::InitFromString(ShaderType type, const std::vector<char>& code, bool async)
 {
 	std::unique_lock<std::mutex> guard(m_LoadTaskLock);
-	WaitDeviceTask();
+	WaitLoadTask();
 	DestroyDevice(m_ShaderModule);
 	m_Information = {};
 	m_Path = "";
@@ -630,7 +626,7 @@ bool KVulkanShader::InitFromString(ShaderType type, const std::vector<char>& cod
 		m_LoadTask = GetTaskGraphManager()->CreateAndDispatch(IKTaskWorkPtr(new KLambdaTaskWork([this, code]()
 		{
 			LoadFromString(code);
-		})), NamedThread::ANY_THREAD, {});
+		}, "Load shader from source")), NamedThread::ANY_THREAD, {});
 		if (!m_LoadTask)
 		{
 			m_ResourceState = RS_UNLOADED;
@@ -690,7 +686,7 @@ bool KVulkanShader::DestroyDevice(VkShaderModule& module)
 bool KVulkanShader::UnInit()
 {
 	std::unique_lock<std::mutex> guard(m_LoadTaskLock);
-	WaitDeviceTask();
+	WaitLoadTask();
 
 	DestroyDevice(m_ShaderModule);
 	m_ConstantData.clear();
@@ -754,7 +750,7 @@ const char* KVulkanShader::GetPath()
 bool KVulkanShader::Reload()
 {
 	std::unique_lock<std::mutex> guard(m_LoadTaskLock);
-	WaitDeviceTask();
+	WaitLoadTask();
 
 	if (!m_Path.empty())
 	{

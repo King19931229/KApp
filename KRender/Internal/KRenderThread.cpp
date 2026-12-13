@@ -2,7 +2,6 @@
 #include "KBase/Interface/Task/IKTaskGraph.h"
 
 KRenderThread::KRenderThread()
-	: m_Stop(false)
 {
 }
 
@@ -12,21 +11,17 @@ KRenderThread::~KRenderThread()
 
 void KRenderThread::StartUp()
 {
-	m_Stop = false;
 }
 
 void KRenderThread::Run()
 {
 	GetTaskGraphManager()->AttachToThread(NamedThread::RENDER_THREAD);
-	while (!m_Stop)
-	{
-		GetTaskGraphManager()->ProcessTaskUntilIdle(NamedThread::RENDER_THREAD);
-	}
+	GetTaskGraphManager()->ProcessTaskUntilQuit(NamedThread::RENDER_THREAD);
 }
 
 void KRenderThread::ShutDown()
 {
-	m_Stop = true;
+	GetTaskGraphManager()->RequestThreadQuit(NamedThread::RENDER_THREAD);
 }
 
 KFrameSync::KFrameSync()
@@ -48,7 +43,7 @@ KFrameSync::~KFrameSync()
 void KFrameSync::Sync()
 {
 	m_Event[m_CurrentIdx] = GetTaskGraphManager()->CreateAndDispatch(
-		IKTaskWorkPtr(new KEmptyTaskWork()),
+		IKTaskWorkPtr(new KEmptyTaskWork("Frame sync marker")),
 		NamedThread::RENDER_THREAD, {}
 	);
 

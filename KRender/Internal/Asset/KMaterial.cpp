@@ -309,9 +309,9 @@ const KShaderInformation* KMaterial::GetFSInformation()
 IKPipelinePtr KMaterial::CreatePipelineInternal(const PipelineCreateContext& context, const VertexFormat* formats, uint32_t count, IKShaderPtr vertexShader, IKShaderPtr fragmentShader)
 {
 	if (!vertexShader || !fragmentShader) return nullptr;
-	vertexShader->WaitForDevice();
-	fragmentShader->WaitForDevice();
-	if (vertexShader->GetResourceState() != RS_DEVICE_LOADED || fragmentShader->GetResourceState() != RS_DEVICE_LOADED) return nullptr;
+	const bool vertexReady = vertexShader->WaitForShaderModule();
+	const bool fragmentReady = fragmentShader->WaitForShaderModule();
+	if (!vertexReady || !fragmentReady) return nullptr;
 
 	if (GetParameter())
 	{

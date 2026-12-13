@@ -52,6 +52,9 @@
     <ClInclude Include="Publish\KSystem.h">
       <Filter>Publish</Filter>
     </ClInclude>
+    <ClInclude Include="Publish\KWaitTrace.h">
+      <Filter>Publish</Filter>
+    </ClInclude>
     <ClInclude Include="Publish\KStringUtil.h">
       <Filter>Publish</Filter>
     </ClInclude>
@@ -478,6 +481,9 @@
       <Filter>Internal</Filter>
     </ClCompile>
     <ClCompile Include="Internal\KThreadTool.cpp">
+      <Filter>Internal</Filter>
+    </ClCompile>
+    <ClCompile Include="Internal\KWaitTrace.cpp">
       <Filter>Internal</Filter>
     </ClCompile>
     <ClCompile Include="Internal\ECS\KComponentManager.cpp">

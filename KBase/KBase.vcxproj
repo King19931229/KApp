@@ -113,6 +113,7 @@
     <ClInclude Include="Publish\KSectionEnterAssertGuard.h" />
     <ClInclude Include="Publish\KStringUtil.h" />
     <ClInclude Include="Publish\KSystem.h" />
+    <ClInclude Include="Publish\KWaitTrace.h" />
     <ClInclude Include="Publish\KSemaphore.h" />
     <ClInclude Include="Publish\KSpinLock.h" />
     <ClInclude Include="Publish\KStringParser.h" />
@@ -170,6 +171,7 @@
     <ClCompile Include="Internal\KStringUtil.cpp" />
     <ClCompile Include="Internal\KSystem.cpp" />
     <ClCompile Include="Internal\KThreadTool.cpp" />
+    <ClCompile Include="Internal\KWaitTrace.cpp" />
     <ClCompile Include="Internal\Mesh\KMeshSimplification.cpp" />
     <ClCompile Include="Internal\Mesh\KVirtualGeometryBuilder.cpp" />
     <ClCompile Include="Internal\Mesh\KMeshProcessor.cpp" />

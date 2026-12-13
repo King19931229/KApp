@@ -102,14 +102,28 @@ bool KTextureManager::Acquire(const char* path, uint32_t tileNum, KVirtualTextur
 	return false;
 }
 
+bool KTextureManager::AcquireCachedTexture(const KTextureRef& cached, KTextureRef& ref, bool async)
+{
+	if (!async)
+	{
+		const ResourceState state = cached->GetResourceState();
+		// 同步请求接管待上传纹理，InitDevice 会先取消原上传任务。
+		if (state != RS_DEVICE_LOADED && (!IsResourceLoading(state) || !cached->InitDevice(false)))
+		{
+			return false;
+		}
+	}
+	ref = cached;
+	return true;
+}
+
 bool KTextureManager::Acquire(const char* path, KTextureRef& ref, bool async)
 {
 	auto it = m_Textures.find(path);
 
 	if (it != m_Textures.end())
 	{
-		ref = it->second;
-		return true;
+		return AcquireCachedTexture(it->second, ref, async);
 	}
 
 	IKTexturePtr texture;
@@ -146,8 +160,7 @@ bool KTextureManager::Acquire(const char* name, const void* pRawData, size_t dat
 
 		if (it != m_AnonymousTextures.end())
 		{
-			ref = it->second;
-			return true;
+			return AcquireCachedTexture(it->second, ref, async);
 		}
 
 		IKTexturePtr texture;

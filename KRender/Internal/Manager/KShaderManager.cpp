@@ -290,13 +290,9 @@ bool KShaderManager::AcquireByEnvironment(ShaderType type, const char* path, con
 	{
 		assert(itVar->second->GetType() == type);
 		assert(strcmp(itVar->second->GetPath(), path) == 0);
-		if (!async)
+		if (!async && !itVar->second->WaitForShaderModule())
 		{
-			itVar->second->WaitForDevice();
-			if (itVar->second->GetResourceState() != RS_DEVICE_LOADED)
-			{
-				return false;
-			}
+			return false;
 		}
 		shader = itVar->second;
 		return true;

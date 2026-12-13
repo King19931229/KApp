@@ -1,11 +1,15 @@
 #include "KAsyncTask.h"
 #include "KAsyncTaskManager.h"
 
-KAsyncTask::KAsyncTask(IKTaskWorkPtr task)
+KAsyncTask::KAsyncTask(IKTaskWorkPtr task, const char* debugResource, const KWaitTrace::Task& batch)
 	: m_TaskWork(task)
-	, m_ThreadPool(nullptr)
 	, m_State(task == nullptr ? ATS_DONE : ATS_IDLE)
 {
+	if (task && KWaitTrace::IsEnabled())
+	{
+		m_Trace = KWaitTrace::Task(KWaitTrace::Kind::AsyncTask, task->GetDebugInfo(), debugResource);
+		batch.AddMember(m_Trace);
+	}
 }
 
 KAsyncTask::~KAsyncTask()
@@ -26,16 +30,23 @@ void KAsyncTask::WaitForCompletion()
 		return;
 	}
 
+	if (expected == ATS_QUEUED && KTaskThreadPool::TryTakeTask(GetAsyncTaskManager()->GetThreadPool(), this))
+	{
+		DoWork();
+	}
 	if (!IsCompleted())
 	{
-		m_WorkFinishEvent.Wait();
+		m_WorkFinishEvent.Wait(m_Trace.OnWait("AsyncWorker"));
 	}
 }
 
-void KAsyncTask::StartAsync()
+void KAsyncTask::StartAsync(const IKAsyncTaskRef& task)
 {
-	IKTaskThreadPool* threadPool = GetAsyncTaskManager()->GetThreadPool();
-	m_ThreadPool = threadPool;
+	assert(task.Get() == this);
+	if (task.Get() != this)
+	{
+		return;
+	}
 
 	int32_t expected = ATS_IDLE;
 	if (!m_State.compare_exchange_strong(expected, ATS_QUEUED, std::memory_order_acq_rel, std::memory_order_acquire))
@@ -43,7 +54,8 @@ void KAsyncTask::StartAsync()
 		return;
 	}
 
-	threadPool->PushTask(this);
+	m_Trace.Queued("AsyncWorker");
+	GetAsyncTaskManager()->GetThreadPool()->PushTask(task);
 }
 
 void KAsyncTask::StartSync()
@@ -65,8 +77,10 @@ void KAsyncTask::DoWork()
 void KAsyncTask::Execute()
 {
 	IKTaskWorkPtr taskWork = std::move(m_TaskWork);
+	KWaitTrace::TaskScope trace(m_Trace);
 	taskWork->DoWork();
 	m_State.store(ATS_DONE, std::memory_order_release);
+	m_Trace.Done();
 	m_WorkFinishEvent.Notify();
 }
 
@@ -75,15 +89,17 @@ void KAsyncTask::Abandon()
 	int32_t state = m_State.load(std::memory_order_acquire);
 	while (state == ATS_IDLE || state == ATS_QUEUED)
 	{
-		if (m_State.compare_exchange_weak(state, ATS_DONE, std::memory_order_acq_rel, std::memory_order_acquire))
+		if (m_State.compare_exchange_weak(state, ATS_ABANDONING, std::memory_order_acq_rel, std::memory_order_acquire))
 		{
-			if (state == ATS_QUEUED && m_ThreadPool)
+			if (state == ATS_QUEUED)
 			{
-				m_ThreadPool->PopTask(this);
+				GetAsyncTaskManager()->GetThreadPool()->PopTask(this);
 			}
 
 			IKTaskWorkPtr taskWork = std::move(m_TaskWork);
 			taskWork->Abandon();
+			m_State.store(ATS_DONE, std::memory_order_release);
+			m_Trace.Done(true);
 			m_WorkFinishEvent.Notify();
 			return;
 		}

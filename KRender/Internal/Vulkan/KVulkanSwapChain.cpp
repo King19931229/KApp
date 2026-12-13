@@ -446,7 +446,7 @@ SwapChainAcquireResult KVulkanSwapChain::AcquireNextImage(uint32_t& imageIndex)
 	// 获取可用交换链Image索引 促发交换链Image可用信号量
 	VkSemaphore singalSemaphore = ((KVulkanSemaphore*)m_ImageAvailableSemaphore.get())->GetVkSemaphore();
 	uint32_t acquiredImageIndex = 0;
-	VkResult vkResult = VK_CHECK_OOM(vkAcquireNextImageKHR(KVulkanGlobal::device, m_SwapChain, UINT64_MAX, singalSemaphore, VK_NULL_HANDLE, &acquiredImageIndex));
+	const VkResult vkResult = KVulkanGlobal::AcquireNextImage(m_SwapChain, singalSemaphore, &acquiredImageIndex);
 	if (vkResult == VK_SUCCESS || vkResult == VK_SUBOPTIMAL_KHR)
 	{
 		if (!KVulkanFence::ResetSlot(m_InFlightFences[KRenderGlobal::CurrentInFlightFrameIndex]))

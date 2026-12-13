@@ -1,5 +1,34 @@
 #include "KTaskGraph.h"
+#include "KTaskGraphManager.h"
+#include <algorithm>
 #include <assert.h>
+#include <unordered_set>
+
+static thread_local const KGraphTaskEvent* currentGraphTask = nullptr;
+
+class KCurrentGraphTaskScope
+{
+	const KGraphTaskEvent* m_Previous = currentGraphTask;
+public:
+	explicit KCurrentGraphTaskScope(const KGraphTaskEvent* task) { currentGraphTask = task; }
+	~KCurrentGraphTaskScope() { currentGraphTask = m_Previous; }
+};
+
+const char* GetTaskThreadName(NamedThread::Type thread)
+{
+	if (thread == NamedThread::Type(-1))
+	{
+		return "Unregistered";
+	}
+	switch (thread & NamedThread::ANY_THREAD)
+	{
+	case NamedThread::GAME_THREAD:   return "Game";
+	case NamedThread::RENDER_THREAD: return "Render";
+	case NamedThread::RHI_THREAD:    return "RHI";
+	case NamedThread::ANY_THREAD:    return "AnyWorker";
+	default:                         return "Worker";
+	}
+}
 
 KReferenceUniqueCheckData<IKGraphTask*> KReferenceUniqueCheck<IKGraphTask*, true>::ms_CheckData;
 KReferenceUniqueCheckData<IKGraphTaskEvent*> KReferenceUniqueCheck<IKGraphTaskEvent*, true>::ms_CheckData;
@@ -15,19 +44,22 @@ KGraphTask::~KGraphTask()
 {
 }
 
-void KGraphTask::SetTaskQueue(IKGraphTaskQueue* queue)
+bool KGraphTask::TrySetTaskQueue(IKGraphTaskQueue* queue)
 {
 	m_TaskQueue = queue;
+	return static_cast<KGraphTaskEvent*>(m_TaskEvent.Get())->m_State.load() == KGraphTaskEvent::GTS_IDLE;
 }
 
 void KGraphTask::DoWork()
 {
 	KGraphTaskEvent* taskEvent = (KGraphTaskEvent*)m_TaskEvent.Get();
 	int32_t expected = KGraphTaskEvent::GTS_IDLE;
-	if (!taskEvent->m_State->compare_exchange_strong(expected, KGraphTaskEvent::GTS_RUNNING, std::memory_order_acq_rel, std::memory_order_acquire))
+	if (!taskEvent->m_State.compare_exchange_strong(expected, KGraphTaskEvent::GTS_RUNNING, std::memory_order_acq_rel, std::memory_order_acquire))
 	{
 		return;
 	}
+	KCurrentGraphTaskScope currentTask(taskEvent);
+	KWaitTrace::TaskScope trace(taskEvent->m_Trace);
 	if (m_TaskWork)
 	{
 		m_TaskWork->DoWork();
@@ -44,7 +76,7 @@ void KGraphTask::DetachFromEvent()
 {
 	KGraphTaskEvent* taskEvent = (KGraphTaskEvent*)m_TaskEvent.Get();
 	int32_t expected = KGraphTaskEvent::GTS_IDLE;
-	if (!taskEvent->m_State->compare_exchange_strong(expected, KGraphTaskEvent::GTS_RUNNING, std::memory_order_acq_rel, std::memory_order_acquire))
+	if (!taskEvent->m_State.compare_exchange_strong(expected, KGraphTaskEvent::GTS_ABANDONING, std::memory_order_acq_rel, std::memory_order_acquire))
 	{
 		taskEvent->WaitForCompletion();
 		return;
@@ -64,79 +96,65 @@ void KGraphTask::Abandon(IKGraphTaskRef thisTask)
 	{
 		taskQueue->RemoveTask(thisTask);
 	}
+	KGraphTaskEvent* taskEvent = static_cast<KGraphTaskEvent*>(m_TaskEvent.Get());
+	KCurrentGraphTaskScope currentTask(taskEvent);
 	if (m_TaskWork)
 	{
 		m_TaskWork->Abandon();
 		m_TaskWork = nullptr;
 	}
-	((KGraphTaskEvent*)m_TaskEvent.Get())->OnTaskDone();
+	taskEvent->OnTaskDone(true);
 }
 
 const char* KGraphTask::GetDebugInfo()
 {
-	return m_TaskWork ? m_TaskWork->GetDebugInfo() : "TaskWorkIsNULL";
+	return m_TaskEvent->GetDebugInfo();
 }
 
-KGraphTaskEvent::KGraphTaskEvent(NamedThread::Type thread)
-	: m_ThreadToExecuteOn(thread)
-	, m_DoneEvent(std::make_shared<KEvent>())
-	, m_State(std::make_shared<std::atomic<int32_t>>(GTS_IDLE))
-	, m_Queued(false)
-	, m_NumPrerequisite(0)
+KGraphTaskEvent::KGraphTaskEvent(NamedThread::Type thread, const char* debugName, KTaskGraphManager* holdOwner)
+	: m_DebugName(debugName ? debugName : "Unnamed")
+	, m_HoldOwner(holdOwner)
+	, m_ThreadToExecuteOn(thread)
 {
 }
 
-KGraphTaskEvent::KGraphTaskEvent(KGraphTaskEvent& stealFrom)
-	: m_ThreadToExecuteOn(stealFrom.m_ThreadToExecuteOn)
-	, m_DoneEvent(stealFrom.m_DoneEvent)
-	, m_State(stealFrom.m_State)
-	, m_Queued(false)
-	, m_Task(stealFrom.m_Task)
-	, m_Subsequents(std::move(stealFrom.m_Subsequents))
-	, m_EventToWaitFor(std::move(stealFrom.m_EventToWaitFor))
+void KGraphTaskEvent::Setup(IKGraphTaskEventRef taskEvent, IKTaskWorkPtr work,
+	const std::vector<IKGraphTaskEventRef>& prerequisites, bool accepting, const char* debugResource)
 {
-	m_NumPrerequisite.store(stealFrom.m_NumPrerequisite.load());
-}
-
-KGraphTaskEvent::~KGraphTaskEvent()
-{
-}
-
-void KGraphTaskEvent::Setup(IKGraphTaskEventRef taskEvent, IKTaskWorkPtr work, const std::vector<IKGraphTaskEventRef>& prerequisites, bool hold)
-{
-	IKGraphTaskRef task = IKGraphTaskRef(new KGraphTask(taskEvent, work, nullptr));
-	KGraphTaskEvent* graphTaskEvent = (KGraphTaskEvent*)taskEvent.Get();
-	graphTaskEvent->m_NumPrerequisite.fetch_add((uint32_t)hold + (uint32_t)prerequisites.size());
-	graphTaskEvent->m_Task = task;
-	KGraphTaskEvent::SetupPrerequisite(taskEvent, prerequisites);
-}
-
-void KGraphTaskEvent::Setup(IKGraphTaskEventRef taskEvent, const std::vector<IKGraphTaskEventRef>& prerequisites, bool hold)
-{
-	KGraphTaskEvent* graphTaskEvent = (KGraphTaskEvent*)taskEvent.Get();
-	assert(graphTaskEvent->m_Task);
-	graphTaskEvent->m_NumPrerequisite.fetch_add((uint32_t)hold + (uint32_t)prerequisites.size());
-	KGraphTaskEvent::SetupPrerequisite(taskEvent, prerequisites);
-}
-
-void KGraphTaskEvent::SetupPrerequisite(IKGraphTaskEventRef taskEvent, const std::vector<IKGraphTaskEventRef>& prerequisites)
-{
-	KGraphTaskEvent* graphTaskEvent = (KGraphTaskEvent*)taskEvent.Get();
+	auto* graphTaskEvent = static_cast<KGraphTaskEvent*>(taskEvent.Get());
+	graphTaskEvent->m_Task = IKGraphTaskRef(new KGraphTask(taskEvent, work, nullptr));
+	if (KWaitTrace::IsEnabled())
+	{
+		graphTaskEvent->m_Trace = KWaitTrace::Task(KWaitTrace::Kind::GraphTask,
+			graphTaskEvent->GetDebugInfo(), debugResource);
+	}
+	// A cancellation callback can submit and wait for new work during shutdown.
+	if (!accepting)
+	{
+		graphTaskEvent->Abandon();
+		return;
+	}
+	const bool hold = graphTaskEvent->m_HoldOwner != nullptr;
+	graphTaskEvent->m_NumPrerequisite = static_cast<int32_t>(prerequisites.size()) + hold;
+	if (hold)
+	{
+		graphTaskEvent->m_Trace.SetHeld(true);
+	}
 #if KTASK_GRAPH_DEBUG_PRINT_LEVEL
 	printf("[GraphTask] SetupPrerequisite %s\n", taskEvent->GetDebugInfo());
 #endif
-	for (IKGraphTaskEventRef prerequisite : prerequisites)
+	for (const auto& prerequisite : prerequisites)
 	{
-		if (!prerequisite || !((KGraphTaskEvent*)prerequisite.Get())->AddSubsequent(taskEvent))
+		if (!prerequisite || static_cast<KGraphTaskEvent*>(prerequisite.Get())->AddSubsequent(taskEvent) != LinkResult::Added)
 		{
 			graphTaskEvent->m_NumPrerequisite.fetch_sub(1);
 		}
+#if KTASK_GRAPH_DEBUG_PRINT_LEVEL
 		else
 		{
-#if KTASK_GRAPH_DEBUG_PRINT_LEVEL
 			printf("\t[GraphTask] AddSubsequent %s->%s\n", prerequisite->GetDebugInfo(), taskEvent->GetDebugInfo());
-#endif
 		}
+#endif
 	}
 
 	if (graphTaskEvent->m_NumPrerequisite.load() == 0)
@@ -145,40 +163,84 @@ void KGraphTaskEvent::SetupPrerequisite(IKGraphTaskEventRef taskEvent, const std
 	}
 }
 
-bool KGraphTaskEvent::AddEventToWaitFor(IKGraphTaskEventRef eventToWait)
+bool KGraphTaskEvent::HasPathTo(std::vector<IKGraphTaskEventRef> pending, const KGraphTaskEvent* target)
 {
-	std::unique_lock<decltype(m_TaskProcessLock)> lock(m_TaskProcessLock);
-
-	if (!IsCompleted() && !m_Queued)
+	std::unordered_set<KGraphTaskEvent*> visited;
+	for (size_t i = 0; i < pending.size(); ++i)
 	{
-		if (std::find(m_EventToWaitFor.begin(), m_EventToWaitFor.end(), eventToWait) == m_EventToWaitFor.end())
+		auto* current = static_cast<KGraphTaskEvent*>(pending[i].Get());
+		if (current->IsCompleted() || !visited.insert(current).second)
 		{
-			m_EventToWaitFor.push_back(eventToWait);
+			continue;
+		}
+		if (current == target)
+		{
 			return true;
 		}
+		std::lock_guard<std::mutex> lock(current->m_TaskProcessLock);
+		pending.insert(pending.end(), current->m_Subsequents.begin(), current->m_Subsequents.end());
 	}
 	return false;
 }
 
-bool KGraphTaskEvent::AddSubsequent(IKGraphTaskEventRef subsequent)
+bool KGraphTaskEvent::AddEventToWaitFor(IKGraphTaskEventRef eventToWait)
 {
-	std::unique_lock<decltype(m_TaskProcessLock)> lock(m_TaskProcessLock);
-
-	if (!IsCompleted())
+	auto* prerequisite = dynamic_cast<KGraphTaskEvent*>(eventToWait.Get());
+	if (!prerequisite || prerequisite == this)
 	{
-		if (std::find(m_Subsequents.begin(), m_Subsequents.end(), subsequent) == m_Subsequents.end())
+		return false;
+	}
+
+	// Serialize check + insertion only for late edges. Never lock two events at once.
+	static std::mutex lateEdgeLock;
+	std::unique_lock<std::mutex> edgeLock(lateEdgeLock);
+	IKGraphTaskEventRef self;
+	std::vector<IKGraphTaskEventRef> subsequents;
+	{
+		std::lock_guard<std::mutex> lock(m_TaskProcessLock);
+		if (m_Queued || !m_Task || m_State.load(std::memory_order_acquire) != GTS_IDLE)
 		{
-			m_Subsequents.push_back(subsequent);
+			return false;
+		}
+		if (prerequisite->IsCompleted())
+		{
 			return true;
 		}
+		// Reserve the dependency before releasing our lock to register with the prerequisite.
+		subsequents = m_Subsequents;
+		self = static_cast<KGraphTask*>(m_Task.Get())->m_TaskEvent;
+		m_NumPrerequisite.fetch_add(1);
 	}
-	return false;
+	const bool cycle = !subsequents.empty() && HasPathTo(std::move(subsequents), prerequisite);
+	const auto result = cycle ? LinkResult::Rejected : prerequisite->AddSubsequent(self);
+	edgeLock.unlock();
+	if (result != LinkResult::Added)
+	{
+		ConditionalQueueTask();
+	}
+	return result != LinkResult::Rejected;
+}
+
+KGraphTaskEvent::LinkResult KGraphTaskEvent::AddSubsequent(const IKGraphTaskEventRef& subsequent)
+{
+	std::lock_guard<std::mutex> lock(m_TaskProcessLock);
+	if (IsCompleted())
+	{
+		return LinkResult::Completed;
+	}
+	if (std::find(m_Subsequents.begin(), m_Subsequents.end(), subsequent) != m_Subsequents.end())
+	{
+		return LinkResult::Rejected;
+	}
+	m_Subsequents.push_back(subsequent);
+	static_cast<KGraphTaskEvent*>(subsequent.Get())->m_Trace.DependencyAdded(m_Trace);
+	return LinkResult::Added;
 }
 
 bool KGraphTaskEvent::SetThreadToExetuceOn(NamedThread::Type thread)
 {
 	std::unique_lock<decltype(m_TaskProcessLock)> lock(m_TaskProcessLock);
-	if (m_Task && !IsCompleted())
+	if (m_Task && !m_Queued && !IsCompleted())
 	{
 		m_ThreadToExecuteOn = thread;
 		return true;
@@ -188,67 +250,67 @@ bool KGraphTaskEvent::SetThreadToExetuceOn(NamedThread::Type thread)
 
 bool KGraphTaskEvent::IsCompleted() const
 {
-	return m_State->load(std::memory_order_acquire) == GTS_DONE;
+	return m_State.load(std::memory_order_acquire) == GTS_DONE;
 }
 
 void KGraphTaskEvent::WaitForCompletion()
 {
-	m_DoneEvent->Wait();
+#ifdef NDEBUG
+	if (!m_Trace)
+	{
+		m_DoneEvent.Wait();
+		return;
+	}
+#endif
+	NamedThread::Type targetThread;
+	{
+		std::lock_guard<std::mutex> lock(m_TaskProcessLock);
+		targetThread = m_ThreadToExecuteOn;
+	}
+	const NamedThread::Type queue = targetThread & NamedThread::ANY_THREAD;
+	const int32_t state = m_State.load(std::memory_order_acquire);
+	const bool sameNamedThread = queue < NamedThread::NUM_INTERNAL_THREAD && queue == GetTaskGraphManager()->GetThisThreadId() && state != GTS_ABANDONING;
+	const bool sameTask = currentGraphTask == this;
+	if (state != GTS_DONE && (sameNamedThread || sameTask))
+	{
+		m_Trace.SelfWait(GetTaskThreadName(targetThread));
+		assert(false && "[KWait] self-wait requires the current task or named thread to make progress");
+	}
+	m_DoneEvent.Wait(m_Trace.OnWait(GetTaskThreadName(targetThread)));
 }
 
 void KGraphTaskEvent::Dispatch()
 {
-	ConditionalQueueTask(false);
+	m_Trace.SetHeld(false);
+	ConditionalQueueTask();
 }
 
-void KGraphTaskEvent::OnTaskDone()
+void KGraphTaskEvent::OnTaskDone(bool abandoned)
 {
-	int32_t expected = GTS_RUNNING;
-	if (m_State->compare_exchange_strong(expected, GTS_DONE, std::memory_order_acq_rel, std::memory_order_acquire))
+	int32_t expected = abandoned ? GTS_ABANDONING : GTS_RUNNING;
+	if (m_State.compare_exchange_strong(expected, GTS_DONE, std::memory_order_acq_rel, std::memory_order_acquire))
 	{
-		DispatchSubsequents(false);
-		m_DoneEvent->Notify();
+		m_Trace.Done(abandoned);
+		DispatchSubsequents();
+		m_DoneEvent.Notify();
 	}
 }
 
 void KGraphTaskEvent::QueueTask()
 {
 	IKGraphTaskRef task;
-	IKGraphTaskEventRef newTask;
-	NamedThread::Type thread = NamedThread::ANY_THREAD;
+	NamedThread::Type thread;
 	{
 		std::lock_guard<decltype(m_TaskProcessLock)> lock(m_TaskProcessLock);
-		if (m_Queued || IsCompleted() || !m_Task)
+		if (m_Queued || !m_Task || m_State.load(std::memory_order_acquire) != GTS_IDLE || m_NumPrerequisite.load() != 0)
 		{
 			return;
 		}
-		for (IKGraphTaskEventRef eventToWaitFor : m_EventToWaitFor)
-		{
-			if (!eventToWaitFor->IsCompleted())
-			{
-				newTask = IKGraphTaskEventRef(new KGraphTaskEvent(*this));
-				break;
-			}
-		}
-		if (!newTask)
-		{
-			if (m_EventToWaitFor.size())
-			{
-				m_EventToWaitFor.clear();
-			}
-			task = m_Task;
-			thread = m_ThreadToExecuteOn;
-			m_Queued = true;
-		}
+		task = m_Task;
+		thread = m_ThreadToExecuteOn;
+		m_Queued = true;
 	}
-	if (newTask)
-	{
-		IKGraphTaskEventRef noneTask = IKGraphTaskEventRef(new KGraphTaskEvent(NamedThread::ANY_THREAD));
-		KGraphTaskEvent::Setup(noneTask, IKTaskWorkPtr(new KEmptyTaskWork()), {}, true);
-		KGraphTaskEvent::Setup(newTask, { noneTask }, false);
-		((KGraphTaskEvent*)noneTask.Get())->Dispatch();
-		return;
-	}
+	m_Trace.Queued(GetTaskThreadName(thread));
 	GetTaskGraphManager()->AddTask(task, thread);
 #if KTASK_GRAPH_DEBUG_PRINT_LEVEL
 	printf("[GraphTask] Queue %s\n", GetDebugInfo());
@@ -258,15 +320,19 @@ void KGraphTaskEvent::QueueTask()
 void KGraphTaskEvent::Abandon()
 {
 	int32_t expected = GTS_IDLE;
-	if (m_State->compare_exchange_strong(expected, GTS_RUNNING, std::memory_order_acq_rel, std::memory_order_acquire))
+	if (m_State.compare_exchange_strong(expected, GTS_ABANDONING, std::memory_order_acq_rel, std::memory_order_acquire))
 	{
+		if (m_HoldOwner)
+		{
+			m_HoldOwner->ReleaseHold(this);
+		}
 		if (m_Task)
 		{
 			((KGraphTask*)m_Task.Get())->Abandon(m_Task);
 		}
 		else
 		{
-			OnTaskDone();
+			OnTaskDone(true);
 		}
 	}
 	else
@@ -277,15 +343,10 @@ void KGraphTaskEvent::Abandon()
 
 const char* KGraphTaskEvent::GetDebugInfo()
 {
-	std::unique_lock<decltype(m_TaskProcessLock)> lock(m_TaskProcessLock);
-	if (m_Task && !IsCompleted())
-	{
-		return m_Task->GetDebugInfo();
-	}
-	return "NoTaskWork";
+	return m_DebugName.c_str();
 }
 
-void KGraphTaskEvent::DispatchSubsequents(bool prerequisiteAbandon)
+void KGraphTaskEvent::DispatchSubsequents()
 {
 	IKGraphTaskRef task;
 	std::vector<IKGraphTaskEventRef> subsequents;
@@ -294,23 +355,17 @@ void KGraphTaskEvent::DispatchSubsequents(bool prerequisiteAbandon)
 		task = std::move(m_Task);
 		subsequents = std::move(m_Subsequents);
 	}
-	for (IKGraphTaskEventRef subsequent : subsequents)
+	for (const auto& subsequent : subsequents)
 	{
-		((KGraphTaskEvent*)subsequent.Get())->ConditionalQueueTask(prerequisiteAbandon);
+		auto* event = static_cast<KGraphTaskEvent*>(subsequent.Get());
+		event->m_Trace.DependencyResolved(m_Trace);
+		event->ConditionalQueueTask();
 	}
 }
 
-void KGraphTaskEvent::ConditionalQueueTask(bool prerequisiteDone)
+void KGraphTaskEvent::ConditionalQueueTask()
 {
 	if (m_NumPrerequisite.fetch_sub(1) == 1)
-	{
-		QueueTask();
-	}
-}
-
-void KGraphTaskEvent::PrerequisiteComplete(int32_t num)
-{
-	if (m_NumPrerequisite.fetch_sub(num) == num)
 	{
 		QueueTask();
 	}

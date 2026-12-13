@@ -15,6 +15,8 @@ struct IKTexture : public IKResource
 	virtual bool InitMemoryFromData(const void* pRawData, const std::string& name, uint32_t width, uint32_t height, uint32_t depth, PixelFormat format, bool cubeMap, bool bGenerateMipmap, bool async) = 0;
 	virtual bool InitMemoryFrom2DArray(const std::string& name, uint32_t width, uint32_t height, uint32_t slices, PixelFormat format, bool bGenerateMipmap, bool async) = 0;
 	virtual bool InitDevice(bool async) = 0;
+	// 等待 CPU 图像数据准备完成，用于读取格式和尺寸。
+	virtual void WaitForMemory() = 0;
 	virtual bool UnInit() = 0;
 
 	virtual IKFrameBufferPtr GetFrameBuffer() = 0;

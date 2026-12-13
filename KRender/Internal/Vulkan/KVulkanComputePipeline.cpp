@@ -504,8 +504,7 @@ bool KVulkanComputePipeline::EnsurePipeline()
 	{
 		return true;
 	}
-	m_ComputeShader->WaitForDevice();
-	if (m_ComputeShader->GetResourceState() != RS_DEVICE_LOADED)
+	if (!m_ComputeShader->WaitForShaderModule())
 	{
 		return false;
 	}
@@ -816,8 +815,7 @@ bool KVulkanComputePipeline::Reload(bool reloadShader)
 			KRenderGlobal::ShaderManager.ClearSourceCache();
 			if (!m_ComputeShader->Reload()) return false;
 		}
-		m_ComputeShader->WaitForDevice();
-		if (m_ComputeShader->GetResourceState() != RS_DEVICE_LOADED) return false;
+		if (!m_ComputeShader->WaitForShaderModule()) return false;
 		if (!CheckRuntimeSamplerBindingsReady()) return true;
 		DestroyPipeline();
 		return EnsurePipeline();

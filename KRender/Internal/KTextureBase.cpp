@@ -73,42 +73,33 @@ bool KTextureBase::InitProperty(bool generateMipmap)
 	return true;
 }
 
-bool KTextureBase::CancelMemoryTask()
-{
-	if (m_MemoryLoadTask)
-	{
-		m_MemoryLoadTask->Abandon();
-		m_MemoryLoadTask.Release();
-	}
-	return true;
-}
-
-bool KTextureBase::WaitMemoryTask()
+void KTextureBase::WaitForMemory()
 {
 	if (m_MemoryLoadTask)
 	{
 		m_MemoryLoadTask->WaitForCompletion();
 		m_MemoryLoadTask.Release();
 	}
-	return true;
 }
 
-void KTextureBase::WaitForMemory()
+void KTextureBase::ReleaseMemory()
 {
-	WaitMemoryTask();
-}
-
-bool KTextureBase::ReleaseMemory()
-{
-	WaitMemoryTask();
+	if (m_MemoryLoadTask)
+	{
+		if (!m_MemoryLoadTask->IsCompleted())
+		{
+			m_MemoryLoadTask->Abandon();
+		}
+		m_MemoryLoadTask.Release();
+	}
 	m_ImageData.pData = nullptr;
 	m_ResourceState = RS_UNLOADED;
-	return true;
 }
 
 bool KTextureBase::InitMemoryFromFile(const std::string& filePath, bool bGenerateMipmap, bool async)
 {
 	ReleaseMemory();
+	m_Path = filePath;
 	auto loadImpl = [=]()->bool
 	{
 		m_ResourceState = RS_MEMORY_LOADING;
@@ -118,20 +109,20 @@ bool KTextureBase::InitMemoryFromFile(const std::string& filePath, bool bGenerat
 		{
 			if (InitProperty(bGenerateMipmap))
 			{
-				m_Path = filePath;
 				m_ResourceState = RS_MEMORY_LOADED;
 				return true;
 			}
 		}
 		m_ImageData.pData = nullptr;
-		m_ResourceState = RS_UNLOADED;
+		m_ResourceState = RS_LOAD_FAILED;
 		return false;
 	};
 
 	if (async)
 	{
 		m_ResourceState = RS_MEMORY_PENDING;
-		m_MemoryLoadTask = GetTaskGraphManager()->CreateAndDispatch(IKTaskWorkPtr(new KLambdaTaskWork(loadImpl)), NamedThread::ANY_THREAD, {});
+		m_MemoryLoadTask = GetTaskGraphManager()->CreateAndDispatch(
+			IKTaskWorkPtr(new KLambdaTaskWork(loadImpl, "Decode texture")), NamedThread::ANY_THREAD, {}, m_Path.c_str());
 		return true;
 	}
 	else
@@ -144,11 +135,13 @@ bool KTextureBase::InitMemoryFromData(const void* pRawData, const std::string& n
 {
 	ReleaseMemory();
 
+	m_Path = name;
 	const uint32_t faceCount = cubeMap ? 6 : 1;
 	size_t imageSize = 0;
 	if (KPixelFormatHelper::IsCompressed(format)
 		|| !KPixelFormatHelper::GetByteSize(format, 1, faceCount, width, height, depth, imageSize))
 	{
+		m_ResourceState = RS_LOAD_FAILED;
 		return false;
 	}
 
@@ -186,19 +179,19 @@ bool KTextureBase::InitMemoryFromData(const void* pRawData, const std::string& n
 
 		if (InitProperty(bGenerateMipmap))
 		{
-			m_Path = name;
 			m_ResourceState = RS_MEMORY_LOADED;
 			return true;
 		}
 		m_ImageData.pData = nullptr;
-		m_ResourceState = RS_UNLOADED;
+		m_ResourceState = RS_LOAD_FAILED;
 		return false;
 	};
 
 	if (async)
 	{
 		m_ResourceState = RS_MEMORY_PENDING;
-		m_MemoryLoadTask = GetTaskGraphManager()->CreateAndDispatch(IKTaskWorkPtr(new KLambdaTaskWork(loadImpl)), NamedThread::ANY_THREAD, {});
+		m_MemoryLoadTask = GetTaskGraphManager()->CreateAndDispatch(
+			IKTaskWorkPtr(new KLambdaTaskWork(loadImpl, "Prepare texture data")), NamedThread::ANY_THREAD, {}, m_Path.c_str());
 		return true;
 	}
 	else
@@ -210,6 +203,7 @@ bool KTextureBase::InitMemoryFromData(const void* pRawData, const std::string& n
 bool KTextureBase::InitMemoryFrom2DArray(const std::string& name, uint32_t width, uint32_t height, uint32_t slices, PixelFormat format, bool bGenerateMipmap, bool async)
 {
 	ReleaseMemory();
+	m_Path = name;
 
 	auto loadImpl = [=]()->bool
 	{
@@ -246,22 +240,21 @@ bool KTextureBase::InitMemoryFrom2DArray(const std::string& name, uint32_t width
 
 			if (InitProperty(bGenerateMipmap))
 			{
-				m_Path = name;
 				m_ResourceState = RS_MEMORY_LOADED;
 				return true;
 			}
 		}
 
 		m_ImageData.pData = nullptr;
-		m_ResourceState = RS_UNLOADED;
-		
+		m_ResourceState = RS_LOAD_FAILED;
 		return false;
 	};
 
 	if (async)
 	{
 		m_ResourceState = RS_MEMORY_PENDING;
-		m_MemoryLoadTask = GetTaskGraphManager()->CreateAndDispatch(IKTaskWorkPtr(new KLambdaTaskWork(loadImpl)), NamedThread::ANY_THREAD, {});
+		m_MemoryLoadTask = GetTaskGraphManager()->CreateAndDispatch(
+			IKTaskWorkPtr(new KLambdaTaskWork(loadImpl, "Prepare texture array")), NamedThread::ANY_THREAD, {}, m_Path.c_str());
 		return true;
 	}
 	else

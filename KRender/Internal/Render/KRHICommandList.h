@@ -570,8 +570,6 @@ struct KRHICommandTaskWork : public IKTaskWork
 
 class KRHIThread : public IKRunable
 {
-protected:
-	bool m_Stop;
 public:
 	KRHIThread();
 	~KRHIThread();

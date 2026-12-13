@@ -1,137 +1,151 @@
 #include "KTaskGraphManager.h"
 #include "KTaskGraph.h"
+#include "Publish/KWaitTrace.h"
+#include <algorithm>
+#include <deque>
 
 thread_local NamedThread::Type KTaskGraphManager::m_ThreadIdTLS = -1;
-
-KTaskGraphManager::KTaskGraphManager()
-	: m_TaskThreadNum(0)
-{}
-
-KTaskGraphManager::~KTaskGraphManager()
-{}
 
 void KTaskGraphManager::Init()
 {
 	UnInit();
 
-	m_TaskThreadNumPerPriority = std::max(1U, ((std::thread::hardware_concurrency() - NamedThread::NUM_INTERNAL_THREAD) / TASK_THREAD_PRIORITY_NUM));
-	m_TaskThreadNum = TASK_THREAD_PRIORITY_NUM * m_TaskThreadNumPerPriority;
-
-	for (uint32_t i = 0; i < TASK_THREAD_PRIORITY_NUM; ++i)
+	const uint32_t hardware = std::thread::hardware_concurrency();
+	const uint32_t available = hardware > NamedThread::NUM_INTERNAL_THREAD ? hardware - NamedThread::NUM_INTERNAL_THREAD : 0;
+	const uint32_t workersPerGroup = std::max(1U, available / TASK_THREAD_PRIORITY_NUM);
+	for (auto& queue : m_NamedQueues)
 	{
-		m_ThreadPriorityTaskQueue[i].Init();
+		queue.Init();
 	}
+	m_WorkerQueue.Init();
 
-	m_ThreadGraphExecute.resize(NamedThread::NUM_INTERNAL_THREAD + m_TaskThreadNum);
-	for (uint32_t i = 0; i < NamedThread::NUM_INTERNAL_THREAD; ++i)
+	for (uint32_t group = 0; group < TASK_THREAD_PRIORITY_NUM; ++group)
 	{
-		m_ThreadGraphExecute[i] = KTaskGraphExecutePtr(new KNamedThreadExecute());
-		m_ThreadGraphExecute[i]->StartUp();
-	}
-
-	m_TaskThread.resize(m_TaskThreadNum);
-	for (uint32_t priorityIndex = 0; priorityIndex < TASK_THREAD_PRIORITY_NUM; ++priorityIndex)
-	{
-		for (uint32_t localThreadIndex = 0; localThreadIndex < m_TaskThreadNumPerPriority; ++localThreadIndex)
+		for (uint32_t i = 0; i < workersPerGroup; ++i)
 		{
-			uint32_t threadIndex = priorityIndex * m_TaskThreadNumPerPriority + localThreadIndex;
-			uint32_t globalThreadIndex = NamedThread::NUM_INTERNAL_THREAD + threadIndex;
-
-			std::string threadName = std::string("TaskThread") + TaskThreadPriorityName((TaskThreadPriority)priorityIndex) + std::to_string(localThreadIndex);
-
-			KTaskGraphExecutePtr taskExecute = KTaskGraphExecutePtr(new KTaskThreadExecute(&m_ThreadPriorityTaskQueue[priorityIndex], globalThreadIndex));
-
-			m_ThreadGraphExecute[globalThreadIndex] = taskExecute;
-			m_TaskThread[threadIndex] = KRunableThreadPtr(new KRunableThread(taskExecute, threadName));
-			m_TaskThread[threadIndex]->StartUp();
+			const uint32_t threadId = NamedThread::TASK_THREAD_START + group * workersPerGroup + i;
+			const std::string name = std::string("TaskThread") + TaskThreadPriorityName(static_cast<TaskThreadPriority>(group)) + std::to_string(i);
+			auto execute = std::make_shared<KTaskThreadExecute>(m_WorkerQueue, threadId, group + 1);
+			m_TaskThread.push_back(std::make_shared<KRunableThread>(execute, name));
+			m_TaskThread.back()->StartUp();
 		}
 	}
+	m_WorkersPerGroup = workersPerGroup;
 }
 
 void KTaskGraphManager::UnInit()
 {
-	for (uint32_t i = 0; i < TASK_THREAD_PRIORITY_NUM; ++i)
+	// Stop submissions before cancellation can release tasks targeting another queue.
+	decltype(m_HeldTasks) held;
 	{
-		m_ThreadPriorityTaskQueue[i].UnInit();
+		std::lock_guard<std::mutex> lock(m_HoldLock);
+		m_WorkersPerGroup = 0;
+		held.swap(m_HeldTasks);
 	}
-
-	for (uint32_t i = 0; i < (uint32_t)m_ThreadGraphExecute.size(); ++i)
+	m_WorkerQueue.Close();
+	for (auto& queue : m_NamedQueues)
 	{
-		m_ThreadGraphExecute[i]->ShutDown();
+		queue.Close();
 	}
-	m_ThreadGraphExecute.clear();
-
-	for (uint32_t i = 0; i < (uint32_t)m_TaskThread.size(); ++i)
+	for (auto& entry : held)
 	{
-		m_TaskThread[i]->ShutDown();
+		entry.second->Abandon();
+	}
+	for (auto& queue : m_NamedQueues)
+	{
+		queue.UnInit();
+	}
+	m_WorkerQueue.UnInit();
+	for (auto& thread : m_TaskThread)
+	{
+		thread->ShutDown();
 	}
 	m_TaskThread.clear();
-
-	m_TaskThreadNumPerPriority = 0;
-	m_TaskThreadNum = 0;
 }
 
-IKGraphTaskEventRef KTaskGraphManager::CreateAndDispatch(IKTaskWorkPtr work, NamedThread::Type thread, const std::vector<IKGraphTaskEventRef>& prerequisites)
+IKGraphTaskEventRef KTaskGraphManager::CreateAndDispatch(IKTaskWorkPtr work, NamedThread::Type thread,
+	const std::vector<IKGraphTaskEventRef>& prerequisites, const char* debugResource)
 {
-	IKGraphTaskEventRef task = IKGraphTaskEventRef(new KGraphTaskEvent(thread));
-	KGraphTaskEvent::Setup(task, work, prerequisites, false);
+	IKGraphTaskEventRef task(new KGraphTaskEvent(thread, work ? work->GetDebugInfo() : nullptr));
+	KGraphTaskEvent::Setup(task, work, prerequisites, m_WorkersPerGroup != 0, debugResource);
 	return task;
 }
 
-IKGraphTaskEventRef KTaskGraphManager::CreateAndHold(IKTaskWorkPtr work, NamedThread::Type thread, const std::vector<IKGraphTaskEventRef>& prerequisites)
+IKGraphTaskEventRef KTaskGraphManager::CreateAndHold(IKTaskWorkPtr work, NamedThread::Type thread,
+	const std::vector<IKGraphTaskEventRef>& prerequisites, const char* debugResource)
 {
-	IKGraphTaskEventRef task = IKGraphTaskEventRef(new KGraphTaskEvent(thread));
-	KGraphTaskEvent::Setup(task, work, prerequisites, true);
+	IKGraphTaskEventRef task(new KGraphTaskEvent(thread, work ? work->GetDebugInfo() : nullptr, this));
+	const bool accepting = m_WorkersPerGroup != 0;
+	KGraphTaskEvent::Setup(task, work, prerequisites, accepting, debugResource);
+	if (!accepting)
+	{
+		return task;
+	}
+	{
+		std::lock_guard<std::mutex> lock(m_HoldLock);
+		if (m_WorkersPerGroup != 0)
+		{
+			m_HeldTasks.emplace(task.Get(), task);
+			return task;
+		}
+	}
+	task->Abandon();
 	return task;
+}
+
+bool KTaskGraphManager::ReleaseHold(IKGraphTaskEvent* task)
+{
+	std::lock_guard<std::mutex> lock(m_HoldLock);
+	return m_HeldTasks.erase(task) != 0;
 }
 
 void KTaskGraphManager::Dispatch(IKGraphTaskEventRef taskEvent)
 {
-	((KGraphTaskEvent*)taskEvent.Get())->Dispatch();
+	if (ReleaseHold(taskEvent.Get()))
+	{
+		static_cast<KGraphTaskEvent*>(taskEvent.Get())->Dispatch();
+	}
 }
 
 void KTaskGraphManager::AddTask(IKGraphTaskRef task, NamedThread::Type thread)
 {
-	uint32_t threadIndex = NamedThread::ANY_THREAD;
-	uint32_t threadPriority = (thread & NamedThread::THREAD_PRIORITY_MASK) >> NamedThread::THREAD_PRIORITY_SHIFT;
-	uint32_t taskPriority = (thread & NamedThread::TASK_PRIORITY_MASK) >> NamedThread::TASK_PRIORITY_SHIFT;
-
-	if ((thread & NamedThread::ANY_THREAD) != 0XFF)
+	const uint32_t workersPerGroup = m_WorkersPerGroup.load();
+	const uint32_t index = thread & NamedThread::ANY_THREAD;
+	const auto priority = static_cast<TaskPriority>((thread & NamedThread::TASK_PRIORITY_MASK) >> NamedThread::TASK_PRIORITY_SHIFT);
+	const uint32_t end = NamedThread::TASK_THREAD_START + workersPerGroup * TASK_THREAD_PRIORITY_NUM;
+	if (!workersPerGroup || (index != NamedThread::ANY_THREAD && index >= end) || priority >= TASK_PRIORITY_NUM)
 	{
-		threadIndex = thread & NamedThread::ANY_THREAD;
-	}
-	else
-	{
-		uint32_t threadBegin = NamedThread::NUM_INTERNAL_THREAD + ((threadPriority == 0) ? 0 : ((threadPriority - 1) * m_TaskThreadNumPerPriority));
-		uint32_t threadEnd = NamedThread::NUM_INTERNAL_THREAD + ((threadPriority == 0) ? (m_TaskThreadNumPerPriority * TASK_THREAD_PRIORITY_NUM) : (threadPriority * m_TaskThreadNumPerPriority));
-
-		for (uint32_t i = threadBegin; i < threadEnd; ++i)
+		// Cancelling a task can release another whole chain. Only the outer call drains it.
+		static thread_local std::deque<IKGraphTaskRef> pending;
+		pending.push_back(std::move(task));
+		if (pending.size() == 1)
 		{
-			if (i < m_ThreadGraphExecute.size() && m_ThreadGraphExecute[i]->IsHangUp())
+			while (!pending.empty())
 			{
-				threadIndex = i;
-				break;
+				auto next = std::move(pending.front());
+				next->DetachFromEvent();
+				pending.pop_front();
 			}
 		}
-		if (threadIndex == NamedThread::ANY_THREAD)
-		{
-			threadIndex = threadBegin + rand() % m_TaskThreadNum;
-		}
+		return;
 	}
 
-	if (threadIndex < m_ThreadGraphExecute.size())
+	if (index < NamedThread::NUM_INTERNAL_THREAD)
 	{
-		m_ThreadGraphExecute[threadIndex]->AddTask(task, (TaskPriority)taskPriority);
+		m_NamedQueues[index].AddTask(std::move(task), priority);
+		return;
 	}
-	else if (m_ThreadGraphExecute.size())
-	{
-		exit(0);
-	}
+
+	const uint32_t group = index == NamedThread::ANY_THREAD
+		? (thread & NamedThread::THREAD_PRIORITY_MASK) >> NamedThread::THREAD_PRIORITY_SHIFT
+		: 1 + (index - NamedThread::TASK_THREAD_START) / workersPerGroup;
+	m_WorkerQueue.AddTask(std::move(task), priority, group);
 }
 
 void KTaskGraphManager::AttachToThread(NamedThread::Type thread)
 {
 	m_ThreadIdTLS = thread;
+	KWaitTrace::SetThreadName(GetTaskThreadName(thread));
 }
 
 NamedThread::Type KTaskGraphManager::GetThisThreadId() const
@@ -141,17 +155,31 @@ NamedThread::Type KTaskGraphManager::GetThisThreadId() const
 
 void KTaskGraphManager::ProcessTaskUntilIdle(NamedThread::Type thread)
 {
-	if (thread < m_ThreadGraphExecute.size())
+	if (thread < NamedThread::NUM_INTERNAL_THREAD)
 	{
-		return m_ThreadGraphExecute[thread]->ProcessTaskUntilIdle();
+		while (auto task = m_NamedQueues[thread].PopTask(false))
+		{
+			task->DoWork();
+		}
 	}
 }
 
 void KTaskGraphManager::ProcessTaskUntilQuit(NamedThread::Type thread)
 {
-	if (thread < m_ThreadGraphExecute.size())
+	if (thread < NamedThread::NUM_INTERNAL_THREAD)
 	{
-		return m_ThreadGraphExecute[thread]->ProcessTaskUntilQuit();
+		while (auto task = m_NamedQueues[thread].PopTask(true))
+		{
+			task->DoWork();
+		}
+	}
+}
+
+void KTaskGraphManager::RequestThreadQuit(NamedThread::Type thread)
+{
+	if (thread < NamedThread::NUM_INTERNAL_THREAD)
+	{
+		m_NamedQueues[thread].RequestQuit();
 	}
 }
 

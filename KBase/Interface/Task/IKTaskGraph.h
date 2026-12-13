@@ -98,6 +98,7 @@ typedef KReferenceHolder<IKGraphTaskEvent*, true, KTASK_GRAPH_DEBUG_UNIQUE> IKGr
 struct IKGraphTaskEvent
 {
 	virtual ~IKGraphTaskEvent() {}
+	// Before queueing, completed prerequisites succeed immediately. Reject duplicate pending edges and cycles.
 	virtual bool AddEventToWaitFor(IKGraphTaskEventRef eventToWait) = 0;
 	virtual bool SetThreadToExetuceOn(NamedThread::Type thread) = 0;
 	virtual bool IsCompleted() const = 0;
@@ -121,14 +122,17 @@ struct IKTaskGraphManager
 	virtual ~IKTaskGraphManager() {}
 	virtual void Init() = 0;
 	virtual void UnInit() = 0;
-	virtual IKGraphTaskEventRef CreateAndDispatch(IKTaskWorkPtr work, NamedThread::Type thread, const std::vector<IKGraphTaskEventRef>& prerequisites) = 0;
-	virtual IKGraphTaskEventRef CreateAndHold(IKTaskWorkPtr work, NamedThread::Type thread, const std::vector<IKGraphTaskEventRef>& prerequisites) = 0;
+	virtual IKGraphTaskEventRef CreateAndDispatch(IKTaskWorkPtr work, NamedThread::Type thread,
+		const std::vector<IKGraphTaskEventRef>& prerequisites, const char* debugResource = nullptr) = 0;
+	virtual IKGraphTaskEventRef CreateAndHold(IKTaskWorkPtr work, NamedThread::Type thread,
+		const std::vector<IKGraphTaskEventRef>& prerequisites, const char* debugResource = nullptr) = 0;
 	virtual void Dispatch(IKGraphTaskEventRef taskEvent) = 0;
 	virtual void AddTask(IKGraphTaskRef task, NamedThread::Type thread) = 0;
 	virtual void AttachToThread(NamedThread::Type thread) = 0;
 	virtual NamedThread::Type GetThisThreadId() const = 0;
 	virtual void ProcessTaskUntilIdle(NamedThread::Type thread) = 0;
 	virtual void ProcessTaskUntilQuit(NamedThread::Type thread) = 0;
+	virtual void RequestThreadQuit(NamedThread::Type thread) = 0;
 };
 
 IKTaskGraphManager* GetTaskGraphManager();

@@ -1,8 +1,13 @@
 #pragma once
 #include "Interface/Task/IKTaskGraph.h"
+#include "Publish/KWaitTrace.h"
 #include <atomic>
 #include <cstdint>
+#include <string>
 #include <vector>
+
+const char* GetTaskThreadName(NamedThread::Type thread);
+class KTaskGraphManager;
 
 class KGraphTask : public IKGraphTask
 {
@@ -17,7 +22,7 @@ public:
 	KGraphTask(IKGraphTaskEventRef taskEvent, IKTaskWorkPtr taskWork, IKGraphTaskQueue* taskQueue);
 	~KGraphTask();
 
-	void SetTaskQueue(IKGraphTaskQueue* queue);
+	bool TrySetTaskQueue(IKGraphTaskQueue* queue);
 
 	virtual void DoWork() override;	
 	virtual void DetachFromEvent() override;
@@ -32,33 +37,35 @@ protected:
 	{
 		GTS_IDLE = 0,
 		GTS_RUNNING = 1,
+		GTS_ABANDONING = 2,
 		GTS_DONE = -1,
 	};
 
 	IKGraphTaskRef m_Task;
+	const std::string m_DebugName;
+	KTaskGraphManager* const m_HoldOwner;
 
 	std::mutex m_TaskProcessLock;
-	std::shared_ptr<KEvent> m_DoneEvent;
-	std::shared_ptr<std::atomic<int32_t>> m_State;
-	bool m_Queued;
+	KEvent m_DoneEvent;
+	std::atomic<int32_t> m_State{GTS_IDLE};
+	bool m_Queued = false;
 
 	NamedThread::Type m_ThreadToExecuteOn;
 	std::vector<IKGraphTaskEventRef> m_Subsequents;
-	std::vector<IKGraphTaskEventRef> m_EventToWaitFor;
-	std::atomic_int32_t m_NumPrerequisite;
+	std::atomic_int32_t m_NumPrerequisite{0};
+	KWaitTrace::Task m_Trace;
 
-	static void SetupPrerequisite(IKGraphTaskEventRef taskEvent, const std::vector<IKGraphTaskEventRef>& prerequisites);
-	void DispatchSubsequents(bool abandon);
+	enum class LinkResult { Added, Completed, Rejected };
+	static bool HasPathTo(std::vector<IKGraphTaskEventRef> pending, const KGraphTaskEvent* target);
+	LinkResult AddSubsequent(const IKGraphTaskEventRef& subsequent);
+	void DispatchSubsequents();
 	void QueueTask();
-	void ConditionalQueueTask(bool prerequisiteAbandon);
-	void PrerequisiteComplete(int32_t num);
+	void ConditionalQueueTask();
 public:
-	KGraphTaskEvent(NamedThread::Type thread);
-	KGraphTaskEvent(KGraphTaskEvent& stealFrom);
-	~KGraphTaskEvent();
+	KGraphTaskEvent(NamedThread::Type thread, const char* debugName, KTaskGraphManager* holdOwner = nullptr);
 
-	static void Setup(IKGraphTaskEventRef taskEvent, IKTaskWorkPtr work, const std::vector<IKGraphTaskEventRef>& prerequisites, bool hold);
-	static void Setup(IKGraphTaskEventRef taskEvent, const std::vector<IKGraphTaskEventRef>& prerequisites, bool hold);
+	static void Setup(IKGraphTaskEventRef taskEvent, IKTaskWorkPtr work,
+		const std::vector<IKGraphTaskEventRef>& prerequisites, bool accepting, const char* debugResource);
 
 	virtual bool AddEventToWaitFor(IKGraphTaskEventRef eventToWait) override;
 	virtual bool SetThreadToExetuceOn(NamedThread::Type thread) override;
@@ -67,7 +74,6 @@ public:
 	virtual void Abandon() override;
 	virtual const char* GetDebugInfo() override;
 
-	bool AddSubsequent(IKGraphTaskEventRef subsequent);
 	void Dispatch();
-	void OnTaskDone();
+	void OnTaskDone(bool abandoned = false);
 };

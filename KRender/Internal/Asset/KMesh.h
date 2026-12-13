@@ -45,7 +45,6 @@ protected:
 	void UnInitLODs();
 
 	static constexpr std::array<VertexFormat, 3> AssetVertexFormats = { VF_POINT_NORMAL_UV, VF_COLOR0, VF_TANGENT_BINORMAL };
-	static bool ImportAsset(const std::string& path, KMeshRawData& result);
 	bool InitFromImportResult(const KMeshRawData& result, const std::vector<VertexFormat>& formats, const std::string& label);
 public:
 	KMesh();
@@ -61,7 +60,8 @@ public:
 	bool SaveAsFile(const std::string& path) const;
 	static bool BakeLOD(const std::string& path, std::string& error);
 	bool InitFromFile(const std::string& path);
-	bool InitFromAsset(const std::string& path);
+	static bool ImportAsset(const std::string& path, KMeshRawData& result);
+	bool InitFromAsset(const std::string& path, const KMeshRawData* preparedData = nullptr);
 	bool InitFromUserData(const KMeshRawData& userData, const std::string& label);
 	bool InitFromUtility(const KDebugUtilityInfo& info);
 	bool UnInit();

@@ -378,20 +378,18 @@ bool KShaderMap::IsPermutationLoaded(const VertexFormat* formats, uint32_t count
 
 const KShaderInformation* KShaderMap::GetVSInformation()
 {
-	if (m_VSTemplateShader)
+	if (m_VSTemplateShader && m_VSTemplateShader->WaitForShaderModule())
 	{
-		m_VSTemplateShader->WaitForDevice();
-		if (IsVSTemplateLoaded()) return &m_VSTemplateShader->GetInformation();
+		return &m_VSTemplateShader->GetInformation();
 	}
 	return nullptr;
 }
 
 const KShaderInformation* KShaderMap::GetFSInformation()
 {
-	if (m_FSTemplateShader)
+	if (m_FSTemplateShader && m_FSTemplateShader->WaitForShaderModule())
 	{
-		m_FSTemplateShader->WaitForDevice();
-		if (IsFSTemplateLoaded()) return &m_FSTemplateShader->GetInformation();
+		return &m_FSTemplateShader->GetInformation();
 	}
 	return nullptr;
 }

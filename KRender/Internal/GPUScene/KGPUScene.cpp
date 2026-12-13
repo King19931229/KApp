@@ -695,6 +695,26 @@ void KGPUScene::RebuildMegaShaderState()
 	m_MegaShaderStateBuffer->InitDevice(false, false, false);
 }
 
+bool KGPUScene::CanRebuildTextureBindings() const
+{
+	for (const MaterialItem& item : m_Materials)
+	{
+		if (!item.material->GetTextureBinding()->IsResourceReady())
+		{
+			return false;
+		}
+	}
+	for (const MegaShaderItem& shader : m_MegaShaders)
+	{
+		if (!shader.vsShader || shader.vsShader->GetResourceState() != RS_DEVICE_LOADED ||
+			!shader.fsShader || shader.fsShader->GetResourceState() != RS_DEVICE_LOADED)
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
 void KGPUScene::RebuildTextureBindings()
 {
 	std::map<std::pair<IKTexturePtr, IKSamplerPtr>, uint32_t> textureLocations;
@@ -750,8 +770,9 @@ void KGPUScene::RebuildTextureBindings()
 		for (uint32_t slotIndex = 0; slotIndex < MAX_MATERIAL_TEXTURE_BINDING; ++slotIndex)
 		{
 			materialTextureBinding.binding[slotIndex] = UINT32_MAX;
-			IKTexturePtr texture = textureBinding->GetTexture(slotIndex);
-			if (texture)
+			IKTexturePtr texture;
+			IKSamplerPtr sampler;
+			if (textureBinding->GetTextureForBinding(slotIndex, texture, sampler))
 			{
 				const bool isVirtual = textureBinding->GetIsVirtualTexture(slotIndex);
 				if (isVirtual)
@@ -761,17 +782,14 @@ void KGPUScene::RebuildTextureBindings()
 				if (slotIndex < 8)
 				{
 					record.featureFlags |= (1u << slotIndex);
-					texture->WaitForMemory();
 					if (!isVirtual && KPixelFormatHelper::IsSRGBFormat(texture->GetTextureFormat()))
 					{
 						record.featureFlags |= (1u << (8u + slotIndex));
 					}
 				}
-				IKSamplerPtr sampler = textureBinding->GetSampler(slotIndex);
 				auto inserted = textureLocations.emplace(std::make_pair(texture, sampler), (uint32_t)images.size());
 				if (inserted.second)
 				{
-					texture->WaitForDevice();
 					images.push_back(texture->GetFrameBuffer());
 					samplers.push_back(sampler);
 				}
@@ -812,7 +830,6 @@ void KGPUScene::RebuildTextureBindings()
 
 	for (MegaShaderItem& shader : m_MegaShaders)
 	{
-		shader.fsShader->WaitForDevice();
 		const auto& textures = shader.fsShader->GetInformation().textures;
 		const bool hasTextureTable = std::any_of(textures.begin(), textures.end(), [](const KShaderInformation::Texture& texture)
 		{
@@ -1258,6 +1275,11 @@ void KGPUScene::UpdateInstanceDataBuffer(KRHICommandList& commandList, const KMe
 bool KGPUScene::Execute(KRHICommandList& commandList, IKRenderScene* scene, const KCamera& camera, const KMeshLODView& lodView)
 {
 	if (!KRenderGlobal::EnableGPUScene || scene != m_Scene || m_SubMeshes.empty())
+	{
+		return false;
+	}
+
+	if ((m_DataDirtyBits & (TEXTURE_BINDINGS_DIRTY | MEGA_SHADER_DIRTY)) && !CanRebuildTextureBindings())
 	{
 		return false;
 	}
@@ -1797,7 +1819,7 @@ void KGPUScene::Reload()
 
 bool KGPUScene::IsActiveForScene(const IKRenderScene* scene) const
 {
-	return KRenderGlobal::EnableGPUScene && scene != nullptr && scene == m_Scene && !m_SubMeshes.empty();
+	return KRenderGlobal::EnableGPUScene && scene != nullptr && scene == m_Scene && !m_SubMeshes.empty() && m_DataDirtyBits == 0;
 }
 
 bool KGPUScene::FindInstance(IKEntity* entity, size_t subMeshSlot, InstanceLookup& outLookup) const
@@ -1841,8 +1863,11 @@ bool KGPUScene::FindInstanceBySubMesh(IKEntity* entity, const KSubMeshPtr& subMe
 KGPUSceneComputeView KGPUScene::GetComputeResourceView() const
 {
 	KGPUSceneComputeView view;
-	view.valid = KRenderGlobal::EnableGPUScene &&
-		m_Scene != nullptr &&
+	if (!IsActiveForScene(m_Scene))
+	{
+		return view;
+	}
+	view.valid =
 		!m_Instances.empty() &&
 		!m_Materials.empty() &&
 		m_MegaBuffer.indexBuffer != nullptr &&

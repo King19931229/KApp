@@ -175,6 +175,7 @@ bool KRayTraceScene::ClearBottomLevelAS()
 	m_OpacityInstances.clear();
 	m_OpacityTextureImages.clear();
 	m_OpacityTextureSamplers.clear();
+	m_PendingOpacityTextures.clear();
 	m_HasTranslucentInstances = false;
 	m_TranslucentWorldBound.SetNull();
 	m_Handles.Clear();
@@ -201,6 +202,7 @@ void KRayTraceScene::BuildBottomASListAndMappings(std::vector<IKAccelerationStru
 	m_OpacityInstances.reserve(m_OrderedHandles.size());
 	m_OpacityTextureImages.clear();
 	m_OpacityTextureSamplers.clear();
+	m_PendingOpacityTextures.clear();
 	m_HasTranslucentInstances = false;
 	m_TranslucentWorldBound.SetNull();
 
@@ -259,14 +261,18 @@ void KRayTraceScene::BuildBottomASListAndMappings(std::vector<IKAccelerationStru
 			if (tuple.tex && !tuple.tex->GetIsVirtualTexture(MTS_DIFFUSE))
 			{
 				IKTexturePtr diffuseTex = tuple.tex->GetTexture(MTS_DIFFUSE);
-				IKSamplerPtr diffuseSampler = tuple.tex->GetSampler(MTS_DIFFUSE);
-				if (diffuseTex && diffuseSampler)
+				const ResourceState state = diffuseTex ? diffuseTex->GetResourceState() : RS_UNLOADED;
+				if (IsResourceLoading(state))
+				{
+					m_PendingOpacityTextures.insert(diffuseTex);
+				}
+				IKSamplerPtr diffuseSampler = state == RS_DEVICE_LOADED ? tuple.tex->GetSampler(MTS_DIFFUSE) : nullptr;
+				if (diffuseSampler)
 				{
 					const auto texKey = std::make_pair(diffuseTex, diffuseSampler);
 					auto itTex = opacityTexIndexMap.find(texKey);
 					if (itTex == opacityTexIndexMap.end())
 					{
-						diffuseTex->WaitForDevice();
 						IKFrameBufferPtr fb = diffuseTex->GetFrameBuffer();
 						if (fb)
 						{
@@ -804,6 +810,12 @@ void KRayTraceScene::Reload()
 
 bool KRayTraceScene::Execute(KRHICommandList& commandList)
 {
+	if (!m_PendingOpacityTextures.empty() && std::none_of(m_PendingOpacityTextures.begin(), m_PendingOpacityTextures.end(),
+		[](const IKTexturePtr& texture) { return IsResourceLoading(texture->GetResourceState()); }))
+	{
+		m_bNeedRecreateAS = true;
+	}
+
 	if (m_bNeedRecreateAS)
 	{
 		FLUSH_INFLIGHT_RENDER_JOB();

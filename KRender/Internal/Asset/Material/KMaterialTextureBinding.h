@@ -31,6 +31,7 @@ public:
 	virtual void* GetVirtualTextureSoul(uint8_t slot) const override;
 	IKTexturePtr GetTexture(uint8_t slot) const override;
 	IKSamplerPtr GetSampler(uint8_t slot) const override;
+	bool GetTextureForBinding(uint8_t slot, IKTexturePtr& texture, IKSamplerPtr& sampler) const override;
 	bool GetIsVirtualTexture(uint8_t slot) const override;
 	bool Duplicate(IKMaterialTextureBindingPtr& parameter) override;
 	bool Paste(const IKMaterialTextureBindingPtr& parameter) override;

@@ -48,7 +48,7 @@ protected:
 	ShaderInitResult InitFromFileImpl(const std::string& path, VkShaderModule* pModule, KShaderInformation& information);
 	ShaderInitResult InitFromStringImpl(const char* code, size_t len, VkShaderModule* pModule);
 
-	void WaitDeviceTask();
+	void WaitLoadTask();
 	bool WaitForResult();
 	bool LoadFromFile();
 	void LoadFromString(const std::vector<char>& code);
@@ -91,8 +91,7 @@ public:
 	virtual bool Reload();
 
 	virtual ResourceState GetResourceState();
-	virtual void WaitForMemory();
-	virtual void WaitForDevice();
+	virtual bool WaitForShaderModule();
 
 	inline VkShaderModule GetShaderModule() { return m_ShaderModule; }
 	inline const VkSpecializationInfo* GetSpecializationInfo() { return m_ConstantEntries.size() > 0 ? &m_SpecializationInfo : nullptr; }

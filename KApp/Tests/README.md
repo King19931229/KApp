@@ -1,5 +1,30 @@
 Run these from the repository root in a Visual Studio 2019 developer shell after preparing the main project's dependencies:
 
+## TaskGraph waits
+
+Build `KBase/KBase.vcxproj` and `KApp/Tests/KTaskGraphWaitTests.vcxproj` for x64 Debug or Release.
+Run `KApp/Tests/bin/<Configuration>/KTaskGraphWaitTests.exe` to exercise initial and late prerequisites,
+an already completed same-thread wait, and cancellation. The late dependency test registers a texture
+consumer before adding the decode prerequisite to the upload task. Both upload and bind must finish.
+The suite covers duplicate dispatch, cyclic dependencies, priority ordering, a saturated worker group,
+and restarting a named thread. Shutdown checks cover queued, running, and held tasks across queues.
+Async tests exercise cancellation callbacks, pool restart, a child task waited on by the only worker,
+and nested `ParallelFor` calls in a full pool. A watchdog bounds the suite to ten seconds.
+In a Debug build, running the test with `--self-wait` must exit with an assertion containing
+`[KWait] self-wait`.
+
+Set `KAPP_TRACE_WAITS=1` before starting KApp to write task, CPU wait, and Vulkan events to stderr.
+Match `begin` and `end` by wait ID. For task waits, `target` is the task or batch ID.
+Follow `dependency-added` and `dependency-resolved` for live TaskGraph edges and `batch-member`
+for the jobs covered by a worker batch.
+
+For fence waits, `submission` points to a `gpu-submit` ID. Match `gpu-semaphore-wait` and
+`gpu-semaphore-signal` by semaphore handle and submission order to follow queue dependencies.
+The `result` field carries the `VkResult` of completed Vulkan calls. A `dropped` line reports
+a gap in the bounded event buffer.
+
+## Pixel formats
+
 ```powershell
 msbuild KApp/Tests/KPixelFormatTests.vcxproj /p:Configuration=Debug /p:Platform=x64
 & KApp/Tests/bin/Debug/KPixelFormatTests.exe

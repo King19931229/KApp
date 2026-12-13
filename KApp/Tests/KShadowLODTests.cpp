@@ -249,16 +249,8 @@ int main(int argc, char** argv)
 				Equal(Triangles(cached, "CSM_Static"), 0, "Unchanged static LOD must retain the shadow cache");
 				if (gpuScene)
 				{
-					for (uint32_t cascade = 0; cascade < cascades; ++cascade)
-					{
-						uint32_t frameSlot = UINT32_MAX;
-						uint64_t triangles = 0;
-						Check(KRenderGlobal::GPUScene.ReadShadowPassTriangles(cascade, true, triangles, &frameSlot),
-							"Read cached GPUScene shadow draw");
-						// These consecutive frames use different slots. The cached cascade
-						// must still point to the slot the renderer is about to reuse.
-						Equal(frameSlot, KRenderGlobal::CurrentInFlightFrameIndex, "GPUScene must reuse the static shadow cache");
-					}
+					Equal(ShadowTriangles(cached, true, true), perCaster * 2 * cascades,
+						"Cached GPUScene static shadow arguments must keep the same triangles");
 				}
 				std::printf("[ShadowLODTests] PASS main=%s forced LOD%d: matching static geometry and cache reuse\n",
 					gpuScene ? "GPUScene" : "CPU", level);

@@ -417,8 +417,7 @@ bool KPipelineBase::CreateLayout()
 	for (const IKShaderPtr& shader : m_Binding.shaders)
 	{
 		if (!shader) continue;
-		shader->WaitForDevice();
-		if (shader->GetResourceState() != RS_DEVICE_LOADED) return false;
+		if (!shader->WaitForShaderModule()) return false;
 		for (const KShaderInformation::Texture& texture : shader->GetInformation().textures)
 		{
 			if (!texture.runtimeArray) continue;

@@ -4,8 +4,6 @@
 
 class KRenderThread : public IKRunable
 {
-protected:
-	bool m_Stop;
 public:
 	KRenderThread();
 	~KRenderThread();
@@ -64,7 +62,7 @@ inline void EnqueueRenderCommand(RenderTaskFunctionType command)
 {\
 	if (!IsInRenderThread())\
 	{\
-		IKGraphTaskEventRef completeEvent = GetTaskGraphManager()->CreateAndDispatch(IKTaskWorkPtr(new KEmptyTaskWork()), NamedThread::RENDER_THREAD, {});\
+		IKGraphTaskEventRef completeEvent = GetTaskGraphManager()->CreateAndDispatch(IKTaskWorkPtr(new KEmptyTaskWork("Render queue flush marker")), NamedThread::RENDER_THREAD, {});\
 		completeEvent->WaitForCompletion();\
 	}\
 }

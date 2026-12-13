@@ -1,5 +1,6 @@
 #pragma once
 #include "Interface/Task/IKAsyncTask.h"
+#include "Publish/KWaitTrace.h"
 #include "Publish/KSystem.h"
 #include <list>
 #include <vector>
@@ -10,22 +11,35 @@ class KTaskThreadPool : public IKTaskThreadPool
 {
 protected:
 	std::vector<std::thread> m_Workers;
-	std::list<IKTaskThreadPoolWork*> m_Tasks;
+	std::list<IKAsyncTaskRef> m_Tasks;
 
-	std::mutex m_QueueMutex;
+	mutable std::mutex m_QueueMutex;
 	std::condition_variable m_Condition;
-	uint32_t m_NumWorkers;
-	bool m_Stop;
+	uint32_t m_NumWorkers = 0;
+	static thread_local KTaskThreadPool* m_CurrentPool;
+
+	bool RemoveTask(IKTaskThreadPoolWork* task)
+	{
+		std::lock_guard<std::mutex> lock(m_QueueMutex);
+		if (!m_NumWorkers)
+		{
+			return false;
+		}
+		m_Tasks.remove_if([task](const IKAsyncTaskRef& queued) { return queued.Get() == task; });
+		return true;
+	}
 
 	void ThreadLoopFunction()
 	{
+		m_CurrentPool = this;
+		KWaitTrace::SetThreadName("AsyncWorker");
 		while (true)
 		{
-			IKTaskThreadPoolWork* task = nullptr;
+			IKAsyncTaskRef task;
 			{
 				std::unique_lock<decltype(m_QueueMutex)> lock(m_QueueMutex);
-				m_Condition.wait(lock, [this] { return m_Stop || !m_Tasks.empty(); });
-				if (m_Stop)
+				m_Condition.wait(lock, [this] { return !m_NumWorkers || !m_Tasks.empty(); });
+				if (!m_NumWorkers)
 				{
 					return;
 				}
@@ -36,12 +50,6 @@ protected:
 		}
 	}
 public:
-	KTaskThreadPool()
-		: m_NumWorkers(0)
-		, m_Stop(false)
-	{
-	}
-
 	~KTaskThreadPool()
 	{
 		ShutDown();
@@ -50,7 +58,10 @@ public:
 	void StartUp(uint32_t threadNum) override
 	{
 		ShutDown();
-		m_NumWorkers = threadNum;
+		{
+			std::lock_guard<std::mutex> lock(m_QueueMutex);
+			m_NumWorkers = threadNum;
+		}
 		for (uint32_t i = 0; i < threadNum; ++i)
 		{
 			m_Workers.emplace_back([this]()
@@ -63,36 +74,52 @@ public:
 
 	void ShutDown() override
 	{
+		decltype(m_Tasks) pending;
 		{
-			std::unique_lock<decltype(m_QueueMutex)> lock(m_QueueMutex);
-			m_Stop = true;
+			std::lock_guard<std::mutex> lock(m_QueueMutex);
+			m_NumWorkers = 0;
+			pending.swap(m_Tasks);
 		}
 		m_Condition.notify_all();
+		for (const auto& task : pending)
+		{
+			task->Abandon();
+		}
 		for (std::thread& worker : m_Workers)
 		{
 			worker.join();
 		}
 		m_Workers.clear();
-		m_NumWorkers = 0;
-		m_Stop = false;
 	}
 
-	void PushTask(IKTaskThreadPoolWork* task) override
+	void PushTask(const IKAsyncTaskRef& task) override
 	{
 		std::unique_lock<decltype(m_QueueMutex)> lock(m_QueueMutex);
+		if (!m_NumWorkers)
+		{
+			lock.unlock();
+			task->Abandon();
+			return;
+		}
 		m_Tasks.push_back(task);
+		lock.unlock();
 		m_Condition.notify_one();
 	}
 
 	void PopTask(IKTaskThreadPoolWork* task) override
 	{
-		std::unique_lock<decltype(m_QueueMutex)> lock(m_QueueMutex);
-		m_Tasks.remove(task);
-		m_Condition.notify_one();
+		RemoveTask(task);
+	}
+
+	static bool TryTakeTask(IKTaskThreadPool* pool, IKTaskThreadPoolWork* task)
+	{
+		// A concurrent submit or pop may already own the queue entry. DoWork claims execution atomically.
+		return m_CurrentPool && m_CurrentPool == pool && m_CurrentPool->RemoveTask(task);
 	}
 
 	uint32_t GetNumWorkers() const override
 	{
+		std::lock_guard<std::mutex> lock(m_QueueMutex);
 		return m_NumWorkers;
 	}
 };

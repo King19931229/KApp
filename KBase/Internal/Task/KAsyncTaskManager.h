@@ -10,7 +10,7 @@ public:
 	KAsyncTaskManager();
 	~KAsyncTaskManager();
 
-	IKAsyncTaskRef CreateAsyncTask(IKTaskWorkPtr work) override;
+	IKAsyncTaskRef CreateAsyncTask(IKTaskWorkPtr work, const char* debugResource = nullptr) override;
 	IKTaskThreadPool* GetThreadPool() override;
 
 	void ParallelFor(std::function<void(uint32_t)> body, uint32_t taskNum) override;

@@ -215,17 +215,11 @@ bool KRenderComponent::InitAsMesh(const std::string& mesh, bool async)
 bool KRenderComponent::InitAsAsset(const std::string& asset, bool async)
 {
 	UnInit();
-	ENQUEUE_RENDER_COMMAND(KRenderComponent_InitAsAsset)([this, asset, async]()
+	KRenderGlobal::MeshManager.AcquireFromAsset(asset, async, [this](const KMeshRef& mesh)
 	{
-		bool meshAcquire = KRenderGlobal::MeshManager.AcquireFromAsset(asset.c_str(), m_Mesh);
-		if (meshAcquire)
-		{
-			MeshPostInit();
-			return true;
-		}
-		return false;
+		m_Mesh = mesh;
+		MeshPostInit();
 	});
-	FLUSH_RENDER_COMMAND();
 	return true;
 }
 

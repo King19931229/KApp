@@ -1,110 +1,145 @@
 #pragma once
-#include "Interface/Task/IKTaskGraph.h"
-#include "Publish/KSystem.h"
-#include <atomic>
+#include "KTaskGraph.h"
+#include <array>
+#include <condition_variable>
 #include <list>
-#include <vector>
+#include <mutex>
 
 class KGraphTaskQueue : public IKGraphTaskQueue
 {
-protected:
-	std::vector<std::list<IKGraphTaskRef>> m_PriorityTasks;
-	std::mutex m_QueueMutex;
-	std::atomic_bool m_Done;
+	// Group zero accepts any worker. A worker can also take tasks restricted to its group.
+	using TaskList = std::list<IKGraphTaskRef>;
+	using PriorityLists = std::array<TaskList, TASK_PRIORITY_NUM>;
+	std::array<PriorityLists, TASK_THREAD_PRIORITY_NUM + 1> m_Tasks;
+	mutable std::mutex m_QueueMutex;
+	std::condition_variable m_Ready;
+	bool m_Done = true;
+	bool m_QuitRequested = false;
+
 public:
-	KGraphTaskQueue()
-		: m_Done(false)
-	{
-	}
-
-	~KGraphTaskQueue()
-	{
-	}
-
 	void Init() override
 	{
-		std::unique_lock<decltype(m_QueueMutex)> lock(m_QueueMutex);
-		m_PriorityTasks.resize(TASK_PRIORITY_NUM);
+		std::lock_guard<std::mutex> lock(m_QueueMutex);
 		m_Done = false;
+		m_QuitRequested = false;
+	}
+
+	void Close()
+	{
+		{
+			std::lock_guard<std::mutex> lock(m_QueueMutex);
+			m_Done = true;
+		}
+		m_Ready.notify_all();
 	}
 
 	void UnInit() override
 	{
-		decltype(m_PriorityTasks) tasks;
+		Close();
+		TaskList pending;
 		{
-			std::lock_guard<decltype(m_QueueMutex)> lock(m_QueueMutex);
-			m_Done = true;
-			tasks.swap(m_PriorityTasks);
-		}
-		for (auto& taskList : tasks)
-		{
-			for (IKGraphTaskRef task : taskList)
+			std::lock_guard<std::mutex> lock(m_QueueMutex);
+			for (auto& group : m_Tasks)
 			{
-				task->DetachFromEvent();
+				for (auto& tasks : group)
+				{
+					pending.splice(pending.end(), tasks);
+				}
 			}
-			taskList.clear();
+		}
+		for (const auto& task : pending)
+		{
+			task->DetachFromEvent();
 		}
 	}
 
 	bool IsDone() const override
 	{
-		return m_Done.load();
+		std::lock_guard<std::mutex> lock(m_QueueMutex);
+		return m_Done;
+	}
+
+	// A named thread can stop and restart independently of the task graph.
+	void RequestQuit()
+	{
+		{
+			std::lock_guard<std::mutex> lock(m_QueueMutex);
+			m_QuitRequested = true;
+		}
+		m_Ready.notify_all();
 	}
 
 	void AddTask(IKGraphTaskRef task, TaskPriority priority) override
 	{
+		AddTask(std::move(task), priority, 0);
+	}
+
+	void AddTask(IKGraphTaskRef task, TaskPriority priority, uint32_t group)
+	{
+		std::unique_lock<std::mutex> lock(m_QueueMutex);
+		if (m_Done || group >= m_Tasks.size() || static_cast<uint32_t>(priority) >= TASK_PRIORITY_NUM)
 		{
-			std::lock_guard<decltype(m_QueueMutex)> lock(m_QueueMutex);
-			if (!m_Done.load())
-			{
-				m_PriorityTasks[priority].push_back(task);
-#if KTASK_GRAPH_DEBUG_PRINT_LEVEL > 1
-				printf("[GraphTaskQueue] AddTask %s (priority:%d)\n", task->GetDebugInfo(), priority);
-#endif
-				return;
-			}
+			lock.unlock();
+			task->DetachFromEvent();
+			return;
 		}
-		task->DetachFromEvent();
+		// An earlier cancellation prevents insertion. A later one removes the task under this lock.
+		if (!static_cast<KGraphTask*>(task.Get())->TrySetTaskQueue(this))
+		{
+			return;
+		}
+		m_Tasks[group][priority].push_back(std::move(task));
+		lock.unlock();
+		if (group == 0)
+		{
+			m_Ready.notify_one();
+		}
+		else
+		{
+			// A single wake could select a worker that cannot service this group.
+			m_Ready.notify_all();
+		}
 	}
 
 	void RemoveTask(IKGraphTaskRef task) override
 	{
-		std::unique_lock<decltype(m_QueueMutex)> lock(m_QueueMutex);
-		for (auto& taskPriorityQueue : m_PriorityTasks)
+		std::lock_guard<std::mutex> lock(m_QueueMutex);
+		for (auto& group : m_Tasks)
 		{
-			taskPriorityQueue.remove(task);
-		}
-#if KTASK_GRAPH_DEBUG_PRINT_LEVEL > 1
-		printf("[GraphTaskQueue] RemoveTask %s\n", task->GetDebugInfo());
-#endif
-	}
-
-	bool HasTaskToProcess()
-	{
-		std::unique_lock<decltype(m_QueueMutex)> lock(m_QueueMutex);
-		for (auto& taskPriorityQueue : m_PriorityTasks)
-		{
-			if (!taskPriorityQueue.empty())
+			for (auto& tasks : group)
 			{
-				return true;
+				tasks.remove(task);
 			}
 		}
-		return false;
 	}
 
-	IKGraphTaskRef PopTaskByPriorityOrder()
+	IKGraphTaskRef PopTask(bool wait, uint32_t group = 0)
 	{
-		std::unique_lock<decltype(m_QueueMutex)> lock(m_QueueMutex);
-		IKGraphTaskRef task;
-		for (auto& taskPriorityQueue : m_PriorityTasks)
+		std::unique_lock<std::mutex> lock(m_QueueMutex);
+		while (!m_Done)
 		{
-			if (!taskPriorityQueue.empty())
+			if (wait && m_QuitRequested)
 			{
-				task = taskPriorityQueue.front();
-				taskPriorityQueue.pop_front();
+				m_QuitRequested = false;
 				break;
 			}
+			for (const auto priority : {TASK_PRIORITY_HIGH, TASK_PRIORITY_NORMAL, TASK_PRIORITY_LOW})
+			{
+				auto& local = m_Tasks[group][priority];
+				auto& tasks = local.empty() ? m_Tasks[0][priority] : local;
+				if (!tasks.empty())
+				{
+					auto task = std::move(tasks.front());
+					tasks.pop_front();
+					return task;
+				}
+			}
+			if (!wait)
+			{
+				break;
+			}
+			m_Ready.wait(lock);
 		}
-		return task;
+		return {};
 	}
 };

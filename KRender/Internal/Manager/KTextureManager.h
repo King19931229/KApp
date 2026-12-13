@@ -15,6 +15,8 @@ protected:
 	VirutalTextureMap m_VirtualTextures;
 	KTextureRef m_ErrorTexture;
 	KTextureRef m_WhiteTexture;
+
+	static bool AcquireCachedTexture(const KTextureRef& cached, KTextureRef& ref, bool async);
 public:
 	KTextureManager();
 	~KTextureManager();

@@ -262,8 +262,7 @@ bool KVulkanRayTracePipeline::CreateShaderBindingTables()
 	{
 		if (shaderInfo->shader)
 		{
-			shaderInfo->shader->WaitForDevice();
-			if (shaderInfo->shader->GetResourceState() != RS_DEVICE_LOADED) return false;
+			if (!shaderInfo->shader->WaitForShaderModule()) return false;
 		}
 	}
 	std::vector<VkPipelineShaderStageCreateInfo> shaderStages;

@@ -1,10 +1,15 @@
 #pragma once
+#include <cassert>
+#include <functional>
 #include <thread>
 #include <mutex>
 #include <condition_variable>
-#include <queue>
+#include <deque>
 #include <memory>
+#include <utility>
+#include <vector>
 #include "KBase/Publish/KSystem.h"
+#include "KBase/Publish/KWaitTrace.h"
 
 class KRenderJobExecuteThreadPool
 {
@@ -12,17 +17,24 @@ public:
 	class KRenderJobExecuteThread
 	{
 	protected:
+		struct Job
+		{
+			std::function<void()> function;
+			KWaitTrace::Task trace{KWaitTrace::Kind::RecordingJob, "Record secondary command buffer"};
+		};
+
 		std::thread m_Thread;
-		std::queue<std::function<void()>> m_JobQueue;
+		std::deque<Job> m_JobQueue;
 		std::mutex m_Lock;
 		std::condition_variable m_Cond;
 		bool m_bQuit;
 
 		void ThreadFunc()
 		{
+			KWaitTrace::SetThreadName("Recording");
 			while (true)
 			{
-				std::function<void()> job;
+				const Job* job;
 				{
 					std::unique_lock<std::mutex> lock(m_Lock);
 					m_Cond.wait(lock, [this] { return !m_JobQueue.empty() || m_bQuit; });
@@ -30,14 +42,18 @@ public:
 					{
 						break;
 					}
-					job = m_JobQueue.front();
+					job = &m_JobQueue.front();
 				}
-				job();
+				{
+					KWaitTrace::TaskScope trace(job->trace);
+					job->function();
+				}
 				{
 					std::unique_lock<std::mutex> lock(m_Lock);
-					m_JobQueue.pop();
-					m_Cond.notify_one();
+					job->trace.Done();
+					m_JobQueue.pop_front();
 				}
+				m_Cond.notify_all();
 			}
 		}
 	public:
@@ -55,23 +71,45 @@ public:
 				{
 					std::lock_guard<std::mutex> lock(m_Lock);
 					m_bQuit = true;
-					m_Cond.notify_one();
 				}
+				m_Cond.notify_all();
 				m_Thread.join();
+			}
+			for (const Job& job : m_JobQueue)
+			{
+				job.trace.Done(true);
 			}
 		}
 
 		void AddJob(std::function<void()> function)
 		{
-			std::lock_guard<std::mutex> lock(m_Lock);
-			m_JobQueue.push(function);
+			{
+				std::lock_guard<std::mutex> lock(m_Lock);
+				m_JobQueue.push_back(Job{std::move(function)});
+				m_JobQueue.back().trace.Queued("Recording");
+			}
 			m_Cond.notify_one();
 		}
 
-		void Wait()
+		void Wait(KWaitTrace::Task& batch, KWaitTrace::WaitScope& trace)
 		{
 			std::unique_lock<std::mutex> lock(m_Lock);
-			m_Cond.wait(lock, [this]() { return m_JobQueue.empty() || m_bQuit; });
+			if (!m_JobQueue.empty() && !m_bQuit)
+			{
+				if (KWaitTrace::IsEnabled())
+				{
+					if (!batch)
+					{
+						batch = KWaitTrace::Task(KWaitTrace::Kind::RecordingBatch, "Render recording jobs");
+					}
+					trace.Begin(batch.Describe("Recording"));
+					for (const Job& job : m_JobQueue)
+					{
+						batch.AddMember(job.trace);
+					}
+				}
+				m_Cond.wait(lock, [this]() { return m_JobQueue.empty() || m_bQuit; });
+			}
 		}
 	};
 	typedef std::shared_ptr<KRenderJobExecuteThread> KRenderJobExecuteThreadPtr;
@@ -87,7 +125,7 @@ public:
 		assert(idx < m_Threads.size());
 		if(idx < m_Threads.size())
 		{
-			m_Threads[idx]->AddJob(job);
+			m_Threads[idx]->AddJob(std::move(job));
 		}
 	}
 
@@ -107,9 +145,11 @@ public:
 
 	void WaitAll()
 	{
+		KWaitTrace::Task batch;
+		KWaitTrace::WaitScope trace;
 		for (auto &thread : m_Threads)
 		{
-			thread->Wait();
+			thread->Wait(batch, trace);
 		}
 	}
 
@@ -118,7 +158,9 @@ public:
 		assert(idx < m_Threads.size());
 		if(idx < m_Threads.size())
 		{
-			m_Threads[idx]->Wait();
+			KWaitTrace::Task batch;
+			KWaitTrace::WaitScope trace;
+			m_Threads[idx]->Wait(batch, trace);
 		}
 	}
 };
