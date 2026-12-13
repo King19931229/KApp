@@ -31,6 +31,7 @@ const char* KRenderImGui::SettingMenuName[] =
 	"RTAO",
 	"SVOGI",
 	"ClipmapGI",
+	"GlobalSDF",
 	"HiZOcclusion",
 	"HardwareOcclusion",
 	"VolumetricFog",
@@ -548,6 +549,81 @@ void KRenderImGui::Run()
 			ImGui::Checkbox("VoxelDraw", &KRenderGlobal::ClipmapVoxilzer.GetVoxelDrawEnable());
 			ImGui::Checkbox("VoxelDrawWireFrame", &KRenderGlobal::ClipmapVoxilzer.GetVoxelDrawWireFrame());
 			ImGui::SliderFloat("VoxelBias", &KRenderGlobal::ClipmapVoxilzer.GetVoxelDrawBias(), 0, 16);
+			ImGui::End();
+		}
+
+		if (m_SettingMenuEnable[GLOBAL_SDF])
+		{
+			auto& sdf = KRenderGlobal::GlobalSDFClipmap;
+			ImGui::Begin(SettingMenuName[GLOBAL_SDF], nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+			ImGui::Checkbox("Enable", &sdf.GetEnable());
+			if (sdf.IsReady())
+			{
+				const char* debugViewNames[] = {
+					"Off",
+					"3D Slice (Corner)",
+					"Sphere Trace Normal",
+					"Sphere Trace Hit Level",
+					"Sphere Trace Step Count",
+					"GBuffer Depth Error"
+				};
+				int debugView = static_cast<int>(sdf.GetDebugView());
+				if (ImGui::Combo("Debug View", &debugView, debugViewNames, static_cast<int>(KGlobalSDFClipmap::DV_COUNT)))
+				{
+					sdf.GetDebugView() = static_cast<uint32_t>(debugView);
+				}
+
+				if (sdf.GetDebugView() == KGlobalSDFClipmap::DV_SLICE)
+				{
+					int level = static_cast<int>(sdf.GetSliceLevel());
+					const int maxLevel = static_cast<int>(sdf.GetGrid().GetLevelCount()) - 1;
+					if (ImGui::SliderInt("Slice Level", &level, 0, maxLevel))
+					{
+						sdf.GetSliceLevel() = static_cast<uint32_t>(level);
+					}
+					const char* axisNames[] = { "X (YZ plane)", "Y (XZ plane)", "Z (XY plane)" };
+					int axis = static_cast<int>(sdf.GetSliceAxis());
+					if (ImGui::Combo("Slice Axis", &axis, axisNames, 3))
+					{
+						sdf.GetSliceAxis() = static_cast<uint32_t>(axis);
+					}
+					ImGui::SliderFloat("Slice Position", &sdf.GetSlicePosition(), 0.0f, 1.0f);
+				}
+				else if (sdf.GetDebugView() >= KGlobalSDFClipmap::DV_NORMAL)
+				{
+					int maxSteps = static_cast<int>(sdf.GetTraceMaxSteps());
+					if (ImGui::SliderInt("Max Steps", &maxSteps, 8, 256))
+					{
+						sdf.GetTraceMaxSteps() = static_cast<uint32_t>(maxSteps);
+					}
+					ImGui::SliderFloat("Hit Eps (voxels)", &sdf.GetTraceHitEpsScale(), 0.05f, 1.0f);
+					ImGui::SliderFloat("Step Scale", &sdf.GetTraceStepScale(), 0.5f, 1.0f);
+					ImGui::SliderFloat("Min Step (voxels)", &sdf.GetTraceMinStepScale(), 0.05f, 1.0f);
+					if (sdf.GetDebugView() == KGlobalSDFClipmap::DV_GBUFFER_DIFF)
+					{
+						ImGui::TextUnformatted("Green <=0.5v | Blue: SDF closer | Red: SDF farther | Magenta: miss | Yellow: ghost");
+					}
+				}
+
+				if (ImGui::Button("Force Full Rebuild"))
+				{
+					sdf.RequestFullRebuild();
+				}
+				ImGui::Separator();
+				ImGui::Text("Resident Mesh SDFs: %u | Sparse Bricks: %u / %u (%.2f MiB Atlas)",
+					KRenderGlobal::MeshSDFManager.GetResidentCount(),
+					KRenderGlobal::MeshSDFManager.GetAllocatedBrickCount(),
+					KRenderGlobal::MeshSDFManager.GetAtlasCapacityBricks(),
+					static_cast<double>(KRenderGlobal::MeshSDFManager.GetTotalGPUMemoryBytes()) / (1024.0 * 1024.0));
+				ImGui::Text("Clipmap Volume: %u^3 x %u (%.2f MiB)",
+					sdf.GetGrid().GetDimension(),
+					sdf.GetGrid().GetLevelCount(),
+					static_cast<double>(sdf.GetTotalGPUMemoryBytes()) / (1024.0 * 1024.0));
+				ImGui::Text("Active SDF Instances: %u", sdf.GetActiveInstanceCount());
+				ImGui::Text("Last Frame Dirty: %u boxes, %llu voxels",
+					sdf.GetLastFrameDirtyRegions(),
+					static_cast<unsigned long long>(sdf.GetLastFrameDirtyVoxels()));
+			}
 			ImGui::End();
 		}
 

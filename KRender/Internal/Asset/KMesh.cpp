@@ -38,6 +38,7 @@ bool KMesh::InitFromFile(const std::string& path)
 	{
 		m_Type = MRT_INTERNAL_MESH;
 		m_Path = path;
+		LoadSDFFromBuffers();
 		UpdateTriangleMesh();
 		return true;
 	}
@@ -48,6 +49,7 @@ bool KMesh::InitFromFile(const std::string& path)
 bool KMesh::UnInit()
 {
 	UnInitLODs();
+	m_SDFData.reset();
 	for(KSubMeshPtr& subMesh : m_SubMeshes)
 	{
 		subMesh->UnInit();
@@ -343,6 +345,7 @@ bool KMesh::InitFromAsset(const std::string& path, const KMeshRawData* preparedD
 	m_Path = path;
 	m_Type = MRT_EXTERNAL_ASSET;
 	LoadLODs(*preparedData);
+	LoadSDF(*preparedData);
 	return true;
 }
 
@@ -398,6 +401,7 @@ bool KMesh::InitFromUserData(const KMeshRawData& userData, const std::string& la
 	{
 		m_Path = label;
 		m_Type = MRT_USER_DATA;
+		LoadSDF(userData, false);
 	}
 
 	return true;

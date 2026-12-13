@@ -40,6 +40,8 @@
 
 #include "Internal/Voxilzer/KVoxilzer.h"
 #include "Internal/Voxilzer/KClipmapVoxilzer.h"
+#include "Internal/SDF/KMeshSDFManager.h"
+#include "Internal/SDF/KGlobalSDFClipmap.h"
 
 #include "Internal/Object/KScreenSpaceReflection.h"
 #include "Internal/Object/KWorldDiffuseGICache.h"
@@ -108,6 +110,8 @@ namespace KRenderGlobal
 	extern KRTAO RTAO;
 	extern KVoxilzer Voxilzer;
 	extern KClipmapVoxilzer ClipmapVoxilzer;
+	extern KMeshSDFManager MeshSDFManager;
+	extern KGlobalSDFClipmap GlobalSDFClipmap;
 	extern KVolumetricFog VolumetricFog;
 	extern KScreenSpaceReflection ScreenSpaceReflection;
 	extern KWorldDiffuseGICache WorldDiffuseGICache;

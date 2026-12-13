@@ -1,21 +1,10 @@
 #include "KMesh.h"
+#include "KMeshSidecarUtil.h"
 #include "Internal/KRenderGlobal.h"
 #include "Internal/KVertexDefinition.h"
-#include "KBase/Interface/IKFileSystem.h"
-#include "KBase/Interface/IKLog.h"
-#include "KBase/Publish/KFileTool.h"
-#include "KBase/Publish/KStringUtil.h"
 #include "KBase/Publish/Mesh/KMeshSimplification.h"
 #include <cmath>
 #include <cstring>
-#if defined(_WIN32)
-#ifndef NOMINMAX
-#define NOMINMAX
-#endif
-#include <Windows.h>
-#else
-#include <unistd.h>
-#endif
 
 struct KMesh::LODCache
 {
@@ -66,31 +55,7 @@ struct KMesh::LODCache
 	};
 	static_assert(sizeof(Header) == 48, "LOD header layout");
 
-	struct Fingerprint
-	{
-		uint64_t value = 14695981039346656037ull;
-
-		void Add(const void* data, size_t size)
-		{
-			const auto* bytes = static_cast<const unsigned char*>(data);
-			for (size_t offset = 0; offset < size; ++offset)
-			{
-				value = (value ^ bytes[offset]) * 1099511628211ull;
-			}
-		}
-
-		template <typename Value>
-		void Add(const Value& scalar)
-		{
-			Add(&scalar, sizeof(scalar));
-		}
-
-		template <typename Value>
-		void Add(const std::vector<Value>& values)
-		{
-			Add(values.data(), values.size() * sizeof(Value));
-		}
-	};
+	using Fingerprint = KMeshSidecar::Fnv1a64;
 
 	static uint64_t SourceFingerprint(const KMeshRawData& source)
 	{
@@ -495,98 +460,27 @@ struct KMesh::LODCache
 			header.indexCounts[level] = static_cast<uint32_t>(levels[level].indices.size());
 		}
 
-		std::string temporary;
-#if defined(_WIN32)
-		char filename[MAX_PATH];
-		const std::string directory = path.substr(0, path.find_last_of("/\\") + 1);
-		if (!GetTempFileNameA(directory.c_str(), "lod", 0, filename))
+		return KMeshSidecar::WriteAtomic(path, "lod", [&](const auto& write) -> bool
 		{
-			return false;
-		}
-		temporary = filename;
-#else
-		std::vector<char> filename(path.begin(), path.end());
-		const char suffix[] = ".tmp.XXXXXX";
-		filename.insert(filename.end(), suffix, suffix + sizeof(suffix));
-		const int descriptor = mkstemp(filename.data());
-		if (descriptor == -1)
-		{
-			return false;
-		}
-		close(descriptor);
-		temporary = filename.data();
-#endif
-		FILE* stream = nullptr;
-#if defined(_WIN32)
-		fopen_s(&stream, temporary.c_str(), "wb");
-#else
-		stream = fopen(temporary.c_str(), "wb");
-#endif
-		if (!stream)
-		{
-			std::remove(temporary.c_str());
-			return false;
-		}
-		auto write = [stream](const void* data, size_t size) { return !size || fwrite(data, 1, size, stream) == size; };
-		bool success = write(&header, sizeof(header));
-		for (const auto& level : levels)
-		{
-			success = success && write(level.parts.data(), level.parts.size() * sizeof(Range));
-			for (const auto& vertices : level.vertices)
+			bool success = write(&header, sizeof(header));
+			for (const auto& level : levels)
 			{
-				success = success && write(vertices.data(), vertices.size());
+				success = success && write(level.parts.data(), level.parts.size() * sizeof(Range));
+				for (const auto& vertices : level.vertices)
+				{
+					success = success && write(vertices.data(), vertices.size());
+				}
+				success = success && write(level.indices.data(), level.indices.size() * sizeof(uint32_t));
 			}
-			success = success && write(level.indices.data(), level.indices.size() * sizeof(uint32_t));
-		}
-		success = (fclose(stream) == 0) && success;
-		if (success)
-		{
-#if defined(_WIN32)
-			success = MoveFileExA(temporary.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) != 0;
-#else
-			success = std::rename(temporary.c_str(), path.c_str()) == 0;
-#endif
-		}
-		if (!success)
-		{
-			std::remove(temporary.c_str());
-		}
-		return success;
+			return success;
+		});
 	}
 
 	bool Load(const std::string& path, const KMeshRawData& source)
 	{
 		const std::string cachePath = path + ".lod";
 		IKDataStreamPtr stream;
-		for (FileSystemDomain domain : { FSD_RESOURCE, FSD_BACKUP })
-		{
-			IKFileSystemPtr filesystem = KFileSystem::Manager->GetFileSystem(domain);
-			if (!filesystem)
-			{
-				continue;
-			}
-			KFileSystemPtrList systems;
-			if (filesystem->GetType() == FST_MULTI)
-			{
-				filesystem->GetAllSubFileSystem(systems);
-			}
-			else
-			{
-				systems.push_back(filesystem);
-			}
-			for (const auto& system : systems)
-			{
-				if (system->Open(cachePath, IT_FILEHANDLE, stream))
-				{
-					break;
-				}
-			}
-			if (stream)
-			{
-				break;
-			}
-		}
-		if (!stream)
+		if (!KMeshSidecar::OpenResourceStream(cachePath, stream))
 		{
 			return false;
 		}
@@ -651,52 +545,10 @@ struct KMesh::LODCache
 
 bool KMesh::BakeLOD(const std::string& path, std::string& error)
 {
-	std::string stem, extension;
-	KFileTool::SplitExt(path, stem, extension);
-	KStringUtil::Lower(extension, extension);
-	if (extension != ".gltf" && extension != ".glb" && extension != ".obj")
-	{
-		error = "LOD baking requires a local glTF, GLB or OBJ asset";
-		return false;
-	}
-
 	std::string assetPath;
-#if defined(_WIN32)
-	const DWORD length = GetFullPathNameA(path.c_str(), 0, nullptr, nullptr);
-	assetPath.resize(length);
-	const DWORD written = length ? GetFullPathNameA(path.c_str(), length, &assetPath[0], nullptr) : 0;
-	if (!written || written >= length)
-	{
-		error = "Cannot resolve asset path: " + path;
-		return false;
-	}
-	assetPath.resize(written);
-#else
-	if (path.front() == '/')
-	{
-		assetPath = path;
-	}
-	else if (!KFileTool::AbsPath(path, assetPath))
-	{
-		error = "Cannot resolve asset path: " + path;
-		return false;
-	}
-#endif
-	const size_t filename = assetPath.find_last_of("/\\") + 1;
-	KFileSystem::CreateFileManager();
-	KLog::CreateLogger();
-	KLog::Logger->Init(nullptr, true, false, ILM_UNIX);
-	IKFileSystemPtr filesystem = KFileSystem::CreateFileSystem(FST_NATIVE);
-	filesystem->SetRoot(assetPath.substr(0, filename));
-	KFileSystem::Manager->SetFileSystem(FSD_RESOURCE, filesystem);
 	KMeshRawData source;
-	const bool imported = ImportAsset("./" + assetPath.substr(filename), source);
-	KFileSystem::DestroyFileManager();
-	KLog::Logger->UnInit();
-	KLog::DestroyLogger();
-	if (!imported)
+	if (!KMeshSidecar::ImportLocalAssetForBake(path, "LOD baking", &KMesh::ImportAsset, assetPath, source, error))
 	{
-		error = "Cannot import asset: " + path;
 		return false;
 	}
 

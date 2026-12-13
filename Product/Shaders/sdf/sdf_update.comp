@@ -1,0 +1,165 @@
+#include "sdf/sdf_common.h"
+
+#ifndef SDF_CLIPMAP_LEVEL_COUNT
+#define SDF_CLIPMAP_LEVEL_COUNT 4
+#endif
+
+layout(local_size_x = SDF_UPDATE_GROUP_SIZE, local_size_y = SDF_UPDATE_GROUP_SIZE, local_size_z = SDF_UPDATE_GROUP_SIZE) in;
+
+layout(std430, binding = 0) readonly buffer MeshSDFBuffer
+{
+	MeshSDFDesc meshSDFs[];
+};
+
+layout(std430, binding = 1) readonly buffer IndirectionBuffer
+{
+	uint indirectionEntries[];
+};
+
+layout(std430, binding = 2) readonly buffer InstanceBuffer
+{
+	SDFInstanceDesc instances[];
+};
+
+layout(std430, binding = 3) readonly buffer DirtyInstanceIndicesBuffer
+{
+	uint dirtyInstanceIndices[];
+};
+
+layout(binding = 4) uniform sampler3D GlobalBrickAtlas;
+
+layout(binding = 5, r16f) uniform writeonly image3D GlobalSDFLevels[SDF_CLIPMAP_LEVEL_COUNT];
+
+layout(std140, binding = 6) uniform SDFUpdateParams
+{
+	ivec4 dirtyMinAndLevel;    // xyz = dirtyBox.min, w = level
+	ivec4 dirtyExtentAndDim;   // xyz = dirtyBox.extent, w = clipmap dimension
+	vec4 voxelSizeAndTrunc;    // x = voxelSize, y = truncVoxels, z = truncWorld, w = reserved
+	uvec4 instanceRange;       // x = firstIndex, y = count, z = meshSDFCount, w = reserved
+} params;
+
+float SampleLocalMeshSDF(MeshSDFDesc mesh, vec3 localP)
+{
+	vec3 localMin = mesh.localMinAndVoxelSize.xyz;
+	vec3 localMax = mesh.localMaxAndMaxDist.xyz;
+	float voxelSize = max(mesh.localMinAndVoxelSize.w, 1e-6);
+	float maxDist = mesh.localMaxAndMaxDist.w;
+
+	vec3 clampedLocal = clamp(localP, localMin, localMax);
+	float outsideLocal = length(localP - clampedLocal);
+
+	vec3 gridF = (clampedLocal - localMin) / voxelSize;
+	ivec3 gridDim = max(ivec3(mesh.brickGridDimAndIndirOff.xyz), ivec3(1));
+	ivec3 brickCoord = clamp(ivec3(floor(gridF / float(SDF_BRICK_UNIQUE))), ivec3(0), gridDim - ivec3(1));
+
+	uint indirIdx = mesh.brickGridDimAndIndirOff.w
+		+ uint(brickCoord.x)
+		+ uint(gridDim.x) * (uint(brickCoord.y) + uint(gridDim.y) * uint(brickCoord.z));
+	uint atlasSlot = indirectionEntries[indirIdx];
+
+	float dSample = maxDist;
+	if (atlasSlot == SDF_INVALID_BRICK_OUTSIDE)
+	{
+		dSample = maxDist;
+	}
+	else if (atlasSlot == SDF_INVALID_BRICK_INSIDE)
+	{
+		dSample = -maxDist;
+	}
+	else
+	{
+		vec3 localF = clamp(gridF - vec3(brickCoord * int(SDF_BRICK_UNIQUE)), vec3(0.0), vec3(float(SDF_BRICK_UNIQUE)));
+		uvec3 slotCoord = uvec3(
+			atlasSlot & 31u,
+			(atlasSlot >> 5u) & 31u,
+			atlasSlot >> 10u);
+		vec3 atlasUVW = (vec3(slotCoord * SDF_BRICK_SIZE) + localF + vec3(0.5)) / vec3(SDF_ATLAS_TEXELS_X, SDF_ATLAS_TEXELS_Y, SDF_ATLAS_TEXELS_Z);
+		dSample = textureLod(GlobalBrickAtlas, atlasUVW, 0.0).r;
+	}
+
+	if (outsideLocal > 0.0)
+	{
+		return outsideLocal + max(dSample, 0.0);
+	}
+	return dSample;
+}
+
+void StoreGlobalSDF(int level, ivec3 physCoord, float value)
+{
+	vec4 v = vec4(value, 0.0, 0.0, 0.0);
+	if (level == 0) { imageStore(GlobalSDFLevels[0], physCoord, v); return; }
+#if SDF_CLIPMAP_LEVEL_COUNT > 1
+	if (level == 1) { imageStore(GlobalSDFLevels[1], physCoord, v); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 2
+	if (level == 2) { imageStore(GlobalSDFLevels[2], physCoord, v); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 3
+	if (level == 3) { imageStore(GlobalSDFLevels[3], physCoord, v); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 4
+	if (level == 4) { imageStore(GlobalSDFLevels[4], physCoord, v); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 5
+	if (level == 5) { imageStore(GlobalSDFLevels[5], physCoord, v); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 6
+	if (level == 6) { imageStore(GlobalSDFLevels[6], physCoord, v); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 7
+	if (level == 7) { imageStore(GlobalSDFLevels[7], physCoord, v); return; }
+#endif
+}
+
+void main()
+{
+	ivec3 localThread = ivec3(gl_GlobalInvocationID.xyz);
+	if (any(greaterThanEqual(localThread, params.dirtyExtentAndDim.xyz)))
+	{
+		return;
+	}
+
+	int level = params.dirtyMinAndLevel.w;
+	int dim = params.dirtyExtentAndDim.w;
+	float voxelSize = params.voxelSizeAndTrunc.x;
+	float truncVoxels = params.voxelSizeAndTrunc.y;
+	float truncWorld = params.voxelSizeAndTrunc.z;
+
+	ivec3 logicalCoord = params.dirtyMinAndLevel.xyz + localThread;
+	vec3 worldPos = (vec3(logicalCoord) + vec3(0.5)) * voxelSize;
+
+	float bestDistWorld = truncWorld;
+	uint firstIdx = params.instanceRange.x;
+	uint count = params.instanceRange.y;
+	uint meshSDFCount = params.instanceRange.z;
+
+	for (uint i = 0u; i < count; ++i)
+	{
+		uint instIdx = dirtyInstanceIndices[firstIdx + i];
+		SDFInstanceDesc inst = instances[instIdx];
+
+		vec3 boxMin = inst.worldBoundMinAndMinScale.xyz;
+		vec3 boxMax = inst.worldBoundMaxAndMeshIdx.xyz;
+		vec3 boxDelta = max(max(boxMin - worldPos, vec3(0.0)), worldPos - boxMax);
+		float boxDist = length(boxDelta);
+		if (boxDist >= bestDistWorld)
+		{
+			continue;
+		}
+
+		uint meshIdx = floatBitsToUint(inst.worldBoundMaxAndMeshIdx.w);
+		if (meshIdx == 0u || meshIdx >= meshSDFCount)
+		{
+			continue;
+		}
+
+		vec3 localP = (inst.worldToLocal * vec4(worldPos, 1.0)).xyz;
+		float dLocal = SampleLocalMeshSDF(meshSDFs[meshIdx], localP);
+		float dWorld = dLocal * inst.worldBoundMinAndMinScale.w;
+		bestDistWorld = min(bestDistWorld, dWorld);
+	}
+
+	float storedVoxels = clamp(bestDistWorld / max(voxelSize, 1e-6), -truncVoxels, truncVoxels);
+	ivec3 physCoord = SDF_PositiveMod(logicalCoord, dim);
+	StoreGlobalSDF(level, physCoord, storedVoxels);
+}

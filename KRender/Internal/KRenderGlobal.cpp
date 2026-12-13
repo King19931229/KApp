@@ -53,6 +53,8 @@ namespace KRenderGlobal
 	KRTAO RTAO;
 	KVoxilzer Voxilzer;
 	KClipmapVoxilzer ClipmapVoxilzer;
+	KMeshSDFManager MeshSDFManager;
+	KGlobalSDFClipmap GlobalSDFClipmap;
 	KVolumetricFog VolumetricFog;
 	KScreenSpaceReflection ScreenSpaceReflection;
 	KWorldDiffuseGICache WorldDiffuseGICache;

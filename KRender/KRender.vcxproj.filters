@@ -67,6 +67,9 @@
     <Filter Include="Internal\Voxilzer">
       <UniqueIdentifier>{e4a63dbf-ca52-4caa-ab5c-e1cb983db3b6}</UniqueIdentifier>
     </Filter>
+    <Filter Include="Internal\SDF">
+      <UniqueIdentifier>{7b8f6a2e-94d1-4a56-b38c-2d1f4e8c9a11}</UniqueIdentifier>
+    </Filter>
     <Filter Include="Internal\Terrain">
       <UniqueIdentifier>{c8c5f491-9833-4982-8ff3-2b23dd5682c4}</UniqueIdentifier>
     </Filter>
@@ -206,6 +209,24 @@
     </ClInclude>
     <ClInclude Include="Internal\Render\KMeshLODView.h">
       <Filter>Internal\Render</Filter>
+    </ClInclude>
+    <ClInclude Include="Internal\SDF\KClipmapGrid.h">
+      <Filter>Internal\SDF</Filter>
+    </ClInclude>
+    <ClInclude Include="Internal\SDF\KGlobalSDFClipmap.h">
+      <Filter>Internal\SDF</Filter>
+    </ClInclude>
+    <ClInclude Include="Internal\SDF\KMeshSDF.h">
+      <Filter>Internal\SDF</Filter>
+    </ClInclude>
+    <ClInclude Include="Internal\SDF\KMeshSDFBaker.h">
+      <Filter>Internal\SDF</Filter>
+    </ClInclude>
+    <ClInclude Include="Internal\SDF\KMeshSDFManager.h">
+      <Filter>Internal\SDF</Filter>
+    </ClInclude>
+    <ClInclude Include="Internal\Asset\KMeshSidecarUtil.h">
+      <Filter>Internal\Asset</Filter>
     </ClInclude>
     <ClInclude Include="Internal\KRenderGlobal.h">
       <Filter>Internal</Filter>
@@ -697,6 +718,21 @@
     </ClCompile>
     <ClCompile Include="Internal\Render\KMeshLODView.cpp">
       <Filter>Internal\Render</Filter>
+    </ClCompile>
+    <ClCompile Include="Internal\SDF\KClipmapGrid.cpp">
+      <Filter>Internal\SDF</Filter>
+    </ClCompile>
+    <ClCompile Include="Internal\SDF\KGlobalSDFClipmap.cpp">
+      <Filter>Internal\SDF</Filter>
+    </ClCompile>
+    <ClCompile Include="Internal\SDF\KMeshSDF.cpp">
+      <Filter>Internal\SDF</Filter>
+    </ClCompile>
+    <ClCompile Include="Internal\SDF\KMeshSDFBaker.cpp">
+      <Filter>Internal\SDF</Filter>
+    </ClCompile>
+    <ClCompile Include="Internal\SDF\KMeshSDFManager.cpp">
+      <Filter>Internal\SDF</Filter>
     </ClCompile>
     <ClCompile Include="Internal\KRenderGlobal.cpp">
       <Filter>Internal</Filter>

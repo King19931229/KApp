@@ -13,6 +13,7 @@ int main(int argc, char** argv)
 	commandLine.AddString("scene", "", "Scene file to load");
 	commandLine.AddString("output", "", "Save the final headless frame as PNG");
 	commandLine.AddString("bake-lod", "", "Bake LOD1 and LOD2 for a local glTF, GLB or OBJ");
+	commandLine.AddString("bake-sdf", "", "Bake Mesh SDF (.ksdf) for a local glTF, GLB or OBJ");
 	commandLine.AddString("lod", "auto", "Static mesh LOD mode (auto, 0, 1 or 2)");
 	commandLine.AddBool("gpu-scene", false, false, "Enable GPUScene");
 	commandLine.AddBool("help", false, false, "Show command-line help");
@@ -28,7 +29,7 @@ int main(int argc, char** argv)
 	}
 	if (commandLine.Has("bake-lod"))
 	{
-		if (commandLine.GetString("bake-lod").empty() || commandLine.Has("headless") || commandLine.Has("scene")
+		if (commandLine.GetString("bake-lod").empty() || commandLine.Has("bake-sdf") || commandLine.Has("headless") || commandLine.Has("scene")
 			|| commandLine.Has("output") || commandLine.Has("frames") || commandLine.Has("width") || commandLine.Has("height")
 			|| commandLine.Has("lod") || commandLine.Has("gpu-scene"))
 		{
@@ -37,6 +38,23 @@ int main(int argc, char** argv)
 		}
 		std::string error;
 		if (!KRenderApplication::BakeStaticMeshLOD(commandLine.GetString("bake-lod"), error))
+		{
+			fprintf(stderr, "%s\n", error.c_str());
+			return 1;
+		}
+		return 0;
+	}
+	if (commandLine.Has("bake-sdf"))
+	{
+		if (commandLine.GetString("bake-sdf").empty() || commandLine.Has("headless") || commandLine.Has("scene")
+			|| commandLine.Has("output") || commandLine.Has("frames") || commandLine.Has("width") || commandLine.Has("height")
+			|| commandLine.Has("lod") || commandLine.Has("gpu-scene"))
+		{
+			fprintf(stderr, "--bake-sdf requires a local asset path and runs independently of rendering options\n");
+			return 2;
+		}
+		std::string error;
+		if (!KRenderApplication::BakeStaticMeshSDF(commandLine.GetString("bake-sdf"), error))
 		{
 			fprintf(stderr, "%s\n", error.c_str());
 			return 1;

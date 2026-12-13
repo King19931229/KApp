@@ -23,6 +23,11 @@ namespace KRenderApplication
 		return KMesh::BakeLOD(path, error);
 	}
 
+	bool BakeStaticMeshSDF(const std::string& path, std::string& error)
+	{
+		return KMesh::BakeSDF(path, error);
+	}
+
 	void SetStaticMeshOptions(int lodOverride, bool gpuScene)
 	{
 		KRenderGlobal::StaticMeshLODOverride = lodOverride;

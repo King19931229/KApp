@@ -9,6 +9,7 @@
 #include "KMaterial.h"
 #include "KMaterialSubMesh.h"
 #include "KTriangleMesh.h"
+#include "Internal/SDF/KMeshSDF.h"
 
 enum MeshResourceType
 {
@@ -35,6 +36,7 @@ protected:
 	};
 	std::array<LODBuffers, KSubMesh::LOD_COUNT - 1> m_LODBuffers;
 	KTriangleMesh m_TriangleMesh;
+	std::shared_ptr<KMeshSDFData> m_SDFData;
 	std::string m_Path;
 	MeshResourceType m_Type;
 
@@ -43,6 +45,8 @@ protected:
 	struct LODCache;
 	void LoadLODs(const KMeshRawData& source);
 	void UnInitLODs();
+	void LoadSDF(const KMeshRawData& source, bool allowDiskCache = true);
+	void LoadSDFFromBuffers();
 
 	static constexpr std::array<VertexFormat, 3> AssetVertexFormats = { VF_POINT_NORMAL_UV, VF_COLOR0, VF_TANGENT_BINORMAL };
 	bool InitFromImportResult(const KMeshRawData& result, const std::vector<VertexFormat>& formats, const std::string& label);
@@ -54,11 +58,13 @@ public:
 	inline const std::string& GetPath() const { return m_Path; }
 	inline const KAABBBox& GetLocalBound() const { return m_VertexData.bound; }
 	inline const KTriangleMesh& GetTriangleMesh() const { return m_TriangleMesh; }
+	inline const std::shared_ptr<KMeshSDFData>& GetSDFData() const { return m_SDFData; }
 	inline const std::vector<KSubMeshPtr>& GetSubMeshes() const { return m_SubMeshes; }
 	inline const std::vector<KMaterialRef>& GetSubMaterials() const { return m_SubMaterials; }
 
 	bool SaveAsFile(const std::string& path) const;
 	static bool BakeLOD(const std::string& path, std::string& error);
+	static bool BakeSDF(const std::string& path, std::string& error, const KMeshSDFBakeConfig& config = KMeshSDFBakeConfig());
 	bool InitFromFile(const std::string& path);
 	static bool ImportAsset(const std::string& path, KMeshRawData& result);
 	bool InitFromAsset(const std::string& path, const KMeshRawData* preparedData = nullptr);

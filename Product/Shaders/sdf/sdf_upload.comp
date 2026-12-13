@@ -1,0 +1,41 @@
+#include "sdf/sdf_common.h"
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(std430, binding = 0) readonly buffer BrickUploadInput
+{
+	uint packedHalfs[];
+} uploadInput;
+
+layout(binding = 1, r16f) uniform writeonly image3D GlobalBrickAtlas;
+
+layout(std140, binding = 2) uniform SDFBrickUploadParams
+{
+	uvec4 slotRange; // x = firstAtlasSlot, y = brickCount, z = reserved, w = reserved
+} params;
+
+void main()
+{
+	uvec3 gid = gl_GlobalInvocationID.xyz;
+	uint brickLocalIdx = gid.z >> 3u; // 8 texels in Z per brick
+	if (gid.x >= SDF_BRICK_SIZE || gid.y >= SDF_BRICK_SIZE || brickLocalIdx >= params.slotRange.y)
+	{
+		return;
+	}
+
+	uint lz = gid.z & 7u;
+	uint localTexelIdx = gid.x + SDF_BRICK_SIZE * (gid.y + SDF_BRICK_SIZE * lz);
+	uint linearIdx = brickLocalIdx * 512u + localTexelIdx;
+
+	uint packedWord = uploadInput.packedHalfs[linearIdx >> 1u];
+	vec2 unpacked = unpackHalf2x16(packedWord);
+	float value = ((linearIdx & 1u) == 0u) ? unpacked.x : unpacked.y;
+
+	uint atlasSlot = params.slotRange.x + brickLocalIdx;
+	uvec3 slotCoord = uvec3(
+		atlasSlot & 31u,
+		(atlasSlot >> 5u) & 31u,
+		atlasSlot >> 10u);
+	ivec3 dstCoord = ivec3(slotCoord * SDF_BRICK_SIZE + uvec3(gid.x, gid.y, lz));
+	imageStore(GlobalBrickAtlas, dstCoord, vec4(value, 0.0, 0.0, 0.0));
+}

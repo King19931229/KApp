@@ -1,0 +1,86 @@
+#define SDF_QUERY_SAMPLER_BINDING 0
+#define SDF_QUERY_UBO_BINDING 1
+
+#include "sdf/sdf_query.h"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 2) uniform sampler2D GBuffer0;
+
+layout(std140, binding = 3) uniform CameraInfo
+{
+#include "camera_fields.h"
+} camera;
+
+struct BenchPixelMetric
+{
+	vec4 distStatusLevel; // x = gbDist (-1 if sky), y = hitT, z = status, w = hitLevel
+	vec4 stepNormVoxel;   // x = steps, y = normalDot, z = dAtGbWorld, w = gbHitErrorVoxels
+	vec4 gbPosAndDepth;   // xyz = gbPos, w = linDepth
+	vec4 hitPosAndSdfN;   // xyz = hitPos, w = gbLv
+};
+
+layout(std430, binding = 4) writeonly buffer BenchMetricBuffer
+{
+	BenchPixelMetric pixels[];
+} benchOut;
+
+layout(std140, binding = 5) uniform BenchParams
+{
+	uvec4 sizeMaxSteps; // xy = width, height, z = maxSteps, w = reserved
+	vec4 traceRange;    // x = tMin, y = tMax, z = reserved, w = reserved
+} benchParams;
+
+#include "shading/gbuffer.h"
+
+void main()
+{
+	uvec2 px = gl_GlobalInvocationID.xy;
+	if (any(greaterThanEqual(px, benchParams.sizeMaxSteps.xy)))
+	{
+		return;
+	}
+
+	uint idx = px.y * benchParams.sizeMaxSteps.x + px.x;
+	vec2 uv = (vec2(px) + vec2(0.5)) / vec2(benchParams.sizeMaxSteps.xy);
+	vec2 ndc = uv * 2.0 - vec2(1.0);
+
+	vec3 rayOrigin = (camera.viewInv * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+	vec4 farViewH = camera.projInv * vec4(ndc, 1.0, 1.0);
+	vec3 farView = farViewH.xyz / max(abs(farViewH.w), 1e-6) * sign(farViewH.w);
+	vec3 rayDir = normalize((camera.viewInv * vec4(farView, 0.0)).xyz);
+
+	uint maxSteps = max(benchParams.sizeMaxSteps.z, 1u);
+	SDFTraceResult hit = SDF_TraceRay(rayOrigin, rayDir, benchParams.traceRange.x, benchParams.traceRange.y, maxSteps);
+
+	vec4 g0 = textureLod(GBuffer0, uv, 0.0);
+	float linDepth = DecodeDepth(g0);
+	bool hasGBuffer = (linDepth >= 0.0 && linDepth < 0.9999 && dot(g0.xyz, g0.xyz) > 1e-6);
+
+	float gbDist = -1.0;
+	float normalDot = -2.0;
+	float dAtGbWorld = 0.0;
+	float errVoxels = 0.0;
+	vec3 gbPos = vec3(0.0);
+	int gbLv = -1;
+
+	if (hasGBuffer)
+	{
+		gbPos = DecodePosition(g0, uv);
+		gbDist = length(gbPos - rayOrigin);
+		dAtGbWorld = SDF_SampleGlobal(gbPos, 0u, gbLv);
+		if (hit.status == SDF_TRACE_HIT)
+		{
+			float voxelAtHit = sdfQuery.levelMinAndVoxelSize[hit.hitLevel].w;
+			errVoxels = (hit.hitT - gbDist) / max(voxelAtHit, 1e-5);
+			vec3 gbN = normalize(DecodeNormal(g0));
+			vec3 sdfN = SDF_EstimateHitNormal(hit.hitPos, rayDir, hit.hitLevel);
+			normalDot = dot(gbN, sdfN);
+		}
+	}
+
+	benchOut.pixels[idx].distStatusLevel = vec4(gbDist, hit.hitT, float(hit.status), float(hit.hitLevel));
+	benchOut.pixels[idx].stepNormVoxel = vec4(float(hit.steps), normalDot, dAtGbWorld, errVoxels);
+	benchOut.pixels[idx].gbPosAndDepth = vec4(gbPos, linDepth);
+	benchOut.pixels[idx].hitPosAndSdfN = vec4(hit.hitPos, float(gbLv));
+}

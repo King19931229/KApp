@@ -1,0 +1,321 @@
+#ifndef KAPP_SDF_QUERY_H
+#define KAPP_SDF_QUERY_H
+
+#include "sdf/sdf_common.h"
+
+#ifndef SDF_CLIPMAP_LEVEL_COUNT
+#define SDF_CLIPMAP_LEVEL_COUNT 4
+#endif
+
+#ifndef SDF_QUERY_SAMPLER_BINDING
+#define SDF_QUERY_SAMPLER_BINDING 0
+#endif
+
+#ifndef SDF_QUERY_UBO_BINDING
+#define SDF_QUERY_UBO_BINDING 1
+#endif
+
+#define SDF_TRACE_MISS            0u
+#define SDF_TRACE_HIT             1u
+#define SDF_TRACE_OUT_OF_COVERAGE 2u
+#define SDF_TRACE_STEP_LIMIT      3u
+
+layout(binding = SDF_QUERY_SAMPLER_BINDING) uniform sampler3D SDF_GlobalVolumes[SDF_CLIPMAP_LEVEL_COUNT];
+
+layout(std140, binding = SDF_QUERY_UBO_BINDING) uniform SDF_GlobalQueryUBO
+{
+	vec4 levelMinAndVoxelSize[SDF_MAX_CLIPMAP_LEVELS]; // xyz = worldMin, w = voxelSize
+	vec4 levelMaxAndExtent[SDF_MAX_CLIPMAP_LEVELS];    // xyz = worldMax, w = worldExtent (N * voxelSize)
+	uvec4 gridParams;                                  // x = dimension, y = levelCount, z = maxSteps, w = reserved
+	vec4 traceParams;                                  // x = truncVoxels, y = hitEpsScale, z = stepScale, w = minStepScale
+} sdfQuery;
+
+struct SDFTraceResult
+{
+	uint status;
+	vec3 hitPos;
+	float hitT;
+	int hitLevel;
+	uint steps;
+};
+
+float SDF_SampleVolumeRaw(uint level, vec3 uvw)
+{
+	if (level == 0u) return textureLod(SDF_GlobalVolumes[0], uvw, 0.0).r;
+#if SDF_CLIPMAP_LEVEL_COUNT > 1
+	if (level == 1u) return textureLod(SDF_GlobalVolumes[1], uvw, 0.0).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 2
+	if (level == 2u) return textureLod(SDF_GlobalVolumes[2], uvw, 0.0).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 3
+	if (level == 3u) return textureLod(SDF_GlobalVolumes[3], uvw, 0.0).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 4
+	if (level == 4u) return textureLod(SDF_GlobalVolumes[4], uvw, 0.0).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 5
+	if (level == 5u) return textureLod(SDF_GlobalVolumes[5], uvw, 0.0).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 6
+	if (level == 6u) return textureLod(SDF_GlobalVolumes[6], uvw, 0.0).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 7
+	if (level == 7u) return textureLod(SDF_GlobalVolumes[7], uvw, 0.0).r;
+#endif
+	return textureLod(SDF_GlobalVolumes[0], uvw, 0.0).r;
+}
+
+bool SDF_ContainsLevel(vec3 posW, uint level, float marginVoxels)
+{
+	float margin = marginVoxels * sdfQuery.levelMinAndVoxelSize[level].w;
+	vec3 bmin = sdfQuery.levelMinAndVoxelSize[level].xyz + vec3(margin);
+	vec3 bmax = sdfQuery.levelMaxAndExtent[level].xyz - vec3(margin);
+	return all(greaterThanEqual(posW, bmin)) && all(lessThan(posW, bmax));
+}
+
+float SDF_SampleLevelWorld(vec3 posW, uint level)
+{
+	float voxelSize = sdfQuery.levelMinAndVoxelSize[level].w;
+	float extent = sdfQuery.levelMaxAndExtent[level].w;
+	vec3 uvw = fract(posW / max(extent, 1e-5));
+	return SDF_SampleVolumeRaw(level, uvw) * voxelSize;
+}
+
+float SDF_SampleGlobal(vec3 posW, uint minLevel, out int outLevel)
+{
+	uint levelCount = min(sdfQuery.gridParams.y, uint(SDF_CLIPMAP_LEVEL_COUNT));
+	for (uint level = minLevel; level < levelCount; ++level)
+	{
+		if (SDF_ContainsLevel(posW, level, 1.0))
+		{
+			outLevel = int(level);
+			return SDF_SampleLevelWorld(posW, level);
+		}
+	}
+	outLevel = -1;
+	return 1e30;
+}
+
+bool SDF_IntersectBox(vec3 ro, vec3 rd, vec3 bmin, vec3 bmax, out float tEnter, out float tExit)
+{
+	vec3 invDir = vec3(
+		abs(rd.x) > 1e-8 ? (1.0 / rd.x) : (rd.x < 0.0 ? -1e30 : 1e30),
+		abs(rd.y) > 1e-8 ? (1.0 / rd.y) : (rd.y < 0.0 ? -1e30 : 1e30),
+		abs(rd.z) > 1e-8 ? (1.0 / rd.z) : (rd.z < 0.0 ? -1e30 : 1e30));
+	vec3 t0 = (bmin - ro) * invDir;
+	vec3 t1 = (bmax - ro) * invDir;
+	vec3 tMin = min(t0, t1);
+	vec3 tMax = max(t0, t1);
+	tEnter = max(max(tMin.x, tMin.y), tMin.z);
+	tExit = min(min(tMax.x, tMax.y), tMax.z);
+	return tExit >= max(tEnter, 0.0);
+}
+
+SDFTraceResult SDF_TraceRay(vec3 ro, vec3 rd, float tMin, float tMax, uint maxSteps)
+{
+	SDFTraceResult res;
+	res.status = SDF_TRACE_OUT_OF_COVERAGE;
+	res.hitPos = ro;
+	res.hitT = tMax;
+	res.hitLevel = -1;
+	res.steps = 0u;
+
+	uint levelCount = min(sdfQuery.gridParams.y, uint(SDF_CLIPMAP_LEVEL_COUNT));
+	if (levelCount == 0u || maxSteps == 0u)
+	{
+		return res;
+	}
+
+	uint outerLevel = levelCount - 1u;
+	float outerMargin = sdfQuery.levelMinAndVoxelSize[outerLevel].w;
+	vec3 outerMin = sdfQuery.levelMinAndVoxelSize[outerLevel].xyz + vec3(outerMargin);
+	vec3 outerMax = sdfQuery.levelMaxAndExtent[outerLevel].xyz - vec3(outerMargin);
+
+	float tEnter = 0.0;
+	float tExit = 0.0;
+	if (!SDF_IntersectBox(ro, rd, outerMin, outerMax, tEnter, tExit))
+	{
+		return res;
+	}
+
+	float tStart = max(tMin, tEnter + 1e-3);
+	float tEnd = min(tMax, tExit - 1e-3);
+	if (tStart > tEnd)
+	{
+		return res;
+	}
+
+	float truncVoxels = sdfQuery.traceParams.x;
+	float hitEpsScale = sdfQuery.traceParams.y;
+	float stepScale = sdfQuery.traceParams.z;
+	float minStepScale = sdfQuery.traceParams.w;
+
+	float t = tStart;
+	float prevT = tStart;
+	float prevD = 1e30;
+	float lastStepLen = 0.0;
+	// Valley tracker for thin / single-sided unsigned surfaces (handles both 3-point V and 4-point straddled minima).
+	float valleyD = 1e30;
+	float valleyT = tStart;
+	float valleyVoxel = sdfQuery.levelMinAndVoxelSize[0].w;
+	int valleyLevel = 0;
+	float valleyApproachSlope = 0.0;
+
+	for (uint stepIdx = 0u; stepIdx < maxSteps; ++stepIdx)
+	{
+		if (t > tEnd)
+		{
+			res.status = SDF_TRACE_MISS;
+			res.hitT = tEnd;
+			res.hitPos = ro + rd * tEnd;
+			res.steps = stepIdx;
+			return res;
+		}
+
+		vec3 p = ro + rd * t;
+		int level = -1;
+		float d = SDF_SampleGlobal(p, 0u, level);
+		if (level < 0)
+		{
+			res.status = SDF_TRACE_MISS;
+			res.hitT = t;
+			res.hitPos = p;
+			res.steps = stepIdx;
+			return res;
+		}
+
+		float voxelSize = sdfQuery.levelMinAndVoxelSize[level].w;
+		float hitEps = hitEpsScale * voxelSize;
+		if (d <= hitEps)
+		{
+			if (stepIdx > 0u)
+			{
+				if (d < 0.0 && prevD > 0.0)
+				{
+					// Exact linear secant interpolation onto the d == 0 isosurface.
+					float alpha = clamp(prevD / max(prevD - d, 1e-6), 0.0, 1.0);
+					t = mix(prevT, t, alpha);
+				}
+				else if (d < 0.0)
+				{
+					t = max(tStart, t + d);
+				}
+				else if (d > 0.0)
+				{
+					// Project forward onto the surface to remove front-side hitEps bloat.
+					t = min(tEnd, t + d);
+				}
+				p = ro + rd * t;
+			}
+			res.status = SDF_TRACE_HIT;
+			res.hitPos = p;
+			res.hitT = t;
+			res.hitLevel = level;
+			res.steps = stepIdx + 1u;
+			return res;
+		}
+
+		if (stepIdx > 0u && lastStepLen > 1e-5)
+		{
+			float currSlope = (d - prevD) / lastStepLen;
+			if (level != valleyLevel || d > 1.8 * voxelSize)
+			{
+				// Reset valley tracker outside near-field or across clipmap level transitions.
+				valleyD = d;
+				valleyT = t;
+				valleyVoxel = voxelSize;
+				valleyLevel = level;
+				valleyApproachSlope = (d <= 1.8 * voxelSize && currSlope < 0.0) ? currSlope : 0.0;
+			}
+			else if (d <= valleyD)
+			{
+				valleyD = d;
+				valleyT = t;
+				valleyVoxel = voxelSize;
+				valleyLevel = level;
+				if (currSlope < -0.05)
+				{
+					valleyApproachSlope = min(valleyApproachSlope, currSlope);
+				}
+			}
+			else
+			{
+				// Rising back out of a near-field minimum within the same clipmap level: safety net for sub-voxel thin features.
+				if (valleyD <= 0.55 * valleyVoxel &&
+					valleyApproachSlope < -0.32 &&
+					currSlope > 0.28 &&
+					(currSlope - valleyApproachSlope) > 0.80)
+				{
+					// Smooth sub-step parabolic vertex refinement eliminates discrete stepping contour bands.
+					float denom = max(currSlope - valleyApproachSlope, 1e-4);
+					float refineOffset = clamp(-valleyApproachSlope / denom - 0.5, -0.5, 0.5) * lastStepLen;
+					float refinedT = clamp(valleyT + refineOffset, tStart, tEnd);
+					res.status = SDF_TRACE_HIT;
+					res.hitT = refinedT;
+					res.hitPos = ro + rd * refinedT;
+					res.hitLevel = valleyLevel;
+					res.steps = stepIdx + 1u;
+					return res;
+				}
+				if (d > 1.25 * valleyVoxel)
+				{
+					valleyD = 1e30;
+					valleyApproachSlope = 0.0;
+				}
+			}
+		}
+
+		float truncWorld = truncVoxels * voxelSize;
+		float effectiveScale = (d >= 0.90 * truncWorld) ? 1.0 : stepScale;
+		float stepLen = max(d * effectiveScale, minStepScale * voxelSize);
+
+		prevT = t;
+		prevD = d;
+		lastStepLen = stepLen;
+		t += stepLen;
+	}
+
+	res.status = SDF_TRACE_STEP_LIMIT;
+	res.hitT = t;
+	res.hitPos = ro + rd * t;
+	res.steps = maxSteps;
+	return res;
+}
+
+vec3 SDF_EstimateNormal(vec3 posW, int preferredLevel)
+{
+	uint levelCount = min(sdfQuery.gridParams.y, uint(SDF_CLIPMAP_LEVEL_COUNT));
+	uint level = uint(clamp(preferredLevel, 0, int(levelCount) - 1));
+	while (level + 1u < levelCount && !SDF_ContainsLevel(posW, level, 1.0))
+	{
+		++level;
+	}
+
+	float h = 0.5 * sdfQuery.levelMinAndVoxelSize[level].w;
+	const vec3 k0 = vec3( 1.0, -1.0, -1.0);
+	const vec3 k1 = vec3(-1.0, -1.0,  1.0);
+	const vec3 k2 = vec3(-1.0,  1.0, -1.0);
+	const vec3 k3 = vec3( 1.0,  1.0,  1.0);
+
+	vec3 grad =
+		k0 * SDF_SampleLevelWorld(posW + k0 * h, level) +
+		k1 * SDF_SampleLevelWorld(posW + k1 * h, level) +
+		k2 * SDF_SampleLevelWorld(posW + k2 * h, level) +
+		k3 * SDF_SampleLevelWorld(posW + k3 * h, level);
+
+	float lenSq = dot(grad, grad);
+	return (lenSq > 1e-12) ? (grad * inversesqrt(lenSq)) : vec3(0.0, 1.0, 0.0);
+}
+
+vec3 SDF_EstimateHitNormal(vec3 hitPosW, vec3 rayDir, int preferredLevel)
+{
+	uint levelCount = min(sdfQuery.gridParams.y, uint(SDF_CLIPMAP_LEVEL_COUNT));
+	uint level = uint(clamp(preferredLevel, 0, int(levelCount) - 1));
+	float voxelSize = sdfQuery.levelMinAndVoxelSize[level].w;
+	// Bias slightly onto the incoming ray side so unsigned thin walls yield clean front-facing gradients.
+	vec3 samplePos = hitPosW - rayDir * (0.35 * voxelSize);
+	return SDF_EstimateNormal(samplePos, int(level));
+}
+
+#endif

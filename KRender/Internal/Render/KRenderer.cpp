@@ -221,6 +221,10 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 			KScopedDrawStatsStage statsStage(m_RHICommandList, giStage);
 			KRenderGlobal::ClipmapVoxilzer.UpdateVoxel(m_RHICommandList);
 		}
+		if (mainView)
+		{
+			KRenderGlobal::GlobalSDFClipmap.Update(m_RHICommandList, m_Camera);
+		}
 
 		{
 			KScopedDrawStatsStage statsStage(m_RHICommandList, hiZStage);
@@ -284,6 +288,7 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 		}
 		if (mainView)
 		{
+			KRenderGlobal::GlobalSDFClipmap.UpdateDebug(m_RHICommandList);
 			KRenderGlobal::WorldDiffuseGICache.Update(m_RHICommandList, m_Scene, *m_Camera,
 				KRenderGlobal::ScreenSpaceReflection.UsesPrimaryGI(), materialRevision);
 		}
@@ -439,6 +444,11 @@ bool KRenderer::Init(const KRendererInitContext& initContext)
 	{
 		KRenderGlobal::ClipmapVoxilzer.Init(&KRenderGlobal::Scene, camera, 64, 7, 32, width, height, 1.0f);
 	}
+	if (!KRenderGlobal::MeshSDFManager.Init() ||
+		!KRenderGlobal::GlobalSDFClipmap.Init(&KRenderGlobal::Scene, camera, width, height, 128, 4, 10.0f, 4, 6.0f))
+	{
+		KG_LOGW(LM_RENDER, "Global SDF Clipmap initialization failed.");
+	}
 
 	KRenderGlobal::VolumetricFog.Init(64, 64, 128, (camera->GetFar() - camera->GetNear()) * 0.5f, width, height, camera);
 
@@ -512,6 +522,7 @@ bool KRenderer::Init(const KRendererInitContext& initContext)
 		{
 			KRenderGlobal::ClipmapVoxilzer.DebugRender(renderPass, commandList);
 		}
+		KRenderGlobal::GlobalSDFClipmap.DebugRender(renderPass, commandList);
 		KRenderGlobal::RayTraceManager.DebugRender(renderPass, commandList);
 
 		KRenderGlobal::VirtualTextureManager.FeedbackDebugRender(renderPass, commandList);
@@ -599,6 +610,8 @@ bool KRenderer::UnInit()
 	KRenderGlobal::WorldDiffuseGICache.UnInit();
 	KRenderGlobal::Voxilzer.UnInit();
 	KRenderGlobal::ClipmapVoxilzer.UnInit();
+	KRenderGlobal::GlobalSDFClipmap.UnInit();
+	KRenderGlobal::MeshSDFManager.UnInit();
 	KRenderGlobal::VolumetricFog.UnInit();
 	KRenderGlobal::HDRPostProcess.UnInit();
 	KRenderGlobal::DepthOfField.UnInit();
@@ -817,6 +830,7 @@ void KRenderer::OnSwapChainRecreate(uint32_t width, uint32_t height)
 	KRenderGlobal::TemporalAntiAliasing.Resize(width, height);
 	KRenderGlobal::DepthOfField.Resize(width, height);
 	KRenderGlobal::HDRPostProcess.Resize(width, height);
+	KRenderGlobal::GlobalSDFClipmap.Resize(width, height);
 	KRenderGlobal::DeferredRenderer.Resize(width, height);
 	KRenderGlobal::DeferredRenderer.BindOverlayDepth(KRenderGlobal::TemporalAntiAliasing.GetOverlayDepth());
 	if (KRenderGlobal::GIMethod == KRenderGlobal::SVO_GI)
