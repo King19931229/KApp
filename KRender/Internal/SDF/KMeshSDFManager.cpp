@@ -1,4 +1,5 @@
 #include "KMeshSDFManager.h"
+#include "KMeshSDFBaker.h"
 #include "Internal/KRenderGlobal.h"
 #include "KBase/Interface/IKLog.h"
 #include "KBase/Publish/KMath.h"
@@ -36,6 +37,11 @@ namespace
 		}
 		return staging;
 	}
+}
+
+KMeshSDFManager::~KMeshSDFManager()
+{
+	CancelAndJoinAsyncBakes();
 }
 
 bool KMeshSDFManager::Init()
@@ -97,6 +103,10 @@ bool KMeshSDFManager::Init()
 	}
 	m_UploadPipeline->SetDebugName("MeshSDF_BrickUpload");
 
+	{
+		std::lock_guard<std::mutex> lock(m_AsyncMutex);
+		m_AcceptingAsyncBakes = true;
+	}
 	m_Initialized = true;
 	++m_ResourceRevision;
 	return true;
@@ -104,6 +114,11 @@ bool KMeshSDFManager::Init()
 
 void KMeshSDFManager::UnInit()
 {
+	{
+		std::lock_guard<std::mutex> lock(m_AsyncMutex);
+		m_AcceptingAsyncBakes = false;
+	}
+	CancelAndJoinAsyncBakes();
 	for (PendingBrickUpload& upload : m_PendingUploads)
 	{
 		SAFE_UNINIT(upload.stagingBuffer);
@@ -123,7 +138,9 @@ void KMeshSDFManager::UnInit()
 	SAFE_UNINIT(m_BrickAtlas);
 	m_AtlasSampler.Release();
 	m_DescBufferCapacity = 0;
+	m_UploadedDescCount = 0;
 	m_IndirectionBufferCapacity = 0;
+	m_UploadedIndirCount = 0;
 	m_NextAtlasSlot = 0;
 	m_TotalGPUMemoryBytes = 0;
 	m_DescBufferDirty = false;
@@ -194,6 +211,7 @@ bool KMeshSDFManager::EnsureDescBufferCapacity(size_t count)
 	}
 	m_DescBuffer = newBuffer;
 	m_DescBufferCapacity = newCap;
+	m_UploadedDescCount = 0;
 	m_DescBufferDirty = true;
 	++m_ResourceRevision;
 	return true;
@@ -228,6 +246,7 @@ bool KMeshSDFManager::EnsureIndirectionBufferCapacity(size_t count)
 	}
 	m_IndirectionBuffer = newBuffer;
 	m_IndirectionBufferCapacity = newCap;
+	m_UploadedIndirCount = 0;
 	m_IndirectionBufferDirty = true;
 	++m_ResourceRevision;
 	return true;
@@ -373,13 +392,22 @@ void KMeshSDFManager::FlushPendingUploads(KRHICommandList& commandList)
 	{
 		if (EnsureDescBufferCapacity(m_Entries.size()))
 		{
-			std::vector<KMeshSDFDescGPU> descs;
-			descs.reserve(m_Entries.size());
-			for (const Entry& entry : m_Entries)
+			// Strictly append-only write: never overwrite [0, m_UploadedDescCount) while in-flight frames may read it.
+			if (m_UploadedDescCount < m_Entries.size())
 			{
-				descs.push_back(entry.desc);
+				const size_t newCount = m_Entries.size() - m_UploadedDescCount;
+				std::vector<KMeshSDFDescGPU> tailDescs;
+				tailDescs.reserve(newCount);
+				for (size_t i = m_UploadedDescCount; i < m_Entries.size(); ++i)
+				{
+					tailDescs.push_back(m_Entries[i].desc);
+				}
+				m_DescBuffer->Write(
+					tailDescs.data(),
+					m_UploadedDescCount * sizeof(KMeshSDFDescGPU),
+					tailDescs.size() * sizeof(KMeshSDFDescGPU));
+				m_UploadedDescCount = m_Entries.size();
 			}
-			m_DescBuffer->Write(descs.data(), 0, descs.size() * sizeof(KMeshSDFDescGPU));
 			m_DescBufferDirty = false;
 		}
 	}
@@ -388,8 +416,181 @@ void KMeshSDFManager::FlushPendingUploads(KRHICommandList& commandList)
 	{
 		if (EnsureIndirectionBufferCapacity(m_IndirectionCPU.size()))
 		{
-			m_IndirectionBuffer->Write(m_IndirectionCPU.data(), 0, m_IndirectionCPU.size() * sizeof(uint32_t));
+			// Strictly append-only write: never overwrite [0, m_UploadedIndirCount) while in-flight frames may read it.
+			if (m_UploadedIndirCount < m_IndirectionCPU.size())
+			{
+				const size_t newCount = m_IndirectionCPU.size() - m_UploadedIndirCount;
+				m_IndirectionBuffer->Write(
+					m_IndirectionCPU.data() + m_UploadedIndirCount,
+					m_UploadedIndirCount * sizeof(uint32_t),
+					newCount * sizeof(uint32_t));
+				m_UploadedIndirCount = m_IndirectionCPU.size();
+			}
 			m_IndirectionBufferDirty = false;
+		}
+	}
+}
+
+void KMeshSDFManager::EnqueueAsyncBake(
+	std::shared_ptr<KMeshSDFSlot> slot,
+	std::vector<glm::vec3> positions,
+	std::vector<uint32_t> indices,
+	uint64_t sourceHash,
+	const KMeshSDFBakeConfig& config,
+	std::string cacheSavePath,
+	std::string debugName)
+{
+	if (!slot || positions.empty() || indices.size() < 3)
+	{
+		return;
+	}
+	{
+		std::lock_guard<std::mutex> lock(m_AsyncMutex);
+		if (!m_AcceptingAsyncBakes || m_StopAsyncWorker)
+		{
+			slot->cancelled.store(true, std::memory_order_release);
+			return;
+		}
+		if (!m_AsyncWorker.joinable())
+		{
+			m_StopAsyncWorker = false;
+			m_AsyncWorker = std::thread(&KMeshSDFManager::AsyncBakeWorkerLoop, this);
+		}
+		AsyncBakeJob job;
+		job.slot = std::move(slot);
+		job.positions = std::move(positions);
+		job.indices = std::move(indices);
+		job.sourceHash = sourceHash;
+		job.config = config;
+		job.cacheSavePath = std::move(cacheSavePath);
+		job.debugName = std::move(debugName);
+		m_AsyncQueue.push_back(std::move(job));
+	}
+	m_AsyncCV.notify_one();
+}
+
+void KMeshSDFManager::CancelAndJoinAsyncBakes()
+{
+	std::thread workerToJoin;
+	{
+		std::lock_guard<std::mutex> lock(m_AsyncMutex);
+		m_StopAsyncWorker = true;
+		if (m_ActiveSlot)
+		{
+			m_ActiveSlot->cancelled.store(true, std::memory_order_release);
+		}
+		for (auto& queued : m_AsyncQueue)
+		{
+			if (queued.slot)
+			{
+				queued.slot->cancelled.store(true, std::memory_order_release);
+			}
+		}
+		m_AsyncQueue.clear();
+		if (m_AsyncWorker.joinable())
+		{
+			workerToJoin = std::move(m_AsyncWorker);
+		}
+	}
+	m_AsyncCV.notify_all();
+	if (workerToJoin.joinable())
+	{
+		workerToJoin.join();
+	}
+	{
+		std::lock_guard<std::mutex> lock(m_AsyncMutex);
+		m_StopAsyncWorker = false;
+		m_ActiveBakeRunning = false;
+		m_ActiveSlot.reset();
+		m_ActiveBakeName.clear();
+		m_ActiveBakeProgress.store(0.0f, std::memory_order_release);
+	}
+}
+
+uint32_t KMeshSDFManager::GetPendingBakeCount() const
+{
+	std::lock_guard<std::mutex> lock(m_AsyncMutex);
+	return static_cast<uint32_t>(m_AsyncQueue.size()) + (m_ActiveBakeRunning ? 1u : 0u);
+}
+
+std::string KMeshSDFManager::GetActiveBakeName() const
+{
+	std::lock_guard<std::mutex> lock(m_AsyncMutex);
+	return m_ActiveBakeName;
+}
+
+void KMeshSDFManager::AsyncBakeWorkerLoop()
+{
+	const uint32_t hwThreads = std::max(1u, std::thread::hardware_concurrency());
+	// Reserve 1 core for render/UI thread so the viewport stays smooth while baking huge scenes.
+	const uint32_t bgThreads = (hwThreads > 2u) ? (hwThreads - 1u) : hwThreads;
+
+	while (true)
+	{
+		AsyncBakeJob job;
+		{
+			std::unique_lock<std::mutex> lock(m_AsyncMutex);
+			m_AsyncCV.wait(lock, [this]()
+			{
+				return m_StopAsyncWorker || !m_AsyncQueue.empty();
+			});
+			if (m_StopAsyncWorker)
+			{
+				m_ActiveBakeRunning = false;
+				m_ActiveBakeName.clear();
+				return;
+			}
+			job = std::move(m_AsyncQueue.front());
+			m_AsyncQueue.pop_front();
+			m_ActiveBakeRunning = true;
+			m_ActiveSlot = job.slot;
+			m_ActiveBakeName = job.debugName;
+			m_ActiveBakeProgress.store(0.0f, std::memory_order_relaxed);
+		}
+
+		if (job.slot && !job.slot->cancelled.load(std::memory_order_acquire))
+		{
+			try
+			{
+				auto sdfData = std::make_shared<KMeshSDFData>();
+				KMeshSDFBakeControl control{};
+				control.cancel = &job.slot->cancelled;
+				control.progress = &m_ActiveBakeProgress;
+				control.debugName = job.debugName.c_str();
+				control.maxThreads = bgThreads;
+
+				if (KMeshSDFBaker::Bake(job.positions, job.indices, job.config, *sdfData, &control))
+				{
+					sdfData->sourceHash = job.sourceHash;
+					if (!job.cacheSavePath.empty())
+					{
+						KMeshSDFCache::SaveToFile(job.cacheSavePath, *sdfData);
+					}
+					job.slot->Store(std::move(sdfData));
+				}
+			}
+			catch (const std::exception& e)
+			{
+				if (KLog::Logger)
+				{
+					KG_LOGE(LM_RENDER, "Async MeshSDF bake failed for '%s': %s", job.debugName.c_str(), e.what());
+				}
+			}
+			catch (...)
+			{
+				if (KLog::Logger)
+				{
+					KG_LOGE(LM_RENDER, "Async MeshSDF bake threw unknown exception for '%s'", job.debugName.c_str());
+				}
+			}
+		}
+
+		{
+			std::lock_guard<std::mutex> lock(m_AsyncMutex);
+			m_ActiveBakeRunning = false;
+			m_ActiveSlot.reset();
+			m_ActiveBakeName.clear();
+			m_ActiveBakeProgress.store(0.0f, std::memory_order_relaxed);
 		}
 	}
 }

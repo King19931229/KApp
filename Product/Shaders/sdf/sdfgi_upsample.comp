@@ -1,0 +1,184 @@
+#include "sdf/sdfgi_common.h"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D DenoisedIrradiance;
+layout(binding = 1) uniform sampler2D RawTraceInput;
+layout(binding = 2) uniform sampler2D HalfNormalDepth;
+layout(binding = 3) uniform sampler2D GBuffer0;
+layout(binding = 4) uniform sampler2D GBuffer2;
+layout(binding = 5) uniform sampler3D RadianceVolumes[SDFGI_CLIPMAP_LEVEL_COUNT];
+
+layout(std140, binding = 6) uniform SDFGIUniformUBO
+{
+	SDFGI_UNIFORM_FIELDS
+} sdfgi;
+
+layout(binding = 7, rgba16f) uniform writeonly image2D FinalGIMask;
+layout(binding = 8, rgba8) uniform writeonly image2D DebugOutput;
+
+vec4 FetchSliceTexel(uint level, ivec3 physCoord)
+{
+	if (level == 0u) return texelFetch(RadianceVolumes[0], physCoord, 0);
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 1
+	if (level == 1u) return texelFetch(RadianceVolumes[1], physCoord, 0);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 2
+	if (level == 2u) return texelFetch(RadianceVolumes[2], physCoord, 0);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 3
+	if (level == 3u) return texelFetch(RadianceVolumes[3], physCoord, 0);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 4
+	if (level == 4u) return texelFetch(RadianceVolumes[4], physCoord, 0);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 5
+	if (level == 5u) return texelFetch(RadianceVolumes[5], physCoord, 0);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 6
+	if (level == 6u) return texelFetch(RadianceVolumes[6], physCoord, 0);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 7
+	if (level == 7u) return texelFetch(RadianceVolumes[7], physCoord, 0);
+#endif
+	return vec4(0.0);
+}
+
+void main()
+{
+	ivec2 fullPx = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 fullSize = ivec2(sdfgi.screenAndHalfSize.xy);
+	if (any(greaterThanEqual(fullPx, fullSize)))
+	{
+		return;
+	}
+
+	ivec2 halfSize = ivec2(sdfgi.screenAndHalfSize.zw);
+	vec4 gb0 = texelFetch(GBuffer0, fullPx, 0);
+	float fullDepth = gb0.w;
+	vec3 fullN = gb0.xyz;
+	bool validSurface = (fullDepth >= 0.0 && fullDepth < 0.9999) &&
+		SDFGI_IsFinite3(fullN) && (dot(fullN, fullN) > 1e-6);
+
+	vec3 denoisedIrr = vec3(0.0);
+	vec3 indirectDiffuse = vec3(0.0);
+	ivec2 nearestHalf = clamp(fullPx / 2, ivec2(0), halfSize - ivec2(1));
+
+	if (validSurface)
+	{
+		fullN = normalize(fullN);
+		vec3 albedo = clamp(texelFetch(GBuffer2, fullPx, 0).rgb, vec3(0.0), vec3(1.0));
+		float giIntensity = max(sdfgi.traceConfig.z, 0.0);
+
+		// Joint-bilateral 2x2 upsample from half-res demodulated irradiance (half-res texel k is anchored at full-res 2*k).
+		vec2 halfPos = vec2(fullPx) * 0.5;
+		ivec2 baseHalf = ivec2(floor(halfPos));
+		vec2 frac = clamp(halfPos - vec2(baseHalf), vec2(0.0), vec2(1.0));
+
+		vec3 sumIrr = vec3(0.0);
+		float sumW = 0.0;
+		for (int dy = 0; dy <= 1; ++dy)
+		{
+			float wy = (dy == 0) ? (1.0 - frac.y) : frac.y;
+			for (int dx = 0; dx <= 1; ++dx)
+			{
+				ivec2 tap = clamp(baseHalf + ivec2(dx, dy), ivec2(0), halfSize - ivec2(1));
+				vec4 hND = texelFetch(HalfNormalDepth, tap, 0);
+				if (hND.w >= 0.9999)
+				{
+					continue;
+				}
+				float wN = pow(max(dot(fullN, hND.xyz), 0.0), 32.0);
+				float relZ = abs(hND.w - fullDepth) / max(fullDepth * 0.02, 1e-4);
+				float wZ = exp(-relZ);
+				float wB = wy * ((dx == 0) ? (1.0 - frac.x) : frac.x);
+				float w = max(wB, 0.01) * wN * wZ;
+				vec3 irr = max(texelFetch(DenoisedIrradiance, tap, 0).rgb, vec3(0.0));
+				if (SDFGI_IsFinite3(irr))
+				{
+					sumIrr += irr * w;
+					sumW += w;
+				}
+			}
+		}
+
+		if (sumW > 1e-5)
+		{
+			denoisedIrr = sumIrr / sumW;
+		}
+		else
+		{
+			denoisedIrr = max(texelFetch(DenoisedIrradiance, nearestHalf, 0).rgb, vec3(0.0));
+		}
+
+		// Re-modulate with full-res albedo (matches lighting_evaluate.h: indirectGI * (1 - metallic) * ao).
+		indirectDiffuse = denoisedIrr * albedo * giIntensity;
+		if (!SDFGI_IsFinite3(indirectDiffuse))
+		{
+			indirectDiffuse = vec3(0.0);
+		}
+	}
+
+	imageStore(FinalGIMask, fullPx, vec4(max(indirectDiffuse, vec3(0.0)), validSurface ? 1.0 : 0.0));
+
+	uint debugView = sdfgi.debugAndSlice.x;
+	if (debugView != SDFGI_DEBUG_OFF)
+	{
+		vec3 dbg = vec3(0.0);
+		if (debugView == SDFGI_DEBUG_INDIRECT_DIFFUSE)
+		{
+			dbg = SDFGI_ToneMapDebug(indirectDiffuse);
+		}
+		else if (debugView == SDFGI_DEBUG_DENOISED_IRRADIANCE)
+		{
+			dbg = SDFGI_ToneMapDebug(denoisedIrr);
+		}
+		else if (debugView == SDFGI_DEBUG_RAW_TRACE)
+		{
+			vec3 rawIrr = max(texelFetch(RawTraceInput, nearestHalf, 0).rgb, vec3(0.0));
+			dbg = validSurface ? SDFGI_ToneMapDebug(rawIrr) : vec3(0.02);
+		}
+		else if (debugView == SDFGI_DEBUG_CACHE_MISS)
+		{
+			float miss = texelFetch(RawTraceInput, nearestHalf, 0).a;
+			dbg = validSurface ? mix(vec3(0.05, 0.65, 0.20), vec3(0.95, 0.12, 0.10), clamp(miss, 0.0, 1.0)) : vec3(0.02);
+		}
+		else if (debugView == SDFGI_DEBUG_RADIANCE_SLICE || debugView == SDFGI_DEBUG_VALID_SLICE)
+		{
+			uint levelCount = min(sdfgi.gridAndFrame.y, uint(SDFGI_CLIPMAP_LEVEL_COUNT));
+			uint sliceLevel = min(sdfgi.debugAndSlice.y, levelCount - 1u);
+			uint sliceAxis = min(sdfgi.debugAndSlice.z, 2u);
+			int dim = sdfgi.logicalMinAndDim[sliceLevel].w;
+			ivec3 logicalMin = sdfgi.logicalMinAndDim[sliceLevel].xyz;
+
+			vec2 uv = (vec2(fullPx) + 0.5) / vec2(fullSize);
+			int u = clamp(int(floor(uv.x * float(dim))), 0, dim - 1);
+			int v = clamp(int(floor(uv.y * float(dim))), 0, dim - 1);
+			int w = clamp(int(floor(clamp(sdfgi.slicePosAndMaxDist.x, 0.0, 0.9999) * float(dim))), 0, dim - 1);
+
+			ivec3 localCoord = (sliceAxis == 0u) ? ivec3(w, v, u)
+				: ((sliceAxis == 1u) ? ivec3(u, w, v) : ivec3(u, v, w));
+			ivec3 physCoord = SDFGI_PositiveMod(logicalMin + localCoord, dim);
+			vec4 rad = FetchSliceTexel(sliceLevel, physCoord);
+
+			if (debugView == SDFGI_DEBUG_RADIANCE_SLICE)
+			{
+				dbg = (rad.a > 0.5) ? SDFGI_ToneMapDebug(rad.rgb * 4.0) : vec3(0.03, 0.04, 0.07);
+			}
+			else
+			{
+				// Green = valid lit, Dark Teal = valid black (A=1, RGB=0), Dark Navy = uncached (A=0)
+				if (rad.a > 0.5)
+				{
+					float luma = SDFGI_Luminance(rad.rgb);
+					dbg = (luma > 1e-4) ? vec3(0.15, 0.90, 0.35) : vec3(0.08, 0.35, 0.50);
+				}
+				else
+				{
+					dbg = vec3(0.04, 0.05, 0.10);
+				}
+			}
+		}
+		imageStore(DebugOutput, fullPx, vec4(clamp(dbg, 0.0, 1.0), 1.0));
+	}
+}

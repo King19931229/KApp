@@ -62,6 +62,7 @@ protected:
 	IKUIOverlay* m_UIOverlay;
 	IKRenderScene* m_Scene;
 	const KCamera* m_Camera;
+	const KCamera* m_MainCamera = nullptr;
 	IKCameraCubePtr m_CameraCube;
 	KMainPassPtr m_Pass;
 	glm::mat4 m_PrevViewProj;
@@ -106,7 +107,6 @@ protected:
 		void SetThreadNum(uint32_t threadNum);
 	};
 
-	GPUQueueMiscs m_Shadow;
 	GPUQueueMiscs m_PreGraphics;
 	GPUQueueMiscs m_ParallelGraphics;
 	GPUQueueMiscs m_PostGraphics;
@@ -121,6 +121,9 @@ protected:
 
 	bool m_PrevEnableAsyncCompute;
 	int m_PrevPeelingMethod;
+	int m_PrevGIMethod;
+
+	void SyncActiveGIMethod();
 
 	bool m_DisplayCameraCube;
 	bool m_CameraOutdate;

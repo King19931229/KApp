@@ -3,7 +3,7 @@
 
 namespace KRenderGlobal
 {
-	EGIMethod GIMethod = CLIPMAP_GI;
+	EGIMethod GIMethod = SDF_GI;
 	EDepthPeelingMethod DepthPeelingMethod = ABUFFER_DEPTH_PEELING;
 
 	KFrameResourceManager FrameResourceManager;
@@ -55,6 +55,7 @@ namespace KRenderGlobal
 	KClipmapVoxilzer ClipmapVoxilzer;
 	KMeshSDFManager MeshSDFManager;
 	KGlobalSDFClipmap GlobalSDFClipmap;
+	KSDFGI SDFGI;
 	KVolumetricFog VolumetricFog;
 	KScreenSpaceReflection ScreenSpaceReflection;
 	KWorldDiffuseGICache WorldDiffuseGICache;

@@ -216,6 +216,9 @@
     <ClInclude Include="Internal\SDF\KGlobalSDFClipmap.h">
       <Filter>Internal\SDF</Filter>
     </ClInclude>
+    <ClInclude Include="Internal\SDF\KSDFGI.h">
+      <Filter>Internal\SDF</Filter>
+    </ClInclude>
     <ClInclude Include="Internal\SDF\KMeshSDF.h">
       <Filter>Internal\SDF</Filter>
     </ClInclude>
@@ -723,6 +726,9 @@
       <Filter>Internal\SDF</Filter>
     </ClCompile>
     <ClCompile Include="Internal\SDF\KGlobalSDFClipmap.cpp">
+      <Filter>Internal\SDF</Filter>
+    </ClCompile>
+    <ClCompile Include="Internal\SDF\KSDFGI.cpp">
       <Filter>Internal\SDF</Filter>
     </ClCompile>
     <ClCompile Include="Internal\SDF\KMeshSDF.cpp">

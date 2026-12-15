@@ -1,0 +1,122 @@
+#include "sdf/sdfgi_common.h"
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(std430, binding = 0) buffer SDFGIAccumBuffer
+{
+	uvec4 cells[];
+} accum;
+
+layout(binding = 1, rgba16f) uniform image3D RadianceVolumes[SDFGI_CLIPMAP_LEVEL_COUNT];
+
+layout(std140, binding = 2) uniform SDFGIResolveParams
+{
+	uvec4 dimAndLevel;        // x = clipmapDim, y = clipmapLevel, zw = reserved
+	vec4 blendParams;         // x = temporalAlpha (1.0 = immediate overwrite), yzw = reserved
+} resolveParams;
+
+layout(std430, binding = 3) readonly buffer SDFGIActiveVoxelList
+{
+	uint indices[];
+} activeList;
+
+layout(std430, binding = 4) readonly buffer SDFGIResolveArgsBuffer
+{
+	uvec4 levels[];
+} resolveArgs;
+
+vec4 LoadRadiance(uint level, ivec3 physCoord)
+{
+	if (level == 0u) return imageLoad(RadianceVolumes[0], physCoord);
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 1
+	if (level == 1u) return imageLoad(RadianceVolumes[1], physCoord);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 2
+	if (level == 2u) return imageLoad(RadianceVolumes[2], physCoord);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 3
+	if (level == 3u) return imageLoad(RadianceVolumes[3], physCoord);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 4
+	if (level == 4u) return imageLoad(RadianceVolumes[4], physCoord);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 5
+	if (level == 5u) return imageLoad(RadianceVolumes[5], physCoord);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 6
+	if (level == 6u) return imageLoad(RadianceVolumes[6], physCoord);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 7
+	if (level == 7u) return imageLoad(RadianceVolumes[7], physCoord);
+#endif
+	return vec4(0.0);
+}
+
+void StoreRadiance(uint level, ivec3 physCoord, vec4 val)
+{
+	if (level == 0u) { imageStore(RadianceVolumes[0], physCoord, val); return; }
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 1
+	if (level == 1u) { imageStore(RadianceVolumes[1], physCoord, val); return; }
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 2
+	if (level == 2u) { imageStore(RadianceVolumes[2], physCoord, val); return; }
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 3
+	if (level == 3u) { imageStore(RadianceVolumes[3], physCoord, val); return; }
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 4
+	if (level == 4u) { imageStore(RadianceVolumes[4], physCoord, val); return; }
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 5
+	if (level == 5u) { imageStore(RadianceVolumes[5], physCoord, val); return; }
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 6
+	if (level == 6u) { imageStore(RadianceVolumes[6], physCoord, val); return; }
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 7
+	if (level == 7u) { imageStore(RadianceVolumes[7], physCoord, val); return; }
+#endif
+}
+
+void main()
+{
+	uint dim = resolveParams.dimAndLevel.x;
+	uint level = resolveParams.dimAndLevel.y;
+	uint maxActiveVoxels = dim * dim * dim;
+	uint activeCount = min(resolveArgs.levels[level].w, maxActiveVoxels);
+	uint itemIdx = gl_GlobalInvocationID.x;
+	if (itemIdx >= activeCount)
+	{
+		return;
+	}
+
+	uint linearIdx = activeList.indices[itemIdx];
+	uvec4 acc = accum.cells[linearIdx];
+	if (acc.w == 0u)
+	{
+		return;
+	}
+
+	// Reset scratch inline so the next clipmap level reuses the same buffer with zero Clear pass overhead.
+	accum.cells[linearIdx] = uvec4(0u);
+
+	uint dimSq = dim * dim;
+	uint pz = linearIdx / dimSq;
+	uint rem = linearIdx - pz * dimSq;
+	uint py = rem / dim;
+	uint px = rem - py * dim;
+	ivec3 phys = ivec3(int(px), int(py), int(pz));
+
+	vec3 newRadiance = vec3(acc.xyz) / (float(acc.w) * SDFGI_ACCUM_SCALE);
+	float alpha = clamp(resolveParams.blendParams.x, 0.05, 1.0);
+	if (alpha < 0.999)
+	{
+		vec4 prev = LoadRadiance(level, phys);
+		if (prev.a > 0.5 && SDFGI_IsFinite3(prev.rgb))
+		{
+			newRadiance = mix(prev.rgb, newRadiance, alpha);
+		}
+	}
+
+	StoreRadiance(level, phys, vec4(newRadiance, 1.0));
+}

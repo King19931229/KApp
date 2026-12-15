@@ -36,7 +36,7 @@ protected:
 	};
 	std::array<LODBuffers, KSubMesh::LOD_COUNT - 1> m_LODBuffers;
 	KTriangleMesh m_TriangleMesh;
-	std::shared_ptr<KMeshSDFData> m_SDFData;
+	std::shared_ptr<KMeshSDFSlot> m_SDFSlot;
 	std::string m_Path;
 	MeshResourceType m_Type;
 
@@ -58,7 +58,7 @@ public:
 	inline const std::string& GetPath() const { return m_Path; }
 	inline const KAABBBox& GetLocalBound() const { return m_VertexData.bound; }
 	inline const KTriangleMesh& GetTriangleMesh() const { return m_TriangleMesh; }
-	inline const std::shared_ptr<KMeshSDFData>& GetSDFData() const { return m_SDFData; }
+	inline std::shared_ptr<KMeshSDFData> GetSDFData() const { return m_SDFSlot ? m_SDFSlot->Load() : nullptr; }
 	inline const std::vector<KSubMeshPtr>& GetSubMeshes() const { return m_SubMeshes; }
 	inline const std::vector<KMaterialRef>& GetSubMaterials() const { return m_SubMaterials; }
 

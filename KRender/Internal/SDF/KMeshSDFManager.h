@@ -5,8 +5,14 @@
 #include "Interface/IKSampler.h"
 #include "Internal/Render/KRHICommandList.h"
 #include "Internal/SDF/KMeshSDF.h"
+#include <atomic>
+#include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -31,9 +37,26 @@ public:
 	static constexpr uint32_t ATLAS_TEXELS_Z = ATLAS_BRICKS_Z * KMESH_SDF_BRICK_SIZE; // 256
 	static constexpr uint32_t ATLAS_MAX_BRICKS = ATLAS_BRICKS_X * ATLAS_BRICKS_Y * ATLAS_BRICKS_Z; // 32768
 
+	~KMeshSDFManager();
+
 	bool Init();
 	void UnInit();
 	bool IsReady() const { return m_Initialized; }
+
+	// Enqueues a multi-threaded background Mesh SDF bake so large scenes load immediately without stalling.
+	void EnqueueAsyncBake(
+		std::shared_ptr<KMeshSDFSlot> slot,
+		std::vector<glm::vec3> positions,
+		std::vector<uint32_t> indices,
+		uint64_t sourceHash,
+		const KMeshSDFBakeConfig& config,
+		std::string cacheSavePath,
+		std::string debugName);
+	void CancelAndJoinAsyncBakes();
+
+	uint32_t GetPendingBakeCount() const;
+	std::string GetActiveBakeName() const;
+	float GetActiveBakeProgress() const { return m_ActiveBakeProgress.load(std::memory_order_relaxed); }
 
 	// Registers CPU sparse-brick KMeshSDFData into the global 3D Brick Atlas and returns its MeshSDFDesc index (slot 0 = dummy).
 	uint32_t RegisterOrGet(const std::shared_ptr<KMeshSDFData>& sdfData);
@@ -92,8 +115,10 @@ private:
 
 	IKStorageBufferPtr m_DescBuffer;
 	size_t m_DescBufferCapacity = 0;
+	size_t m_UploadedDescCount = 0;
 	IKStorageBufferPtr m_IndirectionBuffer;
 	size_t m_IndirectionBufferCapacity = 0;
+	size_t m_UploadedIndirCount = 0;
 
 	std::vector<Entry> m_Entries;
 	std::vector<uint32_t> m_IndirectionCPU;
@@ -101,4 +126,28 @@ private:
 
 	std::vector<PendingBrickUpload> m_PendingUploads;
 	std::vector<RetiredBuffer> m_InFlightRetired;
+
+	struct AsyncBakeJob
+	{
+		std::shared_ptr<KMeshSDFSlot> slot;
+		std::vector<glm::vec3> positions;
+		std::vector<uint32_t> indices;
+		uint64_t sourceHash = 0;
+		KMeshSDFBakeConfig config;
+		std::string cacheSavePath;
+		std::string debugName;
+	};
+
+	void AsyncBakeWorkerLoop();
+
+	mutable std::mutex m_AsyncMutex;
+	std::condition_variable m_AsyncCV;
+	std::deque<AsyncBakeJob> m_AsyncQueue;
+	std::thread m_AsyncWorker;
+	bool m_AcceptingAsyncBakes = false;
+	bool m_StopAsyncWorker = false;
+	bool m_ActiveBakeRunning = false;
+	std::shared_ptr<KMeshSDFSlot> m_ActiveSlot;
+	std::string m_ActiveBakeName;
+	std::atomic<float> m_ActiveBakeProgress{ 0.0f };
 };

@@ -34,12 +34,17 @@ namespace
 KWorldDiffuseGICache::ScreenInput KWorldDiffuseGICache::GetScreenInput()
 {
 	IKRenderTargetPtr target;
+	if (KRenderGlobal::GIMethod == KRenderGlobal::SDF_GI && KRenderGlobal::SDFGI.IsActive())
+	{
+		target = KRenderGlobal::SDFGI.GetFinalMask();
+		return { target ? target->GetFrameBuffer() : nullptr, false };
+	}
 	const bool reinhard = KRenderGlobal::GIMethod == KRenderGlobal::SVO_GI;
-	if (reinhard && KRenderGlobal::Voxilzer.GetEnable())
+	if (reinhard && KRenderGlobal::Voxilzer.IsInit() && KRenderGlobal::Voxilzer.GetEnable())
 	{
 		target = KRenderGlobal::Voxilzer.GetFinalMask();
 	}
-	else if (KRenderGlobal::GIMethod == KRenderGlobal::CLIPMAP_GI && KRenderGlobal::ClipmapVoxilzer.GetEnable())
+	else if (KRenderGlobal::GIMethod == KRenderGlobal::CLIPMAP_GI && KRenderGlobal::ClipmapVoxilzer.IsInit() && KRenderGlobal::ClipmapVoxilzer.GetEnable())
 	{
 		target = KRenderGlobal::ClipmapVoxilzer.GetFinalMask();
 	}
@@ -249,19 +254,18 @@ void KWorldDiffuseGICache::Update(KRHICommandList& commandList, const IKRenderSc
 	}
 
 	const auto position = camera.GetPosition();
-	const auto forward = camera.GetForward();
 	const auto delta = position - m_CameraPosition;
-	const bool reset = !m_HistoryValid || m_Scene != scene || m_Camera != &camera || m_Reinhard != screen.reinhard ||
-		m_MaterialRevision != materialRevision ||
-		glm::dot(delta, delta) > (4 * CELL_SIZE) * (4 * CELL_SIZE) || glm::dot(forward, m_CameraForward) < 0.707107f;
-	const auto origin = glm::ivec3(glm::floor(position / CELL_SIZE)) - glm::ivec3(GRID_X / 2, GRID_Y / 2, GRID_Z / 2);
-
 	const std::array<IKFrameBufferPtr, 4> images = {
 		KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0)->GetFrameBuffer(),
 		KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET2)->GetFrameBuffer(),
 		KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET3)->GetFrameBuffer(),
 		screen.image
 	};
+	const bool reset = !m_HistoryValid || m_Scene != scene || m_Camera != &camera || m_Reinhard != screen.reinhard ||
+		m_MaterialRevision != materialRevision || images[3] != m_BoundInjectImages[3] ||
+		glm::dot(delta, delta) > (4 * CELL_SIZE) * (4 * CELL_SIZE);
+	const auto origin = glm::ivec3(glm::floor(position / CELL_SIZE)) - glm::ivec3(GRID_X / 2, GRID_Y / 2, GRID_Z / 2);
+
 	if (images != m_BoundInjectImages)
 	{
 		commandList.Flush(RHICommandFlush::FlushRHIThread);
@@ -295,7 +299,6 @@ void KWorldDiffuseGICache::Update(KRHICommandList& commandList, const IKRenderSc
 
 	m_OriginCell = origin;
 	m_CameraPosition = position;
-	m_CameraForward = forward;
 	m_Camera = &camera;
 	m_Scene = scene;
 	m_Reinhard = screen.reinhard;

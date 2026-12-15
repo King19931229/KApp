@@ -17,6 +17,27 @@ namespace
 		for (const auto& label : labels) result[label.first] = label.second;
 		return result;
 	}
+
+	constexpr const char* kGIMethodNames[KRenderGlobal::GI_METHOD_COUNT] =
+	{
+		"None (Off)",
+		"SDF GI",
+		"Clipmap VCT GI",
+		"SVO GI"
+	};
+
+	void DrawGIMethodCombo(const char* label = "GI Method")
+	{
+		int giMethod = static_cast<int>(KRenderGlobal::GIMethod);
+		if (giMethod < 0 || giMethod >= static_cast<int>(KRenderGlobal::GI_METHOD_COUNT))
+		{
+			giMethod = static_cast<int>(KRenderGlobal::SDF_GI);
+		}
+		if (ImGui::Combo(label, &giMethod, kGIMethodNames, static_cast<int>(KRenderGlobal::GI_METHOD_COUNT)))
+		{
+			KRenderGlobal::GIMethod = static_cast<KRenderGlobal::EGIMethod>(giMethod);
+		}
+	}
 }
 
 KRenderImGui GRenderImGui;
@@ -151,6 +172,19 @@ void KRenderImGui::Run()
 		{
 			if (ImGui::BeginMenu("Settings"))
 			{
+				if (ImGui::BeginMenu("GI Method"))
+				{
+					for (int i = 0; i < static_cast<int>(KRenderGlobal::GI_METHOD_COUNT); ++i)
+					{
+						bool selected = (static_cast<int>(KRenderGlobal::GIMethod) == i);
+						if (ImGui::MenuItem(kGIMethodNames[i], nullptr, selected))
+						{
+							KRenderGlobal::GIMethod = static_cast<KRenderGlobal::EGIMethod>(i);
+						}
+					}
+					ImGui::EndMenu();
+				}
+				ImGui::Separator();
 				for (uint32_t i = 0; i < SETTING_MENU_ITEM_COUNT; ++i)
 				{
 					ImGui::MenuItem(SettingMenuName[i], nullptr, &m_SettingMenuEnable[i]);
@@ -192,6 +226,7 @@ void KRenderImGui::Run()
 				ImGui::EndCombo();
 			}
 
+			DrawGIMethodCombo();
 			ImGui::End();
 		}
 
@@ -527,6 +562,12 @@ void KRenderImGui::Run()
 		if (m_SettingMenuEnable[SVO_GI])
 		{
 			ImGui::Begin(SettingMenuName[SVO_GI], nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+			DrawGIMethodCombo();
+			if (KRenderGlobal::GIMethod != KRenderGlobal::SVO_GI)
+			{
+				ImGui::TextDisabled("Select 'SVO GI' above to activate");
+			}
+			ImGui::Separator();
 
 			ImGui::Checkbox("Enable", &KRenderGlobal::Voxilzer.GetEnable());
 			ImGui::Checkbox("Octree", &KRenderGlobal::Voxilzer.GetVoxelUseOctree());
@@ -541,6 +582,12 @@ void KRenderImGui::Run()
 		if (m_SettingMenuEnable[CLIPMAP_GI])
 		{
 			ImGui::Begin(SettingMenuName[CLIPMAP_GI], nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+			DrawGIMethodCombo();
+			if (KRenderGlobal::GIMethod != KRenderGlobal::CLIPMAP_GI)
+			{
+				ImGui::TextDisabled("Select 'Clipmap VCT GI' above to activate");
+			}
+			ImGui::Separator();
 
 			ImGui::Checkbox("Enable", &KRenderGlobal::ClipmapVoxilzer.GetEnable());
 			ImGui::Checkbox("LightDraw", &KRenderGlobal::ClipmapVoxilzer.GetLightDebugDrawEnable());
@@ -615,6 +662,15 @@ void KRenderImGui::Run()
 					KRenderGlobal::MeshSDFManager.GetAllocatedBrickCount(),
 					KRenderGlobal::MeshSDFManager.GetAtlasCapacityBricks(),
 					static_cast<double>(KRenderGlobal::MeshSDFManager.GetTotalGPUMemoryBytes()) / (1024.0 * 1024.0));
+				const uint32_t pendingBakes = KRenderGlobal::MeshSDFManager.GetPendingBakeCount();
+				if (pendingBakes > 0u)
+				{
+					const std::string activeName = KRenderGlobal::MeshSDFManager.GetActiveBakeName();
+					const float prog = KRenderGlobal::MeshSDFManager.GetActiveBakeProgress();
+					ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.25f, 1.0f),
+						"Async SDF Bake (%u pending): %s", pendingBakes, activeName.c_str());
+					ImGui::ProgressBar(prog, ImVec2(-1.0f, 0.0f));
+				}
 				ImGui::Text("Clipmap Volume: %u^3 x %u (%.2f MiB)",
 					sdf.GetGrid().GetDimension(),
 					sdf.GetGrid().GetLevelCount(),
@@ -623,6 +679,92 @@ void KRenderImGui::Run()
 				ImGui::Text("Last Frame Dirty: %u boxes, %llu voxels",
 					sdf.GetLastFrameDirtyRegions(),
 					static_cast<unsigned long long>(sdf.GetLastFrameDirtyVoxels()));
+
+				auto& sdfgi = KRenderGlobal::SDFGI;
+				if (sdfgi.IsReady())
+				{
+					ImGui::Separator();
+					ImGui::TextUnformatted("GI Switcher & SDFGI (Screen Radiance Clipmap)");
+					DrawGIMethodCombo();
+					ImGui::Checkbox("Enable SDFGI", &sdfgi.GetEnable());
+					if (KRenderGlobal::GIMethod != KRenderGlobal::SDF_GI)
+					{
+						const int giIdx = std::max(0, std::min(static_cast<int>(KRenderGlobal::GIMethod),
+							static_cast<int>(sizeof(kGIMethodNames) / sizeof(kGIMethodNames[0])) - 1));
+						ImGui::TextDisabled("Active GI: %s (switch to 'SDF GI' above to use)",
+							kGIMethodNames[giIdx]);
+					}
+					if (KRenderGlobal::GIMethod == KRenderGlobal::SDF_GI && sdfgi.GetEnable())
+					{
+						const char* giDebugNames[] = {
+							"Off",
+							"Indirect Diffuse (giMask)",
+							"Denoised Irradiance",
+							"Raw Trace",
+							"CacheMiss Mask",
+							"Radiance Slice",
+							"Radiance Valid Mask"
+						};
+						int giDbg = static_cast<int>(sdfgi.GetDebugView());
+						if (ImGui::Combo("GI Debug View", &giDbg, giDebugNames, static_cast<int>(KSDFGI::DV_COUNT)))
+						{
+							sdfgi.GetDebugView() = static_cast<uint32_t>(giDbg);
+						}
+
+						if (sdfgi.GetDebugView() == KSDFGI::DV_RADIANCE_SLICE ||
+							sdfgi.GetDebugView() == KSDFGI::DV_VALID_SLICE)
+						{
+							int level = static_cast<int>(sdfgi.GetSliceLevel());
+							const int maxLevel = static_cast<int>(sdf.GetGrid().GetLevelCount()) - 1;
+							if (ImGui::SliderInt("GI Slice Level", &level, 0, maxLevel))
+							{
+								sdfgi.GetSliceLevel() = static_cast<uint32_t>(level);
+							}
+							const char* axisNames[] = { "X (YZ plane)", "Y (XZ plane)", "Z (XY plane)" };
+							int axis = static_cast<int>(sdfgi.GetSliceAxis());
+							if (ImGui::Combo("GI Slice Axis", &axis, axisNames, 3))
+							{
+								sdfgi.GetSliceAxis() = static_cast<uint32_t>(axis);
+							}
+							ImGui::SliderFloat("GI Slice Position", &sdfgi.GetSlicePosition(), 0.0f, 1.0f);
+						}
+
+						int rays = static_cast<int>(sdfgi.GetRaysPerPixel());
+						if (ImGui::SliderInt("GI Rays/Pixel", &rays, 1, 8))
+						{
+							sdfgi.GetRaysPerPixel() = static_cast<uint32_t>(rays);
+						}
+						int giSteps = static_cast<int>(sdfgi.GetMaxTraceSteps());
+						if (ImGui::SliderInt("GI Max Steps", &giSteps, 16, 128))
+						{
+							sdfgi.GetMaxTraceSteps() = static_cast<uint32_t>(giSteps);
+						}
+						int atrous = static_cast<int>(sdfgi.GetAtrousPasses());
+						if (ImGui::SliderInt("A-Trous Passes", &atrous, 0, 4))
+						{
+							sdfgi.GetAtrousPasses() = static_cast<uint32_t>(atrous);
+						}
+						int stride = static_cast<int>(sdfgi.GetInjectStride());
+						if (ImGui::SliderInt("Inject Stride", &stride, 1, 2))
+						{
+							sdfgi.GetInjectStride() = static_cast<uint32_t>(stride);
+						}
+						ImGui::SliderFloat("GI Intensity", &sdfgi.GetGIIntensity(), 0.0f, 4.0f);
+						ImGui::SliderFloat("Sky Intensity", &sdfgi.GetSkyIntensity(), 0.0f, 2.0f);
+						ImGui::SliderFloat("Normal Bias (voxels)", &sdfgi.GetNormalBiasVoxels(), 0.5f, 3.0f);
+						ImGui::SliderFloat("Temporal Alpha", &sdfgi.GetTemporalAlpha(), 0.02f, 1.0f);
+						ImGui::SliderFloat("Radiance Blend", &sdfgi.GetRadianceTemporalAlpha(), 0.1f, 1.0f);
+
+						if (ImGui::Button("Clear Radiance Cache"))
+						{
+							sdfgi.RequestFullRadianceClear();
+						}
+						ImGui::Text("Radiance Clipmap: %.2f MiB | Scratch: %.2f MiB | InvBoxes: %u",
+							static_cast<double>(sdfgi.GetRadianceGPUMemoryBytes()) / (1024.0 * 1024.0),
+							static_cast<double>(sdfgi.GetScratchGPUMemoryBytes()) / (1024.0 * 1024.0),
+							sdfgi.GetLastFrameInvalidatedBoxes());
+					}
+				}
 			}
 			ImGui::End();
 		}

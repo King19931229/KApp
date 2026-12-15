@@ -42,6 +42,7 @@
 #include "Internal/Voxilzer/KClipmapVoxilzer.h"
 #include "Internal/SDF/KMeshSDFManager.h"
 #include "Internal/SDF/KGlobalSDFClipmap.h"
+#include "Internal/SDF/KSDFGI.h"
 
 #include "Internal/Object/KScreenSpaceReflection.h"
 #include "Internal/Object/KWorldDiffuseGICache.h"
@@ -62,8 +63,11 @@ namespace KRenderGlobal
 {
 	enum EGIMethod
 	{
-		SVO_GI,
-		CLIPMAP_GI
+		NONE_GI = 0,
+		SDF_GI = 1,
+		CLIPMAP_GI = 2,
+		SVO_GI = 3,
+		GI_METHOD_COUNT
 	};
 	extern EGIMethod GIMethod;
 
@@ -112,6 +116,7 @@ namespace KRenderGlobal
 	extern KClipmapVoxilzer ClipmapVoxilzer;
 	extern KMeshSDFManager MeshSDFManager;
 	extern KGlobalSDFClipmap GlobalSDFClipmap;
+	extern KSDFGI SDFGI;
 	extern KVolumetricFog VolumetricFog;
 	extern KScreenSpaceReflection ScreenSpaceReflection;
 	extern KWorldDiffuseGICache WorldDiffuseGICache;

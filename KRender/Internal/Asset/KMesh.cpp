@@ -15,6 +15,10 @@ KMesh::KMesh()
 
 KMesh::~KMesh()
 {
+	if (m_SDFSlot)
+	{
+		m_SDFSlot->CancelAndClear();
+	}
 	ASSERT_RESULT(m_VertexData.vertexBuffers.empty());
 	ASSERT_RESULT(m_VertexData.vertexFormats.empty());
 	ASSERT_RESULT(m_SubMeshes.empty());
@@ -49,7 +53,11 @@ bool KMesh::InitFromFile(const std::string& path)
 bool KMesh::UnInit()
 {
 	UnInitLODs();
-	m_SDFData.reset();
+	if (m_SDFSlot)
+	{
+		m_SDFSlot->CancelAndClear();
+		m_SDFSlot.reset();
+	}
 	for(KSubMeshPtr& subMesh : m_SubMeshes)
 	{
 		subMesh->UnInit();

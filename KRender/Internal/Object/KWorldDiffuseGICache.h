@@ -61,7 +61,6 @@ private:
 	Volume m_ProviderVolume;
 	glm::ivec3 m_OriginCell = glm::ivec3(0);
 	glm::vec3 m_CameraPosition = glm::vec3(0.0f);
-	glm::vec3 m_CameraForward = glm::vec3(0.0f);
 	const IKRenderScene* m_Scene = nullptr;
 	const KCamera* m_Camera = nullptr;
 	EntityObserverFunc m_SceneObserver;

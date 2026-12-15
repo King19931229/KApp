@@ -44,6 +44,11 @@ float CalcDyanmicCSMShadow(uint cascaded, vec3 worldPos)
 
 	// Compute gradient using ddx/ddy before any branching
 	vec2 dz_duv = DepthGradient(uv, z);
+
+	if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || z <= 0.0 || z >= 1.0)
+	{
+		return 1.0;
+	}
 	// Eye-space z from the light's point of view
 	float zEye = -(dynamic_cascaded.light_view[cascaded] * vec4(worldPos, 1.0)).z;
 
@@ -85,6 +90,10 @@ float CalcDyanmicCSMShadow(uint cascaded, vec3 worldPos)
 
 vec4 CalcDynamicCSM(vec3 worldPos)
 {
+	if (dynamic_cascaded.cascaded == 0u)
+	{
+		return vec4(1.0);
+	}
 	vec4 outColor;
 	uint cascaded = CalcDynamicCSMIndex(worldPos);
 	float shadow = CalcDyanmicCSMShadow(cascaded, worldPos);
@@ -111,6 +120,11 @@ float CalcDynamicCSMHardShadow(uint cascaded, vec3 worldPos)
 	vec2 uv = shadowCoord.xy;
 	float z = shadowCoord.z;
 
+	if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || z <= 0.0 || z >= 1.0)
+	{
+		return 1.0;
+	}
+
 	float shadow = 1.0;
 
 	if(cascaded == 0)
@@ -135,6 +149,10 @@ float CalcDynamicCSMHardShadow(uint cascaded, vec3 worldPos)
 
 vec4 CalcDynamicCSMHard(vec3 worldPos)
 {
+	if (dynamic_cascaded.cascaded == 0u)
+	{
+		return vec4(1.0);
+	}
 	vec4 outColor;
 	uint cascaded = CalcDynamicCSMIndex(worldPos);
 	float shadow = CalcDynamicCSMHardShadow(cascaded, worldPos);

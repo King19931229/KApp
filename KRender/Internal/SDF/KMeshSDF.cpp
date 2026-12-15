@@ -8,10 +8,82 @@
 
 namespace
 {
-	using Fnv1a64 = KMeshSidecar::Fnv1a64;
+	constexpr uint32_t kBakeAlgoRevision = 2u; // v2: scale-aware meter/cm large-scene sparse sizing + fast 64-bit hash
 
-	void HashBakeConfig(Fnv1a64& hash, const KMeshSDFBakeConfig& config)
+	struct FastHash64
 	{
+		uint64_t value = 14695981039346656037ull;
+
+		static inline uint64_t Mix64(uint64_t x)
+		{
+			x ^= x >> 30;
+			x *= 0xbf58476d1ce4e5b9ull;
+			x ^= x >> 27;
+			x *= 0x94d049bb133111ebull;
+			x ^= x >> 31;
+			return x;
+		}
+
+		void Add(const void* data, size_t size)
+		{
+			if (!data || size == 0)
+			{
+				return;
+			}
+			const auto* bytes = static_cast<const unsigned char*>(data);
+			uint64_t h0 = value;
+			uint64_t h1 = value ^ 0x9e3779b97f4a7c15ull;
+			uint64_t h2 = value ^ 0xbf58476d1ce4e5b9ull;
+			uint64_t h3 = value ^ 0x94d049bb133111ebull;
+
+			size_t offset = 0;
+			while (offset + 32 <= size)
+			{
+				uint64_t w0, w1, w2, w3;
+				std::memcpy(&w0, bytes + offset + 0, 8);
+				std::memcpy(&w1, bytes + offset + 8, 8);
+				std::memcpy(&w2, bytes + offset + 16, 8);
+				std::memcpy(&w3, bytes + offset + 24, 8);
+				h0 = (h0 ^ w0) * 1099511628211ull;
+				h1 = (h1 ^ w1) * 1099511628211ull;
+				h2 = (h2 ^ w2) * 1099511628211ull;
+				h3 = (h3 ^ w3) * 1099511628211ull;
+				offset += 32;
+			}
+			value = Mix64(h0 ^ (h1 << 1) ^ (h2 << 2) ^ (h3 << 3));
+			while (offset + 8 <= size)
+			{
+				uint64_t w;
+				std::memcpy(&w, bytes + offset, 8);
+				value = (value ^ w) * 1099511628211ull;
+				offset += 8;
+			}
+			while (offset < size)
+			{
+				value = (value ^ bytes[offset++]) * 1099511628211ull;
+			}
+		}
+
+		template <typename Value>
+		void Add(const Value& scalar)
+		{
+			Add(&scalar, sizeof(scalar));
+		}
+
+		template <typename Value>
+		void Add(const std::vector<Value>& values)
+		{
+			Add(static_cast<uint64_t>(values.size()));
+			if (!values.empty())
+			{
+				Add(values.data(), values.size() * sizeof(Value));
+			}
+		}
+	};
+
+	void HashBakeConfig(FastHash64& hash, const KMeshSDFBakeConfig& config)
+	{
+		hash.Add(kBakeAlgoRevision);
 		hash.Add(config.maxResolution);
 		hash.Add(config.minResolution);
 		hash.Add(config.paddingVoxels);
@@ -382,7 +454,7 @@ namespace KMeshSDFCache
 		const std::vector<uint32_t>& indices,
 		const KMeshSDFBakeConfig& config)
 	{
-		Fnv1a64 hash;
+		FastHash64 hash;
 		hash.Add(KMeshSDFHeader::VERSION);
 		HashBakeConfig(hash, config);
 		hash.Add(static_cast<uint64_t>(positions.size()));
@@ -396,15 +468,16 @@ namespace KMeshSDFCache
 		const KMeshRawData& source,
 		const KMeshSDFBakeConfig& config)
 	{
-		Fnv1a64 hash;
+		FastHash64 hash;
 		hash.Add(KMeshSDFHeader::VERSION);
 		HashBakeConfig(hash, config);
 		hash.Add(source.vertexCount);
 		hash.Add(source.indexCount);
 		hash.Add(source.index16Bit);
-		if (!source.verticesDatas.empty())
+		hash.Add(static_cast<uint64_t>(source.verticesDatas.size()));
+		for (const auto& streamData : source.verticesDatas)
 		{
-			hash.Add(source.verticesDatas[0]);
+			hash.Add(streamData);
 		}
 		hash.Add(source.indicesData);
 		for (const auto& part : source.parts)
@@ -420,7 +493,7 @@ namespace KMeshSDFCache
 
 	uint64_t ComputePayloadFingerprint(const KMeshSDFData& data)
 	{
-		Fnv1a64 hash;
+		FastHash64 hash;
 		hash.Add(data.brickGridDim.x);
 		hash.Add(data.brickGridDim.y);
 		hash.Add(data.brickGridDim.z);

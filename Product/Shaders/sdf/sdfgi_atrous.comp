@@ -1,0 +1,83 @@
+#include "sdf/sdfgi_common.h"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D InputIrradiance;
+layout(binding = 1) uniform sampler2D CurrNormalDepth;
+
+layout(std140, binding = 2) uniform SDFGIAtrousParams
+{
+	uvec4 sizeAndStep; // xy = halfSize, z = stepWidth (1, 2, 4), w = reserved
+	vec4 sigmas;       // x = normalSigma, y = depthSigma, z = lumaSigma, w = reserved
+} params;
+
+layout(binding = 3, rgba16f) uniform writeonly image2D OutputIrradiance;
+
+void main()
+{
+	ivec2 px = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 halfSize = ivec2(params.sizeAndStep.xy);
+	if (any(greaterThanEqual(px, halfSize)))
+	{
+		return;
+	}
+
+	vec4 centerND = texelFetch(CurrNormalDepth, px, 0);
+	float centerDepth = centerND.w;
+	vec3 centerN = centerND.xyz;
+	vec4 centerVal = texelFetch(InputIrradiance, px, 0);
+	if (!(centerDepth >= 0.0 && centerDepth < 0.9999) || dot(centerN, centerN) < 1e-6)
+	{
+		imageStore(OutputIrradiance, px, vec4(0.0));
+		return;
+	}
+
+	int stepWidth = int(max(params.sizeAndStep.z, 1u));
+	float normalSigma = max(params.sigmas.x, 1.0);
+	float depthSigma = max(params.sigmas.y, 1e-4);
+	float lumaSigma = max(params.sigmas.z, 0.1);
+	float centerLuma = SDFGI_Luminance(centerVal.rgb);
+
+	const float kernel[3] = float[3](0.25, 0.5, 0.25);
+
+	vec3 sumRGB = centerVal.rgb * 0.25;
+	float sumW = 0.25;
+
+	for (int dy = -1; dy <= 1; ++dy)
+	{
+		for (int dx = -1; dx <= 1; ++dx)
+		{
+			if (dx == 0 && dy == 0)
+			{
+				continue;
+			}
+			ivec2 tapPx = px + ivec2(dx, dy) * stepWidth;
+			if (any(lessThan(tapPx, ivec2(0))) || any(greaterThanEqual(tapPx, halfSize)))
+			{
+				continue;
+			}
+			vec4 tapND = texelFetch(CurrNormalDepth, tapPx, 0);
+			if (tapND.w >= 0.9999)
+			{
+				continue;
+			}
+			float nDot = max(dot(centerN, tapND.xyz), 0.0);
+			float wN = pow(nDot, normalSigma);
+			float relDepth = abs(tapND.w - centerDepth) / max(centerDepth * depthSigma * float(stepWidth), 1e-4);
+			float wZ = exp(-relDepth);
+
+			vec3 tapRGB = texelFetch(InputIrradiance, tapPx, 0).rgb;
+			if (!SDFGI_IsFinite3(tapRGB))
+			{
+				continue;
+			}
+			float wL = exp(-abs(SDFGI_Luminance(tapRGB) - centerLuma) / lumaSigma);
+			float w = kernel[dx + 1] * kernel[dy + 1] * wN * wZ * wL;
+			sumRGB += tapRGB * w;
+			sumW += w;
+		}
+	}
+
+	vec3 outRGB = (sumW > 1e-5) ? (sumRGB / sumW) : centerVal.rgb;
+	imageStore(OutputIrradiance, px, vec4(max(outRGB, vec3(0.0)), centerVal.a));
+}

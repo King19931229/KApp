@@ -214,6 +214,129 @@ void KClipmapGrid::UpdateCamera(const glm::vec3& cameraPos)
 	}
 }
 
+void KClipmapGrid::UpdateCameraBudgeted(const glm::vec3& cameraPos, uint64_t maxScrollVoxelsPerFrame)
+{
+	if (m_Levels.empty())
+	{
+		return;
+	}
+	if (!m_InitializedPosition)
+	{
+		Reset(cameraPos);
+		return;
+	}
+	if (maxScrollVoxelsPerFrame == 0u)
+	{
+		UpdateCamera(cameraPos);
+		return;
+	}
+
+	const glm::ivec3 dimVec(static_cast<int32_t>(m_Dimension));
+	const int32_t dim = static_cast<int32_t>(m_Dimension);
+	uint64_t usedVoxels = 0u;
+	bool didAnyLevel = false;
+
+	// Check whether the outermost clipmap level needs a full teleport: if so, snap all levels atomically
+	// so outerLevel coverage (SDF_TraceRay clip AABB) and nested containment (L0 c L1 c ... c Lmax) never break.
+	if (!m_Levels.empty())
+	{
+		const KClipmapLevelState& outer = m_Levels.back();
+		const glm::vec3 outerCenter = (outer.GetWorldMin() + outer.GetWorldMax()) * 0.5f;
+		const float outerStepWorld = static_cast<float>(outer.minUpdateChange) * outer.voxelSize;
+		const glm::vec3 outerDelta = (cameraPos - outerCenter) / outerStepWorld;
+		const glm::ivec3 outerDesired(
+			static_cast<int32_t>(std::trunc(outerDelta.x)) * static_cast<int32_t>(outer.minUpdateChange),
+			static_cast<int32_t>(std::trunc(outerDelta.y)) * static_cast<int32_t>(outer.minUpdateChange),
+			static_cast<int32_t>(std::trunc(outerDelta.z)) * static_cast<int32_t>(outer.minUpdateChange));
+		if (std::abs(outerDesired.x) >= dim || std::abs(outerDesired.y) >= dim || std::abs(outerDesired.z) >= dim)
+		{
+			Reset(cameraPos);
+			return;
+		}
+	}
+
+	// Iterate coarsest-to-finest so coarser levels (which step 2x-8x less frequently) are never starved by L0
+	// and nested level containment is preserved during sustained high-speed movement.
+	for (size_t idx = m_Levels.size(); idx-- > 0;)
+	{
+		KClipmapLevelState& level = m_Levels[idx];
+		level.lastMovement = glm::ivec3(0);
+		level.dirtyRegions.clear();
+		level.fullRebuild = false;
+
+		const glm::vec3 worldCenter = (level.GetWorldMin() + level.GetWorldMax()) * 0.5f;
+		const float stepWorld = static_cast<float>(level.minUpdateChange) * level.voxelSize;
+		const glm::vec3 deltaSteps = (cameraPos - worldCenter) / stepWorld;
+		const glm::ivec3 desired(
+			static_cast<int32_t>(std::trunc(deltaSteps.x)) * static_cast<int32_t>(level.minUpdateChange),
+			static_cast<int32_t>(std::trunc(deltaSteps.y)) * static_cast<int32_t>(level.minUpdateChange),
+			static_cast<int32_t>(std::trunc(deltaSteps.z)) * static_cast<int32_t>(level.minUpdateChange));
+
+		if (desired.x == 0 && desired.y == 0 && desired.z == 0)
+		{
+			continue;
+		}
+
+		if (didAnyLevel && usedVoxels >= maxScrollVoxelsPerFrame)
+		{
+			continue;
+		}
+
+		glm::ivec3 stepMove = desired;
+		const bool isTeleport = (std::abs(desired.x) >= dim || std::abs(desired.y) >= dim || std::abs(desired.z) >= dim);
+		if (isTeleport)
+		{
+			if (didAnyLevel)
+			{
+				continue;
+			}
+		}
+		else
+		{
+			const uint64_t estVoxels =
+				(static_cast<uint64_t>(std::abs(desired.x)) +
+				 static_cast<uint64_t>(std::abs(desired.y)) +
+				 static_cast<uint64_t>(std::abs(desired.z))) *
+				static_cast<uint64_t>(m_Dimension) * static_cast<uint64_t>(m_Dimension);
+			if (usedVoxels + estVoxels > maxScrollVoxelsPerFrame)
+			{
+				if (didAnyLevel)
+				{
+					continue;
+				}
+				const int32_t ax = std::abs(desired.x);
+				const int32_t ay = std::abs(desired.y);
+				const int32_t az = std::abs(desired.z);
+				const int32_t step = static_cast<int32_t>(level.minUpdateChange);
+				stepMove = glm::ivec3(0);
+				if (ax >= ay && ax >= az)
+				{
+					stepMove.x = (desired.x > 0) ? std::min(desired.x, step) : std::max(desired.x, -step);
+				}
+				else if (ay >= az)
+				{
+					stepMove.y = (desired.y > 0) ? std::min(desired.y, step) : std::max(desired.y, -step);
+				}
+				else
+				{
+					stepMove.z = (desired.z > 0) ? std::min(desired.z, step) : std::max(desired.z, -step);
+				}
+			}
+		}
+
+		level.lastMovement = stepMove;
+		const glm::ivec3 newMin = level.logicalBounds.min + stepMove;
+		level.logicalBounds = KClipmapIntBox(newMin, newMin + dimVec);
+		BuildDisjointScrollSlices(level.logicalBounds, stepMove, level.dimension, level.dirtyRegions, level.fullRebuild);
+
+		for (const KClipmapIntBox& box : level.dirtyRegions)
+		{
+			usedVoxels += box.VoxelCount();
+		}
+		didAnyLevel = true;
+	}
+}
+
 bool KClipmapGrid::ClipWorldBoxToLevel(uint32_t levelIndex, const KAABBBox& worldBox, float expandWorldMargin, KClipmapIntBox& outBox) const
 {
 	outBox = KClipmapIntBox();

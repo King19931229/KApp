@@ -173,12 +173,19 @@ void KRenderComponent::MeshPostInit()
 	const std::vector<KSubMeshPtr>& subMeshes = m_Mesh->GetSubMeshes();
 	const std::vector<KMaterialRef>& subMaterials = m_Mesh->GetSubMaterials();
 
+	m_HasTransparentSubMesh = false;
+	m_TransparentCacheRevision = KRenderGlobal::GetMaterialRevision();
+	m_HasDebugSubMesh = false;
 	m_MaterialSubMeshes.reserve(subMeshes.size());
 	for (size_t i = 0; i < subMeshes.size(); ++i)
 	{
 		KMaterialSubMeshPtr materialSubMesh = KMaterialSubMeshPtr(KNEW KMaterialSubMesh());
 		m_MaterialSubMeshes.push_back(materialSubMesh);
 		materialSubMesh->Init(subMeshes[i], subMaterials[i]);
+		if (subMaterials[i] && subMaterials[i]->GetShadingMode() == MSM_TRANSRPANT)
+		{
+			m_HasTransparentSubMesh = true;
+		}
 	}
 
 	for (RenderComponentObserverFunc* callback : m_Callbacks)
@@ -257,6 +264,9 @@ bool KRenderComponent::UnInit()
 			materialSubMesh->UnInit();
 		}
 		m_MaterialSubMeshes.clear();
+		m_HasTransparentSubMesh = false;
+		m_TransparentCacheRevision = UINT64_MAX;
+		m_HasDebugSubMesh = false;
 		if (m_Mesh)
 		{
 			m_Mesh.Release();
@@ -293,6 +303,7 @@ bool KRenderComponent::InitAsDebugUtility(const KDebugUtilityInfo& info)
 
 		const std::vector<KSubMeshPtr>& subMeshes = m_Mesh->GetSubMeshes();
 		m_MaterialSubMeshes.reserve(subMeshes.size());
+		m_HasDebugSubMesh = !subMeshes.empty();
 		for (size_t i = 0; i < subMeshes.size(); ++i)
 		{
 			KMaterialSubMeshPtr materialSubMesh = KMaterialSubMeshPtr(KNEW KMaterialSubMesh());
@@ -392,4 +403,23 @@ bool KRenderComponent::SetOCInstanceQuery(IKQueryPtr query)
 		return true;
 	}
 	return false;
+}
+
+bool KRenderComponent::HasTransparentSubMesh() const
+{
+	const uint64_t rev = KRenderGlobal::GetMaterialRevision();
+	if (m_TransparentCacheRevision != rev)
+	{
+		m_TransparentCacheRevision = rev;
+		m_HasTransparentSubMesh = false;
+		for (const KMaterialSubMeshPtr& sub : m_MaterialSubMeshes)
+		{
+			if (sub && sub->GetMaterial() && sub->GetMaterial()->GetShadingMode() == MSM_TRANSRPANT)
+			{
+				m_HasTransparentSubMesh = true;
+				break;
+			}
+		}
+	}
+	return m_HasTransparentSubMesh;
 }

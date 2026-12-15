@@ -1,9 +1,12 @@
 #include "KMeshSDFBaker.h"
 #include "Internal/Asset/KMesh.h"
 #include "Internal/Asset/KMeshSidecarUtil.h"
+#include "Internal/KRenderGlobal.h"
 #include "Internal/KVertexDefinition.h"
+#include "KBase/Interface/IKLog.h"
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -11,8 +14,62 @@
 #include <thread>
 #include <unordered_map>
 
+#define SDF_SAFE_LOG(fmt, ...) \
+	do \
+	{ \
+		if (KLog::Logger) { KG_LOG(LM_RENDER, fmt, __VA_ARGS__); } \
+		else { std::fprintf(stderr, fmt "\n", __VA_ARGS__); std::fflush(stderr); } \
+	} while (0)
+
 namespace
 {
+	// Exception-safe parallel helper: joins all spawned threads via RAII and catches worker exceptions so std::terminate() is never triggered.
+	template<typename Fn>
+	bool RunParallelThreads(uint32_t workerCount, Fn&& workerFn)
+	{
+		std::atomic<bool> failed(false);
+		std::vector<std::thread> threads;
+		threads.reserve(workerCount);
+		struct JoinGuard
+		{
+			std::vector<std::thread>& list;
+			~JoinGuard()
+			{
+				for (std::thread& t : list)
+				{
+					if (t.joinable()) t.join();
+				}
+			}
+		} guard{ threads };
+
+		try
+		{
+			for (uint32_t i = 0; i < workerCount; ++i)
+			{
+				threads.emplace_back([i, &workerFn, &failed]()
+				{
+					try
+					{
+						workerFn(i);
+					}
+					catch (...)
+					{
+						failed.store(true, std::memory_order_relaxed);
+					}
+				});
+			}
+		}
+		catch (...)
+		{
+			failed.store(true, std::memory_order_relaxed);
+		}
+		for (std::thread& t : threads)
+		{
+			if (t.joinable()) t.join();
+		}
+		return !failed.load(std::memory_order_relaxed);
+	}
+
 	struct BakedTriangle
 	{
 		glm::vec3 v0;
@@ -177,8 +234,13 @@ namespace
 		std::vector<uint32_t> triIndices;
 		std::vector<BVHNode> nodes;
 
-		bool Build(const std::vector<glm::vec3>& positions, const std::vector<uint32_t>& indices,
-			glm::vec3& outBoundsMin, glm::vec3& outBoundsMax)
+		bool Build(
+			const std::vector<glm::vec3>& positions,
+			const std::vector<uint32_t>& indices,
+			glm::vec3& outBoundsMin,
+			glm::vec3& outBoundsMax,
+			uint32_t numThreads = 1u,
+			const std::atomic<bool>* cancel = nullptr)
 		{
 			triangles.clear();
 			triIndices.clear();
@@ -190,52 +252,102 @@ namespace
 				return false;
 			}
 
-			triangles.reserve(triCount);
+			const uint32_t workers = std::max(1u, numThreads);
 			glm::vec3 globalMin(std::numeric_limits<float>::max());
 			glm::vec3 globalMax(-std::numeric_limits<float>::max());
 
-			for (size_t i = 0; i < triCount; ++i)
+			auto buildRange = [&](size_t beginTri, size_t endTri, std::vector<BakedTriangle>& dst, glm::vec3& bMin, glm::vec3& bMax)
 			{
-				const uint32_t i0 = indices[i * 3 + 0];
-				const uint32_t i1 = indices[i * 3 + 1];
-				const uint32_t i2 = indices[i * 3 + 2];
-				if (i0 >= positions.size() || i1 >= positions.size() || i2 >= positions.size())
+				dst.reserve(endTri - beginTri);
+				for (size_t i = beginTri; i < endTri; ++i)
 				{
-					continue;
-				}
-				const glm::vec3& v0 = positions[i0];
-				const glm::vec3& v1 = positions[i1];
-				const glm::vec3& v2 = positions[i2];
-				if (!IsFiniteVec3(v0) || !IsFiniteVec3(v1) || !IsFiniteVec3(v2))
-				{
-					continue;
-				}
-				const glm::vec3 e1 = v1 - v0;
-				const glm::vec3 e2 = v2 - v0;
-				const glm::vec3 crossN = glm::cross(e1, e2);
-				const float areaSq = glm::dot(crossN, crossN);
-				if (!std::isfinite(areaSq) || areaSq <= 1e-18f)
-				{
-					continue;
-				}
+					if ((i & 4095u) == 0u && cancel && cancel->load(std::memory_order_relaxed))
+					{
+						return;
+					}
+					const uint32_t i0 = indices[i * 3 + 0];
+					const uint32_t i1 = indices[i * 3 + 1];
+					const uint32_t i2 = indices[i * 3 + 2];
+					if (i0 >= positions.size() || i1 >= positions.size() || i2 >= positions.size())
+					{
+						continue;
+					}
+					const glm::vec3& v0 = positions[i0];
+					const glm::vec3& v1 = positions[i1];
+					const glm::vec3& v2 = positions[i2];
+					if (!IsFiniteVec3(v0) || !IsFiniteVec3(v1) || !IsFiniteVec3(v2))
+					{
+						continue;
+					}
+					const glm::vec3 e1 = v1 - v0;
+					const glm::vec3 e2 = v2 - v0;
+					const glm::vec3 crossN = glm::cross(e1, e2);
+					const float areaSq = glm::dot(crossN, crossN);
+					if (!std::isfinite(areaSq) || areaSq <= 1e-18f)
+					{
+						continue;
+					}
 
-				BakedTriangle tri;
-				tri.v0 = v0;
-				tri.v1 = v1;
-				tri.v2 = v2;
-				tri.e1 = e1;
-				tri.e2 = e2;
-				tri.normal = crossN / std::sqrt(areaSq);
-				tri.centroid = (v0 + v1 + v2) * (1.0f / 3.0f);
-				tri.bmin = glm::min(v0, glm::min(v1, v2));
-				tri.bmax = glm::max(v0, glm::max(v1, v2));
+					BakedTriangle tri;
+					tri.v0 = v0;
+					tri.v1 = v1;
+					tri.v2 = v2;
+					tri.e1 = e1;
+					tri.e2 = e2;
+					tri.normal = crossN / std::sqrt(areaSq);
+					tri.centroid = (v0 + v1 + v2) * (1.0f / 3.0f);
+					tri.bmin = glm::min(v0, glm::min(v1, v2));
+					tri.bmax = glm::max(v0, glm::max(v1, v2));
 
-				globalMin = glm::min(globalMin, tri.bmin);
-				globalMax = glm::max(globalMax, tri.bmax);
-				triangles.push_back(tri);
+					bMin = glm::min(bMin, tri.bmin);
+					bMax = glm::max(bMax, tri.bmax);
+					dst.push_back(tri);
+				}
+			};
+
+			if (workers <= 1u || triCount < 16384u)
+			{
+				buildRange(0, triCount, triangles, globalMin, globalMax);
+			}
+			else
+			{
+				const uint32_t chunks = std::min<uint32_t>(workers, static_cast<uint32_t>((triCount + 4095u) / 4096u));
+				std::vector<std::vector<BakedTriangle>> localTris(chunks);
+				std::vector<glm::vec3> localMins(chunks, glm::vec3(std::numeric_limits<float>::max()));
+				std::vector<glm::vec3> localMaxs(chunks, glm::vec3(-std::numeric_limits<float>::max()));
+				if (!RunParallelThreads(chunks, [&](uint32_t c)
+				{
+					const size_t beginTri = (triCount * c) / chunks;
+					const size_t endTri = (triCount * (c + 1u)) / chunks;
+					buildRange(beginTri, endTri, localTris[c], localMins[c], localMaxs[c]);
+				}))
+				{
+					return false;
+				}
+				if (cancel && cancel->load(std::memory_order_relaxed))
+				{
+					return false;
+				}
+				size_t totalValid = 0;
+				for (uint32_t c = 0; c < chunks; ++c)
+				{
+					totalValid += localTris[c].size();
+					if (!localTris[c].empty())
+					{
+						globalMin = glm::min(globalMin, localMins[c]);
+						globalMax = glm::max(globalMax, localMaxs[c]);
+					}
+				}
+				triangles.reserve(totalValid);
+				for (uint32_t c = 0; c < chunks; ++c)
+				{
+					triangles.insert(triangles.end(), localTris[c].begin(), localTris[c].end());
+					localTris[c].clear();
+					localTris[c].shrink_to_fit();
+				}
 			}
 
-			if (triangles.empty())
+			if (triangles.empty() || (cancel && cancel->load(std::memory_order_relaxed)))
 			{
 				return false;
 			}
@@ -249,9 +361,205 @@ namespace
 				triIndices[i] = i;
 			}
 
+			if (workers <= 1u || triangles.size() < 32768u)
+			{
+				nodes.reserve(triangles.size() * 2);
+				nodes.emplace_back(); // Root at index 0
+				BuildNodeInto(nodes, 0, 0, static_cast<uint32_t>(triangles.size()), cancel);
+				return !(cancel && cancel->load(std::memory_order_relaxed));
+			}
+
+			// Parallel BVH build:
+			// 1. Breadth-first split top levels in parallel across disjoint index slices until we have ~workers*2 subtrees.
+			struct SubtreeTask
+			{
+				uint32_t nodeIdx = 0;
+				uint32_t first = 0;
+				uint32_t count = 0;
+			};
+
 			nodes.reserve(triangles.size() * 2);
 			nodes.emplace_back(); // Root at index 0
-			BuildNode(0, 0, static_cast<uint32_t>(triangles.size()));
+			std::vector<SubtreeTask> frontier;
+			frontier.push_back({ 0u, 0u, static_cast<uint32_t>(triangles.size()) });
+
+			const uint32_t targetSubtrees = std::min<uint32_t>(64u, std::max<uint32_t>(workers * 2u, 8u));
+			while (frontier.size() < targetSubtrees)
+			{
+				if (cancel && cancel->load(std::memory_order_relaxed))
+				{
+					return false;
+				}
+				struct SplitOutcome
+				{
+					bool split = false;
+					uint32_t mid = 0;
+				};
+				std::vector<SplitOutcome> outcomes(frontier.size());
+				auto splitOne = [&](size_t idx)
+				{
+					const SubtreeTask& task = frontier[idx];
+					glm::vec3 bmin(std::numeric_limits<float>::max());
+					glm::vec3 bmax(-std::numeric_limits<float>::max());
+					glm::vec3 cmin(std::numeric_limits<float>::max());
+					glm::vec3 cmax(-std::numeric_limits<float>::max());
+					for (uint32_t i = 0; i < task.count; ++i)
+					{
+						const BakedTriangle& tri = triangles[triIndices[task.first + i]];
+						bmin = glm::min(bmin, tri.bmin);
+						bmax = glm::max(bmax, tri.bmax);
+						cmin = glm::min(cmin, tri.centroid);
+						cmax = glm::max(cmax, tri.centroid);
+					}
+					nodes[task.nodeIdx].bmin = bmin;
+					nodes[task.nodeIdx].bmax = bmax;
+					if (task.count <= LEAF_TRIANGLE_LIMIT)
+					{
+						nodes[task.nodeIdx].leftOrFirst = task.first;
+						nodes[task.nodeIdx].count = task.count;
+						return;
+					}
+					const glm::vec3 cExtent = cmax - cmin;
+					int axis = 0;
+					if (cExtent.y > cExtent.x) axis = 1;
+					if (cExtent.z > cExtent[axis]) axis = 2;
+					if (cExtent[axis] <= 1e-7f)
+					{
+						nodes[task.nodeIdx].leftOrFirst = task.first;
+						nodes[task.nodeIdx].count = task.count;
+						return;
+					}
+					const uint32_t mid = task.first + task.count / 2;
+					std::nth_element(
+						triIndices.begin() + task.first,
+						triIndices.begin() + mid,
+						triIndices.begin() + task.first + task.count,
+						[this, axis](uint32_t a, uint32_t b)
+						{
+							return triangles[a].centroid[axis] < triangles[b].centroid[axis];
+						});
+					outcomes[idx].split = true;
+					outcomes[idx].mid = mid;
+				};
+
+				const uint32_t splitWorkers = std::min<uint32_t>(workers, static_cast<uint32_t>(frontier.size()));
+				if (splitWorkers <= 1u)
+				{
+					for (size_t i = 0; i < frontier.size(); ++i) splitOne(i);
+				}
+				else
+				{
+					std::atomic<size_t> nextSplit(0);
+					if (!RunParallelThreads(splitWorkers, [&](uint32_t)
+					{
+						while (true)
+						{
+							const size_t i = nextSplit.fetch_add(1u, std::memory_order_relaxed);
+							if (i >= frontier.size()) break;
+							splitOne(i);
+						}
+					}))
+					{
+						return false;
+					}
+				}
+
+				std::vector<SubtreeTask> nextFrontier;
+				nextFrontier.reserve(frontier.size() * 2);
+				for (size_t i = 0; i < frontier.size(); ++i)
+				{
+					if (!outcomes[i].split)
+					{
+						continue;
+					}
+					const SubtreeTask& task = frontier[i];
+					const uint32_t leftIdx = static_cast<uint32_t>(nodes.size());
+					nodes.emplace_back();
+					nodes.emplace_back();
+					nodes[task.nodeIdx].leftOrFirst = leftIdx;
+					nodes[task.nodeIdx].count = 0;
+					nextFrontier.push_back({ leftIdx, task.first, outcomes[i].mid - task.first });
+					nextFrontier.push_back({ leftIdx + 1u, outcomes[i].mid, task.first + task.count - outcomes[i].mid });
+				}
+				if (nextFrontier.empty())
+				{
+					return true;
+				}
+				frontier = std::move(nextFrontier);
+			}
+
+			// 2. Build each independent subtree in parallel into its own local node buffer (zero locks).
+			std::vector<std::vector<BVHNode>> subNodes(frontier.size());
+			std::atomic<size_t> nextSub(0);
+			const uint32_t subWorkers = std::min<uint32_t>(workers, static_cast<uint32_t>(frontier.size()));
+			if (!RunParallelThreads(subWorkers, [&](uint32_t)
+			{
+				while (true)
+				{
+					if (cancel && cancel->load(std::memory_order_relaxed))
+					{
+						break;
+					}
+					const size_t si = nextSub.fetch_add(1u, std::memory_order_relaxed);
+					if (si >= frontier.size())
+					{
+						break;
+					}
+					const SubtreeTask& task = frontier[si];
+					auto& local = subNodes[si];
+					local.reserve(static_cast<size_t>(task.count) * 2 + 1);
+					local.emplace_back(); // local index 0 maps to task.nodeIdx
+					BuildNodeInto(local, 0, task.first, task.count, cancel);
+				}
+			}))
+			{
+				return false;
+			}
+			if (cancel && cancel->load(std::memory_order_relaxed))
+			{
+				return false;
+			}
+
+			// 3. Linearly merge all subtree node buffers into global nodes[].
+			const size_t topNodeCount = nodes.size();
+			size_t extraNodes = 0;
+			for (const auto& local : subNodes)
+			{
+				if (local.size() > 1)
+				{
+					extraNodes += local.size() - 1;
+				}
+			}
+			nodes.resize(topNodeCount + extraNodes);
+			uint32_t writeCursor = static_cast<uint32_t>(topNodeCount);
+			for (size_t si = 0; si < frontier.size(); ++si)
+			{
+				const SubtreeTask& task = frontier[si];
+				const auto& local = subNodes[si];
+				if (local.empty())
+				{
+					continue;
+				}
+				const uint32_t childBase = writeCursor;
+				BVHNode rootCopy = local[0];
+				if (rootCopy.count == 0)
+				{
+					rootCopy.leftOrFirst = childBase + (rootCopy.leftOrFirst - 1u);
+				}
+				nodes[task.nodeIdx] = rootCopy;
+
+				for (size_t j = 1; j < local.size(); ++j)
+				{
+					BVHNode n = local[j];
+					if (n.count == 0)
+					{
+						n.leftOrFirst = childBase + (n.leftOrFirst - 1u);
+					}
+					nodes[writeCursor++] = n;
+				}
+				subNodes[si].clear();
+				subNodes[si].shrink_to_fit();
+			}
 			return true;
 		}
 
@@ -470,8 +778,12 @@ namespace
 	private:
 		static constexpr uint32_t LEAF_TRIANGLE_LIMIT = 4u;
 
-		void BuildNode(uint32_t nodeIdx, uint32_t first, uint32_t count)
+		void BuildNodeInto(std::vector<BVHNode>& dstNodes, uint32_t nodeIdx, uint32_t first, uint32_t count, const std::atomic<bool>* cancel)
 		{
+			if (count >= 4096u && cancel && cancel->load(std::memory_order_relaxed))
+			{
+				return;
+			}
 			glm::vec3 bmin(std::numeric_limits<float>::max());
 			glm::vec3 bmax(-std::numeric_limits<float>::max());
 			glm::vec3 cmin(std::numeric_limits<float>::max());
@@ -486,13 +798,13 @@ namespace
 				cmax = glm::max(cmax, tri.centroid);
 			}
 
-			nodes[nodeIdx].bmin = bmin;
-			nodes[nodeIdx].bmax = bmax;
+			dstNodes[nodeIdx].bmin = bmin;
+			dstNodes[nodeIdx].bmax = bmax;
 
 			if (count <= LEAF_TRIANGLE_LIMIT)
 			{
-				nodes[nodeIdx].leftOrFirst = first;
-				nodes[nodeIdx].count = count;
+				dstNodes[nodeIdx].leftOrFirst = first;
+				dstNodes[nodeIdx].count = count;
 				return;
 			}
 
@@ -503,8 +815,8 @@ namespace
 
 			if (cExtent[axis] <= 1e-7f)
 			{
-				nodes[nodeIdx].leftOrFirst = first;
-				nodes[nodeIdx].count = count;
+				dstNodes[nodeIdx].leftOrFirst = first;
+				dstNodes[nodeIdx].count = count;
 				return;
 			}
 
@@ -518,14 +830,14 @@ namespace
 					return triangles[a].centroid[axis] < triangles[b].centroid[axis];
 				});
 
-			const uint32_t leftIdx = static_cast<uint32_t>(nodes.size());
-			nodes.emplace_back();
-			nodes.emplace_back();
-			nodes[nodeIdx].leftOrFirst = leftIdx;
-			nodes[nodeIdx].count = 0;
+			const uint32_t leftIdx = static_cast<uint32_t>(dstNodes.size());
+			dstNodes.emplace_back();
+			dstNodes.emplace_back();
+			dstNodes[nodeIdx].leftOrFirst = leftIdx;
+			dstNodes[nodeIdx].count = 0;
 
-			BuildNode(leftIdx, first, mid - first);
-			BuildNode(leftIdx + 1u, mid, first + count - mid);
+			BuildNodeInto(dstNodes, leftIdx, first, mid - first, cancel);
+			BuildNodeInto(dstNodes, leftIdx + 1u, mid, first + count - mid, cancel);
 		}
 	};
 
@@ -720,9 +1032,28 @@ namespace KMeshSDFBaker
 		const std::vector<glm::vec3>& positions,
 		const std::vector<uint32_t>& indices,
 		const KMeshSDFBakeConfig& config,
-		KMeshSDFData& outData)
+		KMeshSDFData& outData,
+		const KMeshSDFBakeControl* control)
 	{
 		outData.Clear();
+
+		const std::atomic<bool>* cancel = control ? control->cancel : nullptr;
+		std::atomic<float>* progress = control ? control->progress : nullptr;
+		const char* debugName = (control && control->debugName && control->debugName[0]) ? control->debugName : nullptr;
+		const uint32_t detectedThreads = std::max(1u, std::thread::hardware_concurrency());
+		const uint32_t hwThreads = (control && control->maxThreads > 0u)
+			? std::min(detectedThreads, control->maxThreads)
+			: detectedThreads;
+
+		const auto tStart = std::chrono::steady_clock::now();
+		const size_t rawTriCount = indices.size() / 3;
+		const bool verboseLog = (rawTriCount >= 8192u);
+		if (verboseLog)
+		{
+			SDF_SAFE_LOG("[MeshSDF] Baking '%s' (%zu triangles, %u threads)...",
+				debugName ? debugName : "<mesh>", rawTriCount, hwThreads);
+		}
+		if (progress) progress->store(0.02f, std::memory_order_relaxed);
 
 		const uint32_t maxRes = std::max(8u, std::min(128u, config.maxResolution));
 		const uint32_t minRes = std::max(4u, std::min(maxRes, config.minResolution));
@@ -731,9 +1062,16 @@ namespace KMeshSDFBaker
 		TriangleBVH bvh;
 		glm::vec3 tightMin(0.0f);
 		glm::vec3 tightMax(0.0f);
-		if (!bvh.Build(positions, indices, tightMin, tightMax))
+		if (!bvh.Build(positions, indices, tightMin, tightMax, hwThreads, cancel))
 		{
 			return false;
+		}
+		if (progress) progress->store(0.25f, std::memory_order_relaxed);
+		if (verboseLog)
+		{
+			const double bvhSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();
+			SDF_SAFE_LOG("[MeshSDF] '%s' BVH built (%zu valid tris, %zu nodes) in %.2fs",
+				debugName ? debugName : "<mesh>", bvh.triangles.size(), bvh.nodes.size(), bvhSec);
 		}
 
 		const glm::vec3 tightExtent = tightMax - tightMin;
@@ -780,9 +1118,15 @@ namespace KMeshSDFBaker
 		};
 
 		// Choose target voxel size & narrow band: compact props stay at singleVoxelSize,
-		// large scenes use sparse targetVoxelSize and auto-scale only if needed to fit maxSparseBricks.
-		const bool isLargeScene = (config.targetVoxelSize > 0.0f && singleVoxelSize > config.targetVoxelSize * 1.15f);
-		float voxelSize = isLargeScene ? config.targetVoxelSize : singleVoxelSize;
+		// large scenes (detected by world extent OR high triangle count so both cm-scale Bonza and m-scale cs2_inferno work)
+		// use sparse bricks and auto-scale only if needed to fit maxSparseBricks.
+		const bool isLargeScene =
+			(config.targetVoxelSize > 0.0f && singleVoxelSize > config.targetVoxelSize * 1.15f) ||
+			(bvh.triangles.size() >= 32768u);
+		const float scaleAwareTarget = (config.targetVoxelSize > 0.0f)
+			? std::min(config.targetVoxelSize, maxExtent / 320.0f)
+			: (maxExtent / 320.0f);
+		float voxelSize = isLargeScene ? std::max(1e-3f, scaleAwareTarget) : singleVoxelSize;
 		const uint32_t maxBricksLimit = std::max(1u, std::min(65535u, config.maxSparseBricks));
 
 		glm::uvec3 brickGridDim(1u);
@@ -801,9 +1145,7 @@ namespace KMeshSDFBaker
 		std::vector<uint32_t> indirection;
 		std::vector<ActiveBrickCoord> activeBricks;
 
-		const uint32_t hwThreads = std::max(1u, std::thread::hardware_concurrency());
-
-		auto classifyBrickGrid = [&](float candidateVoxelSize)
+		auto classifyBrickGrid = [&](float candidateVoxelSize) -> bool
 		{
 			for (int axis = 0; axis < 3; ++axis)
 			{
@@ -826,8 +1168,8 @@ namespace KMeshSDFBaker
 			}
 			else if (isLargeScene)
 			{
-				// Narrow band wide enough for Global SDF L0 (60u) while keeping sparse brick occupancy compact (~15-22%).
-				maxDist = std::max(4.5f * candidateVoxelSize, 64.0f);
+				// Narrow band wide enough for Global SDF L0 while adapting cleanly to meter-scale and cm-scale meshes.
+				maxDist = std::max(4.5f * candidateVoxelSize, std::min(64.0f, 0.02f * maxExtent));
 			}
 			else
 			{
@@ -850,6 +1192,10 @@ namespace KMeshSDFBaker
 			{
 				while (true)
 				{
+					if (cancel && cancel->load(std::memory_order_relaxed))
+					{
+						break;
+					}
 					const uint32_t bz = nextBZ.fetch_add(1u, std::memory_order_relaxed);
 					if (bz >= brickGridDim.z)
 					{
@@ -869,7 +1215,6 @@ namespace KMeshSDFBaker
 
 							if (!isLargeScene && config.truncationVoxels <= 0.0f)
 							{
-								// Compact prop with full-box distance: allocate all cells so far interior/exterior stays exact.
 								cellStates[cellIdx] = 1u;
 							}
 							else
@@ -893,12 +1238,14 @@ namespace KMeshSDFBaker
 			{
 				classifyWorker();
 			}
-			else
+			else if (!RunParallelThreads(workers, [&](uint32_t) { classifyWorker(); }))
 			{
-				std::vector<std::thread> threads;
-				threads.reserve(workers);
-				for (uint32_t t = 0; t < workers; ++t) threads.emplace_back(classifyWorker);
-				for (std::thread& t : threads) t.join();
+				return false;
+			}
+
+			if (cancel && cancel->load(std::memory_order_relaxed))
+			{
+				return false;
 			}
 
 			for (uint32_t bz = 0; bz < brickGridDim.z; ++bz)
@@ -907,12 +1254,14 @@ namespace KMeshSDFBaker
 				{
 					for (uint32_t bx = 0; bx < brickGridDim.x; ++bx)
 					{
-						const uint32_t cellIdx = bx + brickGridDim.x * (by + brickGridDim.y * bz);
+						const size_t cellIdx = static_cast<size_t>(bx)
+							+ static_cast<size_t>(brickGridDim.x) * (static_cast<size_t>(by)
+							+ static_cast<size_t>(brickGridDim.y) * static_cast<size_t>(bz));
 						if (cellStates[cellIdx] == 1u)
 						{
 							const uint32_t brickId = static_cast<uint32_t>(activeBricks.size());
 							indirection[cellIdx] = brickId;
-							activeBricks.push_back({ bx, by, bz, cellIdx });
+							activeBricks.push_back({ bx, by, bz, static_cast<uint32_t>(cellIdx) });
 						}
 						else if (cellStates[cellIdx] == 2u)
 						{
@@ -921,14 +1270,29 @@ namespace KMeshSDFBaker
 					}
 				}
 			}
+			return true;
 		};
 
-		classifyBrickGrid(voxelSize);
-		while (activeBricks.size() > maxBricksLimit && voxelSize < singleVoxelSize * 2.0f)
+		constexpr uint32_t MAX_BRICK_GRID_AXIS = 512u;
+		const float minAxisVoxelSize = maxExtent / static_cast<float>(MAX_BRICK_GRID_AXIS * KMESH_SDF_BRICK_UNIQUE - 2u * padding);
+		voxelSize = std::max(voxelSize, minAxisVoxelSize);
+
+		if (!classifyBrickGrid(voxelSize))
+		{
+			return false;
+		}
+		while ((activeBricks.size() > maxBricksLimit && voxelSize < singleVoxelSize * 2.0f) ||
+			brickGridDim.x > MAX_BRICK_GRID_AXIS ||
+			brickGridDim.y > MAX_BRICK_GRID_AXIS ||
+			brickGridDim.z > MAX_BRICK_GRID_AXIS)
 		{
 			voxelSize *= 1.12f;
-			classifyBrickGrid(voxelSize);
+			if (!classifyBrickGrid(voxelSize))
+			{
+				return false;
+			}
 		}
+		if (progress) progress->store(0.35f, std::memory_order_relaxed);
 
 		if (activeBricks.empty())
 		{
@@ -951,6 +1315,7 @@ namespace KMeshSDFBaker
 		const float thinProbeDepth = 0.65f * voxelSize;
 
 		std::atomic<size_t> nextBrick(0);
+		std::atomic<size_t> doneBricks(0);
 		std::atomic<bool> hasInterior(false);
 		const uint32_t workerCount = std::min<uint32_t>(hwThreads, static_cast<uint32_t>(activeBricks.size()));
 
@@ -959,6 +1324,10 @@ namespace KMeshSDFBaker
 			bool localHasInterior = false;
 			while (true)
 			{
+				if (cancel && cancel->load(std::memory_order_relaxed))
+				{
+					break;
+				}
 				const size_t bi = nextBrick.fetch_add(1u, std::memory_order_relaxed);
 				if (bi >= activeBricks.size())
 				{
@@ -1044,6 +1413,12 @@ namespace KMeshSDFBaker
 						}
 					}
 				}
+				const size_t completed = doneBricks.fetch_add(1u, std::memory_order_relaxed) + 1u;
+				if (progress && ((completed & 31u) == 0u || completed == activeBricks.size()))
+				{
+					const float frac = static_cast<float>(completed) / static_cast<float>(activeBricks.size());
+					progress->store(0.35f + 0.65f * frac, std::memory_order_relaxed);
+				}
 			}
 			if (localHasInterior)
 			{
@@ -1055,23 +1430,31 @@ namespace KMeshSDFBaker
 		{
 			bakeWorker();
 		}
-		else
+		else if (!RunParallelThreads(workerCount, [&](uint32_t) { bakeWorker(); }))
 		{
-			std::vector<std::thread> threads;
-			threads.reserve(workerCount);
-			for (uint32_t t = 0; t < workerCount; ++t)
-			{
-				threads.emplace_back(bakeWorker);
-			}
-			for (std::thread& t : threads)
-			{
-				t.join();
-			}
+			outData.Clear();
+			return false;
+		}
+
+		if (cancel && cancel->load(std::memory_order_relaxed))
+		{
+			outData.Clear();
+			return false;
 		}
 
 		if (hasInterior.load(std::memory_order_relaxed))
 		{
 			outData.flags |= KMESH_SDF_FLAG_HAS_INTERIOR;
+		}
+		if (progress) progress->store(1.0f, std::memory_order_relaxed);
+		if (verboseLog)
+		{
+			const double totalSec = std::chrono::duration<double>(std::chrono::steady_clock::now() - tStart).count();
+			SDF_SAFE_LOG("[MeshSDF] Finished '%s': %ux%ux%u (grid=%ux%ux%u, bricks=%zu, voxel=%.3f, maxDist=%.2f) in %.2fs",
+				debugName ? debugName : "<mesh>",
+				outData.dimensions.x, outData.dimensions.y, outData.dimensions.z,
+				outData.brickGridDim.x, outData.brickGridDim.y, outData.brickGridDim.z,
+				activeBricks.size(), outData.voxelSize, outData.maxDistance, totalSec);
 		}
 		return outData.IsValid();
 	}
@@ -1079,7 +1462,8 @@ namespace KMeshSDFBaker
 	bool BakeFromRawData(
 		const KMeshRawData& source,
 		const KMeshSDFBakeConfig& config,
-		KMeshSDFData& outData)
+		KMeshSDFData& outData,
+		const KMeshSDFBakeControl* control)
 	{
 		std::vector<glm::vec3> positions;
 		std::vector<uint32_t> indices;
@@ -1088,7 +1472,7 @@ namespace KMeshSDFBaker
 			outData.Clear();
 			return false;
 		}
-		if (!Bake(positions, indices, config, outData))
+		if (!Bake(positions, indices, config, outData, control))
 		{
 			return false;
 		}
@@ -1107,7 +1491,9 @@ bool KMesh::BakeSDF(const std::string& path, std::string& error, const KMeshSDFB
 	}
 
 	KMeshSDFData sdfData;
-	if (!KMeshSDFBaker::BakeFromRawData(source, config, sdfData))
+	KMeshSDFBakeControl control{};
+	control.debugName = assetPath.c_str();
+	if (!KMeshSDFBaker::BakeFromRawData(source, config, sdfData, &control))
 	{
 		error = "Cannot bake Mesh SDF for asset: " + path;
 		return false;
@@ -1137,35 +1523,74 @@ bool KMesh::BakeSDF(const std::string& path, std::string& error, const KMeshSDFB
 
 void KMesh::LoadSDF(const KMeshRawData& source, bool allowDiskCache)
 {
-	m_SDFData.reset();
+	if (m_SDFSlot)
+	{
+		m_SDFSlot->CancelAndClear();
+	}
+	m_SDFSlot = std::make_shared<KMeshSDFSlot>();
+
 	const KMeshSDFBakeConfig defaultConfig;
 	const uint64_t expectedHash = KMeshSDFCache::ComputeSourceFingerprint(source, defaultConfig);
 	auto sdfData = std::make_shared<KMeshSDFData>();
 
 	if (allowDiskCache && KMeshSDFCache::LoadFromResourcePath(m_Path, expectedHash, *sdfData))
 	{
-		m_SDFData = std::move(sdfData);
+		m_SDFSlot->Store(std::move(sdfData));
 		return;
 	}
 
-	// Cache missing or stale: bake on demand and persist sidecar next to native asset when possible.
-	if (KMeshSDFBaker::BakeFromRawData(source, defaultConfig, *sdfData))
+	std::string savePath;
+	if (allowDiskCache)
 	{
-		if (allowDiskCache)
+		std::string assetFullPath;
+		if (KMeshSidecar::ResolveResourceFullPath(m_Path, assetFullPath))
 		{
-			std::string assetFullPath;
-			if (KMeshSidecar::ResolveResourceFullPath(m_Path, assetFullPath))
-			{
-				KMeshSDFCache::SaveToFile(KMeshSDFCache::GetSidecarPath(assetFullPath), *sdfData);
-			}
+			savePath = KMeshSDFCache::GetSidecarPath(assetFullPath);
 		}
-		m_SDFData = std::move(sdfData);
+	}
+
+	const size_t approxTris = source.indexCount ? (source.indexCount / 3) : (source.vertexCount / 3);
+	// Large uncached meshes bake asynchronously on a multi-threaded background worker so scene load never freezes.
+	if (allowDiskCache && approxTris >= 8192u && KRenderGlobal::MeshSDFManager.IsReady())
+	{
+		std::vector<glm::vec3> positions;
+		std::vector<uint32_t> indices;
+		if (KMeshSDFBaker::ExtractOpaqueTriangles(source, positions, indices))
+		{
+			SDF_SAFE_LOG("[MeshSDF] Queued async background bake for '%s' (%zu triangles)",
+				m_Path.c_str(), indices.size() / 3);
+			KRenderGlobal::MeshSDFManager.EnqueueAsyncBake(
+				m_SDFSlot,
+				std::move(positions),
+				std::move(indices),
+				expectedHash,
+				defaultConfig,
+				std::move(savePath),
+				m_Path);
+		}
+		return;
+	}
+
+	// Compact props & procedural/test meshes bake synchronously in a few milliseconds.
+	KMeshSDFBakeControl control{};
+	control.debugName = m_Path.c_str();
+	if (KMeshSDFBaker::BakeFromRawData(source, defaultConfig, *sdfData, &control))
+	{
+		if (!savePath.empty())
+		{
+			KMeshSDFCache::SaveToFile(savePath, *sdfData);
+		}
+		m_SDFSlot->Store(std::move(sdfData));
 	}
 }
 
 void KMesh::LoadSDFFromBuffers()
 {
-	m_SDFData.reset();
+	if (m_SDFSlot)
+	{
+		m_SDFSlot->CancelAndClear();
+	}
+	m_SDFSlot = std::make_shared<KMeshSDFSlot>();
 	auto formatIt = std::find(m_VertexData.vertexFormats.begin(), m_VertexData.vertexFormats.end(), VF_POINT_NORMAL_UV);
 	if (formatIt == m_VertexData.vertexFormats.end())
 	{
@@ -1245,17 +1670,42 @@ void KMesh::LoadSDFFromBuffers()
 
 	if (KMeshSDFCache::LoadFromResourcePath(m_Path, expectedHash, *sdfData))
 	{
-		m_SDFData = std::move(sdfData);
+		m_SDFSlot->Store(std::move(sdfData));
 		return;
 	}
 
-	if (KMeshSDFBaker::Bake(positions, indices, defaultConfig, *sdfData))
+	std::string savePath;
 	{
 		std::string assetFullPath;
 		if (KMeshSidecar::ResolveResourceFullPath(m_Path, assetFullPath))
 		{
-			KMeshSDFCache::SaveToFile(KMeshSDFCache::GetSidecarPath(assetFullPath), *sdfData);
+			savePath = KMeshSDFCache::GetSidecarPath(assetFullPath);
 		}
-		m_SDFData = std::move(sdfData);
+	}
+
+	if ((indices.size() / 3) >= 8192u && KRenderGlobal::MeshSDFManager.IsReady())
+	{
+		SDF_SAFE_LOG("[MeshSDF] Queued async background bake for '%s' (%zu triangles)",
+			m_Path.c_str(), indices.size() / 3);
+		KRenderGlobal::MeshSDFManager.EnqueueAsyncBake(
+			m_SDFSlot,
+			std::move(positions),
+			std::move(indices),
+			expectedHash,
+			defaultConfig,
+			std::move(savePath),
+			m_Path);
+		return;
+	}
+
+	KMeshSDFBakeControl control{};
+	control.debugName = m_Path.c_str();
+	if (KMeshSDFBaker::Bake(positions, indices, defaultConfig, *sdfData, &control))
+	{
+		if (!savePath.empty())
+		{
+			KMeshSDFCache::SaveToFile(savePath, *sdfData);
+		}
+		m_SDFSlot->Store(std::move(sdfData));
 	}
 }

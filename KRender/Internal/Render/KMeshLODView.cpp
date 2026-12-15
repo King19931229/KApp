@@ -1,44 +1,49 @@
 #include "KMeshLODView.h"
+#include "Internal/KRenderGlobal.h"
 #include "Internal/ECS/Component/KRenderComponent.h"
 #include "Internal/ECS/Component/KTransformComponent.h"
 #include "Publish/KCamera.h"
 #include <cmath>
 
-static float ProjectedHeight(const KAABBBox& box, const glm::mat4& modelView, const KCamera& camera)
+static float ProjectedHeightFast(const glm::vec3& center, const glm::vec3& halfExt, bool hasBound,
+	const glm::mat4& modelView, float absM01, float absM11, float absM21,
+	float absM02, float absM12, float absM22, float projScaleY, float nearPlane, bool isOrtho)
 {
 	const float infinity = std::numeric_limits<float>::infinity();
-	if (!box.IsDefault())
+	if (!hasBound)
 	{
 		return infinity;
 	}
-	const auto& projection = camera.GetProjectiveMatrix();
-	const glm::vec3& min = box.GetMin();
-	const glm::vec3& max = box.GetMax();
-	float bottom = infinity, top = -infinity;
-	for (uint32_t corner = 0; corner < 8; ++corner)
+	const float vy = modelView[0][1] * center.x + modelView[1][1] * center.y + modelView[2][1] * center.z + modelView[3][1];
+	const float vz = modelView[0][2] * center.x + modelView[1][2] * center.y + modelView[2][2] * center.z + modelView[3][2];
+	const float viewHalfY = absM01 * halfExt.x + absM11 * halfExt.y + absM21 * halfExt.z;
+	const float viewHalfZ = absM02 * halfExt.x + absM12 * halfExt.y + absM22 * halfExt.z;
+
+	if (isOrtho)
 	{
-		const glm::vec4 view = modelView * glm::vec4(
-			corner & 1 ? max.x : min.x, corner & 2 ? max.y : min.y, corner & 4 ? max.z : min.z, 1.0f);
-		if (view.z >= -camera.GetNear())
-		{
-			return infinity;
-		}
-		const glm::vec4 clip = projection * view;
-		const float height = clip.y / clip.w;
-		if (!std::isfinite(height))
-		{
-			return infinity;
-		}
-		bottom = std::min(bottom, height);
-		top = std::max(top, height);
+		const float height = projScaleY * viewHalfY;
+		return std::isfinite(height) ? height : infinity;
 	}
-	return (top - bottom) * 0.5f;
+
+	const float closestZ = vz + viewHalfZ;
+	if (closestZ >= -nearPlane)
+	{
+		return infinity;
+	}
+	const float minDepth = -closestZ;
+	const float maxDepth = -(vz - viewHalfZ);
+	const float yTop = vy + viewHalfY;
+	const float yBot = vy - viewHalfY;
+	const float ndcTop = projScaleY * (yTop / ((yTop >= 0.0f) ? minDepth : maxDepth));
+	const float ndcBot = projScaleY * (yBot / ((yBot <= 0.0f) ? minDepth : maxDepth));
+	const float height = std::abs(ndcTop - ndcBot) * 0.5f;
+	return std::isfinite(height) ? height : infinity;
 }
 
 static uint8_t SelectLOD(float height, uint8_t previous)
 {
-	constexpr float thresholds[] = { 0.25f, 0.08f };
-	constexpr float hysteresis = 0.10f;
+	constexpr float thresholds[] = { KMeshLODView::LOD_THRESHOLD_0, KMeshLODView::LOD_THRESHOLD_1 };
+	constexpr float hysteresis = KMeshLODView::LOD_HYSTERESIS;
 	if (previous >= KSubMesh::LOD_COUNT)
 	{
 		return height >= thresholds[0] ? 0 : height >= thresholds[1] ? 1 : 2;
@@ -56,14 +61,15 @@ static uint8_t SelectLOD(float height, uint8_t previous)
 
 void KMeshLODView::Update(const std::vector<IKEntity*>& entities, const KCamera& camera, int forcedLevel)
 {
-	if (m_ForcedLevel != forcedLevel)
+	const uint64_t matRev = KRenderGlobal::GetMaterialRevision();
+	if (m_ForcedLevel != forcedLevel || m_MaterialRevision != matRev)
 	{
 		m_Entities.clear();
 		m_ForcedLevel = forcedLevel;
+		m_MaterialRevision = matRev;
 	}
 	++m_Frame;
 	m_Stats = {};
-	m_StaticLevels.clear();
 
 	for (IKEntity* entity : entities)
 	{
@@ -84,48 +90,98 @@ void KMeshLODView::Update(const std::vector<IKEntity*>& entities, const KCamera&
 			selection.binding = slots.front();
 			selection.history.assign(slots.size(), KSubMesh::LOD_COUNT);
 			selection.levels.assign(slots.size(), 0);
+			selection.cache.resize(slots.size());
+			for (size_t slot = 0; slot < slots.size(); ++slot)
+			{
+				SubMeshLODCache& c = selection.cache[slot];
+				c = {};
+				const auto base = slots[slot]->GetSubMesh();
+				const auto material = slots[slot]->GetMaterial();
+				if (base && material && material->GetShadingMode() == MSM_OPAQUE)
+				{
+					const KAABBBox& box = base->GetBound();
+					c.hasBound = box.IsDefault();
+					if (c.hasBound)
+					{
+						c.center = box.GetCenter();
+						c.halfExt = box.GetExtend() * 0.5f;
+					}
+					c.opaqueWithLOD = (base->ResolveLOD(KSubMesh::LOD_COUNT - 1) != 0);
+					for (uint32_t l = 0; l < KSubMesh::LOD_COUNT; ++l)
+					{
+						c.resolvedLOD[l] = static_cast<uint8_t>(base->ResolveLOD(l));
+						c.lodTriangles[l] = base->GetLOD(c.resolvedLOD[l])->GetDrawElementCount() / 3;
+					}
+				}
+			}
+			selection.cacheValid = false;
 		}
 		selection.lastVisibleFrame = m_Frame;
 		const glm::mat4 modelView = camera.GetViewMatrix() * transform->GetFinal_RenderThread();
-		for (size_t slot = 0; slot < slots.size(); ++slot)
-		{
-			const auto base = slots[slot]->GetSubMesh();
-			const auto material = slots[slot]->GetMaterial();
-			if (!base || !material || material->GetShadingMode() != MSM_OPAQUE)
-			{
-				selection.levels[slot] = 0;
-				continue;
-			}
+		const float projScaleY = std::abs(camera.GetProjectiveMatrix()[1][1]);
+		const float nearPlane = camera.GetNear();
+		const bool isOrtho = (camera.GetProjectiveMode() == KCamera::PM_ORTHO);
 
+		if (selection.cacheValid &&
+			selection.lastModelView == modelView &&
+			selection.lastProjY == projScaleY &&
+			selection.lastNear == nearPlane &&
+			selection.lastIsOrtho == isOrtho)
+		{
+			for (uint32_t l = 0; l < KSubMesh::LOD_COUNT; ++l)
+			{
+				m_Stats.subMeshes[l] += selection.entityStats.subMeshes[l];
+				m_Stats.triangles[l] += selection.entityStats.triangles[l];
+			}
+			continue;
+		}
+
+		selection.entityStats = {};
+		const float absM01 = std::abs(modelView[0][1]), absM11 = std::abs(modelView[1][1]), absM21 = std::abs(modelView[2][1]);
+		const float absM02 = std::abs(modelView[0][2]), absM12 = std::abs(modelView[1][2]), absM22 = std::abs(modelView[2][2]);
+		const size_t slotCount = selection.cache.size();
+		const SubMeshLODCache* cachePtr = selection.cache.data();
+		uint8_t* historyPtr = selection.history.data();
+		uint8_t* levelsPtr = selection.levels.data();
+
+		for (size_t slot = 0; slot < slotCount; ++slot)
+		{
+			const SubMeshLODCache& c = cachePtr[slot];
 			uint32_t level = 0;
-			if (base->ResolveLOD(KSubMesh::LOD_COUNT - 1))
+			if (c.opaqueWithLOD)
 			{
 				if (forcedLevel < 0)
 				{
-					auto& history = selection.history[slot];
-					history = SelectLOD(ProjectedHeight(base->GetBound(), modelView, camera), history);
-					level = base->ResolveLOD(history);
+					uint8_t h = SelectLOD(
+						ProjectedHeightFast(c.center, c.halfExt, c.hasBound, modelView,
+							absM01, absM11, absM21, absM02, absM12, absM22, projScaleY, nearPlane, isOrtho),
+						historyPtr[slot]);
+					historyPtr[slot] = h;
+					level = c.resolvedLOD[h];
 				}
 				else
 				{
-					level = base->ResolveLOD(static_cast<uint32_t>(forcedLevel));
+					level = c.resolvedLOD[std::min<uint32_t>(static_cast<uint32_t>(forcedLevel), KSubMesh::LOD_COUNT - 1)];
 				}
 			}
-			selection.levels[slot] = static_cast<uint8_t>(level);
-			const uint32_t count = base->GetLOD(level)->GetDrawElementCount();
-			if (count)
+			levelsPtr[slot] = static_cast<uint8_t>(level);
+			const uint32_t tris = c.lodTriangles[level];
+			if (tris)
 			{
-				++m_Stats.subMeshes[level];
-				m_Stats.triangles[level] += count / 3;
+				++selection.entityStats.subMeshes[level];
+				selection.entityStats.triangles[level] += tris;
 			}
 		}
-		// Missing selections resolve to LOD0. Only reduced static geometry can
-		// change a cached shadow map when entering or leaving the main view.
-		if (transform->IsStatic() && std::any_of(selection.levels.begin(), selection.levels.end(),
-			[](uint8_t level) { return level != 0; }))
+		for (uint32_t l = 0; l < KSubMesh::LOD_COUNT; ++l)
 		{
-			m_StaticLevels.emplace(entity->GetID(), selection.levels);
+			m_Stats.subMeshes[l] += selection.entityStats.subMeshes[l];
+			m_Stats.triangles[l] += selection.entityStats.triangles[l];
 		}
+		selection.lastModelView = modelView;
+		selection.lastProjY = projScaleY;
+		selection.lastNear = nearPlane;
+		selection.lastIsOrtho = isOrtho;
+		selection.cacheValid = true;
 	}
 	for (auto entry = m_Entities.begin(); entry != m_Entities.end();)
 	{

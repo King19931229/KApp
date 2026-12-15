@@ -6,7 +6,7 @@ layout(std430, binding = GPUSCENE_BINDING_MESH_STATE) buffer MeshStateBuffer { M
 layout(std430, binding = GPUSCENE_BINDING_INSTANCE_DATA) buffer InstanceDataPackBuffer { InstanceStruct InstanceData[]; };
 layout(std430, binding = GPUSCENE_BINDING_INDIRECT_DISPATCH_ARGS) buffer DispatchArgsBuffer { uint DispatchArgs[]; };
 layout(std430, binding = GPUSCENE_BINDING_INSTANCE_CULL_RESULT) buffer InstanceCullResultBuffer { uint InstanceCullResult[]; };
-layout(std430, binding = GPUSCENE_BINDING_GROUP_DATA) buffer GroupDataBuffer { uint GroupData[]; };
+layout(std430, binding = GPUSCENE_BINDING_GROUP_DATA) buffer GroupDataBuffer { uvec2 GroupData[]; };
 layout(std430, binding = GPUSCENE_BINDING_MEGA_SHADER_STATE) buffer MegaShaderStateBuffer { MegaShaderStateStruct MegaShaderState[]; };
 layout(std430, binding = GPUSCENE_BINDING_INDIRECT_DRAW_ARGS) buffer IndrectDrawArgsBuffer { uint IndrectDrawArgs[]; };
 /*

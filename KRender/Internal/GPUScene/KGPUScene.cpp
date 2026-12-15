@@ -374,7 +374,13 @@ bool KGPUScene::AddEntity(IKEntity* entity, const KAABBBox& worldBound, const gl
 			{
 				continue;
 			}
-			sceneEntity->subMeshes.push_back({ binding, slot, isOpaque });
+			EntitySubMesh esm{};
+			esm.binding = binding;
+			esm.slot = slot;
+			esm.hasMegaShader = isOpaque;
+			esm.localBound = base->GetBound();
+			esm.worldBound = esm.localBound.IsDefault() ? esm.localBound.Transform(transform) : worldBound;
+			sceneEntity->subMeshes.push_back(std::move(esm));
 			CreateOrGetSubMeshIndex(base, true);
 			if (isOpaque)
 			{
@@ -409,6 +415,7 @@ bool KGPUScene::TransformEntity(IKEntity* entity, const KAABBBox& worldBound, co
 			sceneEntity->prevTransform = transform;
 			sceneEntity->transform = transform;
 			sceneEntity->worldBound = worldBound;
+			sceneEntity->transformDirty = true;
 		}
 		return true;
 	}
@@ -667,7 +674,7 @@ void KGPUScene::RebuildMeshStateBuffer()
 		KGPUSceneMeshState newMeshState{};
 
 		newMeshState.boundCenter = glm::vec4(subMeshBound.GetCenter(), 0);
-		newMeshState.boundHalfExtend = glm::vec4(subMeshBound.GetExtend() * 0.5f, 0);
+		newMeshState.boundHalfExtend = glm::vec4(subMeshBound.GetExtend() * 0.5f, subMeshBound.IsDefault() ? 1.0f : 0.0f);
 
 		newMeshState.miscs[KGPUSceneMeshState::INDEX_COUNT_INDEX] = subMeshItem.indexCount;
 		newMeshState.miscs[KGPUSceneMeshState::VERTEX_COUNT_INDEX] = subMeshItem.vertexCount;
@@ -824,8 +831,9 @@ void KGPUScene::RebuildTextureBindings()
 	{
 		m_GlobalPBRMaterialParamBuffer->UnInit();
 		m_GlobalPBRMaterialParamBuffer->InitMemory(globalParamBufferSize, nullptr);
-		m_GlobalPBRMaterialParamBuffer->InitDevice(false, false, false);
+		m_GlobalPBRMaterialParamBuffer->InitDevice(false, false, true);
 		m_GlobalPBRMaterialParamBuffer->SetDebugName("GPUSceneGlobalPBRMaterialParams");
+		m_MaterialParamsDirty = true;
 	}
 
 	for (MegaShaderItem& shader : m_MegaShaders)
@@ -853,27 +861,42 @@ void KGPUScene::RebuildTextureBindings()
 
 void KGPUScene::RebuildInstance()
 {
+	static_assert(KSubMesh::LOD_COUNT == 3, "GPUScene InstanceLOD uvec4 packs exactly 3 LOD levels");
+
+	size_t totalSubMeshes = 0;
+	for (const SceneEntityPtr& entity : m_Entities)
+	{
+		totalSubMeshes += entity->subMeshes.size();
+	}
 	m_Instances.clear();
+	m_Instances.reserve(totalSubMeshes);
 	m_InstanceMetadatas.clear();
+	m_InstanceMetadatas.reserve(totalSubMeshes);
+	std::vector<glm::uvec4> instanceLODs;
+	instanceLODs.reserve(totalSubMeshes);
 
 	for (SceneEntityPtr entity : m_Entities)
 	{
 		KGPUSceneInstance newInstance;
 
-		newInstance.boundMin = glm::vec4(entity->worldBound.GetMin(), 0);
-		newInstance.boundMax = glm::vec4(entity->worldBound.GetMax(), 0);
 		newInstance.prevTransform = entity->prevTransform;
 		newInstance.transform = entity->transform;
-	
+
 		for (auto& subMesh : entity->subMeshes)
 		{
 			subMesh.instanceIndex = static_cast<uint32_t>(m_Instances.size());
+			subMesh.worldBound = subMesh.localBound.IsDefault() ? subMesh.localBound.Transform(entity->transform) : entity->worldBound;
 
+			newInstance.boundMin = glm::vec4(subMesh.worldBound.GetMin(), entity->isStatic ? 1.0f : 0.0f);
+			newInstance.boundMax = glm::vec4(subMesh.worldBound.GetMax(), 0);
 			newInstance.miscs[KGPUSceneInstance::ENEITY_INDEX] = entity->index;
 			newInstance.miscs[KGPUSceneInstance::SUBMESH_INDEX] = subMesh.meshIndices[0];
 			newInstance.miscs[KGPUSceneInstance::MEGA_SHADER_INDEX] = subMesh.megaShaderIndex;
 			newInstance.miscs[KGPUSceneInstance::SHADER_DRAW_INDEX] = subMesh.shaderDrawIndex;
 			m_Instances.push_back(newInstance);
+
+			const bool hasReduced = (subMesh.meshIndices[1] != subMesh.meshIndices[0]) || (subMesh.meshIndices[2] != subMesh.meshIndices[0]);
+			instanceLODs.emplace_back(subMesh.meshIndices[0], subMesh.meshIndices[1], subMesh.meshIndices[2], hasReduced ? 1u : 0u);
 
 			KGPUSceneInstanceMetadata metadata;
 			metadata.materialID = subMesh.materialIndex;
@@ -882,7 +905,9 @@ void KGPUScene::RebuildInstance()
 			metadata.subMeshSlot = static_cast<uint32_t>(subMesh.slot);
 			m_InstanceMetadatas.push_back(metadata);
 		}
+		entity->transformDirty = false;
 	}
+	m_InstancesDirty = true;
 
 	size_t instanceBufferCount = std::max((size_t)GPUSCENE_GROUP_SIZE,
 		(size_t)KMath::SmallestPowerOf2GreaterEqualThan(m_Instances.size()));
@@ -890,7 +915,40 @@ void KGPUScene::RebuildInstance()
 	{
 		m_InstanceDataBuffer->UnInit();
 		m_InstanceDataBuffer->InitMemory(uint64_t(instanceBufferCount) * sizeof(KGPUSceneInstance), nullptr);
-		m_InstanceDataBuffer->InitDevice(false, false, false);
+		m_InstanceDataBuffer->InitDevice(false, true, false);
+	}
+
+	if (m_InstanceLODBuffer->GetBufferSize() < uint64_t(instanceBufferCount) * sizeof(glm::uvec4))
+	{
+		m_InstanceLODBuffer->UnInit();
+		m_InstanceLODBuffer->InitMemory(uint64_t(instanceBufferCount) * sizeof(glm::uvec4), nullptr);
+		m_InstanceLODBuffer->InitDevice(false, false, true);
+		m_InstanceLODBuffer->SetDebugName("GPUSceneInstanceLOD");
+	}
+	if (!instanceLODs.empty())
+	{
+		m_InstanceLODBuffer->Write(instanceLODs.data(), 0, instanceLODs.size() * sizeof(glm::uvec4));
+	}
+
+	if (m_InstanceSelectedMeshBuffer->GetBufferSize() < uint64_t(instanceBufferCount) * sizeof(uint32_t))
+	{
+		m_InstanceSelectedMeshBuffer->UnInit();
+		m_InstanceSelectedMeshBuffer->InitMemory(uint64_t(instanceBufferCount) * sizeof(uint32_t), nullptr);
+		m_InstanceSelectedMeshBuffer->InitDevice(false, false, false);
+		m_InstanceSelectedMeshBuffer->SetDebugName("GPUSceneInstanceSelectedMesh");
+	}
+
+	std::vector<uint32_t> initLodHistory(instanceBufferCount, KSubMesh::LOD_COUNT);
+	if (m_InstanceLODHistoryBuffer->GetBufferSize() < uint64_t(instanceBufferCount) * sizeof(uint32_t))
+	{
+		m_InstanceLODHistoryBuffer->UnInit();
+		m_InstanceLODHistoryBuffer->InitMemory(uint64_t(instanceBufferCount) * sizeof(uint32_t), initLodHistory.data());
+		m_InstanceLODHistoryBuffer->InitDevice(false, false, true);
+		m_InstanceLODHistoryBuffer->SetDebugName("GPUSceneInstanceLODHistory");
+	}
+	else if (!m_Instances.empty())
+	{
+		m_InstanceLODHistoryBuffer->Write(initLodHistory.data(), 0, m_Instances.size() * sizeof(uint32_t));
 	}
 
 	if (m_InstanceMetadataBuffer->GetBufferSize() < uint64_t(instanceBufferCount) * sizeof(KGPUSceneInstanceMetadata))
@@ -905,10 +963,10 @@ void KGPUScene::RebuildInstance()
 		m_InstanceMetadataBuffer->Write(m_InstanceMetadatas.data(), 0, m_InstanceMetadatas.size() * sizeof(KGPUSceneInstanceMetadata));
 	}
 
-	if (m_GroupDataBuffer->GetBufferSize() < uint64_t(instanceBufferCount) * sizeof(uint32_t))
+	if (m_GroupDataBuffer->GetBufferSize() < uint64_t(instanceBufferCount) * sizeof(glm::uvec2))
 	{
 		m_GroupDataBuffer->UnInit();
-		m_GroupDataBuffer->InitMemory(uint64_t(instanceBufferCount) * sizeof(uint32_t), nullptr);
+		m_GroupDataBuffer->InitMemory(uint64_t(instanceBufferCount) * sizeof(glm::uvec2), nullptr);
 		m_GroupDataBuffer->InitDevice(false, false, false);
 	}
 
@@ -929,15 +987,18 @@ void KGPUScene::RebuildMegaShaderBuffer()
 			shaderItem.parameterDataCount = KMath::SmallestPowerOf2GreaterEqualThan(shaderItem.refCount);
 			shaderItem.parametersBuffer->UnInit();
 			shaderItem.parametersBuffer->InitMemory(uint64_t(shaderItem.parameterDataSize) * shaderItem.parameterDataCount, nullptr);
-			shaderItem.parametersBuffer->InitDevice(false, false, false);
+			shaderItem.parametersBuffer->InitDevice(false, false, true);
 			shaderItem.materialIndicesBuffer->UnInit();
 			shaderItem.materialIndicesBuffer->InitMemory(uint64_t(sizeof(uint32_t)) * shaderItem.parameterDataCount, nullptr);
 			shaderItem.materialIndicesBuffer->InitDevice(false, false);
+			m_MaterialParamsDirty = true;
 		}
-		if (shaderItem.drawArgsDataCount < m_Instances.size())
+		const uint32_t requiredDrawArgs = std::max<uint32_t>(
+			GPUSCENE_GROUP_SIZE,
+			KMath::DivideAndRoundUp(shaderItem.refCount, uint32_t(GPUSCENE_GROUP_SIZE)) * GPUSCENE_GROUP_SIZE);
+		if (shaderItem.drawArgsDataCount < requiredDrawArgs)
 		{
-			uint32_t drawArgsCount = (uint32_t)KMath::SmallestPowerOf2GreaterEqualThan(m_Instances.size());
-			shaderItem.drawArgsDataCount = drawArgsCount < GPUSCENE_GROUP_SIZE ? GPUSCENE_GROUP_SIZE : drawArgsCount;
+			shaderItem.drawArgsDataCount = requiredDrawArgs;
 			shaderItem.indirectDrawArgsBuffer->UnInit();
 			shaderItem.indirectDrawArgsBuffer->InitMemory(uint64_t(sizeof(uint32_t)) * 4 * shaderItem.drawArgsDataCount, nullptr);
 			shaderItem.indirectDrawArgsBuffer->InitDevice(true, false, false);
@@ -1015,8 +1076,24 @@ void KGPUScene::InitializeBuffers()
 
 	KRenderGlobal::RenderDevice->CreateStorageBuffer(m_InstanceDataBuffer);
 	m_InstanceDataBuffer->InitMemory(sizeof(KGPUSceneInstance), nullptr);
-	m_InstanceDataBuffer->InitDevice(false, false, false);
+	m_InstanceDataBuffer->InitDevice(false, true, false);
 	m_InstanceDataBuffer->SetDebugName("GPUSceneInstanceData");
+
+	KRenderGlobal::RenderDevice->CreateStorageBuffer(m_InstanceLODBuffer);
+	m_InstanceLODBuffer->InitMemory(sizeof(glm::uvec4), nullptr);
+	m_InstanceLODBuffer->InitDevice(false, false, true);
+	m_InstanceLODBuffer->SetDebugName("GPUSceneInstanceLOD");
+
+	KRenderGlobal::RenderDevice->CreateStorageBuffer(m_InstanceSelectedMeshBuffer);
+	m_InstanceSelectedMeshBuffer->InitMemory(sizeof(uint32_t), nullptr);
+	m_InstanceSelectedMeshBuffer->InitDevice(false, false, false);
+	m_InstanceSelectedMeshBuffer->SetDebugName("GPUSceneInstanceSelectedMesh");
+
+	const uint32_t initLodVal = KSubMesh::LOD_COUNT;
+	KRenderGlobal::RenderDevice->CreateStorageBuffer(m_InstanceLODHistoryBuffer);
+	m_InstanceLODHistoryBuffer->InitMemory(sizeof(uint32_t), &initLodVal);
+	m_InstanceLODHistoryBuffer->InitDevice(false, false, true);
+	m_InstanceLODHistoryBuffer->SetDebugName("GPUSceneInstanceLODHistory");
 
 	KRenderGlobal::RenderDevice->CreateStorageBuffer(m_InstanceMetadataBuffer);
 	m_InstanceMetadataBuffer->InitMemory(sizeof(KGPUSceneInstanceMetadata), nullptr);
@@ -1024,7 +1101,7 @@ void KGPUScene::InitializeBuffers()
 	m_InstanceMetadataBuffer->SetDebugName("GPUSceneInstanceMetadata");
 
 	KRenderGlobal::RenderDevice->CreateStorageBuffer(m_GroupDataBuffer);
-	m_GroupDataBuffer->InitMemory(sizeof(uint32_t), nullptr);
+	m_GroupDataBuffer->InitMemory(sizeof(glm::uvec2), nullptr);
 	m_GroupDataBuffer->InitDevice(false, false, false);
 	m_GroupDataBuffer->SetDebugName("GPUSceneGroupData");
 
@@ -1074,14 +1151,15 @@ void KGPUScene::InitializeBuffers()
 
 	KRenderGlobal::RenderDevice->CreateStorageBuffer(m_GlobalPBRMaterialParamBuffer);
 	m_GlobalPBRMaterialParamBuffer->InitMemory(sizeof(KGPUScenePBRMaterialParams), nullptr);
-	m_GlobalPBRMaterialParamBuffer->InitDevice(false, false, false);
+	m_GlobalPBRMaterialParamBuffer->InitDevice(false, false, true);
 	m_GlobalPBRMaterialParamBuffer->SetDebugName("GPUSceneGlobalPBRMaterialParams");
 }
 
 void KGPUScene::InitializePipelines()
 {
 	KRenderGlobal::RenderDevice->CreateComputePipeline(m_InitStatePipeline);
-	m_InitStatePipeline->BindStorageBuffer(GPUSCENE_BINDING_SCENE_STATE, m_SceneStateBuffer, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, true);
+	m_InitStatePipeline->BindDynamicUniformBuffer(GPUSCENE_BINDING_OBJECT);
+	m_InitStatePipeline->BindStorageBuffer(GPUSCENE_BINDING_SCENE_STATE, m_SceneStateBuffer, COMPUTE_RESOURCE_OUT, true);
 	m_InitStatePipeline->BindStorageBuffer(GPUSCENE_BINDING_MEGA_SHADER_STATE, m_MegaShaderStateBuffer, COMPUTE_RESOURCE_OUT, true);
 	m_InitStatePipeline->BindStorageBuffer(GPUSCENE_BINDING_INDIRECT_DISPATCH_ARGS, m_DispatchArgsBuffer, COMPUTE_RESOURCE_OUT, true);
 	m_InitStatePipeline->Init("gpuscene/init_state.comp", m_ComputeBindingEnv, KRenderGlobal::EnableAsyncShaderCompile);
@@ -1091,6 +1169,28 @@ void KGPUScene::InitializePipelines()
 	m_InstanceCullPipeline->BindStorageBuffer(GPUSCENE_BINDING_SCENE_STATE, m_SceneStateBuffer, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, true);
 	m_InstanceCullPipeline->BindStorageBuffer(GPUSCENE_BINDING_MESH_STATE, m_MegaBuffer.meshStateBuffer, COMPUTE_RESOURCE_IN, true);
 	m_InstanceCullPipeline->BindStorageBuffer(GPUSCENE_BINDING_INSTANCE_DATA, m_InstanceDataBuffer, COMPUTE_RESOURCE_IN, true);
+	m_InstanceCullPipeline->BindStorageBuffer(GPUSCENE_BINDING_INSTANCE_LOD, m_InstanceLODBuffer, COMPUTE_RESOURCE_IN, true);
+	m_InstanceCullPipeline->BindStorageBuffer(GPUSCENE_BINDING_INSTANCE_SELECTED_MESH, m_InstanceSelectedMeshBuffer, COMPUTE_RESOURCE_OUT, true);
+	m_InstanceCullPipeline->BindStorageBuffer(GPUSCENE_BINDING_INSTANCE_LOD_HISTORY, m_InstanceLODHistoryBuffer, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, true);
+	if (KRenderGlobal::HiZBuffer.GetMaxBuffer() && KRenderGlobal::HiZBuffer.GetMaxBuffer()->GetFrameBuffer() && KRenderGlobal::HiZBuffer.GetHiZSampler())
+	{
+		m_BoundHiZBuffer = KRenderGlobal::HiZBuffer.GetMaxBuffer()->GetFrameBuffer();
+		m_BoundHiZSampler = KRenderGlobal::HiZBuffer.GetHiZSampler();
+		m_InstanceCullPipeline->BindSampler(GPUSCENE_BINDING_HIZ, m_BoundHiZBuffer, m_BoundHiZSampler, true);
+	}
+	else
+	{
+		KTextureRef fallbackTex;
+		KSamplerRef fallbackSamp;
+		KRenderGlobal::TextureManager.GetWhiteTexture(fallbackTex);
+		KRenderGlobal::SamplerManager.GetErrorSampler(fallbackSamp);
+		m_BoundHiZBuffer = nullptr;
+		m_BoundHiZSampler = nullptr;
+		if (fallbackTex && fallbackSamp)
+		{
+			m_InstanceCullPipeline->BindSampler(GPUSCENE_BINDING_HIZ, fallbackTex->GetFrameBuffer(), *fallbackSamp, true);
+		}
+	}
 	m_InstanceCullPipeline->BindStorageBuffer(GPUSCENE_BINDING_INSTANCE_CULL_RESULT, m_InstanceCullResultBuffer, COMPUTE_RESOURCE_OUT, true);
 	m_InstanceCullPipeline->BindStorageBuffer(GPUSCENE_BINDING_INDIRECT_DISPATCH_ARGS, m_DispatchArgsBuffer, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, true);
 	m_InstanceCullPipeline->BindStorageBuffer(GPUSCENE_BINDING_MEGA_SHADER_STATE, m_MegaShaderStateBuffer, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, true);
@@ -1109,8 +1209,9 @@ void KGPUScene::InitializePipelines()
 	KRenderGlobal::RenderDevice->CreateComputePipeline(m_GroupScatterPipeline);
 	m_GroupScatterPipeline->BindStorageBuffer(GPUSCENE_BINDING_SCENE_STATE, m_SceneStateBuffer, COMPUTE_RESOURCE_IN, true);
 	m_GroupScatterPipeline->BindStorageBuffer(GPUSCENE_BINDING_INSTANCE_DATA, m_InstanceDataBuffer, COMPUTE_RESOURCE_IN, true);
+	m_GroupScatterPipeline->BindStorageBuffer(GPUSCENE_BINDING_INSTANCE_SELECTED_MESH, m_InstanceSelectedMeshBuffer, COMPUTE_RESOURCE_IN, true);
 	m_GroupScatterPipeline->BindStorageBuffer(GPUSCENE_BINDING_INSTANCE_CULL_RESULT, m_InstanceCullResultBuffer, COMPUTE_RESOURCE_IN, true);
-	m_GroupScatterPipeline->BindStorageBuffer(GPUSCENE_BINDING_MEGA_SHADER_STATE, m_MegaShaderStateBuffer, COMPUTE_RESOURCE_IN, true);
+	m_GroupScatterPipeline->BindStorageBuffer(GPUSCENE_BINDING_MEGA_SHADER_STATE, m_MegaShaderStateBuffer, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, true);
 	m_GroupScatterPipeline->BindStorageBuffer(GPUSCENE_BINDING_GROUP_DATA, m_GroupDataBuffer, COMPUTE_RESOURCE_OUT, true);
 	m_GroupScatterPipeline->Init("gpuscene/group_scatter.comp", m_ComputeBindingEnv, KRenderGlobal::EnableAsyncShaderCompile);
 }
@@ -1173,6 +1274,9 @@ bool KGPUScene::UnInit()
 	m_DataDirtyBits = 0;
 	m_MegaBufferRebuilds = 0;
 	m_SnapshotRevision = 0;
+	m_LastUploadedMaterialRevision = UINT64_MAX;
+	m_MaterialParamsDirty = true;
+	m_InstancesDirty = true;
 	m_HasBasePassDrawArgs = false;
 
 	for (uint32_t i = 0; i < VF_SCENE_COUNT; ++i)
@@ -1188,11 +1292,17 @@ bool KGPUScene::UnInit()
 
 	SAFE_UNINIT(m_SceneStateBuffer);
 	SAFE_UNINIT(m_InstanceDataBuffer);
+	SAFE_UNINIT(m_InstanceLODBuffer);
+	SAFE_UNINIT(m_InstanceSelectedMeshBuffer);
+	SAFE_UNINIT(m_InstanceLODHistoryBuffer);
 	SAFE_UNINIT(m_InstanceMetadataBuffer);
 	SAFE_UNINIT(m_GroupDataBuffer);
 	SAFE_UNINIT(m_DispatchArgsBuffer);
 	SAFE_UNINIT(m_InstanceCullResultBuffer);
 	SAFE_UNINIT(m_MegaShaderStateBuffer);
+	m_BoundHiZBuffer = nullptr;
+	m_BoundHiZSampler = nullptr;
+	m_HasPrevHiZCam = false;
 
 	SAFE_UNINIT(m_InitStatePipeline);
 	SAFE_UNINIT(m_InstanceCullPipeline);
@@ -1232,55 +1342,83 @@ void KGPUScene::RebuildDirtyBuffer()
 	if (m_DataDirtyBits)
 	{
 		++m_SnapshotRevision;
+		m_MaterialParamsDirty = true;
+		m_InstancesDirty = true;
 	}
 	m_DataDirtyBits = 0;
 }
 
-void KGPUScene::UpdateInstanceDataBuffer(KRHICommandList& commandList, const KMeshLODView& lodView)
+void KGPUScene::UpdateInstanceDataBuffer(KRHICommandList& commandList, const KMeshLODView&)
 {
 	if (m_Instances.size() > 0)
 	{
 		assert(m_InstanceDataBuffer->GetBufferSize() >= m_Instances.size() * sizeof(KGPUSceneInstance));
 
+		const bool fullRefresh = m_InstancesDirty;
+
 		size_t instanceIndex = 0;
 		for (const auto& entity : m_Entities)
 		{
 			if (entity->subMeshes.empty()) continue;
-			const auto* levels = lodView.GetLevels(entity->entity->GetID());
 			IKTransformComponent* transform = nullptr;
 			const bool isStatic = entity->entity->GetComponent(CT_TRANSFORM, &transform) && transform->IsStatic();
-			if (entity->isStatic != isStatic)
+			const bool staticChanged = (entity->isStatic != isStatic);
+			if (staticChanged)
 			{
 				entity->isStatic = isStatic;
 				KRenderGlobal::CascadedShadowMap.InvalidateStatic();
 			}
-			for (const auto& subMesh : entity->subMeshes)
+			const glm::mat4 prevTransform = transform ? transform->GetPrevFinal_RenderThread() : entity->prevTransform;
+			const bool needUpdate = entity->transformDirty || staticChanged || fullRefresh ||
+				(prevTransform != entity->prevTransform);
+			entity->prevTransform = prevTransform;
+
+			if (needUpdate)
 			{
-				auto& instance = m_Instances[instanceIndex++];
-				// Transform notifications contain the current pose. The component owns
-				// the previous scene-frame pose, also when a secondary view is rendered.
-				instance.prevTransform = transform ? transform->GetPrevFinal_RenderThread() : entity->prevTransform;
-				instance.transform = entity->transform;
-				instance.boundMin = glm::vec4(entity->worldBound.GetMin(), isStatic ? 1.0f : 0.0f);
-				instance.boundMax = glm::vec4(entity->worldBound.GetMax(), 0);
-				const uint32_t level = levels ? (*levels)[subMesh.slot] : 0;
-				instance.miscs[KGPUSceneInstance::SUBMESH_INDEX] = subMesh.meshIndices[level];
+				for (auto& subMesh : entity->subMeshes)
+				{
+					if (entity->transformDirty)
+					{
+						subMesh.worldBound = subMesh.localBound.IsDefault()
+							? subMesh.localBound.Transform(entity->transform)
+							: entity->worldBound;
+					}
+					auto& instance = m_Instances[instanceIndex++];
+					instance.prevTransform = prevTransform;
+					instance.transform = entity->transform;
+					instance.boundMin = glm::vec4(subMesh.worldBound.GetMin(), isStatic ? 1.0f : 0.0f);
+					instance.boundMax = glm::vec4(subMesh.worldBound.GetMax(), 0);
+					// Keep InstanceData.miscs[SUBMESH_INDEX] at base LOD0 (matches RT BLAS); raster LOD lives in per-frame m_InstanceSelectedMeshBuffer.
+					instance.miscs[KGPUSceneInstance::SUBMESH_INDEX] = subMesh.meshIndices[0];
+				}
+				entity->transformDirty = false;
+			}
+			else
+			{
+				instanceIndex += entity->subMeshes.size();
 			}
 		}
+		m_InstancesDirty = false;
 
-		commandList.UpdateStorageBuffer(m_InstanceDataBuffer, m_Instances.data(), 0, (uint32_t)(m_Instances.size() * sizeof(KGPUSceneInstance)));
+		// m_InstanceDataBuffer is host-visible & per-frame ring-buffered (persistent = false):
+		// writing the full CPU mirror into this frame's dedicated ring slot has zero GPU wait/stall,
+		// zero cross-frame WAR hazard, and prevents stale/uninitialized lazily-allocated ring slots.
+		commandList.UpdateStorageBuffer(m_InstanceDataBuffer, m_Instances.data(), 0,
+			uint64_t(m_Instances.size()) * sizeof(KGPUSceneInstance));
 	}
 }
 
-bool KGPUScene::Execute(KRHICommandList& commandList, IKRenderScene* scene, const KCamera& camera, const KMeshLODView& lodView)
+bool KGPUScene::Execute(KRHICommandList& commandList, IKRenderScene* scene, const KCamera& camera, const KMeshLODView& lodView, bool mainView)
 {
 	if (!KRenderGlobal::EnableGPUScene || scene != m_Scene || m_SubMeshes.empty())
 	{
+		if (mainView) m_HasPrevHiZCam = false;
 		return false;
 	}
 
 	if ((m_DataDirtyBits & (TEXTURE_BINDINGS_DIRTY | MEGA_SHADER_DIRTY)) && !CanRebuildTextureBindings())
 	{
+		if (mainView) m_HasPrevHiZCam = false;
 		return false;
 	}
 
@@ -1291,6 +1429,7 @@ bool KGPUScene::Execute(KRHICommandList& commandList, IKRenderScene* scene, cons
 	uint32_t megaShaderNum = (uint32_t)m_MegaShaders.size();
 	if (megaShaderNum == 0)
 	{
+		if (mainView) m_HasPrevHiZCam = false;
 		return true;
 	}
 	const uint32_t instanceGroups = (static_cast<uint32_t>(m_Instances.size()) + GPUSCENE_GROUP_SIZE - 1) / GPUSCENE_GROUP_SIZE;
@@ -1298,31 +1437,101 @@ bool KGPUScene::Execute(KRHICommandList& commandList, IKRenderScene* scene, cons
 	commandList.BeginDebugMarker("GPUScene", glm::vec4(1));
 
 	{
-		m_SceneStateBuffer->Write(&megaShaderNum, MEMBER_OFFSET(KGPUSceneState, megaShaderNum), sizeof(megaShaderNum));
+		const glm::uvec4 initParams(megaShaderNum, 0u, 0u, 0u);
+		KDynamicConstantBufferUsage initUsage;
+		initUsage.binding = GPUSCENE_BINDING_OBJECT;
+		initUsage.range = sizeof(initParams);
+		KRenderGlobal::DynamicConstantBufferManager.Alloc(&initParams, initUsage);
 
 		uint32_t numDispatch = ((uint32_t)megaShaderNum + GPUSCENE_GROUP_SIZE - 1) / GPUSCENE_GROUP_SIZE;
 
 		commandList.BeginDebugMarker("GPUScene_InitState", glm::vec4(1));
-		commandList.Execute(m_InitStatePipeline, numDispatch, 1, 1, nullptr);
+		commandList.Execute(m_InitStatePipeline, numDispatch, 1, 1, &initUsage);
 		commandList.EndDebugMarker();
 	}
 
 	{
+		// Rebind HiZ sampler via RHI command list if HiZBuffer or its sampler (maxMipmap) changed on Resize.
+		IKFrameBufferPtr hiZFB = (KRenderGlobal::HiZBuffer.GetMaxBuffer())
+			? KRenderGlobal::HiZBuffer.GetMaxBuffer()->GetFrameBuffer()
+			: nullptr;
+		IKSamplerPtr hiZSampler = hiZFB ? KRenderGlobal::HiZBuffer.GetHiZSampler() : nullptr;
+		if (hiZFB && hiZSampler && (hiZFB != m_BoundHiZBuffer || hiZSampler != m_BoundHiZSampler) && m_InstanceCullPipeline)
+		{
+			m_BoundHiZBuffer = hiZFB;
+			m_BoundHiZSampler = hiZSampler;
+			commandList.SetSampler(m_InstanceCullPipeline, GPUSCENE_BINDING_HIZ, m_BoundHiZBuffer, m_BoundHiZSampler);
+		}
+
 		commandList.BeginDebugMarker("GPUScene_InstanceCull", glm::vec4(1));
 		struct
 		{
 			glm::mat4 view;
 			glm::mat4 proj;
 			glm::mat4 viewProj;
+			glm::mat4 prevViewProj;
+			glm::vec4 lodParams;
 			uint32_t instanceCount = 0;
-			uint32_t padding[3] = { 0 };
+			int32_t forcedLOD = -1;
+			float projScaleY = 1.0f;
+			float nearPlane = 0.1f;
+			uint32_t useHiZ = 0;
+			float hizPadNDC = 0.02f;
+			uint32_t isOrtho = 0;
+			uint32_t updateLODHistory = 0;
 		} cameraObjectUsage;
 		static_assert((sizeof(cameraObjectUsage) % 16) == 0, "Size must be a multiple of 16");
+
+		const KCamera* mainCam = KRenderGlobal::Renderer.GetCamera();
+		const KCamera* lodCamera = (mainView && mainCam) ? mainCam : &camera;
 
 		cameraObjectUsage.view = camera.GetViewMatrix();
 		cameraObjectUsage.proj = camera.GetProjectiveMatrix();
 		cameraObjectUsage.viewProj = cameraObjectUsage.proj * cameraObjectUsage.view;
+		cameraObjectUsage.prevViewProj = KRenderGlobal::HiZBuffer.GetViewProjection();
+		cameraObjectUsage.lodParams = glm::vec4(KMeshLODView::LOD_THRESHOLD_0, KMeshLODView::LOD_THRESHOLD_1, KMeshLODView::LOD_HYSTERESIS, 0.0f);
 		cameraObjectUsage.instanceCount = (uint32_t)m_Instances.size();
+		cameraObjectUsage.forcedLOD = KRenderGlobal::StaticMeshLODOverride;
+		cameraObjectUsage.projScaleY = std::abs(lodCamera->GetProjectiveMatrix()[1][1]);
+		cameraObjectUsage.nearPlane = lodCamera->GetNear();
+		cameraObjectUsage.isOrtho = (lodCamera->GetProjectiveMode() == KCamera::PM_ORTHO) ? 1u : 0u;
+		cameraObjectUsage.updateLODHistory = mainView ? 1u : 0u;
+
+		const auto& viewFrame = KRenderGlobal::Renderer.GetViewFrameState();
+		if (mainView)
+		{
+			if (!viewFrame.historyValid || uint32_t(KRenderGlobal::CurrentFrameNum - m_PrevHiZFrameNum) != 1u)
+			{
+				m_HasPrevHiZCam = false;
+			}
+			const glm::vec3 curPos = lodCamera->GetPosition();
+			const glm::vec3 curFwd = lodCamera->GetForward();
+			const float fwdDot = m_HasPrevHiZCam ? glm::clamp(glm::dot(curFwd, m_PrevHiZCamFwd), -1.0f, 1.0f) : 0.0f;
+			const float moveDist = m_HasPrevHiZCam ? glm::length(curPos - m_PrevHiZCamPos) : 0.0f;
+			const float maxHiZMove = std::max(5.0f, lodCamera->GetNear() * 50.0f);
+			const bool hiZReady = (m_BoundHiZBuffer != nullptr) &&
+				(mainCam != nullptr) &&
+				viewFrame.historyValid &&
+				m_HasPrevHiZCam &&
+				(fwdDot >= 0.94f) &&
+				(moveDist <= maxHiZMove) &&
+				KRenderGlobal::HiZBuffer.MatchesPreviousView(mainCam, m_Scene, KRenderGlobal::CurrentFrameNum);
+			cameraObjectUsage.useHiZ = hiZReady ? 1u : 0u;
+			if (hiZReady)
+			{
+				const float angleRad = std::acos(fwdDot);
+				const float transPad = std::min(0.08f, moveDist * 0.01f);
+				cameraObjectUsage.hizPadNDC = std::min(0.16f, 0.015f + angleRad * 1.5f + transPad);
+			}
+			m_PrevHiZCamPos = curPos;
+			m_PrevHiZCamFwd = curFwd;
+			m_PrevHiZFrameNum = KRenderGlobal::CurrentFrameNum;
+			m_HasPrevHiZCam = true;
+		}
+		else
+		{
+			cameraObjectUsage.useHiZ = 0u;
+		}
 
 		KDynamicConstantBufferUsage objectUsage;
 		objectUsage.binding = GPUSCENE_BINDING_OBJECT;
@@ -1374,7 +1583,8 @@ bool KGPUScene::Execute(KRHICommandList& commandList, IKRenderScene* scene, cons
 
 			KRenderGlobal::DynamicConstantBufferManager.Alloc(&megaShaderUsage, objectUsage);
 
-			commandList.Execute(megaShader.calcDrawArgsPipeline, instanceGroups, 1, 1, &objectUsage);
+			const uint32_t drawGroups = KMath::DivideAndRoundUp(megaShader.refCount, uint32_t(GPUSCENE_GROUP_SIZE));
+			commandList.Execute(megaShader.calcDrawArgsPipeline, drawGroups, 1, 1, &objectUsage);
 
 			commandList.EndDebugMarker();
 		}
@@ -1390,6 +1600,16 @@ bool KGPUScene::Execute(KRHICommandList& commandList, IKRenderScene* scene, cons
 
 void KGPUScene::UpdateMaterialParameterBuffers(KRHICommandList& commandList)
 {
+	const uint64_t materialRevision = KRenderGlobal::GetMaterialRevision();
+	if (!m_MaterialParamsDirty && materialRevision == m_LastUploadedMaterialRevision)
+	{
+		return;
+	}
+	// Drain in-flight GPU reads of persistent material parameter buffers before overwriting (only runs on material edit/rebuild).
+	FLUSH_INFLIGHT_RENDER_JOB();
+	m_MaterialParamsDirty = false;
+	m_LastUploadedMaterialRevision = materialRevision;
+
 	for (const MegaShaderItem& megaShader : m_MegaShaders)
 	{
 		std::vector<char> data;
@@ -1524,7 +1744,7 @@ void KGPUScene::AppendBasePassCommands(IKRenderPassPtr renderPass, KRenderComman
 			command.indexDraw = false;
 			command.indirectDraw = true;
 			command.indirectOffset = 0;
-			command.indirectCount = (uint32_t)m_Instances.size();
+			command.indirectCount = megaShader.refCount;
 			commands.push_back(std::move(command));
 		}
 	}
@@ -1574,12 +1794,13 @@ bool KGPUScene::InitializeShadowDrawSet(ShadowDrawSet& drawSet, bool isStatic)
 	};
 	if (!createBuffer(drawSet.sceneState, sizeof(KGPUSceneState), false, "GPUSceneShadowState") ||
 		!createBuffer(drawSet.cullResult, capacity * sizeof(uint32_t), false, "GPUSceneShadowCullResult") ||
-		!createBuffer(drawSet.groupData, capacity * sizeof(uint32_t), false, "GPUSceneShadowGroups") ||
+		!createBuffer(drawSet.groupData, capacity * sizeof(glm::uvec2), false, "GPUSceneShadowGroups") ||
 		!createBuffer(drawSet.megaShaderState, m_MegaShaders.size() * sizeof(KGPUSceneMegaShaderState), false, "GPUSceneShadowMegaShaderState") ||
 		!createBuffer(drawSet.dispatchArgs, sizeof(uint32_t) * 4, true, "GPUSceneShadowDispatchArgs")) return false;
 
 	KRenderGlobal::RenderDevice->CreateComputePipeline(drawSet.initState);
-	drawSet.initState->BindStorageBuffer(GPUSCENE_BINDING_SCENE_STATE, drawSet.sceneState, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, true);
+	drawSet.initState->BindDynamicUniformBuffer(GPUSCENE_BINDING_OBJECT);
+	drawSet.initState->BindStorageBuffer(GPUSCENE_BINDING_SCENE_STATE, drawSet.sceneState, COMPUTE_RESOURCE_OUT, true);
 	drawSet.initState->BindStorageBuffer(GPUSCENE_BINDING_MEGA_SHADER_STATE, drawSet.megaShaderState, COMPUTE_RESOURCE_OUT, true);
 	drawSet.initState->BindStorageBuffer(GPUSCENE_BINDING_INDIRECT_DISPATCH_ARGS, drawSet.dispatchArgs, COMPUTE_RESOURCE_OUT, true);
 	if (!drawSet.initState->Init("gpuscene/init_state.comp", m_ComputeBindingEnv, false)) return false;
@@ -1605,6 +1826,7 @@ bool KGPUScene::InitializeShadowDrawSet(ShadowDrawSet& drawSet, bool isStatic)
 	KRenderGlobal::RenderDevice->CreateComputePipeline(drawSet.groupScatter);
 	drawSet.groupScatter->BindStorageBuffer(GPUSCENE_BINDING_SCENE_STATE, drawSet.sceneState, COMPUTE_RESOURCE_IN, true);
 	drawSet.groupScatter->BindStorageBuffer(GPUSCENE_BINDING_INSTANCE_DATA, m_InstanceDataBuffer, COMPUTE_RESOURCE_IN, true);
+	drawSet.groupScatter->BindStorageBuffer(GPUSCENE_BINDING_INSTANCE_SELECTED_MESH, m_InstanceSelectedMeshBuffer, COMPUTE_RESOURCE_IN, true);
 	drawSet.groupScatter->BindStorageBuffer(GPUSCENE_BINDING_INSTANCE_CULL_RESULT, drawSet.cullResult, COMPUTE_RESOURCE_IN, true);
 	drawSet.groupScatter->BindStorageBuffer(GPUSCENE_BINDING_MEGA_SHADER_STATE, drawSet.megaShaderState, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, true);
 	drawSet.groupScatter->BindStorageBuffer(GPUSCENE_BINDING_GROUP_DATA, drawSet.groupData, COMPUTE_RESOURCE_OUT, true);
@@ -1723,9 +1945,13 @@ void KGPUScene::PrepareShadowCommands(KRHICommandList& commandList, IKRenderPass
 	const uint32_t shaderGroups = KMath::DivideAndRoundUp(shaderCount, uint32_t(GPUSCENE_GROUP_SIZE));
 	const uint32_t instanceCount = static_cast<uint32_t>(m_Instances.size());
 	const uint32_t instanceGroups = KMath::DivideAndRoundUp(instanceCount, uint32_t(GPUSCENE_GROUP_SIZE));
-	drawSet.sceneState->Write(&shaderCount, MEMBER_OFFSET(KGPUSceneState, megaShaderNum), sizeof(shaderCount));
 	commandList.BeginDebugMarker("GPUScene_Shadow_" + std::to_string(key), glm::vec4(1));
-	commandList.Execute(drawSet.initState, shaderGroups, 1, 1, nullptr);
+	const glm::uvec4 initParams(shaderCount, 0u, 0u, 0u);
+	KDynamicConstantBufferUsage initUsage;
+	initUsage.binding = GPUSCENE_BINDING_OBJECT;
+	initUsage.range = sizeof(initParams);
+	KRenderGlobal::DynamicConstantBufferManager.Alloc(&initParams, initUsage);
+	commandList.Execute(drawSet.initState, shaderGroups, 1, 1, &initUsage);
 	auto cull = parameters;
 	cull.instanceCount = instanceCount;
 	cull.isStatic = isStatic ? 1u : 0u;
@@ -1778,13 +2004,14 @@ bool KGPUScene::ReadBasePassTriangles(uint64_t& triangles) const
 	{
 		return false;
 	}
-	std::vector<std::array<uint32_t, 4>> args(m_Instances.size());
+	std::vector<std::array<uint32_t, 4>> args;
 	for (const auto& shader : m_MegaShaders)
 	{
 		if (!shader.darwPipelines[GPUSCENE_RENDER_STAGE_BASEPASS_MAIN])
 		{
 			continue;
 		}
+		args.resize(shader.refCount);
 		const auto& buffer = shader.indirectDrawArgsBuffer;
 		if (!buffer->Read(args.data(), 0, uint64_t(args.size()) * sizeof(args[0])))
 		{

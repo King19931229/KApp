@@ -1,0 +1,161 @@
+#include "sdf/sdfgi_common.h"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D RawTraceInput;
+layout(binding = 1) uniform sampler2D CurrNormalDepth;
+layout(binding = 2) uniform sampler2D PrevHistoryInput;
+layout(binding = 3) uniform sampler2D PrevNormalDepth;
+layout(binding = 4) uniform sampler2D GBuffer1;
+
+layout(std140, binding = 5) uniform CameraInfo
+{
+#include "camera_fields.h"
+} camera;
+
+layout(std140, binding = 6) uniform SDFGIUniformUBO
+{
+	SDFGI_UNIFORM_FIELDS
+} sdfgi;
+
+layout(binding = 7, rgba16f) uniform writeonly image2D HistoryOutput;
+
+void main()
+{
+	ivec2 halfPx = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 halfSize = ivec2(sdfgi.screenAndHalfSize.zw);
+	if (any(greaterThanEqual(halfPx, halfSize)))
+	{
+		return;
+	}
+
+	vec4 currND = texelFetch(CurrNormalDepth, halfPx, 0);
+	float currDepth = currND.w;
+	vec3 currN = currND.xyz;
+	if (!(currDepth >= 0.0 && currDepth < 0.9999) || dot(currN, currN) < 1e-6)
+	{
+		imageStore(HistoryOutput, halfPx, vec4(0.0));
+		return;
+	}
+
+	vec3 currColor = max(texelFetch(RawTraceInput, halfPx, 0).rgb, vec3(0.0));
+	float temporalAlpha = clamp(sdfgi.denoiseConfig.x, 0.02, 1.0);
+	float historyMaxFrames = max(sdfgi.denoiseConfig.y, 1.0);
+	bool historyEnabled = (sdfgi.debugAndSlice.w != 0u) && (temporalAlpha < 0.999);
+
+	if (!historyEnabled)
+	{
+		imageStore(HistoryOutput, halfPx, vec4(currColor, 1.0));
+		return;
+	}
+
+	ivec2 fullSize = ivec2(sdfgi.screenAndHalfSize.xy);
+	ivec2 fullPx = min(halfPx * 2, fullSize - ivec2(1));
+	vec4 gb1 = texelFetch(GBuffer1, fullPx, 0);
+
+	// 3x3 neighborhood moments for variance-based history clamping (prevents ghosting on dynamic light changes).
+	vec3 m1 = vec3(0.0);
+	vec3 m2 = vec3(0.0);
+	float count = 0.0;
+	for (int dy = -1; dy <= 1; ++dy)
+	{
+		for (int dx = -1; dx <= 1; ++dx)
+		{
+			ivec2 np = clamp(halfPx + ivec2(dx, dy), ivec2(0), halfSize - ivec2(1));
+			vec4 nND = texelFetch(CurrNormalDepth, np, 0);
+			if (nND.w >= 0.9999 || dot(nND.xyz, currN) < 0.8)
+			{
+				continue;
+			}
+			float dz = abs(nND.w - currDepth) / max(currDepth, 1e-4);
+			if (dz > 0.08)
+			{
+				continue;
+			}
+			vec3 c = max(texelFetch(RawTraceInput, np, 0).rgb, vec3(0.0));
+			m1 += c;
+			m2 += c * c;
+			count += 1.0;
+		}
+	}
+	vec3 mean = (count > 0.0) ? (m1 / count) : currColor;
+	vec3 variance = (count > 0.0) ? max(m2 / count - mean * mean, vec3(0.0)) : vec3(0.0);
+	vec3 stddev = sqrt(variance);
+	vec3 clampMin = max(mean - stddev * 2.25, vec3(0.0));
+	vec3 clampMax = mean + stddev * 2.25 + vec3(0.02);
+
+	vec2 currUV = (vec2(fullPx) + 0.5) / vec2(fullSize);
+	// RawTrace/History/NormalDepth are in jittered raster space; gb1.xy maps current raster UV to previous raster UV.
+	vec2 motion = (gb1.w > 1.5) ? gb1.xy : vec2(0.0);
+	vec2 prevUV = currUV + motion;
+	float expectedPrevDepth = (gb1.w > 1.5) ? gb1.z : currDepth;
+
+	bool validPrev = (gb1.w > 1.5) &&
+		all(greaterThanEqual(prevUV, vec2(0.0))) &&
+		all(lessThan(prevUV, vec2(1.0))) &&
+		!any(isnan(prevUV));
+
+	vec3 histColor = currColor;
+	float histLen = 0.0;
+
+	if (validPrev)
+	{
+		// Half-res texel k samples full-res pixel 2*k (center at 2*k + 0.5), so exact inverse is (prevUV * fullSize - 0.5) * 0.5.
+		vec2 prevPos = (prevUV * vec2(fullSize) - vec2(0.5)) * 0.5;
+		ivec2 basePrev = ivec2(floor(prevPos));
+		vec2 frac = prevPos - vec2(basePrev);
+
+		vec3 sumHist = vec3(0.0);
+		float sumLen = 0.0;
+		float sumW = 0.0;
+
+		for (int dy = 0; dy <= 1; ++dy)
+		{
+			float wy = (dy == 0) ? (1.0 - frac.y) : frac.y;
+			for (int dx = 0; dx <= 1; ++dx)
+			{
+				ivec2 tapPx = basePrev + ivec2(dx, dy);
+				if (any(lessThan(tapPx, ivec2(0))) || any(greaterThanEqual(tapPx, halfSize)))
+				{
+					continue;
+				}
+				vec4 prevND = texelFetch(PrevNormalDepth, tapPx, 0);
+				if (prevND.w >= 0.9999)
+				{
+					continue;
+				}
+				float normalDot = dot(currN, prevND.xyz);
+				float depthRel = abs(prevND.w - expectedPrevDepth) / max(expectedPrevDepth, 1e-4);
+				if (normalDot < 0.85 || depthRel > 0.05)
+				{
+					continue;
+				}
+				vec4 h = texelFetch(PrevHistoryInput, tapPx, 0);
+				if (h.a <= 0.0 || !SDFGI_IsFinite3(h.rgb))
+				{
+					continue;
+				}
+				float w = wy * ((dx == 0) ? (1.0 - frac.x) : frac.x);
+				sumHist += h.rgb * w;
+				sumLen += h.a * w;
+				sumW += w;
+			}
+		}
+
+		if (sumW > 1e-4)
+		{
+			histColor = clamp(sumHist / sumW, clampMin, clampMax);
+			histLen = sumLen / sumW;
+		}
+	}
+
+	float newHistLen = min(histLen + 1.0, historyMaxFrames);
+	float blend = max(temporalAlpha, 1.0 / newHistLen);
+	vec3 outColor = mix(histColor, currColor, blend);
+	if (!SDFGI_IsFinite3(outColor))
+	{
+		outColor = currColor;
+		newHistLen = 1.0;
+	}
+	imageStore(HistoryOutput, halfPx, vec4(max(outColor, vec3(0.0)), newHistLen));
+}

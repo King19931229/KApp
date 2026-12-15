@@ -17,7 +17,8 @@ KVolumetricFog::KVolumetricFog()
 	, m_Absorption(0.0f)
 	, m_Start(1.0f)
 	, m_Depth(0)
-	, m_Enable(true)
+	, m_Enable(false)
+	, m_ScatteringCleared(false)
 {
 }
 
@@ -126,6 +127,7 @@ void KVolumetricFog::Resize(uint32_t width, uint32_t height)
 	m_ScatteringPass->SetOpColor(0, LO_CLEAR, SO_STORE);
 	m_ScatteringPass->SetClearColor(0, { 0.0f, 0.0f, 0.0f, 1.0f });
 	ASSERT_RESULT(m_ScatteringPass->Init());
+	m_ScatteringCleared = false;
 }
 
 bool KVolumetricFog::Init(uint32_t gridX, uint32_t gridY, uint32_t gridZ, float depth, uint32_t width, uint32_t height, const KCamera* camera)
@@ -189,6 +191,7 @@ bool KVolumetricFog::UnInit()
 	m_CurrentVoxelIndex = 0;
 	m_MainCamera = nullptr;
 	m_PrevData.inited = false;
+	m_ScatteringCleared = false;
 	m_QuadVS.Release();
 	m_ScatteringFS.Release();
 	m_VoxelSampler.Release();
@@ -299,15 +302,21 @@ bool KVolumetricFog::Execute(KRHICommandList& commandList)
 		UpdateVoxel(commandList);
 		commandList.Transition(m_RayMatchResultTarget->GetFrameBuffer(), PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_GENERAL, IMAGE_LAYOUT_GENERAL);
 		UpdateScattering(commandList);
+		m_ScatteringCleared = false;
 	}
 	else
 	{
-		commandList.BeginDebugMarker("Scattering", glm::vec4(0, 1, 1, 0));
-		commandList.BeginRenderPass(m_ScatteringPass, SUBPASS_CONTENTS_INLINE);
-		commandList.SetViewport(m_ScatteringPass->GetViewPort());
-		commandList.EndRenderPass();
-		commandList.Transition(m_ScatteringTarget->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
-		commandList.EndDebugMarker();
+		m_PrevData.inited = false;
+		if (!m_ScatteringCleared)
+		{
+			commandList.BeginDebugMarker("Scattering", glm::vec4(0, 1, 1, 0));
+			commandList.BeginRenderPass(m_ScatteringPass, SUBPASS_CONTENTS_INLINE);
+			commandList.SetViewport(m_ScatteringPass->GetViewPort());
+			commandList.EndRenderPass();
+			commandList.Transition(m_ScatteringTarget->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
+			commandList.EndDebugMarker();
+			m_ScatteringCleared = true;
+		}
 	}
 
 	m_CurrentVoxelIndex ^= 1;

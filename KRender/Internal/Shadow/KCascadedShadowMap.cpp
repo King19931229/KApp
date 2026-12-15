@@ -110,10 +110,14 @@ IKRenderTargetPtr KCascadedShadowMapCasterPass::GetDynamicTarget(uint32_t cascad
 void KCascadedShadowMap::ExecuteCasterUpdate(KRHICommandList& commandList, std::function<IKRenderTargetPtr(uint32_t, bool)> getCascadedTarget,
 	const KMeshLODView* lodView, bool gpuScene)
 {
-	if (m_StaticShouldUpdate)
+	if (m_StaticUpdateMaskThisFrame != 0u)
 	{
 		for (uint32_t cascadedIndex = 0; cascadedIndex < (uint32_t)m_StaticCascadeds.size(); ++cascadedIndex)
 		{
+			if ((m_StaticUpdateMaskThisFrame & (1u << cascadedIndex)) == 0u)
+			{
+				continue;
+			}
 			IKRenderTargetPtr shadowTarget = getCascadedTarget(cascadedIndex, true);
 			IKRenderPassPtr renderPass = m_StaticCascadeds[cascadedIndex].renderPass;
 
@@ -130,7 +134,7 @@ void KCascadedShadowMap::ExecuteCasterUpdate(KRHICommandList& commandList, std::
 			}
 			commandList.BeginDebugMarker("CSM_Static_" + std::to_string(cascadedIndex), glm::vec4(1));
 
-			if (KRenderGlobal::EnableMultithreadRender)
+			if (KRenderGlobal::EnableMultithreadRender && m_Enable)
 				commandList.BeginRenderPass(renderPass, SUBPASS_CONTENTS_SECONDARY, m_DrawStatsStages[0]);
 			else
 				commandList.BeginRenderPass(renderPass, SUBPASS_CONTENTS_INLINE, m_DrawStatsStages[0]);
@@ -143,12 +147,15 @@ void KCascadedShadowMap::ExecuteCasterUpdate(KRHICommandList& commandList, std::
 			commandList.EndRenderPass();
 			commandList.EndDebugMarker();
 
-			commandList.Transition(shadowTarget->GetFrameBuffer(), PIPELINE_STAGE_LATE_FRAGMENT_TESTS, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
+			commandList.Transition(shadowTarget->GetFrameBuffer(), PIPELINE_STAGE_LATE_FRAGMENT_TESTS, PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
+			m_StaticCascadeds[cascadedIndex].dirty = false;
+			m_StaticCascadeds[cascadedIndex].initialized = true;
 		}
-		m_StaticShouldUpdate = false;
+		m_StaticUpdateMaskThisFrame = 0u;
 	}
 
-	// Dynamic object is updated every frame
+	// Dynamic object is updated every frame only when dynamic casters exist
+	if (m_HasDynamicCasters || !m_DynamicCleared)
 	{
 		for (uint32_t cascadedIndex = 0; cascadedIndex < (uint32_t)m_DynamicCascadeds.size(); ++cascadedIndex)
 		{
@@ -161,19 +168,19 @@ void KCascadedShadowMap::ExecuteCasterUpdate(KRHICommandList& commandList, std::
 			ASSERT_RESULT(renderPass->Init());
 
 			KRenderCommandList commands;
-			if (m_Enable && gpuScene)
+			if (m_Enable && m_HasDynamicCasters && gpuScene)
 			{
 				KRenderGlobal::GPUScene.PrepareShadowCommands(commandList, renderPass, cascadedIndex, false,
 					MakeGPUSceneCullParameters(m_DynamicCascadeds[cascadedIndex]), commands);
 			}
 			commandList.BeginDebugMarker("CSM_Dynamic_" + std::to_string(cascadedIndex), glm::vec4(1));
 
-			if (KRenderGlobal::EnableMultithreadRender)
+			if (KRenderGlobal::EnableMultithreadRender && m_Enable && m_HasDynamicCasters)
 				commandList.BeginRenderPass(renderPass, SUBPASS_CONTENTS_SECONDARY, m_DrawStatsStages[1]);
 			else
 				commandList.BeginRenderPass(renderPass, SUBPASS_CONTENTS_INLINE, m_DrawStatsStages[1]);
 
-			if (m_Enable)
+			if (m_Enable && m_HasDynamicCasters)
 			{
 				UpdateRT(commandList, renderPass, cascadedIndex, false, lodView, std::move(commands));
 			}
@@ -181,8 +188,9 @@ void KCascadedShadowMap::ExecuteCasterUpdate(KRHICommandList& commandList, std::
 			commandList.EndRenderPass();
 			commandList.EndDebugMarker();
 
-			commandList.Transition(shadowTarget->GetFrameBuffer(), PIPELINE_STAGE_LATE_FRAGMENT_TESTS, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
+			commandList.Transition(shadowTarget->GetFrameBuffer(), PIPELINE_STAGE_LATE_FRAGMENT_TESTS, PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
 		}
+		m_DynamicCleared = !m_HasDynamicCasters;
 	}
 }
 
@@ -320,6 +328,35 @@ void KCascadedShadowMap::ExecuteMaskUpdate(KRHICommandList& commandList, std::fu
 	static const auto maskStage = KRenderGlobal::Statistics.RegisterDrawStatsStage("CSM_Mask");
 	KScopedDrawStatsStage statsStage(commandList, maskStage);
 
+	if (!m_HasDynamicCasters)
+	{
+		// Fast path: no dynamic shadow casters exist -> evaluate static CSM directly into COMBINE_MASK via its own render pass
+		// (never retargets m_StaticReceiverPass, preventing in-flight VkRenderPass/VkPipeline destruction on caster toggle).
+		IKRenderTargetPtr maskTarget = getMaskTarget(COMBINE_MASK);
+		IKRenderPassPtr renderPass = m_StaticDirectReceiverPass;
+
+		ASSERT_RESULT(maskTarget);
+		renderPass->SetColorAttachment(0, maskTarget->GetFrameBuffer());
+		renderPass->SetClearColor(0, { 1.0f, 1.0f, 1.0f, 1.0f });
+		ASSERT_RESULT(renderPass->Init());
+
+		commandList.BeginDebugMarker("CSM_Static_Mask_Direct", glm::vec4(1.0f));
+		if (m_Enable)
+		{
+			UpdateMask(commandList, true, renderPass);
+		}
+		else
+		{
+			commandList.BeginRenderPass(renderPass, SUBPASS_CONTENTS_INLINE);
+			commandList.SetViewport(renderPass->GetViewPort());
+			commandList.EndRenderPass();
+		}
+		commandList.EndDebugMarker();
+
+		commandList.Transition(maskTarget->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
+		return;
+	}
+
 	// Static mask update
 	{
 		IKRenderTargetPtr maskTarget = getMaskTarget(STATIC_MASK);
@@ -333,7 +370,7 @@ void KCascadedShadowMap::ExecuteMaskUpdate(KRHICommandList& commandList, std::fu
 		commandList.BeginDebugMarker("CSM_Static_Mask", glm::vec4(1.0f));
 		if (m_Enable)
 		{
-			UpdateMask(commandList, true);
+			UpdateMask(commandList, true, renderPass);
 		}
 		else
 		{
@@ -343,7 +380,7 @@ void KCascadedShadowMap::ExecuteMaskUpdate(KRHICommandList& commandList, std::fu
 		}
 		commandList.EndDebugMarker();
 
-		commandList.Transition(maskTarget->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
+		commandList.Transition(maskTarget->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
 	}
 
 	// Dynamic mask update
@@ -359,7 +396,7 @@ void KCascadedShadowMap::ExecuteMaskUpdate(KRHICommandList& commandList, std::fu
 		commandList.BeginDebugMarker("CSM_Dynamic_Mask", glm::vec4(1.0f));
 		if (m_Enable)
 		{
-			UpdateMask(commandList, false);
+			UpdateMask(commandList, false, renderPass);
 		}
 		else
 		{
@@ -369,7 +406,7 @@ void KCascadedShadowMap::ExecuteMaskUpdate(KRHICommandList& commandList, std::fu
 		}
 		commandList.EndDebugMarker();
 
-		commandList.Transition(maskTarget->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
+		commandList.Transition(maskTarget->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
 	}
 
 	// Mask combine
@@ -395,7 +432,7 @@ void KCascadedShadowMap::ExecuteMaskUpdate(KRHICommandList& commandList, std::fu
 		}
 		commandList.EndDebugMarker();
 
-		commandList.Transition(maskTarget->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
+		commandList.Transition(maskTarget->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
 	}
 }
 
@@ -457,7 +494,12 @@ KCascadedShadowMap::KCascadedShadowMap()
 	m_FixToScene(true),
 	m_FixTexel(true),
 	m_MinimizeShadowDraw(true),
-	m_StaticShouldUpdate(true)
+	m_StaticShouldUpdate(true),
+	m_StaticUpdateMaskThisFrame(0u),
+	m_HasDynamicCasters(false),
+	m_DynamicCleared(false),
+	m_LastEffectiveShadowRange(0.0f),
+	m_LastLightForward(0.0f)
 {
 	m_DepthBiasConstant[0] = 0.0f;
 	m_DepthBiasConstant[1] = 0.0f;
@@ -486,13 +528,78 @@ KCascadedShadowMap::~KCascadedShadowMap()
 {
 }
 
+float KCascadedShadowMap::ComputeEffectiveShadowRange(const KAABBBox& sceneBound) const
+{
+	constexpr float DEFAULT_RANGE = 3000.0f;
+	if (!sceneBound.IsDefault() || std::abs(m_ShadowRange - DEFAULT_RANGE) > 1e-2f)
+	{
+		return m_ShadowRange;
+	}
+	const glm::vec3 ext = sceneBound.GetExtend();
+	const float maxExt = std::max(ext.x, std::max(ext.y, ext.z));
+	if (maxExt < 1200.0f)
+	{
+		// Meter-scale / compact scenes: tighten cascades for crisp texels while still covering the scene
+		// from distant overview cameras. Apply power-of-2 bucketing + hysteresis to prevent thrashing at boundaries.
+		const float baseRange = std::min(DEFAULT_RANGE, std::max(80.0f, maxExt * 1.6f));
+		const float distToCenter = m_MainCamera ? glm::length(m_MainCamera->GetPosition() - sceneBound.GetCenter()) : 0.0f;
+		const float needed = distToCenter * 2.5f;
+		if (m_LastEffectiveShadowRange >= baseRange * 0.99f && m_LastEffectiveShadowRange <= DEFAULT_RANGE)
+		{
+			if (needed <= m_LastEffectiveShadowRange && needed >= m_LastEffectiveShadowRange * 0.4f)
+			{
+				return m_LastEffectiveShadowRange;
+			}
+		}
+		if (needed <= baseRange)
+		{
+			return baseRange;
+		}
+		float bucketed = baseRange;
+		while (bucketed < needed && bucketed < DEFAULT_RANGE)
+		{
+			bucketed *= 2.0f;
+		}
+		return std::min(DEFAULT_RANGE, bucketed);
+	}
+	if (maxExt > 6000.0f)
+	{
+		// Large cm-scale outdoor maps (e.g. Inferno.scene): expand range so courtyard & midground stay shadowed.
+		return std::max(DEFAULT_RANGE, std::min(maxExt * 0.6f, 12000.0f));
+	}
+	return DEFAULT_RANGE;
+}
+
+bool KCascadedShadowMap::DetectDynamicCasters() const
+{
+	m_TempEntities.clear();
+	KRenderGlobal::Scene.GetAllEntities(m_TempEntities);
+	for (IKEntity* entity : m_TempEntities)
+	{
+		IKRenderComponent* render = nullptr;
+		IKTransformComponent* transform = nullptr;
+		if (entity && entity->GetComponent(CT_RENDER, &render) && entity->GetComponent(CT_TRANSFORM, &transform))
+		{
+			if (!transform->IsStatic())
+			{
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 void KCascadedShadowMap::UpdateDynamicCascades()
 {
 	ASSERT_RESULT(m_MainCamera);
 
+	KAABBBox sceneBound;
+	KRenderGlobal::Scene.GetSceneObjectBound(sceneBound);
+	const float effectiveRange = ComputeEffectiveShadowRange(sceneBound);
+
 	KCamera adjustCamera = *m_MainCamera;
 	adjustCamera.SetNear(m_MainCamera->GetNear());
-	adjustCamera.SetFar(m_MainCamera->GetNear() + m_ShadowRange);
+	adjustCamera.SetFar(m_MainCamera->GetNear() + effectiveRange);
 
 	const KCamera* mainCamera = &adjustCamera;
 
@@ -509,12 +616,9 @@ void KCascadedShadowMap::UpdateDynamicCascades()
 	float range = maxZ - minZ;
 	float ratio = maxZ / minZ;
 
-	KAABBBox sceneBound;
-	KRenderGlobal::Scene.GetSceneObjectBound(sceneBound);
-
 	if (sceneBound.IsNull())
 	{
-		sceneBound.InitFromHalfExtent(m_MainCamera->GetPosition(), 0.5f * glm::vec3(m_ShadowRange));
+		sceneBound.InitFromHalfExtent(m_MainCamera->GetPosition(), 0.5f * glm::vec3(effectiveRange));
 	}
 
 	const glm::mat4& lightViewMatrix = m_ShadowCamera.GetViewMatrix();
@@ -644,11 +748,11 @@ void KCascadedShadowMap::UpdateDynamicCascades()
 
 		// Record the cascaded lit box for scene clipping
 		KAABBBox litBox;
+		minExtents.z = -far;
 		maxExtents.z = -near;
-		// 这里主要是容错near far都为0的情况
 		if (maxExtents.z < minExtents.z)
 		{
-			minExtents.z = -far;
+			std::swap(minExtents.z, maxExtents.z);
 		}
 		litBox.InitFromMinMax(minExtents, maxExtents);
 		litBox = litBox.Transform(glm::inverse(lightViewMatrix));
@@ -678,36 +782,130 @@ void KCascadedShadowMap::UpdateStaticCascades()
 {
 	ASSERT_RESULT(m_MainCamera);
 
-	size_t numCascaded = m_StaticCascadeds.size();
-	float minCascadedShadowRange = m_ShadowRange / powf(2.0f, (float)(numCascaded - 1));
+	KAABBBox sceneBound;
+	KRenderGlobal::Scene.GetSceneObjectBound(sceneBound);
+	const bool hasSceneBound = sceneBound.IsDefault();
+	const float effectiveRange = ComputeEffectiveShadowRange(sceneBound);
+	const glm::vec3 lightForward = m_ShadowCamera.GetForward();
 
-	glm::vec3 diff = m_MainCamera->GetPosition() - m_StaticCenter;
-	if (std::max(abs(diff.z), std::max(abs(diff.x), abs(diff.y))) > minCascadedShadowRange * 0.5f)
+	bool settingsChanged =
+		(m_Enable != m_LastEnable) ||
+		(m_FixToScene != m_LastFixToScene) ||
+		(m_FixTexel != m_LastFixTexel) ||
+		(m_MinimizeShadowDraw != m_LastMinimizeShadowDraw) ||
+		(std::abs(m_LightSize - m_LastLightSize) > 1e-6f) ||
+		(KRenderGlobal::StaticMeshLODOverride != m_LastLODOverride);
+	for (uint32_t c = 0; !settingsChanged && c < SHADOW_MAP_MAX_CASCADED; ++c)
 	{
-		m_StaticShouldUpdate = true;
+		if (std::abs(m_DepthBiasConstant[c] - m_LastDepthBiasConstant[c]) > 1e-6f ||
+			std::abs(m_DepthBiasSlope[c] - m_LastDepthBiasSlope[c]) > 1e-6f)
+		{
+			settingsChanged = true;
+		}
 	}
 
-	if (!m_StaticShouldUpdate)
+	const bool globalInvalidate = m_StaticShouldUpdate || settingsChanged ||
+		(std::abs(effectiveRange - m_LastEffectiveShadowRange) > 1e-2f) ||
+		(glm::dot(lightForward, m_LastLightForward) < 0.9999f);
+
+	if (globalInvalidate)
+	{
+		m_LastEffectiveShadowRange = effectiveRange;
+		m_LastLightForward = lightForward;
+		m_LastEnable = m_Enable;
+		m_LastFixToScene = m_FixToScene;
+		m_LastFixTexel = m_FixTexel;
+		m_LastMinimizeShadowDraw = m_MinimizeShadowDraw;
+		m_LastLightSize = m_LightSize;
+		m_LastLODOverride = KRenderGlobal::StaticMeshLODOverride;
+		for (uint32_t c = 0; c < SHADOW_MAP_MAX_CASCADED; ++c)
+		{
+			m_LastDepthBiasConstant[c] = m_DepthBiasConstant[c];
+			m_LastDepthBiasSlope[c] = m_DepthBiasSlope[c];
+		}
+		for (Cascade& c : m_StaticCascadeds)
+		{
+			c.dirty = true;
+		}
+		m_StaticShouldUpdate = false;
+	}
+
+	const size_t numCascaded = m_StaticCascadeds.size();
+	const glm::vec3 camPos = m_MainCamera->GetPosition();
+	const glm::vec3 sceneExt = hasSceneBound ? sceneBound.GetExtend() : glm::vec3(0.0f);
+	const float maxSceneExt = std::max(sceneExt.x, std::max(sceneExt.y, sceneExt.z));
+
+	// Determine which cascades need refresh independently; during normal camera motion
+	// time-slice updates to at most 1 cascade per frame so moving never causes a 3-cascade spike.
+	uint32_t updateMask = 0u;
+	bool pickedStaggered = false;
+	for (size_t i = 0; i < numCascaded; ++i)
+	{
+		Cascade& c = m_StaticCascadeds[i];
+		const float areaSize = effectiveRange / powf(2.0f, (float)(numCascaded - 1 - i));
+		const bool enclosesWholeScene = hasSceneBound && (areaSize >= maxSceneExt * 1.05f);
+		const glm::vec3 desiredCenter = enclosesWholeScene ? sceneBound.GetCenter() : camPos;
+
+		if (!c.initialized || globalInvalidate)
+		{
+			c.dirty = true;
+		}
+		else if (m_Enable && enclosesWholeScene)
+		{
+			const glm::vec3 diff = desiredCenter - c.center;
+			if (std::max(abs(diff.z), std::max(abs(diff.x), abs(diff.y))) > areaSize * 0.05f)
+			{
+				c.dirty = true;
+			}
+		}
+		else if (m_Enable)
+		{
+			const glm::vec3 diff = camPos - c.center;
+			if (std::max(abs(diff.z), std::max(abs(diff.x), abs(diff.y))) > areaSize * 0.25f)
+			{
+				c.dirty = true;
+			}
+		}
+
+		if (c.dirty)
+		{
+			if (!c.initialized || globalInvalidate)
+			{
+				updateMask |= (1u << i);
+			}
+			else if (!pickedStaggered)
+			{
+				updateMask |= (1u << i);
+				pickedStaggered = true;
+			}
+		}
+	}
+
+	m_StaticUpdateMaskThisFrame = updateMask;
+	if (updateMask == 0u)
 	{
 		return;
 	}
 
-	m_StaticCenter = m_MainCamera->GetPosition();
-
-	KAABBBox sceneBound;
-	KRenderGlobal::Scene.GetSceneObjectBound(sceneBound);
+	m_StaticCenter = camPos;
 
 	if (sceneBound.IsNull())
 	{
-		sceneBound.InitFromHalfExtent(m_MainCamera->GetPosition(), 0.5f * glm::vec3(m_ShadowRange));
+		sceneBound.InitFromHalfExtent(camPos, 0.5f * glm::vec3(effectiveRange));
 	}
 
 	const glm::mat4& lightViewMatrix = m_ShadowCamera.GetViewMatrix();
 
 	for (size_t i = 0; i < numCascaded; i++)
 	{
+		if ((updateMask & (1u << i)) == 0u)
+		{
+			continue;
+		}
 		Cascade& staticCascaded = m_StaticCascadeds[i];
-		staticCascaded.areaSize = m_ShadowRange / powf(2.0f, (float)(numCascaded - 1 - i));
+		staticCascaded.areaSize = effectiveRange / powf(2.0f, (float)(numCascaded - 1 - i));
+		const bool enclosesWholeScene = hasSceneBound && (staticCascaded.areaSize >= maxSceneExt * 1.05f);
+		staticCascaded.center = enclosesWholeScene ? sceneBound.GetCenter() : camPos;
 
 		float diagonal = 0.0f;
 		if (m_FixToScene)
@@ -715,8 +913,8 @@ void KCascadedShadowMap::UpdateStaticCascades()
 			diagonal = sqrt(3.0f * staticCascaded.areaSize * staticCascaded.areaSize);
 		}
 
-		glm::vec3 maxExtents = m_StaticCenter + 0.5f * glm::vec3(staticCascaded.areaSize);
-		glm::vec3 minExtents = m_StaticCenter - 0.5f * glm::vec3(staticCascaded.areaSize);
+		glm::vec3 maxExtents = staticCascaded.center + 0.5f * glm::vec3(staticCascaded.areaSize);
+		glm::vec3 minExtents = staticCascaded.center - 0.5f * glm::vec3(staticCascaded.areaSize);
 
 		KAABBBox frustumBox;
 		frustumBox.InitFromMinMax(minExtents, maxExtents);
@@ -772,11 +970,11 @@ void KCascadedShadowMap::UpdateStaticCascades()
 
 		// Record the cascaded lit box for scene clipping
 		KAABBBox litBox;
+		minExtents.z = -far;
 		maxExtents.z = -near;
-		// 这里主要是容错near far都为0的情况
 		if (maxExtents.z < minExtents.z)
 		{
-			minExtents.z = -far;
+			std::swap(minExtents.z, maxExtents.z);
 		}
 		litBox.InitFromMinMax(minExtents, maxExtents);
 		litBox = litBox.Transform(glm::inverse(lightViewMatrix));
@@ -1000,6 +1198,7 @@ bool KCascadedShadowMap::Init(const KCamera* camera, uint32_t numCascaded, uint3
 		m_StaticShouldUpdate = true;
 
 		ASSERT_RESULT(KRenderGlobal::RenderDevice->CreateRenderPass(m_StaticReceiverPass));
+		ASSERT_RESULT(KRenderGlobal::RenderDevice->CreateRenderPass(m_StaticDirectReceiverPass));
 		ASSERT_RESULT(KRenderGlobal::RenderDevice->CreateRenderPass(m_DynamicReceiverPass));
 		ASSERT_RESULT(KRenderGlobal::RenderDevice->CreateRenderPass(m_CombineReceiverPass));
 
@@ -1036,6 +1235,7 @@ bool KCascadedShadowMap::UnInit()
 	SAFE_UNINIT(m_CombineReceiverTarget);
 
 	SAFE_UNINIT(m_StaticReceiverPass);
+	SAFE_UNINIT(m_StaticDirectReceiverPass);
 	SAFE_UNINIT(m_DynamicReceiverPass);
 	SAFE_UNINIT(m_CombineReceiverPass);
 
@@ -1057,14 +1257,24 @@ bool KCascadedShadowMap::UnInit()
 	SAFE_UNINIT(m_ReceiverPass);
 
 	m_MainCamera = nullptr;
-	m_StaticLODs.clear();
+	m_TempEntities.clear();
 	m_StaticShouldUpdate = true;
+	m_StaticUpdateMaskThisFrame = 0u;
+	m_HasDynamicCasters = false;
+	m_DynamicCleared = false;
+	m_LastEffectiveShadowRange = 0.0f;
+	m_LastLightForward = glm::vec3(0.0f);
 
 	return true;
 }
 
 bool KCascadedShadowMap::Resize(uint32_t width, uint32_t height)
 {
+	if (m_StaticReceiverPass) m_StaticReceiverPass->UnInit();
+	if (m_StaticDirectReceiverPass) m_StaticDirectReceiverPass->UnInit();
+	if (m_DynamicReceiverPass) m_DynamicReceiverPass->UnInit();
+	if (m_CombineReceiverPass) m_CombineReceiverPass->UnInit();
+
 	SAFE_UNINIT(m_StaticReceiverTarget);
 	SAFE_UNINIT(m_DynamicReceiverTarget);
 	SAFE_UNINIT(m_CombineReceiverTarget);
@@ -1367,9 +1577,8 @@ bool KCascadedShadowMap::UpdateRT(KRHICommandList& commandList, IKRenderPassPtr 
 	return false;
 }
 
-bool KCascadedShadowMap::UpdateMask(KRHICommandList& commandList, bool isStatic)
+bool KCascadedShadowMap::UpdateMask(KRHICommandList& commandList, bool isStatic, IKRenderPassPtr renderPass)
 {
-	IKRenderPassPtr renderPass = isStatic ? m_StaticReceiverPass : m_DynamicReceiverPass;
 	IKPipelinePtr pipeline = isStatic ? m_StaticReceiverPipeline : m_DynamicReceiverPipeline;
 
 	commandList.BeginRenderPass(renderPass, SUBPASS_CONTENTS_INLINE);
@@ -1415,17 +1624,15 @@ bool KCascadedShadowMap::CombineMask(KRHICommandList& commandList)
 
 bool KCascadedShadowMap::UpdateShadowMap(KRHICommandList& commandList, const KMeshLODView& lodView)
 {
-	const auto& staticLODs = lodView.GetStaticLevels();
-	if (m_StaticLODs != staticLODs)
+	m_HasDynamicCasters = DetectDynamicCasters();
+	if (m_HasDynamicCasters)
 	{
-		m_StaticLODs = staticLODs;
-		m_StaticShouldUpdate = true;
+		UpdateDynamicCascades();
 	}
-	UpdateDynamicCascades();
 	UpdateStaticCascades();
 
 	// 更新CBuffer
-	for (ConstantBufferType type : {CBT_DYNAMIC_CASCADED_SHADOW, CBT_STATIC_CASCADED_SHADOW})
+	auto updateShadowUBO = [&](ConstantBufferType type)
 	{
 		size_t numCascaded = (type == CBT_DYNAMIC_CASCADED_SHADOW) ? m_DynamicCascadeds.size() : m_StaticCascadeds.size();
 		Cascade* cascadeds = (type == CBT_DYNAMIC_CASCADED_SHADOW) ? m_DynamicCascadeds.data() : m_StaticCascadeds.data();
@@ -1440,12 +1647,27 @@ bool KCascadedShadowMap::UpdateShadowMap(KRHICommandList& commandList, const KMe
 			CASCADED_SHADOW.LIGHT_VIEW_PROJ[i] = cascadeds[i].viewProjMatrix;
 			CASCADED_SHADOW.LIGHT_INFO[i] = cascadeds[i].viewInfo;
 			CASCADED_SHADOW.SPLIT[i] = cascadeds[i].split;
+			CASCADED_SHADOW.CASCADE_CENTER[i] = glm::vec4(
+				(type == CBT_STATIC_CASCADED_SHADOW) ? cascadeds[i].center : m_MainCamera->GetPosition(), 1.0f);
 		}
 		CASCADED_SHADOW.NUM_CASCADED = (uint32_t)numCascaded;
 		CASCADED_SHADOW.CENTER = center;
 
 		commandList.UpdateUniformBuffer(shadowBuffer, &CASCADED_SHADOW, 0, (uint32_t)sizeof(CASCADED_SHADOW));
+	};
+
+	if (m_HasDynamicCasters)
+	{
+		updateShadowUBO(CBT_DYNAMIC_CASCADED_SHADOW);
 	}
+	else
+	{
+		IKUniformBufferPtr shadowBuffer = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_DYNAMIC_CASCADED_SHADOW);
+		KConstantDefinition::CASCADED_SHADOW emptyDynamic{};
+		emptyDynamic.NUM_CASCADED = 0u;
+		commandList.UpdateUniformBuffer(shadowBuffer, &emptyDynamic, 0, (uint32_t)sizeof(emptyDynamic));
+	}
+	updateShadowUBO(CBT_STATIC_CASCADED_SHADOW);
 
 	return true;
 }

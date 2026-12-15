@@ -31,6 +31,7 @@ uniform DynamicCascadedShadowInfo
 	vec4 frustumPlanes[24];
 	vec4 splitDistance;
 	vec4 center;
+	vec4 cascadeCenter[4];
 	uint cascaded;
 } dynamic_cascaded;
 
@@ -43,6 +44,7 @@ uniform StaticCascadedShadowInfo
 	vec4 frustumPlanes[24];
 	vec4 area;
 	vec4 center;
+	vec4 cascadeCenter[4];
 	uint cascaded;
 } static_cascaded;
 

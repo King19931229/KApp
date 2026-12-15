@@ -11,18 +11,22 @@ layout(binding = BINDING_STATIC_CSM3) uniform sampler2D cascadedStaticShadowSamp
 
 uint CalcStaticCSMIndex(vec3 worldPos)
 {
-	// Get cascade index for the current fragment's view position
-	vec3 offset = worldPos - static_cascaded.center.xyz;
-	uint cascaded = 0;
-	float dis = max(max(abs(offset.x), abs(offset.y)), abs(offset.z));
-	for(uint i = 1; i < min(static_cascaded.cascaded, 4u); ++i)
+	// Select finest cascade whose own center-box encloses worldPos (allows independent per-cascade staggered updates).
+	uint numCascaded = min(static_cascaded.cascaded, 4u);
+	if (numCascaded == 0u)
 	{
-		if(dis > static_cascaded.area[i - 1])
+		return 0u;
+	}
+	for (uint i = 0u; i < numCascaded; ++i)
+	{
+		vec3 offset = worldPos - static_cascaded.cascadeCenter[i].xyz;
+		float dis = max(max(abs(offset.x), abs(offset.y)), abs(offset.z));
+		if (dis <= static_cascaded.area[i])
 		{
-			cascaded = i;
+			return i;
 		}
 	}
-	return cascaded;
+	return numCascaded - 1u;
 }
 
 float CalcStaticCSMShadow(uint cascaded, vec3 worldPos)
@@ -44,6 +48,11 @@ float CalcStaticCSMShadow(uint cascaded, vec3 worldPos)
 
 	// Compute gradient using ddx/ddy before any branching
 	vec2 dz_duv = DepthGradient(uv, z);
+
+	if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || z <= 0.0 || z >= 1.0)
+	{
+		return 1.0;
+	}
 	// Eye-space z from the light's point of view
 	float zEye = -(static_cascaded.light_view[cascaded] * vec4(worldPos, 1.0)).z;
 
@@ -85,6 +94,10 @@ float CalcStaticCSMShadow(uint cascaded, vec3 worldPos)
 
 vec4 CalcStaticCSM(vec3 worldPos)
 {
+	if (static_cascaded.cascaded == 0u)
+	{
+		return vec4(1.0);
+	}
 	vec4 outColor;
 	uint cascaded = CalcStaticCSMIndex(worldPos);
 	float shadow = CalcStaticCSMShadow(cascaded, worldPos);
@@ -111,6 +124,11 @@ float CalcStaticCSMHardShadow(uint cascaded, vec3 worldPos)
 	vec2 uv = shadowCoord.xy;
 	float z = shadowCoord.z;
 
+	if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0 || z <= 0.0 || z >= 1.0)
+	{
+		return 1.0;
+	}
+
 	float shadow = 1.0;
 
 	if(cascaded == 0)
@@ -135,6 +153,10 @@ float CalcStaticCSMHardShadow(uint cascaded, vec3 worldPos)
 
 vec4 CalcStaticCSMHard(vec3 worldPos)
 {
+	if (static_cascaded.cascaded == 0u)
+	{
+		return vec4(1.0);
+	}
 	vec4 outColor;
 	uint cascaded = CalcStaticCSMIndex(worldPos);
 	float shadow = CalcStaticCSMHardShadow(cascaded, worldPos);

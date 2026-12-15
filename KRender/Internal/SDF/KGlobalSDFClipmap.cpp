@@ -232,6 +232,10 @@ void KGlobalSDFClipmap::UnInit()
 	m_TrackedEntities.clear();
 	m_ComponentToEntity.clear();
 	m_PendingEntityDirtyBoxes.clear();
+	m_LastFrameScrollDirtyBoxes.clear();
+	m_LastFrameEntityDirtyBoxes.clear();
+	m_UpdateSequence = 0;
+	m_LastFrameFullRebuild = false;
 
 	m_DebugDrawer.UnInit();
 	m_TraceDebugDrawer.UnInit();
@@ -346,9 +350,10 @@ bool KGlobalSDFClipmap::EnsureStorageBuffer(
 	}
 
 	IKStorageBufferPtr newBuffer;
+	// Use persistent = false so KVulkanBufferManager ring-buffers per-frame host-visible uploads across in-flight frames.
 	if (!KRenderGlobal::RenderDevice->CreateStorageBuffer(newBuffer) ||
 		!newBuffer->InitMemory(newCap * elemSize, nullptr) ||
-		!newBuffer->InitDevice(false, true, true))
+		!newBuffer->InitDevice(false, true, false))
 	{
 		SAFE_UNINIT(newBuffer);
 		return false;
@@ -594,11 +599,29 @@ void KGlobalSDFClipmap::Update(KRHICommandList& commandList, const KCamera* came
 	{
 		m_Grid.Reset(m_Camera->GetPosition());
 		m_NeedFullRebuild = false;
+		m_LastFrameFullRebuild = true;
 	}
 	else
 	{
-		m_Grid.UpdateCamera(m_Camera->GetPosition());
+		// Derive 1-slab per-frame scroll budget from clipmap geometry (minUpdateChange * dim^2) so motion stays flat.
+		const uint64_t dim64 = static_cast<uint64_t>(m_Grid.GetDimension());
+		const uint64_t step64 = (m_Grid.GetLevelCount() > 0u) ? static_cast<uint64_t>(m_Grid.GetLevel(0).minUpdateChange) : 4u;
+		const uint64_t oneSlabVoxels = std::max<uint64_t>(1u, step64 * dim64 * dim64);
+		m_Grid.UpdateCameraBudgeted(m_Camera->GetPosition(), oneSlabVoxels);
+		bool allLevelsFullRebuild = (m_Grid.GetLevelCount() > 0u);
+		for (uint32_t levelIdx = 0; levelIdx < m_Grid.GetLevelCount(); ++levelIdx)
+		{
+			if (!m_Grid.GetLevel(levelIdx).fullRebuild)
+			{
+				allLevelsFullRebuild = false;
+				break;
+			}
+		}
+		m_LastFrameFullRebuild = allLevelsFullRebuild;
 	}
+	m_LastFrameScrollDirtyBoxes.clear();
+	m_LastFrameEntityDirtyBoxes = m_PendingEntityDirtyBoxes;
+	++m_UpdateSequence;
 
 	// Pack all active SDF instances (1 instance per entity; sparse bricks are addressed inside GlobalBrickAtlas).
 	std::vector<ActiveInstanceCPU> activeInstances;
@@ -639,10 +662,18 @@ void KGlobalSDFClipmap::Update(KRHICommandList& commandList, const KCamera* came
 		if (level.fullRebuild)
 		{
 			levelBoxes.push_back(level.logicalBounds);
+			m_LastFrameScrollDirtyBoxes.push_back({ levelIdx, level.logicalBounds });
 		}
 		else
 		{
 			levelBoxes = level.dirtyRegions;
+			for (const KClipmapIntBox& scrollBox : level.dirtyRegions)
+			{
+				if (!scrollBox.IsEmpty())
+				{
+					m_LastFrameScrollDirtyBoxes.push_back({ levelIdx, scrollBox });
+				}
+			}
 			for (const KAABBBox& entityBox : m_PendingEntityDirtyBoxes)
 			{
 				KClipmapIntBox clipped;

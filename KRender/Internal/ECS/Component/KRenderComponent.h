@@ -24,6 +24,9 @@ protected:
 
 	bool m_UseMaterialTexture;
 	bool m_OcclusionVisible;
+	mutable bool m_HasTransparentSubMesh = false;
+	mutable uint64_t m_TransparentCacheRevision = UINT64_MAX;
+	bool m_HasDebugSubMesh = false;
 	std::shared_ptr<void> m_OcclusionLifetime;
 
 	static constexpr const char* msType = "type";
@@ -86,4 +89,6 @@ public:
 	std::weak_ptr<void> GetOcclusionLifetime();
 	inline void SetOcclusionVisible(bool visible) { m_OcclusionVisible = visible; }
 	inline bool IsOcclusionVisible() const { return m_OcclusionVisible; }
+	bool HasTransparentSubMesh() const;
+	inline bool HasDebugSubMesh() const { return m_HasDebugSubMesh; }
 };

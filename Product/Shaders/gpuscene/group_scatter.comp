@@ -2,6 +2,11 @@
 #include "gpuscene_binding.h"
 #include "wave.h"
 
+layout(std430, binding = GPUSCENE_BINDING_INSTANCE_SELECTED_MESH) readonly buffer InstanceSelectedMeshBuffer
+{
+	uint InstanceSelectedMesh[];
+};
+
 layout(local_size_x = GPUSCENE_GROUP_SIZE, local_size_y = 1, local_size_z = 1) in;
 void main()
 {
@@ -10,11 +15,12 @@ void main()
 	{
 		uint instanceIndex = InstanceCullResult[globalIndex];
 		uint megaShaderIndex = InstanceData[instanceIndex].miscs[2];
+		uint meshIndex = InstanceSelectedMesh[instanceIndex];
 
 		uint groupLocalIndex = 0;
 		INTERLOCK_ADD(MegaShaderState[megaShaderIndex].groupWriteNum, 1, groupLocalIndex);
 
 		uint groupWriteOffset = MegaShaderState[megaShaderIndex].groupWriteOffset;
-		GroupData[groupWriteOffset + groupLocalIndex] = instanceIndex;
+		GroupData[groupWriteOffset + groupLocalIndex] = uvec2(instanceIndex, meshIndex);
 	}
 }

@@ -75,8 +75,11 @@ namespace KConstantDefinition
 		glm::vec4 FRUSTUM_PLANES[24] = {};
 		glm::vec4 SPLIT = glm::vec4(0.0f);
 		glm::vec4 CENTER = glm::vec4(0.0f);
+		glm::vec4 CASCADE_CENTER[4] = {};
 		uint32_t NUM_CASCADED = 0;
 	};
+	static_assert(offsetof(CASCADED_SHADOW, CASCADE_CENTER) == 992, "CASCADED_SHADOW CASCADE_CENTER ABI mismatch with public.h");
+	static_assert(offsetof(CASCADED_SHADOW, NUM_CASCADED) == 1056, "CASCADED_SHADOW NUM_CASCADED ABI mismatch with public.h");
 
 	struct VOXEL
 	{

@@ -2,6 +2,7 @@
 #include "KRenderUtil.h"
 #include "Internal/KRenderGlobal.h"
 #include "Internal/KRenderThread.h"
+#include "Internal/ECS/Component/KRenderComponent.h"
 #include "Internal/Gizmo/KCameraCube.h"
 #include "Internal/KConstantGlobal.h"
 #include "KBase/Publish/KHash.h"
@@ -67,6 +68,7 @@ KRenderer::KRenderer()
 	m_MultithreadCount(std::thread::hardware_concurrency()),
 	m_PrevEnableAsyncCompute(false),
 	m_PrevPeelingMethod(-1),
+	m_PrevGIMethod(static_cast<int>(KRenderGlobal::SDF_GI)),
 	m_DisplayCameraCube(true),
 	m_CameraOutdate(true)
 {
@@ -134,6 +136,48 @@ void KRenderer::GPUQueueMiscs::SetThreadNum(uint32_t threadNum)
 	}
 }
 
+void KRenderer::SyncActiveGIMethod()
+{
+	FLUSH_INFLIGHT_RENDER_JOB();
+
+	const KCamera* giCamera = m_MainCamera ? m_MainCamera : m_Camera;
+	const uint32_t width = std::max(1u, KRenderGlobal::GBuffer.GetWidth());
+	const uint32_t height = std::max(1u, KRenderGlobal::GBuffer.GetHeight());
+
+	if (KRenderGlobal::GIMethod == KRenderGlobal::SVO_GI)
+	{
+		if (!KRenderGlobal::Voxilzer.IsInit() && giCamera)
+		{
+			KRenderGlobal::Voxilzer.Init(&KRenderGlobal::Scene, giCamera, 128, width, height);
+		}
+		if (KRenderGlobal::Voxilzer.IsInit())
+		{
+			KRenderGlobal::Voxilzer.GetEnable() = true;
+			KRenderGlobal::Voxilzer.MarkDirty();
+		}
+	}
+	else if (KRenderGlobal::GIMethod == KRenderGlobal::CLIPMAP_GI)
+	{
+		if (!KRenderGlobal::ClipmapVoxilzer.IsInit() && giCamera)
+		{
+			KRenderGlobal::ClipmapVoxilzer.Init(&KRenderGlobal::Scene, giCamera, 64, 7, 32, width, height, 1.0f);
+		}
+		if (KRenderGlobal::ClipmapVoxilzer.IsInit())
+		{
+			KRenderGlobal::ClipmapVoxilzer.GetEnable() = true;
+			KRenderGlobal::ClipmapVoxilzer.MarkDirty();
+		}
+	}
+	else if (KRenderGlobal::GIMethod == KRenderGlobal::SDF_GI)
+	{
+		KRenderGlobal::GlobalSDFClipmap.GetEnable() = true;
+		KRenderGlobal::SDFGI.GetEnable() = true;
+		KRenderGlobal::SDFGI.RequestFullRadianceClear();
+	}
+
+	m_PrevGIMethod = static_cast<int>(KRenderGlobal::GIMethod);
+}
+
 void KRenderer::RemoveUnreferenced()
 {
 	KRenderGlobal::VirtualGeometryManager.RemoveUnreferenced();
@@ -152,6 +196,9 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 	const bool cameraOutdate = m_ViewFrame.resetHistory;
 	const uint64_t materialRevision = KRenderGlobal::GetMaterialRevision();
 
+	IKRenderWindow* window = m_SwapChain->GetWindow();
+	const bool mainView = window == KRenderGlobal::MainWindow;
+
 	if (m_PrevEnableAsyncCompute != KRenderGlobal::EnableAsyncCompute)
 	{
 		FLUSH_INFLIGHT_RENDER_JOB();
@@ -164,6 +211,11 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 		ResetThreadNum(m_MultithreadCount);
 	}
 
+	if (mainView && m_PrevGIMethod != static_cast<int>(KRenderGlobal::GIMethod))
+	{
+		SyncActiveGIMethod();
+	}
+
 	m_RHICommandList.SetImmediate(KRenderGlobal::EnableRHIImmediate);
 	m_RHICommandList.TickRenderDevice();
 
@@ -172,8 +224,6 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 	std::vector<IKEntity*> cullRes;
 	m_Scene->GetVisibleEntities(m_CullCamera, cullRes);
 
-	IKRenderWindow* window = m_SwapChain->GetWindow();
-	const bool mainView = window == KRenderGlobal::MainWindow;
 	auto& view = m_LODViews[window];
 	if (view.scene != m_Scene || view.camera != m_Camera)
 	{
@@ -181,42 +231,33 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 	}
 	view.selection.Update(cullRes, *m_Camera, KRenderGlobal::StaticMeshLODOverride);
 
-	m_RHICommandList.SetCommandBuffer(m_Shadow.pool->Request(CBL_PRIMARY));
+	m_RHICommandList.SetCommandBuffer(m_PreGraphics.pool->Request(CBL_PRIMARY));
 	bool gpuScene = false;
 
 	m_RHICommandList.BeginRecord();
 	{
 		KRenderGlobal::VirtualTextureManager.Update(m_RHICommandList, cullRes, view.selection);
-		gpuScene = KRenderGlobal::GPUScene.Execute(m_RHICommandList, m_Scene, m_CullCamera, view.selection);
-		if (window == KRenderGlobal::MainWindow)
+		gpuScene = KRenderGlobal::GPUScene.Execute(m_RHICommandList, m_Scene, m_CullCamera, view.selection, mainView);
+		if (mainView)
 		{
 			m_MainUsesGPUScene = gpuScene;
 		}
 
 		KRenderGlobal::CascadedShadowMap.UpdateShadowMap(m_RHICommandList, view.selection);
 
-		m_RHICommandList.SetThreadCommandPools(m_Shadow.threadPools);
+		m_RHICommandList.SetThreadCommandPools(m_PreGraphics.threadPools);
 		m_RHICommandList.SetMultiThreadPool(&m_RenderJobExecuteThreadPool);
 
 		KRenderGlobal::CascadedShadowMap.UpdateCasters(m_RHICommandList, view.selection, gpuScene);
-	}
 
-	m_RHICommandList.EndRecord();
-	m_RHICommandList.QueueSubmit(m_Shadow.queue, {}, {}, nullptr);
-	m_RHICommandList.Flush(RHICommandFlush::DispatchToRHIThread);
-
-	m_RHICommandList.SetCommandBuffer(m_PreGraphics.pool->Request(CBL_PRIMARY));
-
-	m_RHICommandList.BeginRecord();
-	{
 		KRenderGlobal::RayTraceManager.Execute(m_RHICommandList);
 
-		if (KRenderGlobal::GIMethod == KRenderGlobal::SVO_GI)
+		if (KRenderGlobal::GIMethod == KRenderGlobal::SVO_GI && KRenderGlobal::Voxilzer.IsInit())
 		{
 			KScopedDrawStatsStage statsStage(m_RHICommandList, giStage);
 			KRenderGlobal::Voxilzer.UpdateVoxel(m_RHICommandList);
 		}
-		if (KRenderGlobal::GIMethod == KRenderGlobal::CLIPMAP_GI)
+		if (KRenderGlobal::GIMethod == KRenderGlobal::CLIPMAP_GI && KRenderGlobal::ClipmapVoxilzer.IsInit())
 		{
 			KScopedDrawStatsStage statsStage(m_RHICommandList, giStage);
 			KRenderGlobal::ClipmapVoxilzer.UpdateVoxel(m_RHICommandList);
@@ -276,12 +317,22 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 	m_RHICommandList.SetCommandBuffer(m_ParallelGraphics.pool->Request(CBL_PRIMARY));
 	m_RHICommandList.BeginRecord();
 	{
-		if (KRenderGlobal::GIMethod == KRenderGlobal::SVO_GI)
+		// Update CSM shadow mask before GI so SDFGI Screen Radiance Injection can read current-frame shadows.
+		KRenderGlobal::CascadedShadowMap.UpdateMask(m_RHICommandList);
+		if (KRenderGlobal::GIMethod == KRenderGlobal::SDF_GI)
+		{
+			if (mainView && KRenderGlobal::SDFGI.IsActive())
+			{
+				KScopedDrawStatsStage statsStage(m_RHICommandList, giStage);
+				KRenderGlobal::SDFGI.Execute(m_RHICommandList, m_Camera, materialRevision);
+			}
+		}
+		else if (KRenderGlobal::GIMethod == KRenderGlobal::SVO_GI && KRenderGlobal::Voxilzer.IsInit())
 		{
 			KScopedDrawStatsStage statsStage(m_RHICommandList, giStage);
 			KRenderGlobal::Voxilzer.UpdateFrame(m_RHICommandList);
 		}
-		if (KRenderGlobal::GIMethod == KRenderGlobal::CLIPMAP_GI)
+		else if (KRenderGlobal::GIMethod == KRenderGlobal::CLIPMAP_GI && KRenderGlobal::ClipmapVoxilzer.IsInit())
 		{
 			KScopedDrawStatsStage statsStage(m_RHICommandList, giStage);
 			KRenderGlobal::ClipmapVoxilzer.UpdateFrame(m_RHICommandList);
@@ -292,7 +343,6 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 			KRenderGlobal::WorldDiffuseGICache.Update(m_RHICommandList, m_Scene, *m_Camera,
 				KRenderGlobal::ScreenSpaceReflection.UsesPrimaryGI(), materialRevision);
 		}
-		KRenderGlobal::CascadedShadowMap.UpdateMask(m_RHICommandList);
 		{
 			KScopedDrawStatsStage statsStage(m_RHICommandList, postProcessStage);
 			KRenderGlobal::VolumetricFog.Execute(m_RHICommandList);
@@ -329,8 +379,21 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 
 		KRenderGlobal::DeferredRenderer.SkyPass(m_RHICommandList);
 		KRenderGlobal::DeferredRenderer.ForwardOpaque(m_RHICommandList, cullRes);
-		KRenderGlobal::DeferredRenderer.CopyOpaqueColor(m_RHICommandList);
-		KRenderGlobal::DeferredRenderer.ForwardTransprant(m_RHICommandList, cullRes);
+		bool hasTransparent = false;
+		for (IKEntity* entity : cullRes)
+		{
+			KRenderComponent* renderComp = nullptr;
+			if (entity && entity->GetComponent(CT_RENDER, &renderComp) && renderComp->HasTransparentSubMesh())
+			{
+				hasTransparent = true;
+				break;
+			}
+		}
+		if (hasTransparent || KRenderGlobal::DeferredRenderer.HasForwardTransparentCallbacks())
+		{
+			KRenderGlobal::DeferredRenderer.CopyOpaqueColor(m_RHICommandList);
+		}
+		KRenderGlobal::DeferredRenderer.ForwardTransprant(m_RHICommandList, cullRes, hasTransparent);
 
 		//
 		bool hdrExecuted = false;
@@ -449,6 +512,11 @@ bool KRenderer::Init(const KRendererInitContext& initContext)
 	{
 		KG_LOGW(LM_RENDER, "Global SDF Clipmap initialization failed.");
 	}
+	else if (!KRenderGlobal::SDFGI.Init(&KRenderGlobal::GlobalSDFClipmap, width, height))
+	{
+		KG_LOGW(LM_RENDER, "SDFGI initialization failed.");
+	}
+	m_PrevGIMethod = static_cast<int>(KRenderGlobal::GIMethod);
 
 	KRenderGlobal::VolumetricFog.Init(64, 64, 128, (camera->GetFar() - camera->GetNear()) * 0.5f, width, height, camera);
 
@@ -490,14 +558,14 @@ bool KRenderer::Init(const KRendererInitContext& initContext)
 	{
 		KRenderGlobal::Scene.GetVirtualGeometryScene()->DebugRender(renderPass, commandList);
 
-		if (KRenderGlobal::GIMethod == KRenderGlobal::SVO_GI)
+		if (KRenderGlobal::GIMethod == KRenderGlobal::SVO_GI && KRenderGlobal::Voxilzer.IsInit())
 		{
 			if (KRenderGlobal::Voxilzer.IsVoxelDrawEnable())
 			{
 				KRenderGlobal::Voxilzer.RenderVoxel(renderPass, commandList);
 			}
 		}
-		if (KRenderGlobal::GIMethod == KRenderGlobal::CLIPMAP_GI)
+		if (KRenderGlobal::GIMethod == KRenderGlobal::CLIPMAP_GI && KRenderGlobal::ClipmapVoxilzer.IsInit())
 		{
 			if (KRenderGlobal::ClipmapVoxilzer.IsVoxelDrawEnable())
 			{
@@ -513,16 +581,20 @@ bool KRenderer::Init(const KRendererInitContext& initContext)
 		{
 			cameraCube->Render(renderPass, commandList);
 		}
-		if (KRenderGlobal::GIMethod == KRenderGlobal::SVO_GI)
+		if (KRenderGlobal::GIMethod == KRenderGlobal::SVO_GI && KRenderGlobal::Voxilzer.IsInit())
 		{
 			KRenderGlobal::Voxilzer.DebugRender(renderPass, commandList);
 			KRenderGlobal::Voxilzer.OctreeRayTestRender(renderPass, commandList);
 		}
-		if (KRenderGlobal::GIMethod == KRenderGlobal::CLIPMAP_GI)
+		if (KRenderGlobal::GIMethod == KRenderGlobal::CLIPMAP_GI && KRenderGlobal::ClipmapVoxilzer.IsInit())
 		{
 			KRenderGlobal::ClipmapVoxilzer.DebugRender(renderPass, commandList);
 		}
 		KRenderGlobal::GlobalSDFClipmap.DebugRender(renderPass, commandList);
+		if (KRenderGlobal::GIMethod == KRenderGlobal::SDF_GI)
+		{
+			KRenderGlobal::SDFGI.DebugRender(renderPass, commandList);
+		}
 		KRenderGlobal::RayTraceManager.DebugRender(renderPass, commandList);
 
 		KRenderGlobal::VirtualTextureManager.FeedbackDebugRender(renderPass, commandList);
@@ -541,6 +613,7 @@ bool KRenderer::Init(const KRendererInitContext& initContext)
 	KRenderGlobal::DeferredRenderer.AddCallFunc(DRS_STATE_FOREGROUND, &m_ForegroundCallFunc);
 
 	m_Camera = camera;
+	m_MainCamera = camera;
 
 	SwitchAsyncCompute(enableAsyncCompute);
 	ResetThreadNum(std::thread::hardware_concurrency());
@@ -552,13 +625,11 @@ bool KRenderer::SwitchAsyncCompute(bool enableAsyncCompute)
 {
 	m_PrevEnableAsyncCompute = enableAsyncCompute;
 
-	m_Shadow.UnInit();
 	m_PreGraphics.UnInit();
 	m_ParallelGraphics.UnInit();
 	m_PostGraphics.UnInit();
 	m_Compute.UnInit();
 
-	m_Shadow.Init(QUEUE_GRAPHICS, 0, m_MultithreadCount, "Shadow");
 	m_PreGraphics.Init(QUEUE_GRAPHICS, 0, m_MultithreadCount, "PreGraphics");
 	m_ParallelGraphics.Init(QUEUE_GRAPHICS, 0, m_MultithreadCount, "ParallelGraphics");
 	m_PostGraphics.Init(QUEUE_GRAPHICS, 0, m_MultithreadCount, "PostGraphics");
@@ -579,7 +650,6 @@ bool KRenderer::ResetThreadNum(uint32_t threadNum)
 
 	m_RenderJobExecuteThreadPool.SetThreadCount(threadNum);
 
-	m_Shadow.SetThreadNum(threadNum);
 	m_PreGraphics.SetThreadNum(threadNum);
 	m_ParallelGraphics.SetThreadNum(threadNum);
 	m_PostGraphics.SetThreadNum(threadNum);
@@ -610,6 +680,7 @@ bool KRenderer::UnInit()
 	KRenderGlobal::WorldDiffuseGICache.UnInit();
 	KRenderGlobal::Voxilzer.UnInit();
 	KRenderGlobal::ClipmapVoxilzer.UnInit();
+	KRenderGlobal::SDFGI.UnInit();
 	KRenderGlobal::GlobalSDFClipmap.UnInit();
 	KRenderGlobal::MeshSDFManager.UnInit();
 	KRenderGlobal::VolumetricFog.UnInit();
@@ -632,11 +703,11 @@ bool KRenderer::UnInit()
 	m_LODViews.clear();
 	m_MainUsesGPUScene = false;
 
-	m_Shadow.UnInit();
 	m_PreGraphics.UnInit();
 	m_ParallelGraphics.UnInit();
 	m_PostGraphics.UnInit();
 	m_Compute.UnInit();
+	m_MainCamera = nullptr;
 
 	SAFE_UNINIT(m_Pass);
 
@@ -743,6 +814,7 @@ void KRenderer::InvalidateTemporalHistory()
 	KRenderGlobal::TemporalAntiAliasing.InvalidateHistory();
 	KRenderGlobal::HDRPostProcess.InvalidateExposureHistory();
 	KRenderGlobal::RTAO.InvalidateHistory();
+	KRenderGlobal::SDFGI.InvalidateTemporalHistory();
 	m_CameraOutdate = true;
 }
 
@@ -779,6 +851,7 @@ bool KRenderer::UpdateCamera()
 		if (mainView)
 		{
 			KRenderGlobal::HDRPostProcess.InvalidateExposureHistory();
+			KRenderGlobal::SDFGI.InvalidateTemporalHistory();
 		}
 		KRenderGlobal::VolumetricFog.InvalidateHistory();
 	}
@@ -831,13 +904,14 @@ void KRenderer::OnSwapChainRecreate(uint32_t width, uint32_t height)
 	KRenderGlobal::DepthOfField.Resize(width, height);
 	KRenderGlobal::HDRPostProcess.Resize(width, height);
 	KRenderGlobal::GlobalSDFClipmap.Resize(width, height);
+	KRenderGlobal::SDFGI.Resize(width, height);
 	KRenderGlobal::DeferredRenderer.Resize(width, height);
 	KRenderGlobal::DeferredRenderer.BindOverlayDepth(KRenderGlobal::TemporalAntiAliasing.GetOverlayDepth());
-	if (KRenderGlobal::GIMethod == KRenderGlobal::SVO_GI)
+	if (KRenderGlobal::Voxilzer.IsInit())
 	{
 		KRenderGlobal::Voxilzer.Resize(width, height);
 	}
-	if (KRenderGlobal::GIMethod == KRenderGlobal::CLIPMAP_GI)
+	if (KRenderGlobal::ClipmapVoxilzer.IsInit())
 	{
 		KRenderGlobal::ClipmapVoxilzer.Resize(width, height);
 	}

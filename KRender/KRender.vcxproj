@@ -59,6 +59,7 @@
     <ClInclude Include="Internal\Asset\KTriangleMesh.h" />
     <ClInclude Include="Internal\SDF\KClipmapGrid.h" />
     <ClInclude Include="Internal\SDF\KGlobalSDFClipmap.h" />
+    <ClInclude Include="Internal\SDF\KSDFGI.h" />
     <ClInclude Include="Internal\SDF\KMeshSDF.h" />
     <ClInclude Include="Internal\SDF\KMeshSDFBaker.h" />
     <ClInclude Include="Internal\SDF\KMeshSDFManager.h" />
@@ -208,6 +209,7 @@
     <ClCompile Include="Internal\Asset\KSubMesh.cpp" />
     <ClCompile Include="Internal\SDF\KClipmapGrid.cpp" />
     <ClCompile Include="Internal\SDF\KGlobalSDFClipmap.cpp" />
+    <ClCompile Include="Internal\SDF\KSDFGI.cpp" />
     <ClCompile Include="Internal\SDF\KMeshSDF.cpp" />
     <ClCompile Include="Internal\SDF\KMeshSDFBaker.cpp" />
     <ClCompile Include="Internal\SDF\KMeshSDFManager.cpp" />

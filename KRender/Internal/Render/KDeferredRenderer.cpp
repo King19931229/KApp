@@ -81,6 +81,11 @@ void KDeferredRenderer::Init(const KCamera* camera, uint32_t width, uint32_t hei
 	KRenderGlobal::ShaderManager.Acquire(ST_FRAGMENT, "shading/draw.frag", m_SceneColorDrawFS, KRenderGlobal::EnableAsyncShaderCompile);
 	
 	renderDevice->CreateRenderTarget(m_FinalTarget);
+	if (renderDevice->CreateRenderTarget(m_EmptyGIMask))
+	{
+		m_EmptyGIMask->InitFromStorage(1, 1, 1, PF_R16G16B16A16_FLOAT);
+		m_EmptyGIMask->GetFrameBuffer()->SetDebugName("EmptyGIMask");
+	}
 
 	RecreateRenderPass(width, height);
 	RecreatePipeline();
@@ -96,6 +101,7 @@ void KDeferredRenderer::UnInit()
 	m_SceneColorDrawFS.Release();
 
 	SAFE_UNINIT(m_FinalTarget);
+	SAFE_UNINIT(m_EmptyGIMask);
 	SAFE_UNINIT(m_LightingPipeline);
 	SAFE_UNINIT(m_LightingHistoryPipeline);
 	SAFE_UNINIT(m_LightingHistoryPass);
@@ -103,6 +109,7 @@ void KDeferredRenderer::UnInit()
 	SAFE_UNINIT(m_DrawProcessResultPipeline);
 	SAFE_UNINIT(m_DrawFinalPipeline);
 	m_BoundProcessResultTarget.reset();
+	m_BoundGIMask.reset();
 
 	SAFE_UNINIT(m_EmptyAORenderPass);
 	SAFE_UNINIT(m_ClearTemporalReactivePass);
@@ -340,18 +347,12 @@ void KDeferredRenderer::RecreatePipeline()
 			KRenderGlobal::GBuffer.GetSampler(),
 			true);
 
-		if (KRenderGlobal::GIMethod == KRenderGlobal::SVO_GI)
+		IKFrameBufferPtr giMaskFB = ResolveActiveGIMask(true);
+		if (giMaskFB)
 		{
+			m_BoundGIMask = giMaskFB;
 			pipeline->SetSampler(SHADER_BINDING_TEXTURE6,
-				KRenderGlobal::Voxilzer.GetFinalMask()->GetFrameBuffer(),
-				KRenderGlobal::GBuffer.GetSampler(),
-				true);
-		}
-
-		if (KRenderGlobal::GIMethod == KRenderGlobal::CLIPMAP_GI)
-		{
-			pipeline->SetSampler(SHADER_BINDING_TEXTURE6,
-				KRenderGlobal::ClipmapVoxilzer.GetFinalMask()->GetFrameBuffer(),
+				giMaskFB,
 				KRenderGlobal::GBuffer.GetSampler(),
 				true);
 		}
@@ -634,6 +635,14 @@ void KDeferredRenderer::ExecuteRenderPass(KRHICommandList& commandList, Deferred
 		PopulateRenderCommand(deferredRenderStage, cullRes, renderCmdList, lodView);
 	}
 
+	if (renderCmdList.empty() &&
+		m_RenderCallFuncs[deferredRenderStage].empty() &&
+		deferredRenderStage != DRS_STAGE_MAIN_BASE_PASS)
+	{
+		commandList.EndDebugMarker();
+		return;
+	}
+
 	bool allowMultithread = GDeferredRenderStageDescription[deferredRenderStage].allowMultithread;
 	if (allowMultithread && KRenderGlobal::EnableMultithreadRender)
 	{
@@ -824,7 +833,7 @@ void KDeferredRenderer::CopyOpaqueColor(KRHICommandList& commandList)
 	}
 }
 
-void KDeferredRenderer::ForwardTransprant(KRHICommandList& commandList, const std::vector<IKEntity*>& cullRes)
+void KDeferredRenderer::ForwardTransprant(KRHICommandList& commandList, const std::vector<IKEntity*>& cullRes, bool hasTransparentEntities)
 {
 	commandList.BeginDebugMarker("ClearTemporalReactive", glm::vec4(1));
 	commandList.BeginRenderPass(m_ClearTemporalReactivePass, SUBPASS_CONTENTS_INLINE);
@@ -833,6 +842,12 @@ void KDeferredRenderer::ForwardTransprant(KRHICommandList& commandList, const st
 		PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
 		IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_COLOR_ATTACHMENT);
 	commandList.EndDebugMarker();
+
+	if (!hasTransparentEntities && m_RenderCallFuncs[DRS_STAGE_FORWARD_TRANSPRANT].empty())
+	{
+		return;
+	}
+
 	if (KRenderGlobal::EnablePeeling)
 	{
 		KScopedDrawStatsStage statsStage(commandList, m_DrawStatsStages[DRS_STAGE_FORWARD_TRANSPRANT]);
@@ -915,7 +930,8 @@ void KDeferredRenderer::DebugObject(KRHICommandList& commandList, const std::vec
 	{
 		KRenderComponent* render = nullptr;
 		KTransformComponent* transform = nullptr;
-		if (entity->GetComponent(CT_RENDER, &render) && entity->GetComponent(CT_TRANSFORM, &transform) &&
+		if (entity->GetComponent(CT_RENDER, &render) && render->HasDebugSubMesh() &&
+			entity->GetComponent(CT_TRANSFORM, &transform) &&
 			(!render->IsUtility() || render->GetUtilityColor().a > 0.0f))
 		{
 			const std::vector<KMaterialSubMeshPtr>& materialSubMeshes = render->GetMaterialSubMeshs();
@@ -980,8 +996,47 @@ void KDeferredRenderer::DebugObject(KRHICommandList& commandList, const std::vec
 	commandList.EndDebugMarker();
 }
 
+IKFrameBufferPtr KDeferredRenderer::ResolveActiveGIMask(bool mainView) const
+{
+	if (KRenderGlobal::GIMethod == KRenderGlobal::SDF_GI)
+	{
+		if (mainView && KRenderGlobal::SDFGI.IsActive() && KRenderGlobal::SDFGI.GetFinalMask())
+		{
+			return KRenderGlobal::SDFGI.GetFinalMask()->GetFrameBuffer();
+		}
+	}
+	else if (KRenderGlobal::GIMethod == KRenderGlobal::SVO_GI)
+	{
+		if (KRenderGlobal::Voxilzer.IsInit() && KRenderGlobal::Voxilzer.GetEnable() && KRenderGlobal::Voxilzer.GetFinalMask())
+		{
+			return KRenderGlobal::Voxilzer.GetFinalMask()->GetFrameBuffer();
+		}
+	}
+	else if (KRenderGlobal::GIMethod == KRenderGlobal::CLIPMAP_GI)
+	{
+		if (KRenderGlobal::ClipmapVoxilzer.IsInit() && KRenderGlobal::ClipmapVoxilzer.GetEnable() && KRenderGlobal::ClipmapVoxilzer.GetFinalMask())
+		{
+			return KRenderGlobal::ClipmapVoxilzer.GetFinalMask()->GetFrameBuffer();
+		}
+	}
+	return m_EmptyGIMask ? m_EmptyGIMask->GetFrameBuffer() : nullptr;
+}
+
 void KDeferredRenderer::DeferredLighting(KRHICommandList& commandList, bool writeReflectionHistory)
 {
+	IKFrameBufferPtr activeGIMask = ResolveActiveGIMask(writeReflectionHistory);
+	if (activeGIMask && activeGIMask != m_BoundGIMask)
+	{
+		m_BoundGIMask = activeGIMask;
+		commandList.AddLowLevelRenderJob([p0 = m_LightingPipeline, p1 = m_LightingHistoryPipeline,
+			target = activeGIMask,
+			sampler = KRenderGlobal::GBuffer.GetSampler()](IKCommandBufferPtr)
+		{
+			if (p0) p0->SetSampler(SHADER_BINDING_TEXTURE6, target, sampler, true);
+			if (p1) p1->SetSampler(SHADER_BINDING_TEXTURE6, target, sampler, true);
+		});
+	}
+
 	commandList.BeginDebugMarker(GDeferredRenderStageDescription[DRS_STAGE_DEFERRED_LIGHTING].debugMarker, glm::vec4(1));
 	IKFrameBufferPtr historyColor;
 	if (writeReflectionHistory)

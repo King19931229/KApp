@@ -91,6 +91,7 @@ protected:
 	float m_Depth;
 
 	bool m_Enable;
+	bool m_ScatteringCleared;
 
 	void InitializePipeline();
 

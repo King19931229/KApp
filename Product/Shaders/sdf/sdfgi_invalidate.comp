@@ -1,0 +1,51 @@
+#include "sdf/sdfgi_common.h"
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(binding = 0, rgba16f) uniform writeonly image3D RadianceVolumes[SDFGI_CLIPMAP_LEVEL_COUNT];
+
+layout(std140, binding = 1) uniform SDFGIInvalidateParams
+{
+	ivec4 logicalMinAndDim;  // xyz = logicalBox.min, w = clipmapDim
+	ivec4 boxExtentAndLevel; // xyz = logicalBox.max - logicalBox.min, w = clipmapLevel
+} params;
+
+void StoreRadianceZero(int level, ivec3 physCoord)
+{
+	if (level == 0) { imageStore(RadianceVolumes[0], physCoord, vec4(0.0)); return; }
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 1
+	if (level == 1) { imageStore(RadianceVolumes[1], physCoord, vec4(0.0)); return; }
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 2
+	if (level == 2) { imageStore(RadianceVolumes[2], physCoord, vec4(0.0)); return; }
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 3
+	if (level == 3) { imageStore(RadianceVolumes[3], physCoord, vec4(0.0)); return; }
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 4
+	if (level == 4) { imageStore(RadianceVolumes[4], physCoord, vec4(0.0)); return; }
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 5
+	if (level == 5) { imageStore(RadianceVolumes[5], physCoord, vec4(0.0)); return; }
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 6
+	if (level == 6) { imageStore(RadianceVolumes[6], physCoord, vec4(0.0)); return; }
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 7
+	if (level == 7) { imageStore(RadianceVolumes[7], physCoord, vec4(0.0)); return; }
+#endif
+}
+
+void main()
+{
+	ivec3 localCoord = ivec3(gl_GlobalInvocationID.xyz);
+	if (any(greaterThanEqual(localCoord, params.boxExtentAndLevel.xyz)))
+	{
+		return;
+	}
+
+	int dim = params.logicalMinAndDim.w;
+	ivec3 logicalCoord = params.logicalMinAndDim.xyz + localCoord;
+	ivec3 physCoord = SDFGI_PositiveMod(logicalCoord, dim);
+	StoreRadianceZero(params.boxExtentAndLevel.w, physCoord);
+}

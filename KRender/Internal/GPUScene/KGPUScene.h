@@ -235,6 +235,9 @@ protected:
 	std::vector<KGPUSceneMaterialRecord> m_MaterialRecords;
 	uint64_t m_MegaBufferRebuilds = 0;
 	uint64_t m_SnapshotRevision = 0;
+	uint64_t m_LastUploadedMaterialRevision = UINT64_MAX;
+	bool m_MaterialParamsDirty = true;
+	bool m_InstancesDirty = true;
 	bool m_HasBasePassDrawArgs = false;
 
 	// Each view owns its compute outputs until its draws have completed.
@@ -256,6 +259,8 @@ protected:
 		KMaterialSubMeshPtr binding;
 		size_t slot = 0;
 		bool hasMegaShader = false;
+		KAABBBox localBound;
+		KAABBBox worldBound;
 		std::array<uint32_t, KSubMesh::LOD_COUNT> meshIndices{};
 		uint32_t materialIndex = UINT32_MAX;
 		uint32_t instanceIndex = UINT32_MAX;
@@ -271,6 +276,7 @@ protected:
 		glm::mat4 prevTransform;
 		glm::mat4 transform;
 		bool isStatic = false;
+		bool transformDirty = true;
 		std::vector<EntitySubMesh> subMeshes;
 	};
 	typedef std::shared_ptr<SceneEntity> SceneEntityPtr;
@@ -292,11 +298,20 @@ protected:
 
 	IKStorageBufferPtr m_SceneStateBuffer;
 	IKStorageBufferPtr m_InstanceDataBuffer;
+	IKStorageBufferPtr m_InstanceLODBuffer;
+	IKStorageBufferPtr m_InstanceSelectedMeshBuffer;
+	IKStorageBufferPtr m_InstanceLODHistoryBuffer;
 	IKStorageBufferPtr m_InstanceMetadataBuffer;
 	IKStorageBufferPtr m_GroupDataBuffer;
 	IKStorageBufferPtr m_DispatchArgsBuffer;
 	IKStorageBufferPtr m_InstanceCullResultBuffer;
 	IKStorageBufferPtr m_MegaShaderStateBuffer;
+	IKFrameBufferPtr m_BoundHiZBuffer;
+	IKSamplerPtr m_BoundHiZSampler;
+	glm::vec3 m_PrevHiZCamPos = glm::vec3(0.0f);
+	glm::vec3 m_PrevHiZCamFwd = glm::vec3(0.0f, 0.0f, -1.0f);
+	uint32_t m_PrevHiZFrameNum = 0;
+	bool m_HasPrevHiZCam = false;
 
 	IKComputePipelinePtr m_InitStatePipeline;
 	IKComputePipelinePtr m_InstanceCullPipeline;
@@ -363,7 +378,7 @@ public:
 	bool Init(IKRenderScene* scene);
 	bool UnInit();
 
-	bool Execute(KRHICommandList& commandList, IKRenderScene* scene, const KCamera& camera, const KMeshLODView& lodView);
+	bool Execute(KRHICommandList& commandList, IKRenderScene* scene, const KCamera& camera, const KMeshLODView& lodView, bool mainView = true);
 
 	void AppendBasePassCommands(IKRenderPassPtr renderPass, KRenderCommandList& commands);
 	void PrepareShadowCommands(KRHICommandList& commandList, IKRenderPassPtr renderPass, uint32_t cascadeIndex, bool isStatic,

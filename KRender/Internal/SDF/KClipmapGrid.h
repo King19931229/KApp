@@ -83,6 +83,10 @@ public:
 	// Scrolls each level in snapped minUpdateChange steps and populates disjoint newly entered dirtyRegions.
 	void UpdateCamera(const glm::vec3& cameraPos);
 
+	// Smooth camera-movement variant: caps total newly entered dirty voxels per frame across all levels
+	// so diagonal motion or multi-level crossings never cause single-frame GPU spikes.
+	void UpdateCameraBudgeted(const glm::vec3& cameraPos, uint64_t maxScrollVoxelsPerFrame = 65536u);
+
 	// Clips an expanded world AABB into a half-open logical voxel box resident in the specified level.
 	bool ClipWorldBoxToLevel(uint32_t level, const KAABBBox& worldBox, float expandWorldMargin, KClipmapIntBox& outBox) const;
 

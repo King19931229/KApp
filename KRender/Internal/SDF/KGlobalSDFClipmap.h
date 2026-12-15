@@ -87,10 +87,19 @@ public:
 	float& GetTraceMinStepScale() { return m_TraceMinStepScale; }
 
 	// Live telemetry
+	struct DirtyBoxRecord
+	{
+		uint32_t level = 0;
+		KClipmapIntBox logicalBox;
+	};
 	uint32_t GetActiveInstanceCount() const { return m_ActiveInstanceCount; }
 	uint32_t GetLastFrameDirtyRegions() const { return m_LastFrameDirtyRegions; }
 	uint64_t GetLastFrameDirtyVoxels() const { return m_LastFrameDirtyVoxels; }
 	uint64_t GetTotalGPUMemoryBytes() const { return m_TotalGPUMemoryBytes; }
+	bool WasLastFrameFullRebuild() const { return m_LastFrameFullRebuild; }
+	const std::vector<DirtyBoxRecord>& GetLastFrameScrollDirtyBoxes() const { return m_LastFrameScrollDirtyBoxes; }
+	const std::vector<KAABBBox>& GetLastFrameEntityDirtyBoxes() const { return m_LastFrameEntityDirtyBoxes; }
+	uint64_t GetUpdateSequence() const { return m_UpdateSequence; }
 
 private:
 	struct TrackedEntity
@@ -161,6 +170,10 @@ private:
 	std::unordered_map<IKEntity*, TrackedEntity> m_TrackedEntities;
 	std::unordered_map<IKRenderComponent*, IKEntity*> m_ComponentToEntity;
 	std::vector<KAABBBox> m_PendingEntityDirtyBoxes;
+	std::vector<DirtyBoxRecord> m_LastFrameScrollDirtyBoxes;
+	std::vector<KAABBBox> m_LastFrameEntityDirtyBoxes;
+	uint64_t m_UpdateSequence = 0;
+	bool m_LastFrameFullRebuild = false;
 
 	uint64_t m_BoundMeshSDFRevision = 0;
 	uint64_t m_TotalGPUMemoryBytes = 0;

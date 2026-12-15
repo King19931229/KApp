@@ -110,6 +110,7 @@ protected:
 	IKPipelinePtr m_CombineReceiverPipeline;
 
 	IKRenderPassPtr m_StaticReceiverPass;
+	IKRenderPassPtr m_StaticDirectReceiverPass;
 	IKRenderPassPtr m_DynamicReceiverPass;
 	IKRenderPassPtr m_CombineReceiverPass;
 
@@ -120,24 +121,27 @@ protected:
 	struct Cascade
 	{
 		// resolution
-		uint32_t shadowSize;
+		uint32_t shadowSize = 0;
 		// matrix
-		glm::mat4 viewMatrix;
-		glm::mat4 viewProjMatrix;
-		glm::vec4 viewInfo;
+		glm::mat4 viewMatrix = glm::mat4(1.0f);
+		glm::mat4 viewProjMatrix = glm::mat4(0.0f);
+		glm::vec4 viewInfo = glm::vec4(0.0f);
 		// scene clipping
 		KAABBBox frustumBox;
 		KAABBBox litBox;
-		glm::vec4 clipPlanes[6];
+		glm::vec4 clipPlanes[6] = {};
 		// renderPass
 		IKRenderPassPtr renderPass;
 		IKRenderTargetPtr rendertarget;
 		// debug
-		glm::mat4 debugClip;
+		glm::mat4 debugClip = glm::mat4(1.0f);
 		IKPipelinePtr debugPipeline;
 		// parameters		
-		float split;
-		float areaSize;
+		float split = 0.0f;
+		float areaSize = 0.0f;
+		glm::vec3 center = glm::vec3(0.0f);
+		bool dirty = true;
+		bool initialized = false;
 	};
 	std::vector<Cascade> m_StaticCascadeds;
 	std::vector<Cascade> m_DynamicCascadeds;
@@ -169,8 +173,24 @@ protected:
 	bool m_MinimizeShadowDraw;
 
 	bool m_StaticShouldUpdate;
-	KMeshLODView::StaticLODSelection m_StaticLODs;
+	uint32_t m_StaticUpdateMaskThisFrame;
+	bool m_HasDynamicCasters;
+	bool m_DynamicCleared;
+	float m_LastEffectiveShadowRange;
+	glm::vec3 m_LastLightForward;
+	bool m_LastEnable = true;
+	bool m_LastFixToScene = true;
+	bool m_LastFixTexel = true;
+	bool m_LastMinimizeShadowDraw = true;
+	float m_LastLightSize = 0.01f;
+	int32_t m_LastLODOverride = -1;
+	float m_LastDepthBiasConstant[SHADOW_MAP_MAX_CASCADED] = {};
+	float m_LastDepthBiasSlope[SHADOW_MAP_MAX_CASCADED] = {};
+	mutable std::vector<IKEntity*> m_TempEntities;
 	EntityObserverFunc m_OnSceneChanged;
+
+	float ComputeEffectiveShadowRange(const KAABBBox& sceneBound) const;
+	bool DetectDynamicCasters() const;
 
 	void UpdateDynamicCascades();
 	void UpdateStaticCascades();
@@ -188,7 +208,7 @@ protected:
 
 	bool UpdateRT(KRHICommandList& commandList, IKRenderPassPtr renderPass, uint32_t cascadedIndex, bool isStatic,
 		const KMeshLODView* lodView, KRenderCommandList&& renderCmdList);
-	bool UpdateMask(KRHICommandList& commandList, bool isStatic);
+	bool UpdateMask(KRHICommandList& commandList, bool isStatic, IKRenderPassPtr renderPass);
 	bool CombineMask(KRHICommandList& commandList);
 
 	void ExecuteCasterUpdate(KRHICommandList& commandList, std::function<IKRenderTargetPtr(uint32_t, bool)> getCascadedTarget,

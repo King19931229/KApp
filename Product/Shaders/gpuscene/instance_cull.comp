@@ -9,8 +9,96 @@ uniform Camera_DYN_UNIFORM
 	mat4 view;
 	mat4 proj;
 	mat4 viewProj;
+	mat4 prevViewProj;
+	vec4 lodParams; // x = t0, y = t1, z = hysteresis, w = reserved
 	uint instanceCount;
+	int forcedLOD;
+	float projScaleY;
+	float nearPlane;
+	uint useHiZ;
+	float hizPadNDC;
+	uint isOrtho;
+	uint updateLODHistory;
 } camera;
+
+layout(std430, binding = GPUSCENE_BINDING_INSTANCE_LOD) readonly buffer InstanceLODBuffer
+{
+	uvec4 InstanceLOD[];
+};
+
+layout(std430, binding = GPUSCENE_BINDING_INSTANCE_SELECTED_MESH) writeonly buffer InstanceSelectedMeshBuffer
+{
+	uint InstanceSelectedMesh[];
+};
+
+layout(std430, binding = GPUSCENE_BINDING_INSTANCE_LOD_HISTORY) buffer InstanceLODHistoryBuffer
+{
+	uint InstanceLODHistory[];
+};
+
+layout(binding = GPUSCENE_BINDING_HIZ) uniform sampler2D hiZTex;
+#include "hiz/hiz_culling.h"
+
+float ComputeProjectedHeight(vec3 center, vec3 halfExt, mat4 modelView, float projScaleY, float nearPlane, bool isOrtho)
+{
+	vec3 viewCenter = (modelView * vec4(center, 1.0)).xyz;
+	float viewHalfY =
+		abs(modelView[0][1]) * halfExt.x +
+		abs(modelView[1][1]) * halfExt.y +
+		abs(modelView[2][1]) * halfExt.z;
+	float viewHalfZ =
+		abs(modelView[0][2]) * halfExt.x +
+		abs(modelView[1][2]) * halfExt.y +
+		abs(modelView[2][2]) * halfExt.z;
+
+	if (isOrtho)
+	{
+		return projScaleY * viewHalfY;
+	}
+
+	float closestZ = viewCenter.z + viewHalfZ;
+	float farthestZ = viewCenter.z - viewHalfZ;
+	// Objects straddling the near plane use highest LOD; objects completely behind camera use mirrored depth
+	// so distant behind-camera shadow casters are not forced to LOD0.
+	if (closestZ >= -nearPlane && farthestZ < -nearPlane)
+	{
+		return 1e9;
+	}
+	float minDepth;
+	float maxDepth;
+	if (farthestZ >= -nearPlane)
+	{
+		minDepth = max(nearPlane, abs(viewCenter.z) - viewHalfZ);
+		maxDepth = max(minDepth, abs(viewCenter.z) + viewHalfZ);
+	}
+	else
+	{
+		minDepth = -closestZ;
+		maxDepth = -farthestZ;
+	}
+	float yTop = viewCenter.y + viewHalfY;
+	float yBot = viewCenter.y - viewHalfY;
+	float ndcTop = projScaleY * (yTop / ((yTop >= 0.0) ? minDepth : maxDepth));
+	float ndcBot = projScaleY * (yBot / ((yBot <= 0.0) ? minDepth : maxDepth));
+	return abs(ndcTop - ndcBot) * 0.5;
+}
+
+uint SelectLODLevel(float height, uint prevLevel, vec3 lodParams)
+{
+	float t0 = lodParams.x;
+	float t1 = lodParams.y;
+	float hyst = lodParams.z;
+	if (prevLevel >= 3u)
+	{
+		return (height >= t0) ? 0u : ((height >= t1) ? 1u : 2u);
+	}
+	uint level = prevLevel;
+	if (level == 2u && height >= t1 * (1.0 + hyst)) level = 1u;
+	if (level == 1u && height >= t0 * (1.0 + hyst)) level = 0u;
+	if (level == 0u && height < t0 * (1.0 - hyst)) level = 1u;
+	if (level == 1u && height < t1 * (1.0 - hyst)) level = 2u;
+	return level;
+}
 
 layout(local_size_x = GPUSCENE_GROUP_SIZE, local_size_y = 1, local_size_z = 1) in;
 void main()
@@ -22,15 +110,64 @@ void main()
 	uint megaShaderIndex = InstanceData[instanceIndex].miscs[2];
 	if (megaShaderIndex == GPUSCENE_INVALID_ID) return;
 
-	uint meshIndex = InstanceData[instanceIndex].miscs[1];
-
-	vec4 boundCenter = MeshState[meshIndex].boundCenter;
-	vec4 boundHalfExtend = MeshState[meshIndex].boundHalfExtend;
+	uvec4 lodInfo = InstanceLOD[instanceIndex];
+	uint baseMeshIndex = lodInfo.x;
+	vec4 boundCenter = MeshState[baseMeshIndex].boundCenter;
+	vec4 boundHalfExtend = MeshState[baseMeshIndex].boundHalfExtend;
 
 	mat4 localToWorld = InstanceData[instanceIndex].transform;
 	mat4 worldToClip = camera.viewProj;
 
+	// GPU-driven LOD selection writes into a per-frame ring-buffered SelectedMesh buffer (zero WAR hazard across in-flight frames).
+	uint selectedMeshIndex = baseMeshIndex;
+	if (lodInfo.w != 0u)
+	{
+		uint chosenLevel = 0u;
+		if (camera.forcedLOD >= 0)
+		{
+			chosenLevel = min(uint(camera.forcedLOD), 2u);
+		}
+		else if (boundHalfExtend.w < 0.5)
+		{
+			chosenLevel = 0u;
+		}
+		else
+		{
+			uint prevLevel = (camera.updateLODHistory != 0u) ? InstanceLODHistory[instanceIndex] : 3u;
+			mat4 modelView = camera.view * localToWorld;
+			float h = ComputeProjectedHeight(boundCenter.xyz, boundHalfExtend.xyz, modelView, camera.projScaleY, camera.nearPlane, camera.isOrtho != 0u);
+			chosenLevel = SelectLODLevel(h, prevLevel, camera.lodParams.xyz);
+		}
+		if (camera.updateLODHistory != 0u)
+		{
+			InstanceLODHistory[instanceIndex] = (camera.forcedLOD >= 0) ? 3u : chosenLevel;
+		}
+		selectedMeshIndex = (chosenLevel == 0u) ? lodInfo.x : ((chosenLevel == 1u) ? lodInfo.y : lodInfo.z);
+	}
+	InstanceSelectedMesh[instanceIndex] = selectedMeshIndex;
+
 	FrustumCullData cullData = BoxCullFrustumGeneral(boundCenter.xyz, boundHalfExtend.xyz, localToWorld, worldToClip, true, false);
+
+	// Conservative previous-frame HiZ occlusion culling for static instances only (dynamic instances always pass to avoid disocclusion pop-in).
+	bool isStatic = InstanceData[instanceIndex].boundMin.w > 0.5;
+	if (cullData.bIsVisible && isStatic && camera.useHiZ != 0u)
+	{
+		FrustumCullData prevCull = BoxCullFrustumGeneral(
+			boundCenter.xyz, boundHalfExtend.xyz,
+			InstanceData[instanceIndex].prevTransform, camera.prevViewProj, true, false);
+		if (prevCull.bIsVisible && !prevCull.bCrossesNearPlane &&
+			prevCull.rectMin.x > -0.95 && prevCull.rectMax.x < 0.95 &&
+			prevCull.rectMin.y > -0.95 && prevCull.rectMax.y < 0.95)
+		{
+			vec2 pad = vec2(camera.hizPadNDC);
+			prevCull.rectMin.xy = max(prevCull.rectMin.xy - pad, vec2(-1.0));
+			prevCull.rectMax.xy = min(prevCull.rectMax.xy + pad, vec2(1.0));
+			ivec2 hzbSize = textureSize(hiZTex, 0);
+			ScreenRect rect = GetScreenRect(ivec4(0, 0, hzbSize * 2), prevCull, 4);
+			rect.depth = max(0.0, rect.depth - 1e-4);
+			cullData.bIsVisible = IsVisibleHZB(rect, hzbSize, true);
+		}
+	}
 
 	if (cullData.bIsVisible)
 	{

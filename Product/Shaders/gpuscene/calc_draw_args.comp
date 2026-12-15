@@ -18,8 +18,8 @@ void main()
 	uint globalIndex = gl_GlobalInvocationID.x;
 	if (globalIndex < groupNum)
 	{
-		uint instanceIndex = GroupData[groupOffset + globalIndex];
-		uint meshIndex = InstanceData[instanceIndex].miscs[1];
+		uvec2 groupItem = GroupData[groupOffset + globalIndex];
+		uint meshIndex = groupItem.y;
 
 		uint indexCount = MeshState[meshIndex].miscs[0];
 

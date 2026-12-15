@@ -35,7 +35,7 @@ layout(std430, binding = BINDING_INSTANCE_DATA) readonly buffer InstanceDataPack
 layout(std430, binding = BINDING_MATERIAL_PARAMETER) readonly buffer MaterialParameterPackBuffer { float MaterialParameterData[]; };
 layout(std430, binding = BINDING_MATERIAL_TEXTURE_BINDING) readonly buffer MaterialTextureBindingPackBuffer { MaterialTextureBindingStruct MaterialTextureBinding[]; };
 
-layout(std430, binding = BINDING_DRAWING_GROUP) readonly buffer DrawingGruopPackBuffer { uint DrawingGruop[]; };
+layout(std430, binding = BINDING_DRAWING_GROUP) readonly buffer DrawingGruopPackBuffer { uvec2 DrawingGruop[]; };
 
 layout(std430, binding = BINDING_MEGA_SHADER_STATE) readonly buffer MegaShaderStateBuffer { MegaShaderStateStruct MegaShaderState[]; };
 
@@ -49,9 +49,10 @@ uniform Object_DYN_UNIFORM
 } gpuscene;
 
 uint groupIndex = gl_InstanceIndex < MegaShaderState[gpuscene.megaShaderIndex].instanceCount ? (MegaShaderState[gpuscene.megaShaderIndex].groupWriteOffset + gl_InstanceIndex) : 0;
-uint instanceIndex = DrawingGruop[groupIndex];
+uvec2 groupItem = DrawingGruop[groupIndex];
+uint instanceIndex = groupItem.x;
 
-uint meshIndex = InstanceData[instanceIndex].miscs[1];
+uint meshIndex = groupItem.y;
 uint shaderIndex = InstanceData[instanceIndex].miscs[2];
 uint darwIndex = InstanceData[instanceIndex].miscs[3];
 

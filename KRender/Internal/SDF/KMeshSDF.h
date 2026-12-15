@@ -1,7 +1,10 @@
 #pragma once
 #include "KBase/Interface/IKAssetLoader.h"
 #include "glm/glm.hpp"
+#include <atomic>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -83,6 +86,36 @@ struct KMeshSDFData
 
 	static uint16_t FloatToHalf(float value);
 	static float HalfToFloat(uint16_t bits);
+};
+
+// Thread-safe holder shared between KMesh and background async SDF baker jobs.
+struct KMeshSDFSlot
+{
+	mutable std::mutex mutex;
+	std::shared_ptr<KMeshSDFData> data;
+	std::atomic<bool> cancelled{ false };
+
+	std::shared_ptr<KMeshSDFData> Load() const
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		return data;
+	}
+
+	void Store(std::shared_ptr<KMeshSDFData> newData)
+	{
+		std::lock_guard<std::mutex> lock(mutex);
+		if (!cancelled.load(std::memory_order_acquire))
+		{
+			data = std::move(newData);
+		}
+	}
+
+	void CancelAndClear()
+	{
+		cancelled.store(true, std::memory_order_release);
+		std::lock_guard<std::mutex> lock(mutex);
+		data.reset();
+	}
 };
 
 namespace KMeshSDFCache

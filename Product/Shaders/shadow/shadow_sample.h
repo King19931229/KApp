@@ -75,7 +75,7 @@ float BiasedZ(float z0, vec2 dzDuv, vec2 offset)
 float BorderDepthTexture(sampler2D tex, vec2 uv)
 {
 	return ((uv.x <= 1.0) && (uv.y <= 1.0) &&
-	 (uv.x >= 0.0) && (uv.y >= 0.0)) ? textureLod(tex, uv, 0.0).x : 0.0;
+	 (uv.x >= 0.0) && (uv.y >= 0.0)) ? textureLod(tex, uv, 0.0).x : 1.0;
 }
 
 float BorderPCFTexture(sampler2D tex, vec3 uvz)
@@ -84,7 +84,7 @@ float BorderPCFTexture(sampler2D tex, vec3 uvz)
 	{
 		return textureLod(tex, uvz.xy, 0).x <= uvz.z ? 1.0 : 0.0; 
 	}
-	return ((uvz.z <= 1.0) ? 1.0 : 0.0);
+	return 0.0;
 }
 
 // Returns average blocker depth in the search region, as well as the number of found blockers.

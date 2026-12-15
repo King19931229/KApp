@@ -1,0 +1,276 @@
+#define SDF_QUERY_SAMPLER_BINDING 0
+#define SDF_QUERY_UBO_BINDING 1
+
+#include "sdf/sdf_query.h"
+#include "sdf/sdfgi_common.h"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 2) uniform sampler3D RadianceVolumes[SDFGI_CLIPMAP_LEVEL_COUNT];
+
+layout(std140, binding = 3) uniform SDFGIUniformUBO
+{
+	SDFGI_UNIFORM_FIELDS
+} sdfgi;
+
+layout(binding = 4) uniform sampler2D GBuffer0;
+layout(binding = 5) uniform samplerCube DiffuseIrradiance;
+
+layout(std140, binding = 6) uniform CameraInfo
+{
+#include "camera_fields.h"
+} camera;
+
+layout(binding = 7, rgba16f) uniform writeonly image2D RawTraceOutput;
+layout(binding = 8, rgba16f) uniform writeonly image2D CurrNormalDepthOutput;
+
+#include "shading/gbuffer.h"
+
+#ifndef CUBEMAP_UVW
+#define CUBEMAP_UVW(uvw) vec3(-uvw.x, -uvw.y, -uvw.z)
+#endif
+
+vec4 FetchRadianceTexel(uint level, ivec3 physCoord)
+{
+	if (level == 0u) return texelFetch(RadianceVolumes[0], physCoord, 0);
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 1
+	if (level == 1u) return texelFetch(RadianceVolumes[1], physCoord, 0);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 2
+	if (level == 2u) return texelFetch(RadianceVolumes[2], physCoord, 0);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 3
+	if (level == 3u) return texelFetch(RadianceVolumes[3], physCoord, 0);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 4
+	if (level == 4u) return texelFetch(RadianceVolumes[4], physCoord, 0);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 5
+	if (level == 5u) return texelFetch(RadianceVolumes[5], physCoord, 0);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 6
+	if (level == 6u) return texelFetch(RadianceVolumes[6], physCoord, 0);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 7
+	if (level == 7u) return texelFetch(RadianceVolumes[7], physCoord, 0);
+#endif
+	return vec4(0.0);
+}
+
+vec4 SampleRadianceVolumeLinear(uint level, vec3 uvw)
+{
+	if (level == 0u) return textureLod(RadianceVolumes[0], uvw, 0.0);
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 1
+	if (level == 1u) return textureLod(RadianceVolumes[1], uvw, 0.0);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 2
+	if (level == 2u) return textureLod(RadianceVolumes[2], uvw, 0.0);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 3
+	if (level == 3u) return textureLod(RadianceVolumes[3], uvw, 0.0);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 4
+	if (level == 4u) return textureLod(RadianceVolumes[4], uvw, 0.0);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 5
+	if (level == 5u) return textureLod(RadianceVolumes[5], uvw, 0.0);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 6
+	if (level == 6u) return textureLod(RadianceVolumes[6], uvw, 0.0);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 7
+	if (level == 7u) return textureLod(RadianceVolumes[7], uvw, 0.0);
+#endif
+	return vec4(0.0);
+}
+
+// Fast-path hardware premultiplied trilinear query (1 TMU op vs 8 texelFetches) for interior voxels,
+// falling back to bounds-checked 8-tap on the outer 0.55-voxel clipmap seam (guarding against FP32/TMU subtexel wrap).
+// Strictly preserves A == 0 (CacheMiss) vs A == 1, RGB == 0 (cached black surface) because invalid voxels store (0,0,0,0).
+vec4 SampleRadianceLevel8Tap(vec3 worldPos, uint level)
+{
+	float voxelSize = sdfgi.levelMinAndVoxelSize[level].w;
+	vec3 levelMin = sdfgi.levelMinAndVoxelSize[level].xyz;
+	vec3 levelMax = sdfgi.levelMaxAndExtent[level].xyz;
+	if (any(lessThan(worldPos, levelMin)) || any(greaterThanEqual(worldPos, levelMax)))
+	{
+		return vec4(0.0);
+	}
+
+	int dim = sdfgi.logicalMinAndDim[level].w;
+	ivec3 logicalMin = sdfgi.logicalMinAndDim[level].xyz;
+
+	float seamMargin = 0.55 * voxelSize;
+	if (all(greaterThan(worldPos, levelMin + vec3(seamMargin))) &&
+		all(lessThan(worldPos, levelMax - vec3(seamMargin))))
+	{
+		// Relative to levelMin + wrapped logicalMin avoids float mantissa loss when |worldPos| >> extent.
+		vec3 uvw = (vec3(SDFGI_PositiveMod(logicalMin, dim)) + (worldPos - levelMin) / voxelSize) / float(dim);
+		vec4 t = SampleRadianceVolumeLinear(level, uvw);
+		if (t.a > 1e-4)
+		{
+			return vec4(t.rgb / t.a, 1.0);
+		}
+		return vec4(0.0);
+	}
+
+	vec3 f = (worldPos - levelMin) / voxelSize - vec3(0.5);
+	ivec3 baseLocal = ivec3(floor(f));
+	vec3 frac = f - vec3(baseLocal);
+
+	vec3 sumRGB = vec3(0.0);
+	float sumW = 0.0;
+
+	for (int dz = 0; dz <= 1; ++dz)
+	{
+		float wz = (dz == 0) ? (1.0 - frac.z) : frac.z;
+		for (int dy = 0; dy <= 1; ++dy)
+		{
+			float wyz = wz * ((dy == 0) ? (1.0 - frac.y) : frac.y);
+			for (int dx = 0; dx <= 1; ++dx)
+			{
+				ivec3 localC = baseLocal + ivec3(dx, dy, dz);
+				if (any(lessThan(localC, ivec3(0))) || any(greaterThanEqual(localC, ivec3(dim))))
+				{
+					continue;
+				}
+				ivec3 phys = SDFGI_PositiveMod(logicalMin + localC, dim);
+				vec4 tap = FetchRadianceTexel(level, phys);
+				if (tap.a > 0.5)
+				{
+					float w = wyz * ((dx == 0) ? (1.0 - frac.x) : frac.x);
+					// Ensure a valid neighbor right on an exact grid plane still contributes even if frac == 0/1.
+					w = max(w, 1e-4);
+					sumRGB += tap.rgb * w;
+					sumW += w;
+				}
+			}
+		}
+	}
+
+	if (sumW > 0.0)
+	{
+		return vec4(sumRGB / sumW, 1.0);
+	}
+	return vec4(0.0);
+}
+
+vec4 QueryRadianceCache(vec3 worldPos, int preferredLevel)
+{
+	uint levelCount = min(sdfgi.gridAndFrame.y, uint(SDFGI_CLIPMAP_LEVEL_COUNT));
+	uint startLevel = uint(clamp(preferredLevel, 0, int(levelCount) - 1));
+	for (uint l = startLevel; l < levelCount; ++l)
+	{
+		vec4 res = SampleRadianceLevel8Tap(worldPos, l);
+		if (res.a > 0.5)
+		{
+			return res;
+		}
+	}
+	// Try finer level if hit happened at a coarse boundary where finer level holds screen samples.
+	if (startLevel > 0u)
+	{
+		vec4 res = SampleRadianceLevel8Tap(worldPos, startLevel - 1u);
+		if (res.a > 0.5)
+		{
+			return res;
+		}
+	}
+	return vec4(0.0);
+}
+
+void main()
+{
+	ivec2 halfPx = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 halfSize = ivec2(sdfgi.screenAndHalfSize.zw);
+	if (any(greaterThanEqual(halfPx, halfSize)))
+	{
+		return;
+	}
+
+	ivec2 fullSize = ivec2(sdfgi.screenAndHalfSize.xy);
+	ivec2 fullPx = min(halfPx * 2, fullSize - ivec2(1));
+	vec4 gb0 = texelFetch(GBuffer0, fullPx, 0);
+	float depth = DecodeDepth(gb0);
+	vec3 worldNormal = DecodeNormal(gb0);
+
+	if (!(depth >= 0.0 && depth < 0.9999) || !SDFGI_IsFinite3(worldNormal) || dot(worldNormal, worldNormal) < 1e-6)
+	{
+		imageStore(RawTraceOutput, halfPx, vec4(0.0));
+		imageStore(CurrNormalDepthOutput, halfPx, vec4(0.0, 0.0, 0.0, 1.0));
+		return;
+	}
+
+	vec2 uv = (vec2(fullPx) + 0.5) / vec2(fullSize);
+	vec3 worldPos = DecodePosition(gb0, uv);
+	vec3 N = normalize(worldNormal);
+	imageStore(CurrNormalDepthOutput, halfPx, vec4(N, depth));
+
+	if (!SDFGI_IsFinite3(worldPos))
+	{
+		imageStore(RawTraceOutput, halfPx, vec4(0.0));
+		return;
+	}
+
+	uint levelCount = min(sdfgi.gridAndFrame.y, uint(SDFGI_CLIPMAP_LEVEL_COUNT));
+	float localVoxelSize = sdfgi.levelMinAndVoxelSize[levelCount - 1u].w;
+	for (uint l = 0u; l < levelCount; ++l)
+	{
+		if (SDF_ContainsLevel(worldPos, l, 0.5))
+		{
+			localVoxelSize = sdfgi.levelMinAndVoxelSize[l].w;
+			break;
+		}
+	}
+
+	uint rayCount = clamp(uint(round(sdfgi.traceConfig.x)), 1u, 16u);
+	float normalBias = max(sdfgi.traceConfig.y, 0.25) * localVoxelSize;
+	float skyIntensity = max(sdfgi.traceConfig.w, 0.0);
+	float maxTraceDist = max(sdfgi.slicePosAndMaxDist.y, localVoxelSize * 8.0);
+	uint frameIndex = sdfgi.gridAndFrame.z;
+	uint maxSteps = clamp(sdfgi.gridAndFrame.w, 8u, 256u);
+
+	vec3 rayOrigin = worldPos + N * normalBias;
+	float tStart = 0.25 * localVoxelSize;
+
+	vec3 irradianceSum = vec3(0.0);
+	float cacheMissCount = 0.0;
+
+	for (uint r = 0u; r < rayCount; ++r)
+	{
+		vec2 xi = SDFGI_BlueNoiseish2D(uvec2(halfPx), frameIndex, r);
+		vec3 rayDir = SDFGI_SampleCosineHemisphere(xi, N);
+
+		SDFTraceResult hit = SDF_TraceRay(rayOrigin, rayDir, tStart, maxTraceDist, maxSteps);
+		if (hit.status == SDF_TRACE_HIT)
+		{
+			vec4 cached = QueryRadianceCache(hit.hitPos, hit.hitLevel);
+			if (cached.a > 0.5)
+			{
+				irradianceSum += cached.rgb;
+			}
+			else
+			{
+				// CacheMiss: never substitute sky radiance (prevents indoor light leaking).
+				cacheMissCount += 1.0;
+			}
+		}
+		else if (hit.status == SDF_TRACE_MISS)
+		{
+			if (skyIntensity > 0.0)
+			{
+				vec3 skyRad = max(textureLod(DiffuseIrradiance, CUBEMAP_UVW(rayDir), 0.0).rgb, vec3(0.0));
+				irradianceSum += skyRad * skyIntensity;
+			}
+		}
+		// SDF_TRACE_STEP_LIMIT / SDF_TRACE_OUT_OF_COVERAGE: contributes 0 (no fake sky).
+	}
+
+	vec3 avgIrradiance = irradianceSum / float(rayCount);
+	float missFraction = cacheMissCount / float(rayCount);
+	if (!SDFGI_IsFinite3(avgIrradiance))
+	{
+		avgIrradiance = vec3(0.0);
+	}
+	imageStore(RawTraceOutput, halfPx, vec4(max(avgIrradiance, vec3(0.0)), missFraction));
+}

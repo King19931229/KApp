@@ -3,9 +3,11 @@
 #include "KBase/Interface/Component/IKTransformComponent.h"
 #include "KBase/Interface/Entity/IKEntityManager.h"
 #include "KBase/Interface/IKFileSystem.h"
+#include "KBase/Interface/IKCodec.h"
 #include "KRender/Internal/Asset/KMesh.h"
 #include "KRender/Internal/ECS/Component/KRenderComponent.h"
 #include "KRender/Internal/KRenderGlobal.h"
+#include "KRender/Internal/KRenderThread.h"
 #include "KRender/Internal/SDF/KClipmapGrid.h"
 #include "KRender/Internal/SDF/KMeshSDF.h"
 #include "KRender/Internal/SDF/KMeshSDFBaker.h"
@@ -546,14 +548,19 @@ namespace
 		return result;
 	}
 
-	float ReadClipmapVoxel(const KClipmapGrid& grid, uint32_t level, const std::vector<glm::vec4>& volume, const glm::vec3& worldPos)
+	glm::vec4 ReadClipmapVoxelRGBA(const KClipmapGrid& grid, uint32_t level, const std::vector<glm::vec4>& volume, const glm::vec3& worldPos)
 	{
 		const glm::ivec3 logical = grid.WorldToLogical(level, worldPos);
 		Check(grid.ContainsLogical(level, logical), "Test probe worldPos outside clipmap level");
 		const glm::ivec3 phys = grid.LogicalToPhysical(level, logical);
 		const uint32_t dim = grid.GetDimension();
 		const size_t idx = (static_cast<size_t>(phys.z) * dim + static_cast<size_t>(phys.y)) * dim + static_cast<size_t>(phys.x);
-		return volume[idx].r;
+		return volume[idx];
+	}
+
+	float ReadClipmapVoxel(const KClipmapGrid& grid, uint32_t level, const std::vector<glm::vec4>& volume, const glm::vec3& worldPos)
+	{
+		return ReadClipmapVoxelRGBA(grid, level, volume, worldPos).r;
 	}
 
 	void TestGlobalSDFGpu(const std::string& gpuFixtureObj)
@@ -759,6 +766,118 @@ namespace
 			const auto img = ReadImage2D(globalSDF.GetTraceDebugTarget());
 			const glm::vec4 centerPx = samplePixel(img, 256, 128, 128);
 			Check(centerPx.b < 0.25f, "Removed entity must leave zero stale geometry in Global SDF");
+		}
+
+		// 9. SDFGI GPU test: Screen Radiance Injection, valid-black vs uncached distinction,
+		//    1-bounce indirect diffuse onto shadowed wall (with skyIntensity=0), and dynamic invalidation.
+		{
+			auto& sdfgi = KRenderGlobal::SDFGI;
+			Check(sdfgi.IsReady(), "KSDFGI must be ready after engine Init");
+			sdfgi.GetEnable() = true;
+			sdfgi.GetSkyIntensity() = 0.0f;
+			sdfgi.GetGIIntensity() = 1.0f;
+			sdfgi.GetRaysPerPixel() = 8u;
+			sdfgi.GetInjectStride() = 1u;
+			sdfgi.GetTemporalAlpha() = 0.25f;
+			sdfgi.GetAtrousPasses() = 2u;
+			sdfgi.GetDebugView() = KSDFGI::DV_INDIRECT_DIFFUSE;
+			sdfgi.RequestFullRadianceClear();
+
+			// Place L-corner aligned with default sun L = normalize(0, +1000, -600) (L.x == 0):
+			// - Wall at (64, 0, 0): -X face at x=32 has N=(-1,0,0), so N.L == 0 (strictly unlit, valid black A=1)
+			//   and casts shadow purely along +Z (never occluding x < 32).
+			// - Sunlit Floor at (0, -64, 0): +Y top face at y=-32 has N=(0,1,0), N.L = 0.857, shadow = 1.0!
+			IKEntityPtr wallEntity = KECS::EntityManager->CreateEntity();
+			IKTransformComponent* wallXform = nullptr;
+			IKRenderComponent* wallRender = nullptr;
+			Check(wallEntity->RegisterComponent(CT_TRANSFORM, &wallXform), "Register wall transform");
+			Check(wallEntity->RegisterComponent(CT_RENDER, &wallRender), "Register wall render");
+			wallXform->SetPosition(glm::vec3(64.0f, 0.0f, 0.0f));
+			Check(wallRender->InitAsAsset("./" + file, false), "Init wall asset");
+			Check(engine->GetScene()->Add(wallEntity), "Add wall to scene");
+
+			IKEntityPtr floorEntity = KECS::EntityManager->CreateEntity();
+			IKTransformComponent* floorXform = nullptr;
+			IKRenderComponent* floorRender = nullptr;
+			Check(floorEntity->RegisterComponent(CT_TRANSFORM, &floorXform), "Register floor transform");
+			Check(floorEntity->RegisterComponent(CT_RENDER, &floorRender), "Register floor render");
+			floorXform->SetPosition(glm::vec3(0.0f, -64.0f, 0.0f));
+			Check(floorRender->InitAsAsset("./" + file, false), "Init floor asset");
+			Check(engine->GetScene()->Add(floorEntity), "Add floor to scene");
+
+			// Camera views both the sunlit floor (+Y at y=-32) and the unlit wall face (-X at x=32).
+			core->GetCamera()->SetPosition(glm::vec3(-90.0f, 24.0f, 90.0f));
+			core->GetCamera()->LookAt(glm::vec3(12.0f, -12.0f, 0.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+			globalSDF.GetDebugView() = KGlobalSDFClipmap::DV_OFF;
+
+			Check(KRenderApplication::RunHeadless(*core, 6, nullptr), "Render SDFGI L-corner frames");
+
+			const auto radVol0 = ReadVolume3D(sdfgi.GetRadianceVolume(0));
+			const glm::vec4 radFloor = ReadClipmapVoxelRGBA(globalSDF.GetGrid(), 0, radVol0, glm::vec3(0.0f, -31.5f, 0.0f));
+			// Probe lower-front part of -X wall where smoothed box normals point slightly -Y/+Z -> strictly N.L == 0.
+			const glm::vec4 radWallDark = ReadClipmapVoxelRGBA(globalSDF.GetGrid(), 0, radVol0, glm::vec3(32.5f, -15.0f, 15.0f));
+			const glm::vec4 radEmptyAir = ReadClipmapVoxelRGBA(globalSDF.GetGrid(), 0, radVol0, glm::vec3(-120.0f, 180.0f, 0.0f));
+
+			const auto giImg = ReadImage2D(sdfgi.GetFinalMask()->GetFrameBuffer());
+			const auto ndImg = ReadImage2D(sdfgi.GetCurrentNormalDepthTarget());
+			const uint32_t ndW = sdfgi.GetCurrentNormalDepthTarget()->GetWidth();
+			const uint32_t ndH = sdfgi.GetCurrentNormalDepthTarget()->GetHeight();
+			// Accumulate indirect diffuse specifically over pixels whose normal faces -X (the unlit wall).
+			glm::vec3 wallGIAvg(0.0f);
+			int wallSamples = 0;
+			for (uint32_t y = 0; y < 256; ++y)
+			{
+				for (uint32_t x = 0; x < 256; ++x)
+				{
+					const glm::vec4 nd = samplePixel(ndImg, ndW, std::min(x / 2, ndW - 1), std::min(y / 2, ndH - 1));
+					if (nd.w < 0.9999f && nd.x < -0.9f)
+					{
+						const glm::vec4 px = samplePixel(giImg, 256, x, y);
+						wallGIAvg += glm::vec3(px.r, px.g, px.b);
+						++wallSamples;
+					}
+				}
+			}
+			if (wallSamples > 0) wallGIAvg /= static_cast<float>(wallSamples);
+
+			const float floorLuma = 0.2126f * radFloor.r + 0.7152f * radFloor.g + 0.0722f * radFloor.b;
+			const float wallDarkLuma = 0.2126f * radWallDark.r + 0.7152f * radWallDark.g + 0.0722f * radWallDark.b;
+			const float wallBounceLuma = 0.2126f * wallGIAvg.r + 0.7152f * wallGIAvg.g + 0.0722f * wallGIAvg.b;
+
+			std::printf("[MeshSDFTests] GPU SDFGI: floorRad=(%.3f,%.3f,%.3f,a=%.1f) wallDarkRad=(%.3f,%.3f,%.3f,a=%.1f) air=(a=%.1f) wallPx=%d wallBounceLuma=%.4f\n",
+				radFloor.r, radFloor.g, radFloor.b, radFloor.a,
+				radWallDark.r, radWallDark.g, radWallDark.b, radWallDark.a,
+				radEmptyAir.a, wallSamples, wallBounceLuma);
+			std::fflush(stdout);
+
+			Check(radFloor.a > 0.5f && floorLuma > 0.02f, "Sunlit floor must inject positive radiance (A=1, luma>0)");
+			Check(radWallDark.a > 0.5f && wallDarkLuma < 0.01f, "Shadowed wall must be cached valid black (A=1, luma~0)");
+			Check(radEmptyAir.a < 0.1f, "Uncached empty air must remain A=0");
+			Check(wallSamples > 0 && wallBounceLuma > 0.002f, "Shadowed wall must receive 1-bounce indirect diffuse from sunlit floor");
+
+			// Remove sunlit floor and verify dynamic radiance invalidation clears old floor voxels.
+			Check(engine->GetScene()->Remove(floorEntity), "Remove floor entity");
+			floorEntity = nullptr;
+			Check(KRenderApplication::RunHeadless(*core, 3, nullptr), "Render SDFGI frames after floor removal");
+			const auto radVol0After = ReadVolume3D(sdfgi.GetRadianceVolume(0));
+			const glm::vec4 radFloorAfter = ReadClipmapVoxelRGBA(globalSDF.GetGrid(), 0, radVol0After, glm::vec3(0.0f, -31.5f, 0.0f));
+			std::printf("[MeshSDFTests] GPU SDFGI after floor removal: oldFloorRad=(%.3f,%.3f,%.3f,a=%.1f)\n",
+				radFloorAfter.r, radFloorAfter.g, radFloorAfter.b, radFloorAfter.a);
+			std::fflush(stdout);
+			Check(radFloorAfter.a < 0.1f, "Removed floor's radiance voxels must be invalidated to A=0");
+
+			Check(engine->GetScene()->Remove(wallEntity), "Remove wall entity");
+			wallEntity = nullptr;
+
+			// Verify live runtime GI method switching (SDF_GI -> NONE_GI -> CLIPMAP_GI -> SDF_GI) is clean.
+			KRenderGlobal::GIMethod = KRenderGlobal::NONE_GI;
+			Check(KRenderApplication::RunHeadless(*core, 2, nullptr), "Switch GI to NONE_GI");
+			KRenderGlobal::GIMethod = KRenderGlobal::CLIPMAP_GI;
+			Check(KRenderApplication::RunHeadless(*core, 2, nullptr), "Switch GI to CLIPMAP_GI");
+			KRenderGlobal::GIMethod = KRenderGlobal::SDF_GI;
+			Check(KRenderApplication::RunHeadless(*core, 2, nullptr), "Switch GI back to SDF_GI");
+
+			std::printf("[MeshSDFTests] PASS: GPU SDFGI (screen radiance inject, valid-black vs uncached, 1-bounce GI, dynamic invalidation & live GI switch)\n");
 		}
 
 		KRenderGlobal::Renderer.RemoveCallback(core->GetMainWindow());
@@ -1183,6 +1302,519 @@ namespace
 		engine->UnInit();
 		KEngineGlobal::DestroyEngine();
 	}
+
+	void MoveStressScene(const std::string& scenePath, bool enableGPUScene)
+	{
+		constexpr uint32_t W = 1280;
+		constexpr uint32_t H = 720;
+
+		KRenderGlobal::EnableAsyncShaderCompile = false;
+		KRenderGlobal::EnableGPUScene = enableGPUScene;
+		KEngineGlobal::CreateEngine();
+		auto engine = KEngineGlobal::Engine;
+		Check(engine != nullptr, "CreateEngine failed");
+
+		KEngineOptions options;
+		options.window.type = KEngineOptions::WindowInitializeInformation::TYPE_DEFAULT;
+		options.window.width = W;
+		options.window.height = H;
+		auto window = CreateRenderWindow(RENDER_WINDOW_HEADLESS);
+		Check(window != nullptr && engine->Init(std::move(window), options), "Engine headless Init failed");
+
+		auto core = engine->GetRenderCore();
+		Check(core != nullptr, "RenderCore null");
+		Check(engine->GetScene()->Load(scenePath.c_str()), "Failed to load scene");
+
+		while (KRenderGlobal::MeshSDFManager.GetPendingBakeCount() > 0u)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+		}
+
+		IKRenderer::OnWindowRenderCallback renderCB = [core](IKRenderer* renderer, uint32_t)
+		{
+			renderer->SetSceneCamera(core->GetRenderScene(), core->GetCamera());
+			renderer->SetCameraCubeDisplay(false);
+			KRenderGlobal::Renderer.SetUIOverlay(nullptr);
+		};
+		KRenderGlobal::Renderer.SetCallback(core->GetMainWindow(), &renderCB);
+
+		KCamera* cam = core->GetCamera();
+		cam->SetPerspective(cam->GetFov(), static_cast<float>(W) / static_cast<float>(H), cam->GetNear(), cam->GetFar());
+
+		std::vector<IKEntity*> ents;
+		core->GetRenderScene()->GetAllEntities(ents);
+		KAABBBox sceneBound;
+		for (IKEntity* e : ents)
+		{
+			KAABBBox wb;
+			if (e->GetBound(wb)) sceneBound = sceneBound.Merge(wb);
+		}
+		const glm::vec3 ctr = sceneBound.IsDefault() ? sceneBound.GetCenter() : glm::vec3(0.0f);
+		const glm::vec3 ext = sceneBound.IsDefault() ? sceneBound.GetExtend() : glm::vec3(200.0f);
+		std::printf("[MoveStress] Scene=%s ext=(%.1f,%.1f,%.1f) Fog=%d GI=%d GPUScene=%d\n",
+			scenePath.c_str(), ext.x, ext.y, ext.z,
+			KRenderGlobal::VolumetricFog.GetEnable() ? 1 : 0,
+			static_cast<int>(KRenderGlobal::GIMethod),
+			enableGPUScene ? 1 : 0);
+		std::fflush(stdout);
+
+		// Warmup at start pose
+		const glm::vec3 streetBase = ctr + glm::vec3(-ext.x * 0.25f, -ext.y * 0.12f, -ext.z * 0.20f);
+		cam->SetPosition(streetBase);
+		cam->LookAt(ctr + glm::vec3(ext.x * 0.25f, -ext.y * 0.12f, ext.z * 0.20f), glm::vec3(0.0f, 1.0f, 0.0f));
+		Check(KRenderApplication::RunHeadless(*core, 16, nullptr), "Warmup");
+
+		struct FrameSample
+		{
+			uint32_t frame = 0;
+			double ms = 0.0;
+			uint64_t sdfVoxels = 0;
+			uint32_t sdfRegions = 0;
+			uint32_t giInvBoxes = 0;
+			glm::vec3 pos = glm::vec3(0.0f);
+		};
+
+		auto runPattern = [&](const char* name, uint32_t frames, const std::function<void(uint32_t)>& updateCam)
+		{
+			// 8 warmup frames at frame 0 of pattern
+			updateCam(0);
+			Check(KRenderApplication::RunHeadless(*core, 8, nullptr), name);
+
+			std::vector<FrameSample> samples;
+			samples.reserve(frames);
+			uint32_t f = 0;
+			auto tPrev = std::chrono::steady_clock::now();
+			bool firstTick = true;
+
+			Check(KRenderApplication::RunHeadless(*core, frames, nullptr, [&]()
+			{
+				const auto now = std::chrono::steady_clock::now();
+				if (!firstTick)
+				{
+					FrameSample s;
+					s.frame = f - 1;
+					s.ms = std::chrono::duration<double, std::milli>(now - tPrev).count();
+					s.sdfVoxels = KRenderGlobal::GlobalSDFClipmap.GetLastFrameDirtyVoxels();
+					s.sdfRegions = KRenderGlobal::GlobalSDFClipmap.GetLastFrameDirtyRegions();
+					s.giInvBoxes = KRenderGlobal::SDFGI.GetLastFrameInvalidatedBoxes();
+					s.pos = cam->GetPosition();
+					samples.push_back(s);
+				}
+				firstTick = false;
+				tPrev = now;
+				updateCam(f++);
+			}), name);
+
+			if (samples.empty()) return;
+			std::vector<double> sorted;
+			sorted.reserve(samples.size());
+			double sum = 0.0;
+			uint32_t over5 = 0, over67 = 0, over10 = 0;
+			for (const auto& s : samples)
+			{
+				sorted.push_back(s.ms);
+				sum += s.ms;
+				if (s.ms > 5.0) ++over5;
+				if (s.ms > 6.67) ++over67;
+				if (s.ms > 10.0) ++over10;
+			}
+			std::sort(sorted.begin(), sorted.end());
+			const auto pct = [&](double p) -> double
+			{
+				size_t idx = std::min(sorted.size() - 1, static_cast<size_t>(std::floor(p * (sorted.size() - 1))));
+				return sorted[idx];
+			};
+			const double avg = sum / samples.size();
+			std::printf("[MoveStress] %-26s (%3zu f): Avg=%5.2fms(%5.1fFPS) P50=%5.2f P95=%5.2f P99=%5.2f Max=%6.2fms | >5ms:%2u >6.7ms:%2u >10ms:%2u\n",
+				name, samples.size(), avg, 1000.0 / avg, pct(0.50), pct(0.95), pct(0.99), sorted.back(),
+				over5, over67, over10);
+
+			// Print top 5 worst spike frames
+			std::vector<FrameSample> worst = samples;
+			std::sort(worst.begin(), worst.end(), [](const FrameSample& a, const FrameSample& b) { return a.ms > b.ms; });
+			const size_t topN = std::min<size_t>(5, worst.size());
+			for (size_t i = 0; i < topN; ++i)
+			{
+				const auto& w = worst[i];
+				if (w.ms <= 5.0) break;
+				std::printf("    spike #%zu: f=%3u ms=%6.2f sdfVox=%7llu sdfReg=%2u giInv=%2u pos=(%.1f,%.1f,%.1f)\n",
+					i + 1, w.frame, w.ms,
+					static_cast<unsigned long long>(w.sdfVoxels), w.sdfRegions, w.giInvBoxes,
+					w.pos.x, w.pos.y, w.pos.z);
+			}
+			std::fflush(stdout);
+		};
+
+		// 1. Stationary reference at street level
+		runPattern("1. Street_Stationary", 60, [&](uint32_t)
+		{
+			cam->SetPosition(streetBase);
+			cam->LookAt(ctr + glm::vec3(ext.x * 0.25f, -ext.y * 0.12f, ext.z * 0.20f), glm::vec3(0.0f, 1.0f, 0.0f));
+		});
+
+		// 2. Street walk + smooth 360 yaw pan
+		runPattern("2. Street_Walk_Pan360", 120, [&](uint32_t f)
+		{
+			const float t = float(f) / 120.0f;
+			const float angle = t * 6.2831853f;
+			const glm::vec3 p = ctr + glm::vec3(
+				std::cos(angle) * ext.x * 0.22f,
+				-ext.y * 0.10f + std::sin(angle * 2.0f) * ext.y * 0.05f,
+				std::sin(angle) * ext.z * 0.22f);
+			const glm::vec3 lookDir = glm::vec3(std::cos(angle + 1.2f), -0.10f + 0.15f * std::sin(angle * 3.0f), std::sin(angle + 1.2f));
+			cam->SetPosition(p);
+			cam->LookAt(p + lookDir * (ext.x * 0.2f), glm::vec3(0.0f, 1.0f, 0.0f));
+		});
+
+		// 3. Fast sprint straight across entire map (forces CSM + GlobalSDF scroll slices + LOD changes!)
+		runPattern("3. Fast_CrossMap_Sprint", 120, [&](uint32_t f)
+		{
+			const float t = float(f) / 119.0f;
+			const glm::vec3 p0 = ctr + glm::vec3(-ext.x * 0.42f, ext.y * 0.08f, -ext.z * 0.42f);
+			const glm::vec3 p1 = ctr + glm::vec3( ext.x * 0.42f, ext.y * 0.12f,  ext.z * 0.42f);
+			const glm::vec3 p = glm::mix(p0, p1, t);
+			const float yaw = 0.785f + std::sin(t * 9.0f) * 0.8f;
+			const glm::vec3 dir = glm::vec3(std::cos(yaw), -0.18f, std::sin(yaw));
+			cam->SetPosition(p);
+			cam->LookAt(p + dir * (ext.x * 0.2f), glm::vec3(0.0f, 1.0f, 0.0f));
+		});
+
+		// 4. Rapid whip-pan 360° flicks (tests SSR RT fallback, TAA/RTAO/SDFGI disocclusion, frustum flip)
+		runPattern("4. Rapid_WhipPan_360", 90, [&](uint32_t f)
+		{
+			const float angle = float(f) * 0.22f; // ~12.6 deg/frame = 360° every 28 frames!
+			const glm::vec3 p = ctr + glm::vec3(ext.x * 0.08f, ext.y * 0.05f, ext.z * 0.08f);
+			const glm::vec3 dir = glm::vec3(std::cos(angle), -0.05f + 0.25f * std::sin(angle * 0.5f), std::sin(angle));
+			cam->SetPosition(p);
+			cam->LookAt(p + dir * (ext.x * 0.2f), glm::vec3(0.0f, 1.0f, 0.0f));
+		});
+
+		KRenderGlobal::Renderer.RemoveCallback(core->GetMainWindow());
+		engine->GetScene()->Clear();
+		engine->Wait();
+		engine->UnInit();
+		KEngineGlobal::DestroyEngine();
+	}
+
+	void ProfileScene(const std::string& scenePath, bool enableGPUScene, const std::string& outDir, bool diagOnly)
+	{
+		constexpr uint32_t W = 1280;
+		constexpr uint32_t H = 720;
+
+		KRenderGlobal::EnableAsyncShaderCompile = false;
+		KRenderGlobal::EnableGPUScene = enableGPUScene;
+		KEngineGlobal::CreateEngine();
+		auto engine = KEngineGlobal::Engine;
+		Check(engine != nullptr, "CreateEngine failed");
+
+		KEngineOptions options;
+		options.window.type = KEngineOptions::WindowInitializeInformation::TYPE_DEFAULT;
+		options.window.width = W;
+		options.window.height = H;
+		auto window = CreateRenderWindow(RENDER_WINDOW_HEADLESS);
+		Check(window != nullptr && engine->Init(std::move(window), options), "Engine headless Init failed");
+
+		auto core = engine->GetRenderCore();
+		Check(core != nullptr, "RenderCore null");
+		Check(engine->GetScene()->Load(scenePath.c_str()), "Failed to load scene");
+
+		// Wait if async SDF bake was triggered so profiling includes resident SDF.
+		while (KRenderGlobal::MeshSDFManager.GetPendingBakeCount() > 0u)
+		{
+			std::this_thread::sleep_for(std::chrono::milliseconds(50));
+		}
+
+		IKRenderer::OnWindowRenderCallback renderCB = [core](IKRenderer* renderer, uint32_t)
+		{
+			renderer->SetSceneCamera(core->GetRenderScene(), core->GetCamera());
+			renderer->SetCameraCubeDisplay(false);
+			KRenderGlobal::Renderer.SetUIOverlay(nullptr);
+		};
+		KRenderGlobal::Renderer.SetCallback(core->GetMainWindow(), &renderCB);
+
+		KCamera* cam = core->GetCamera();
+		cam->SetPerspective(cam->GetFov(), static_cast<float>(W) / static_cast<float>(H), cam->GetNear(), cam->GetFar());
+
+		// Print entity bounds and camera info
+		{
+			std::vector<IKEntity*> ents;
+			core->GetRenderScene()->GetAllEntities(ents);
+			for (IKEntity* e : ents)
+			{
+				KAABBBox wb;
+				if (e->GetBound(wb))
+				{
+					std::printf("[Profile] Entity bound=(%.1f,%.1f,%.1f)..(%.1f,%.1f,%.1f) ext=(%.1f,%.1f,%.1f)\n",
+						wb.GetMin().x, wb.GetMin().y, wb.GetMin().z,
+						wb.GetMax().x, wb.GetMax().y, wb.GetMax().z,
+						wb.GetExtend().x, wb.GetExtend().y, wb.GetExtend().z);
+				}
+			}
+			const glm::vec3 p = cam->GetPosition();
+			const glm::vec3 f = cam->GetForward();
+			std::printf("[Profile] Cam pos=(%.2f,%.2f,%.2f) fwd=(%.3f,%.3f,%.3f) near=%.3f far=%.1f GPUScene=%d\n",
+				p.x, p.y, p.z, f.x, f.y, f.z, cam->GetNear(), cam->GetFar(), enableGPUScene ? 1 : 0);
+			std::fflush(stdout);
+		}
+
+		// Warmup
+		Check(KRenderApplication::RunHeadless(*core, 10, nullptr), "Warmup");
+
+		// Save diagnostic views if outDir given
+		if (!outDir.empty())
+		{
+			auto saveView = [&](const char* name, DeferredRenderDebug dbg)
+			{
+				KRenderGlobal::DeferredRenderer.SetDebugOption(dbg);
+				const std::string p = outDir + "/" + name;
+				Check(KRenderApplication::RunHeadless(*core, 6, p.c_str()), name);
+			};
+			saveView("prof_full.png", DRD_NONE);
+			saveView("prof_direct.png", DRD_DIRECT);
+			saveView("prof_unshadowed.png", DRD_DIRECTLIGHT);
+			saveView("prof_nol.png", DRD_NOL);
+			saveView("prof_indirect.png", DRD_INDIRECT);
+			saveView("prof_ao.png", DRD_AO);
+			KRenderGlobal::DeferredRenderer.SetDebugOption(DRD_NONE);
+
+			// Read back CSM final mask (PF_R8_UNORM) to inspect shadow mask directly!
+			{
+				auto dumpR8Target = [&](IKRenderTargetPtr rt, const char* filename)
+				{
+					if (!rt || !rt->GetFrameBuffer()) return;
+					std::vector<uint8_t> r8;
+					uint32_t rw = 0, rh = 0;
+					ENQUEUE_RENDER_COMMAND(ReadShadowMask)([&]()
+					{
+						IKFrameBufferPtr src = rt->GetFrameBuffer();
+						rw = src->GetWidth();
+						rh = src->GetHeight();
+						IKRenderTargetPtr rb;
+						core->GetRenderDevice()->CreateRenderTarget(rb);
+						if (rb->InitFromReadback(rw, rh, 1, 1, PF_R8_UNORM) &&
+							src->CopyToReadback(rb->GetFrameBuffer().get()))
+						{
+							r8.resize(size_t(rw) * rh);
+							rb->GetFrameBuffer()->Readback(r8.data(), r8.size());
+						}
+						rb->UnInit();
+					});
+					FLUSH_RENDER_COMMAND();
+					if (!r8.empty())
+					{
+						uint64_t zeroCnt = 0, fullCnt = 0, sum = 0;
+						for (uint8_t v : r8) { if (v < 8) ++zeroCnt; if (v > 247) ++fullCnt; sum += v; }
+						std::printf("[Profile] %s (%ux%u): mean=%.3f zero=%.1f%% lit=%.1f%%\n",
+							filename, rw, rh, (double)sum / (255.0 * r8.size()),
+							100.0 * zeroCnt / r8.size(), 100.0 * fullCnt / r8.size());
+						KCodecResult img;
+						img.eFormat = PF_R8G8B8A8_UNORM;
+						img.uWidth = rw;
+						img.uHeight = rh;
+						img.pData = KImageDataPtr(KNEW KImageData(size_t(rw) * rh * 4));
+						uint8_t* dst = reinterpret_cast<uint8_t*>(img.pData->GetData());
+						for (size_t i = 0; i < r8.size(); ++i)
+						{
+							dst[i * 4 + 0] = r8[i];
+							dst[i * 4 + 1] = r8[i];
+							dst[i * 4 + 2] = r8[i];
+							dst[i * 4 + 3] = 255;
+						}
+						KSubImageInfo sub{};
+						sub.uWidth = rw; sub.uHeight = rh; sub.uSize = img.pData->GetSize();
+						img.pData->GetSubImageInfo().push_back(sub);
+						const std::string p = outDir + "/" + filename;
+						if (IKCodecPtr codec = KCodec::GetCodec(p.c_str())) codec->Save(img, p.c_str());
+					}
+				};
+				dumpR8Target(KRenderGlobal::CascadedShadowMap.GetFinalMask(), "prof_shadowmask.png");
+			}
+
+			// Also inspect GPUScene & CSM stats
+			const auto gpuView = KRenderGlobal::GPUScene.GetComputeResourceView();
+			uint64_t baseTris = 0;
+			KRenderGlobal::GPUScene.ReadBasePassTriangles(baseTris);
+			std::printf("[Profile] GPUScene valid=%d instances=%u meshStates=%u materials=%u baseTris=%llu\n",
+				gpuView.valid ? 1 : 0, gpuView.instanceCount, gpuView.meshStateCount, gpuView.materialCount,
+				static_cast<unsigned long long>(baseTris));
+			for (uint32_t c = 0; c < KRenderGlobal::CascadedShadowMap.GetNumCascaded(); ++c)
+			{
+				uint64_t stTris = 0, dyTris = 0;
+				KRenderGlobal::GPUScene.ReadShadowPassTriangles(c, true, stTris);
+				KRenderGlobal::GPUScene.ReadShadowPassTriangles(c, false, dyTris);
+				std::printf("[Profile] CSM cascade %u: staticTris=%llu dynamicTris=%llu shadowRange=%.1f\n",
+					c, static_cast<unsigned long long>(stTris), static_cast<unsigned long long>(dyTris),
+					KRenderGlobal::CascadedShadowMap.GetShadowRange());
+			}
+			std::fflush(stdout);
+
+			// Also capture street-level views & top-down overview inside CS2 Inferno
+			std::vector<IKEntity*> ents;
+			core->GetRenderScene()->GetAllEntities(ents);
+			KAABBBox sceneBound;
+			for (IKEntity* e : ents)
+			{
+				KAABBBox wb;
+				if (e->GetBound(wb)) sceneBound = sceneBound.Merge(wb);
+			}
+			if (sceneBound.IsDefault())
+			{
+				const glm::vec3 savedPos = cam->GetPosition();
+				const glm::vec3 savedFwd = cam->GetForward();
+				const glm::vec3 ext = sceneBound.GetExtend();
+				const glm::vec3 ctr = sceneBound.GetCenter();
+				// High overview close to town (so town fills frame and we see all shadows clearly!)
+				const glm::vec3 closePos = ctr + glm::vec3(ext.x * 0.45f, ext.y * 2.2f, ext.z * 0.55f);
+				cam->SetPosition(closePos);
+				cam->LookAt(ctr, glm::vec3(0.0f, 1.0f, 0.0f));
+				KRenderGlobal::CascadedShadowMap.InvalidateStatic();
+				Check(KRenderApplication::RunHeadless(*core, 8, nullptr), "CloseWarmup");
+				saveView("close_full.png", DRD_NONE);
+				saveView("close_direct.png", DRD_DIRECT);
+				saveView("close_unshadowed.png", DRD_DIRECTLIGHT);
+				KRenderGlobal::DeferredRenderer.SetDebugOption(DRD_NONE);
+				// Also dump shadow mask for close view!
+				{
+					IKRenderTargetPtr rt = KRenderGlobal::CascadedShadowMap.GetFinalMask();
+					if (rt && rt->GetFrameBuffer())
+					{
+						std::vector<uint8_t> r8;
+						uint32_t rw = 0, rh = 0;
+						ENQUEUE_RENDER_COMMAND(ReadCloseShadowMask)([&]()
+						{
+							IKFrameBufferPtr src = rt->GetFrameBuffer();
+							rw = src->GetWidth(); rh = src->GetHeight();
+							IKRenderTargetPtr rb;
+							core->GetRenderDevice()->CreateRenderTarget(rb);
+							if (rb->InitFromReadback(rw, rh, 1, 1, PF_R8_UNORM) &&
+								src->CopyToReadback(rb->GetFrameBuffer().get()))
+							{
+								r8.resize(size_t(rw) * rh);
+								rb->GetFrameBuffer()->Readback(r8.data(), r8.size());
+							}
+							rb->UnInit();
+						});
+						FLUSH_RENDER_COMMAND();
+						if (!r8.empty())
+						{
+							KCodecResult img;
+							img.eFormat = PF_R8G8B8A8_UNORM; img.uWidth = rw; img.uHeight = rh;
+							img.pData = KImageDataPtr(KNEW KImageData(size_t(rw) * rh * 4));
+							uint8_t* dst = reinterpret_cast<uint8_t*>(img.pData->GetData());
+							for (size_t i = 0; i < r8.size(); ++i)
+							{
+								dst[i * 4 + 0] = r8[i]; dst[i * 4 + 1] = r8[i]; dst[i * 4 + 2] = r8[i]; dst[i * 4 + 3] = 255;
+							}
+							KSubImageInfo sub{};
+							sub.uWidth = rw; sub.uHeight = rh; sub.uSize = img.pData->GetSize();
+							img.pData->GetSubImageInfo().push_back(sub);
+							const std::string p = outDir + "/close_shadowmask.png";
+							if (IKCodecPtr codec = KCodec::GetCodec(p.c_str())) codec->Save(img, p.c_str());
+						}
+					}
+				}
+				cam->SetPosition(savedPos);
+				cam->LookAt(savedPos + savedFwd * 100.0f, glm::vec3(0.0f, 1.0f, 0.0f));
+				KRenderGlobal::CascadedShadowMap.InvalidateStatic();
+				Check(KRenderApplication::RunHeadless(*core, 4, nullptr), "RestoreWarmup");
+			}
+		}
+
+		if (diagOnly)
+		{
+			KRenderGlobal::Renderer.RemoveCallback(core->GetMainWindow());
+			engine->GetScene()->Clear();
+			engine->Wait();
+			engine->UnInit();
+			KEngineGlobal::DestroyEngine();
+			return;
+		}
+
+		auto measure = [&](const char* label, uint32_t frames, bool moveCam) -> double
+		{
+			const glm::vec3 basePos = cam->GetPosition();
+			const glm::vec3 baseFwd = cam->GetForward();
+			const glm::vec3 right = glm::normalize(glm::cross(baseFwd, glm::vec3(0.0f, 1.0f, 0.0f)));
+			// Warmup 4 frames in this config
+			Check(KRenderApplication::RunHeadless(*core, 4, nullptr), label);
+			KRenderGlobal::RenderDevice->Wait();
+			const auto t0 = std::chrono::steady_clock::now();
+			uint32_t step = 0;
+			Check(KRenderApplication::RunHeadless(*core, frames, nullptr, [&]()
+			{
+				if (moveCam)
+				{
+					++step;
+					const float t = static_cast<float>(step) * 0.25f;
+					const glm::vec3 p = basePos + right * (std::sin(t) * 25.0f) + baseFwd * (std::cos(t) * 15.0f);
+					cam->SetPosition(p);
+					cam->LookAt(p + baseFwd * 100.0f + right * (std::sin(t * 0.7f) * 20.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+				}
+			}), label);
+			KRenderGlobal::RenderDevice->Wait();
+			const auto t1 = std::chrono::steady_clock::now();
+			if (moveCam)
+			{
+				cam->SetPosition(basePos);
+				cam->LookAt(basePos + baseFwd * 100.0f, glm::vec3(0.0f, 1.0f, 0.0f));
+			}
+			const double ms = std::chrono::duration<double, std::milli>(t1 - t0).count() / static_cast<double>(frames);
+			std::printf("[Profile] %-34s : %6.2f ms (%6.1f FPS)\n", label, ms, (ms > 1e-4) ? (1000.0 / ms) : 0.0);
+			std::fflush(stdout);
+			return ms;
+		};
+
+		const uint32_t N = 24;
+		measure("1. Baseline_AllOn (static)", N, false);
+		measure("2. Baseline_AllOn (moving)", N, true);
+
+		// Disable VolumetricFog
+		KRenderGlobal::VolumetricFog.GetEnable() = false;
+		measure("3. NoFog (static)", N, false);
+		measure("4. NoFog (moving)", N, true);
+
+		// Toggle individual features from NoFog baseline to measure exact marginal cost:
+		KRenderGlobal::GIMethod = KRenderGlobal::NONE_GI;
+		KRenderGlobal::GlobalSDFClipmap.GetEnable() = false;
+		measure("5. NoFog -SDFGI -GlobalSDF (static)", N, false);
+		measure("6. NoFog -SDFGI -GlobalSDF (moving)", N, true);
+
+		KRenderGlobal::GIMethod = KRenderGlobal::SDF_GI;
+		KRenderGlobal::GlobalSDFClipmap.GetEnable() = true;
+		KRenderGlobal::SDFGI.GetEnable() = true;
+
+		KRenderGlobal::ScreenSpaceReflection.GetEnable() = false;
+		measure("7. NoFog -Reflection (static)", N, false);
+		KRenderGlobal::ScreenSpaceReflection.GetEnable() = true;
+
+		KRenderGlobal::RTAO.GetEnable() = false;
+		measure("8. NoFog -RTAO (static)", N, false);
+		KRenderGlobal::RTAO.GetEnable() = true;
+
+		KRenderGlobal::DepthOfField.GetEnable() = false;
+		measure("9. NoFog -DOF (static)", N, false);
+		KRenderGlobal::DepthOfField.GetEnable() = true;
+
+		KRenderGlobal::CascadedShadowMap.GetEnable() = false;
+		measure("10. NoFog -CSM (static)", N, false);
+		KRenderGlobal::CascadedShadowMap.GetEnable() = true;
+
+		// Everything off except BasePass + Deferred + TAA + HDR
+		KRenderGlobal::GIMethod = KRenderGlobal::NONE_GI;
+		KRenderGlobal::GlobalSDFClipmap.GetEnable() = false;
+		KRenderGlobal::ScreenSpaceReflection.GetEnable() = false;
+		KRenderGlobal::RTAO.GetEnable() = false;
+		KRenderGlobal::DepthOfField.GetEnable() = false;
+		KRenderGlobal::CascadedShadowMap.GetEnable() = false;
+		measure("11. BareBasePass+Deferred+TAA+HDR", N, false);
+		measure("12. BareBasePass (moving)", N, true);
+
+		KRenderGlobal::Renderer.RemoveCallback(core->GetMainWindow());
+		engine->GetScene()->Clear();
+		engine->Wait();
+		engine->UnInit();
+		KEngineGlobal::DestroyEngine();
+	}
 }
 
 int main(int argc, char** argv)
@@ -1191,6 +1823,46 @@ int main(int argc, char** argv)
 	{
 		for (int i = 1; i < argc; ++i)
 		{
+			if (argv[i] && std::strcmp(argv[i], "--move-stress") == 0)
+			{
+				std::string scenePath = "d:/KApp/Product/Scenes/Inferno-GPU.scene";
+				bool gpuScene = true;
+				for (int j = i + 1; j < argc; ++j)
+				{
+					if (argv[j] && std::strcmp(argv[j], "--no-gpu-scene") == 0) gpuScene = false;
+					else if (argv[j] && argv[j][0] != '-') scenePath = argv[j];
+				}
+				MoveStressScene(scenePath, gpuScene);
+				return 0;
+			}
+			if (argv[i] && std::strcmp(argv[i], "--profile-scene") == 0)
+			{
+				std::string scenePath = "d:/KApp/Product/Scenes/Inferno-GPU.scene";
+				std::string outDir;
+				bool gpuScene = true;
+				bool diagOnly = false;
+				for (int j = i + 1; j < argc; ++j)
+				{
+					if (argv[j] && std::strcmp(argv[j], "--no-gpu-scene") == 0)
+					{
+						gpuScene = false;
+					}
+					else if (argv[j] && std::strcmp(argv[j], "--diag-only") == 0)
+					{
+						diagOnly = true;
+					}
+					else if (argv[j] && std::strcmp(argv[j], "--out") == 0 && j + 1 < argc)
+					{
+						outDir = argv[++j];
+					}
+					else if (argv[j] && argv[j][0] != '-')
+					{
+						scenePath = argv[j];
+					}
+				}
+				ProfileScene(scenePath, gpuScene, outDir, diagOnly);
+				return 0;
+			}
 			if (argv[i] && std::strcmp(argv[i], "--bench-bonza") == 0)
 			{
 				std::string scenePath = "d:/KApp/Product/Scenes/Bonza.scene";

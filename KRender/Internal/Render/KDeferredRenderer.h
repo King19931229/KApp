@@ -20,6 +20,7 @@ protected:
 	IKRenderPassPtr m_StableForegroundPass;
 
 	IKRenderTargetPtr m_FinalTarget;
+	IKRenderTargetPtr m_EmptyGIMask;
 
 	IKPipelinePtr m_LightingPipeline;
 	IKPipelinePtr m_LightingHistoryPipeline;
@@ -28,6 +29,7 @@ protected:
 	IKPipelinePtr m_DrawProcessResultPipeline;
 	IKPipelinePtr m_DrawFinalPipeline;
 	IKFrameBufferPtr m_BoundProcessResultTarget;
+	IKFrameBufferPtr m_BoundGIMask;
 
 	KShaderRef m_QuadVS;
 	KShaderRef m_DeferredLightingFS;
@@ -47,6 +49,7 @@ protected:
 
 	void RecreateRenderPass(uint32_t width, uint32_t heigh);
 	void RecreatePipeline();
+	IKFrameBufferPtr ResolveActiveGIMask(bool mainView) const;
 public:
 	KDeferredRenderer();
 	~KDeferredRenderer();
@@ -65,7 +68,8 @@ public:
 	void DeferredLighting(KRHICommandList& commandList, bool writeReflectionHistory);
 	void ForwardOpaque(KRHICommandList& commandList, const std::vector<IKEntity*>& cullRes);
 	void CopyOpaqueColor(KRHICommandList& commandList);
-	void ForwardTransprant(KRHICommandList& commandList, const std::vector<IKEntity*>& cullRes);
+	inline bool HasForwardTransparentCallbacks() const { return !m_RenderCallFuncs[DRS_STAGE_FORWARD_TRANSPRANT].empty(); }
+	void ForwardTransprant(KRHICommandList& commandList, const std::vector<IKEntity*>& cullRes, bool hasTransparentEntities = true);
 	void SkyPass(KRHICommandList& commandList);
 	void PostProcessResult(KRHICommandList& commandList, IKRenderTargetPtr processResult = nullptr);
 	void DebugObject(KRHICommandList& commandList, const std::vector<IKEntity*>& cullRes, bool stableDepth = false);
