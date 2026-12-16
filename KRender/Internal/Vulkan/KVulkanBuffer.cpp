@@ -41,6 +41,7 @@ bool KVulkanStageBuffer::UnInit()
 {
 	KVulkanInitializer::FreeVkBuffer(m_vkBuffer, m_AllocInfo);
 	ZERO_MEMORY(m_AllocInfo);
+	m_BufferSize = 0;
 	m_Mapping = false;
 	return true;
 }
@@ -127,7 +128,7 @@ KVulkanBuffer::~KVulkanBuffer()
 	ASSERT_RESULT(m_vkBuffer == VK_NULL_HANDLE);
 }
 
-bool KVulkanBuffer::InitDevice(VkBufferUsageFlags usages, const void* pData, uint64_t bufferSize, bool hostVisible)
+bool KVulkanBuffer::InitDevice(VkBufferUsageFlags usages, const void* pData, uint64_t bufferSize, bool hostVisible, bool hostReadback)
 {
 	if (!KInteger::FitsMemorySize(bufferSize)) return false;
 	ASSERT_RESULT(UnInit());
@@ -141,13 +142,32 @@ bool KVulkanBuffer::InitDevice(VkBufferUsageFlags usages, const void* pData, uin
 	if (hostVisible)
 	{
 		VkBufferUsageFlags usageFlags = usages;
+		const VkMemoryPropertyFlags requiredProps =
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+		// For write-only CPU->GPU upload buffers (<= 16 MiB), prefer ReBAR VRAM
+		// (DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT) when a large BAR heap (>= 512 MiB) is available
+		// so GPU reads hit VRAM bandwidth instead of PCIe, falling back cleanly to HOST_CACHED system RAM
+		// (e.g. on legacy 256 MiB BAR heaps or if buffer memoryTypeBits excludes ReBAR).
+		constexpr uint64_t MAX_REBAR_UPLOAD_BYTES = 16ull << 20;
+		constexpr VkDeviceSize MIN_REBAR_HEAP_BYTES = 512ull << 20;
+		const bool preferRebar = !hostReadback && m_BufferSize <= MAX_REBAR_UPLOAD_BYTES;
+		const VkMemoryPropertyFlags preferredProps = preferRebar
+			? VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT
+			: VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+		const VkDeviceSize minPreferredHeapSize = preferRebar ? MIN_REBAR_HEAP_BYTES : 0;
+		const VkMemoryPropertyFlags fallbackPreferredProps = preferRebar
+			? VK_MEMORY_PROPERTY_HOST_CACHED_BIT
+			: 0;
 
 		KVulkanInitializer::CreateVkBuffer(
 			(VkDeviceSize)m_BufferSize
 			, usageFlags
-			, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT
+			, requiredProps
+			, preferredProps
+			, minPreferredHeapSize
 			, m_vkBuffer
-			, m_AllocInfo);
+			, m_AllocInfo
+			, fallbackPreferredProps);
 
 		if (pData && m_AllocInfo.pMapped)
 		{
@@ -305,7 +325,7 @@ bool KVulkanBuffer::Write(const void* pData)
 bool KVulkanBuffer::RecordUpload(VkCommandBuffer commandBuffer, const void* data, uint64_t size)
 {
 	if (!data || !size || size > m_BufferSize || m_vkBuffer == VK_NULL_HANDLE || m_bHostVisible) return false;
-	if (m_StageBuffer.GetVulkanHandle() == VK_NULL_HANDLE && !m_StageBuffer.Init(m_BufferSize)) return false;
+	if ((m_StageBuffer.GetVulkanHandle() == VK_NULL_HANDLE || m_StageBuffer.GetBufferSize() < size) && !m_StageBuffer.Init(m_BufferSize)) return false;
 	if (!m_StageBuffer.Write(data, size)) return false;
 
 	VkBufferCopy copy = { 0, 0, size };
@@ -597,7 +617,7 @@ KVulkanBufferBase::KVulkanBufferBase(VkBufferUsageFlagBits usage)
 {
 }
 
-bool KVulkanBufferBase::InitBuffer(bool hostVisible, bool persistent, VkBufferUsageFlags extraUsages)
+bool KVulkanBufferBase::InitBuffer(bool hostVisible, bool persistent, VkBufferUsageFlags extraUsages, bool hostReadback)
 {
 	if (!persistent || m_Ticket)
 	{
@@ -612,11 +632,11 @@ bool KVulkanBufferBase::InitBuffer(bool hostVisible, bool persistent, VkBufferUs
 	if (persistent)
 	{
 		m_MappedBuffer = nullptr;
-		return m_Buffer.InitDevice(usages, data, bufferSize, hostVisible);
+		return m_Buffer.InitDevice(usages, data, bufferSize, hostVisible, hostReadback);
 	}
 
 	auto& bufferManager = static_cast<KVulkanRenderDevice*>(KRenderGlobal::RenderDevice)->GetBufferManager();
-	m_Ticket = bufferManager.Create(usages, data, bufferSize, hostVisible);
+	m_Ticket = bufferManager.Create(usages, data, bufferSize, hostVisible, hostReadback);
 	if (m_Ticket && !m_Buffer.GetDebugName().empty())
 	{
 		bufferManager.SetDebugName(m_Ticket, m_Buffer.GetDebugName().c_str());
@@ -648,17 +668,22 @@ KVulkanBuffer* KVulkanBufferBase::GetMemoryBuffer(bool readback)
 {
 	if (!m_Ticket) return &GetFixedBuffer();
 	if (!m_Ticket->bufferSize) return nullptr;
+	auto& bufferManager = static_cast<KVulkanRenderDevice*>(KRenderGlobal::RenderDevice)->GetBufferManager();
 	// Read the last storage allocation without borrowing for the current frame.
-	if (readback && m_Usage == VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) return m_Ticket->current.buffer;
+	if (readback && m_Usage == VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) return bufferManager.GetCurrentBuffer(m_Ticket);
 
 	const auto& initialData = GetInitialData();
 	const void* data = initialData.empty() ? nullptr : initialData.data();
-	return &static_cast<KVulkanRenderDevice*>(KRenderGlobal::RenderDevice)->GetBufferManager().Request(m_Ticket, data);
+	return &bufferManager.Request(m_Ticket, data);
 }
 
 KVulkanBuffer* KVulkanBufferBase::GetVulkanBuffer()
 {
-	return m_Ticket && !m_Ticket->bufferSize ? m_Ticket->current.buffer : GetMemoryBuffer();
+	if (m_Ticket && !m_Ticket->bufferSize)
+	{
+		return static_cast<KVulkanRenderDevice*>(KRenderGlobal::RenderDevice)->GetBufferManager().GetCurrentBuffer(m_Ticket);
+	}
+	return GetMemoryBuffer();
 }
 
 bool KVulkanBufferBase::Map(void** ppData, MapAccess access)
@@ -704,45 +729,93 @@ bool KVulkanBufferBase::Read(void* pData, uint64_t offset, uint64_t size)
 
 bool KVulkanBufferBase::RecordUpload(KVulkanCommandBuffer& commandBuffer, const void* data, uint64_t offset, uint64_t size)
 {
-	if (m_Ticket)
-	{
-		if (m_Ticket->bufferSize) return false;
-		m_Ticket->current = {};
-	}
-
+	const QueueCategory queueCategory = commandBuffer.GetQueueCategory();
+	const bool isGraphicsQueue = (queueCategory == QUEUE_GRAPHICS || queueCategory == QUEUE_PRESENT);
+	const bool isComputeQueue = (queueCategory == QUEUE_COMPUTE);
 	const auto& limits = KVulkanGlobal::deviceProperties.limits;
 	const uint64_t maxRange = m_Usage == VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT ? limits.maxUniformBufferRange : limits.maxStorageBufferRange;
 	VkCommandBuffer cmdBuf = commandBuffer.GetVkHandle();
 	if (cmdBuf == VK_NULL_HANDLE || commandBuffer.GetVkBufferLevel() != VK_COMMAND_BUFFER_LEVEL_PRIMARY ||
-		offset || !data || !size || size > maxRange || GetLogicalSize())
+		(!isGraphicsQueue && !isComputeQueue) || offset || !data || !size || size > maxRange)
 	{
 		return false;
 	}
 
 	KVulkanBufferManager& bufferManager = static_cast<KVulkanRenderDevice*>(KRenderGlobal::RenderDevice)->GetBufferManager();
-	if (!m_Ticket)
+	const bool fixedSizeTicket = (m_Ticket && m_Ticket->bufferSize > 0);
+	uint64_t allocSize = size;
+
+	if (fixedSizeTicket)
 	{
-		m_Ticket = bufferManager.Create(m_Usage, false);
-		bufferManager.SetDebugName(m_Ticket, m_Buffer.GetDebugName().c_str());
+		// Fixed-size persistent=false ring buffers uploaded via RecordUpload must be uploaded on each frame
+		// they are consumed, using a primary command buffer tagged with KRenderGlobal::CurrentFrameNum.
+		ASSERT_RESULT(commandBuffer.GetFrameNum() == KRenderGlobal::CurrentFrameNum);
+		if (m_Ticket->hostVisible || size > m_Ticket->bufferSize)
+		{
+			return false;
+		}
+		allocSize = m_Ticket->bufferSize;
+	}
+	else
+	{
+		if (m_Ticket)
+		{
+			bufferManager.ClearCurrent(m_Ticket);
+		}
+		if (GetLogicalSize())
+		{
+			return false;
+		}
+		if (!m_Ticket)
+		{
+			m_Ticket = bufferManager.Create(m_Usage, false);
+			if (!m_Ticket)
+			{
+				return false;
+			}
+			if (!m_Buffer.GetDebugName().empty())
+			{
+				bufferManager.SetDebugName(m_Ticket, m_Buffer.GetDebugName().c_str());
+			}
+		}
 	}
 
-	KVulkanBuffer* buffer = bufferManager.RequestUpload(m_Ticket, size, commandBuffer.GetFrameNum());
-	if (!buffer || !buffer->RecordUpload(cmdBuf, data, size))
+	KVulkanBuffer* buffer = bufferManager.RequestUpload(m_Ticket, allocSize, commandBuffer.GetFrameNum());
+	if (!buffer)
 	{
 		return false;
 	}
+	if (!buffer->RecordUpload(cmdBuf, data, size))
+	{
+		bufferManager.CancelUpload(m_Ticket, buffer);
+		return false;
+	}
 
-	const VkAccessFlags access = m_Usage == VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT ? VK_ACCESS_UNIFORM_READ_BIT : VK_ACCESS_SHADER_READ_BIT;
+	VkAccessFlags access = m_Usage == VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT ? VK_ACCESS_UNIFORM_READ_BIT : VK_ACCESS_SHADER_READ_BIT;
+	VkPipelineStageFlags dstStage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+	if (isGraphicsQueue)
+	{
+		dstStage |= VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+	}
+	if (m_Ticket->usages & VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT)
+	{
+		dstStage |= VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT;
+		access |= VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
+	}
 	KVulkanInitializer::TransitionBufferCmdBuffer(buffer->GetVulkanHandle(), size,
-		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+		VK_PIPELINE_STAGE_TRANSFER_BIT, dstStage,
 		VK_ACCESS_TRANSFER_WRITE_BIT, access, cmdBuf);
-	m_Ticket->current = { buffer, size };
+	bufferManager.CommitUpload(m_Ticket, buffer, fixedSizeTicket ? m_Ticket->bufferSize : size);
 	return true;
 }
 
 uint64_t KVulkanBufferBase::GetBufferSize()
 {
-	return m_Ticket && !m_Ticket->bufferSize ? m_Ticket->current.size : GetLogicalSize();
+	if (m_Ticket && !m_Ticket->bufferSize)
+	{
+		return static_cast<KVulkanRenderDevice*>(KRenderGlobal::RenderDevice)->GetBufferManager().GetCurrentSize(m_Ticket);
+	}
+	return GetLogicalSize();
 }
 
 VkBuffer KVulkanBufferBase::GetVulkanHandle()
@@ -783,11 +856,11 @@ bool KVulkanStorageBuffer::InitFromVertexBuffer(IKVertexBufferPtr pSource)
 	return true;
 }
 
-bool KVulkanStorageBuffer::InitDevice(bool indirect, bool hostVisible, bool persistent)
+bool KVulkanStorageBuffer::InitDevice(bool indirect, bool hostVisible, bool persistent, bool hostReadback)
 {
 	m_ReferencedBuffer.reset();
-	KStorageBufferBase::InitDevice(indirect, hostVisible, persistent);
-	if (!InitBuffer(hostVisible, persistent, indirect ? VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT : 0)) return false;
+	KStorageBufferBase::InitDevice(indirect, hostVisible, persistent, hostReadback);
+	if (!InitBuffer(hostVisible, persistent, indirect ? VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT : 0, hostReadback)) return false;
 	m_Data.clear();
 	m_Data.shrink_to_fit();
 	return true;

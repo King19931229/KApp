@@ -30,9 +30,12 @@ namespace KVulkanInitializer
 
 	void CreateVkBuffer(VkDeviceSize size,
 		VkBufferUsageFlags usage,
-		VkMemoryPropertyFlags properties,
+		VkMemoryPropertyFlags requiredProperties,
+		VkMemoryPropertyFlags preferredProperties,
+		VkDeviceSize minPreferredHeapSize,
 		VkBuffer& vkBuffer,
-		KVulkanHeapAllocator::AllocInfo& heapAllocInfo)
+		KVulkanHeapAllocator::AllocInfo& heapAllocInfo,
+		VkMemoryPropertyFlags fallbackPreferredProperties)
 	{
 		ASSERT_RESULT(KVulkanGlobal::deviceReady);
 
@@ -62,11 +65,27 @@ namespace KVulkanInitializer
 			allocInfo.allocationSize = memRequirements.size;
 			allocInfo.memoryTypeIndex = UINT32_MAX;
 
-			ASSERT_RESULT(KVulkanHelper::FindMemoryType(
-				KVulkanGlobal::physicalDevice,
-				memRequirements.memoryTypeBits,
-				properties,
-				allocInfo.memoryTypeIndex));
+			bool foundType = false;
+			if (preferredProperties != 0 || fallbackPreferredProperties != 0)
+			{
+				foundType = KVulkanHelper::FindMemoryType(
+					KVulkanGlobal::physicalDevice,
+					memRequirements.memoryTypeBits,
+					requiredProperties,
+					preferredProperties,
+					allocInfo.memoryTypeIndex,
+					minPreferredHeapSize,
+					fallbackPreferredProperties);
+			}
+			else
+			{
+				foundType = KVulkanHelper::FindMemoryType(
+					KVulkanGlobal::physicalDevice,
+					memRequirements.memoryTypeBits,
+					requiredProperties,
+					allocInfo.memoryTypeIndex);
+			}
+			ASSERT_RESULT(foundType);
 			{
 				if (usage & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)
 				{
@@ -76,10 +95,19 @@ namespace KVulkanInitializer
 				{
 					memRequirements.alignment = KNumerical::LCM(memRequirements.alignment, KVulkanGlobal::deviceProperties.limits.minStorageBufferOffsetAlignment);
 				}
-				ASSERT_RESULT(KVulkanHeapAllocator::Alloc(allocInfo.allocationSize, memRequirements.alignment, allocInfo.memoryTypeIndex, properties, usage, dedicatedRegs.requiresDedicatedAllocation, heapAllocInfo));
+				ASSERT_RESULT(KVulkanHeapAllocator::Alloc(allocInfo.allocationSize, memRequirements.alignment, allocInfo.memoryTypeIndex, requiredProperties, usage, dedicatedRegs.requiresDedicatedAllocation, heapAllocInfo));
 				VK_ASSERT_RESULT(vkBindBufferMemory(KVulkanGlobal::device, vkBuffer, heapAllocInfo.vkMemroy, heapAllocInfo.vkOffset));
 			}
 		}
+	}
+
+	void CreateVkBuffer(VkDeviceSize size,
+		VkBufferUsageFlags usage,
+		VkMemoryPropertyFlags properties,
+		VkBuffer& vkBuffer,
+		KVulkanHeapAllocator::AllocInfo& heapAllocInfo)
+	{
+		CreateVkBuffer(size, usage, properties, 0, 0, vkBuffer, heapAllocInfo);
 	}
 
 	void FreeVkBuffer(VkBuffer& vkBuffer, KVulkanHeapAllocator::AllocInfo& heapAllocInfo)

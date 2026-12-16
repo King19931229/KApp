@@ -6,7 +6,7 @@ KVulkanBufferManager::~KVulkanBufferManager()
 	ASSERT_RESULT(m_Tickets.empty());
 }
 
-KVulkanBufferTicket* KVulkanBufferManager::Create(VkBufferUsageFlags usages, const void* data, uint64_t bufferSize, bool hostVisible)
+KVulkanBufferTicket* KVulkanBufferManager::Create(VkBufferUsageFlags usages, const void* data, uint64_t bufferSize, bool hostVisible, bool hostReadback)
 {
 	std::lock_guard<decltype(m_Lock)> lockGuard(m_Lock);
 	m_Tickets.emplace_back();
@@ -14,10 +14,11 @@ KVulkanBufferTicket* KVulkanBufferManager::Create(VkBufferUsageFlags usages, con
 	ticket.usages = usages;
 	ticket.bufferSize = bufferSize;
 	ticket.hostVisible = hostVisible;
+	ticket.hostReadback = hostReadback;
 	if (bufferSize)
 	{
 		ticket.buffers.emplace_back();
-		if (!ticket.buffers.back().buffer.InitDevice(usages, data, bufferSize, hostVisible))
+		if (!ticket.buffers.back().buffer.InitDevice(usages, data, bufferSize, hostVisible, hostReadback))
 		{
 			ticket.buffers.back().buffer.UnInit();
 			m_Tickets.pop_back();
@@ -28,9 +29,9 @@ KVulkanBufferTicket* KVulkanBufferManager::Create(VkBufferUsageFlags usages, con
 	return &ticket;
 }
 
-KVulkanBufferTicket* KVulkanBufferManager::Create(VkBufferUsageFlags usages, bool hostVisible)
+KVulkanBufferTicket* KVulkanBufferManager::Create(VkBufferUsageFlags usages, bool hostVisible, bool hostReadback)
 {
-	return Create(usages, nullptr, 0, hostVisible);
+	return Create(usages, nullptr, 0, hostVisible, hostReadback);
 }
 
 KVulkanBuffer& KVulkanBufferManager::Request(KVulkanBufferTicket* ticket, const void* initialData)
@@ -38,6 +39,16 @@ KVulkanBuffer& KVulkanBufferManager::Request(KVulkanBufferTicket* ticket, const 
 	std::lock_guard<decltype(m_Lock)> lockGuard(m_Lock);
 	ASSERT_RESULT(ticket && !ticket->retired);
 	const uint32_t frameNum = KRenderGlobal::CurrentFrameNum;
+	if (ticket->current.buffer)
+	{
+		for (auto& allocation : ticket->buffers)
+		{
+			if (&allocation.buffer == ticket->current.buffer && allocation.occupied && allocation.frameNum == frameNum)
+			{
+				return allocation.buffer;
+			}
+		}
+	}
 	KVulkanBufferTicket::Allocation* available = nullptr;
 	for (auto& allocation : ticket->buffers)
 	{
@@ -52,7 +63,7 @@ KVulkanBuffer& KVulkanBufferManager::Request(KVulkanBufferTicket* ticket, const 
 	{
 		ticket->buffers.emplace_back();
 		available = &ticket->buffers.back();
-		ASSERT_RESULT(available->buffer.InitDevice(ticket->usages, initialData, ticket->bufferSize, ticket->hostVisible));
+		ASSERT_RESULT(available->buffer.InitDevice(ticket->usages, initialData, ticket->bufferSize, ticket->hostVisible, ticket->hostReadback));
 		if (!ticket->name.empty())
 		{
 			available->buffer.SetDebugName((ticket->name + "_" + std::to_string(ticket->buffers.size() - 1)).c_str());
@@ -85,7 +96,7 @@ KVulkanBuffer* KVulkanBufferManager::RequestUpload(KVulkanBufferTicket* ticket, 
 	KVulkanBuffer& buffer = available->buffer;
 	if (buffer.GetBufferSize() < size)
 	{
-		if (!buffer.InitDevice(ticket->usages, nullptr, size, ticket->hostVisible)) return nullptr;
+		if (!buffer.InitDevice(ticket->usages, nullptr, size, ticket->hostVisible, ticket->hostReadback)) return nullptr;
 		if (!ticket->name.empty())
 		{
 			size_t index = std::distance(ticket->buffers.begin(), available);
@@ -95,6 +106,51 @@ KVulkanBuffer* KVulkanBufferManager::RequestUpload(KVulkanBufferTicket* ticket, 
 	available->frameNum = frameNum;
 	available->occupied = true;
 	return &buffer;
+}
+
+void KVulkanBufferManager::CommitUpload(KVulkanBufferTicket* ticket, KVulkanBuffer* buffer, uint64_t size)
+{
+	std::lock_guard<decltype(m_Lock)> lockGuard(m_Lock);
+	if (!ticket || ticket->retired) return;
+	ticket->current = { buffer, size };
+}
+
+void KVulkanBufferManager::CancelUpload(KVulkanBufferTicket* ticket, KVulkanBuffer* buffer)
+{
+	std::lock_guard<decltype(m_Lock)> lockGuard(m_Lock);
+	if (!ticket || !buffer) return;
+	for (auto& allocation : ticket->buffers)
+	{
+		if (&allocation.buffer == buffer)
+		{
+			allocation.occupied = false;
+			if (ticket->current.buffer == buffer)
+			{
+				ticket->current = {};
+			}
+			break;
+		}
+	}
+	DestroyUnusedTickets();
+}
+
+void KVulkanBufferManager::ClearCurrent(KVulkanBufferTicket* ticket)
+{
+	std::lock_guard<decltype(m_Lock)> lockGuard(m_Lock);
+	if (!ticket || ticket->retired) return;
+	ticket->current = {};
+}
+
+KVulkanBuffer* KVulkanBufferManager::GetCurrentBuffer(KVulkanBufferTicket* ticket)
+{
+	std::lock_guard<decltype(m_Lock)> lockGuard(m_Lock);
+	return ticket ? ticket->current.buffer : nullptr;
+}
+
+uint64_t KVulkanBufferManager::GetCurrentSize(KVulkanBufferTicket* ticket)
+{
+	std::lock_guard<decltype(m_Lock)> lockGuard(m_Lock);
+	return ticket ? ticket->current.size : 0;
 }
 
 void KVulkanBufferManager::DestroyUnusedTickets()

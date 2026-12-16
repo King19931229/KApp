@@ -64,6 +64,15 @@ namespace KVulkanInitializer
 		VkBuffer& vkBuffer,
 		KVulkanHeapAllocator::AllocInfo& heapAllocInfo);
 
+	void CreateVkBuffer(VkDeviceSize size,
+		VkBufferUsageFlags usage,
+		VkMemoryPropertyFlags requiredProperties,
+		VkMemoryPropertyFlags preferredProperties,
+		VkDeviceSize minPreferredHeapSize,
+		VkBuffer& vkBuffer,
+		KVulkanHeapAllocator::AllocInfo& heapAllocInfo,
+		VkMemoryPropertyFlags fallbackPreferredProperties = 0);
+
 	void FreeVkBuffer(VkBuffer& vkBuffer,
 		KVulkanHeapAllocator::AllocInfo& heapAllocInfo);
 

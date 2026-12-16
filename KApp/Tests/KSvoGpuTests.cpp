@@ -56,7 +56,7 @@ struct Resources
 	{
 		IKStorageBufferPtr buffer;
 		KRenderGlobal::RenderDevice->CreateStorageBuffer(buffer);
-		Check(buffer->InitMemory(bytes, values) && buffer->InitDevice(false, true), "Create fixture buffer");
+		Check(buffer->InitMemory(bytes, values) && buffer->InitDevice(false, true, true, true), "Create fixture buffer");
 		buffers.push_back(buffer);
 		return buffer;
 	}

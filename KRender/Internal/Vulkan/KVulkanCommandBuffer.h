@@ -27,6 +27,7 @@ protected:
 	std::vector<PoolBlock> m_Blocks;
 	size_t m_CurrentBlockIndex;
 	uint32_t m_QueueFamilyIndex;
+	QueueCategory m_QueueCategory = QUEUE_GRAPHICS;
 	VkCommandPoolCreateFlags m_Flags;
 	PoolBlock& CreateBlock();
 	void Reset(PoolBlock& block);
@@ -54,6 +55,7 @@ protected:
 	VkCommandPool m_ParentPool;
 	uint32_t m_FrameNum;
 	VkCommandBufferLevel m_CommandLevel;
+	QueueCategory m_QueueCategory = QUEUE_GRAPHICS;
 
 public:
 	KVulkanCommandBuffer();
@@ -110,4 +112,5 @@ public:
 	VkCommandPool GetVkPool() const { return m_ParentPool; }
 	uint32_t GetFrameNum() const { return m_FrameNum; }
 	inline VkCommandBufferLevel GetVkBufferLevel() { return m_CommandLevel; }
+	inline QueueCategory GetQueueCategory() const { return m_QueueCategory; }
 };

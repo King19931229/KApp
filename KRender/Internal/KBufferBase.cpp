@@ -119,10 +119,11 @@ bool KStorageBufferBase::InitMemory(uint64_t bufferSize, const void* pInitData)
 	}
 }
 
-bool KStorageBufferBase::InitDevice(bool indirect, bool hostVisible, bool persistent)
+bool KStorageBufferBase::InitDevice(bool indirect, bool hostVisible, bool persistent, bool hostReadback)
 {
 	(hostVisible);
 	(persistent);
+	(hostReadback);
 	m_bIndirect = indirect;
 	return true;
 }

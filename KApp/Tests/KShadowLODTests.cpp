@@ -119,7 +119,7 @@ static DepthSummary ReadShadowDepth(uint32_t cascade, bool isStatic)
 	IKStorageBufferPtr output;
 	KRenderGlobal::RenderDevice->CreateStorageBuffer(output);
 	const DepthSummary empty;
-	Check(output->InitMemory(sizeof(empty), &empty) && output->InitDevice(false, true), "Create depth readback buffer");
+	Check(output->InitMemory(sizeof(empty), &empty) && output->InitDevice(false, true, true, true), "Create depth readback buffer");
 	IKSamplerPtr sampler;
 	KRenderGlobal::RenderDevice->CreateSampler(sampler);
 	sampler->SetFilterMode(FM_NEAREST, FM_NEAREST);

@@ -28,6 +28,7 @@ public:
 	bool Read(void* pData);
 
 	inline VkBuffer GetVulkanHandle() { return m_vkBuffer; }
+	inline uint64_t GetBufferSize() const { return m_BufferSize; }
 };
 
 class KVulkanBuffer
@@ -49,7 +50,7 @@ public:
 	KVulkanBuffer();
 	~KVulkanBuffer();
 
-	bool InitDevice(VkBufferUsageFlags usages, const void* pData, uint64_t bufferSize, bool hostVisible);
+	bool InitDevice(VkBufferUsageFlags usages, const void* pData, uint64_t bufferSize, bool hostVisible, bool hostReadback = false);
 	bool UnInit();
 
 	bool SetDebugName(const char* pName);
@@ -145,7 +146,7 @@ protected:
 	explicit KVulkanBufferBase(VkBufferUsageFlagBits usage);
 	~KVulkanBufferBase() = default;
 
-	bool InitBuffer(bool hostVisible, bool persistent, VkBufferUsageFlags extraUsages = 0);
+	bool InitBuffer(bool hostVisible, bool persistent, VkBufferUsageFlags extraUsages = 0, bool hostReadback = false);
 	bool UnInitBuffer();
 	virtual KVulkanBuffer& GetFixedBuffer() { return m_Buffer; }
 	virtual uint64_t GetLogicalSize() const = 0;
@@ -179,7 +180,7 @@ public:
 	KVulkanStorageBuffer();
 
 	bool InitFromVertexBuffer(IKVertexBufferPtr pSource) override;
-	bool InitDevice(bool indirect, bool hostVisible, bool persistent = true) override;
+	bool InitDevice(bool indirect, bool hostVisible, bool persistent = true, bool hostReadback = false) override;
 	bool UnInit() override;
 
 	bool SetDebugName(const char* pName) override { return KVulkanBufferBase::SetDebugName(pName); }

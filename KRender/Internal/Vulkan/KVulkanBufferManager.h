@@ -20,6 +20,7 @@ struct KVulkanBufferTicket
 	VkBufferUsageFlags usages = 0;
 	uint64_t bufferSize = 0;
 	bool hostVisible = false;
+	bool hostReadback = false;
 	bool retired = false;
 	std::string name;
 };
@@ -32,10 +33,15 @@ protected:
 	void DestroyUnusedTickets();
 public:
 	~KVulkanBufferManager();
-	KVulkanBufferTicket* Create(VkBufferUsageFlags usages, const void* data, uint64_t bufferSize, bool hostVisible);
-	KVulkanBufferTicket* Create(VkBufferUsageFlags usages, bool hostVisible);
+	KVulkanBufferTicket* Create(VkBufferUsageFlags usages, const void* data, uint64_t bufferSize, bool hostVisible, bool hostReadback = false);
+	KVulkanBufferTicket* Create(VkBufferUsageFlags usages, bool hostVisible, bool hostReadback = false);
 	KVulkanBuffer& Request(KVulkanBufferTicket* ticket, const void* initialData);
 	KVulkanBuffer* RequestUpload(KVulkanBufferTicket* ticket, uint64_t size, uint32_t frameNum);
+	void CommitUpload(KVulkanBufferTicket* ticket, KVulkanBuffer* buffer, uint64_t size);
+	void CancelUpload(KVulkanBufferTicket* ticket, KVulkanBuffer* buffer);
+	void ClearCurrent(KVulkanBufferTicket* ticket);
+	KVulkanBuffer* GetCurrentBuffer(KVulkanBufferTicket* ticket);
+	uint64_t GetCurrentSize(KVulkanBufferTicket* ticket);
 	void Destroy(KVulkanBufferTicket* ticket);
 	void Release(uint32_t frameNum);
 	void SetDebugName(KVulkanBufferTicket* ticket, const char* name);

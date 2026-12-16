@@ -311,6 +311,7 @@ protected:
 	glm::vec3 m_PrevHiZCamPos = glm::vec3(0.0f);
 	glm::vec3 m_PrevHiZCamFwd = glm::vec3(0.0f, 0.0f, -1.0f);
 	uint32_t m_PrevHiZFrameNum = 0;
+	uint32_t m_LastInstanceUploadFrame = UINT32_MAX;
 	bool m_HasPrevHiZCam = false;
 
 	IKComputePipelinePtr m_InitStatePipeline;
@@ -354,9 +355,9 @@ protected:
 	bool RemoveEntity(IKEntity* entity);
 
 	bool CanRebuildTextureBindings() const;
-	void RebuildDirtyBuffer();
+	bool RebuildDirtyBuffer();
 	void UpdateInstanceDataBuffer(KRHICommandList& commandList, const KMeshLODView& lodView);
-	void UpdateMaterialParameterBuffers(KRHICommandList& commandList);
+	void UpdateMaterialParameterBuffers(KRHICommandList& commandList, bool alreadyFlushed = false);
 	void UnInitShadowDrawSets();
 	void UnInitShadowDrawSet(ShadowDrawSet& drawSet);
 	bool InitializeShadowDrawSet(ShadowDrawSet& drawSet, bool isStatic);
@@ -396,6 +397,7 @@ public:
 	KGPUSceneComputeView GetComputeResourceView() const;
 	uint64_t GetSnapshotRevision() const { return m_SnapshotRevision; }
 	bool IsActiveForScene(const IKRenderScene* scene) const;
+	bool IsInstanceDataReadyForCurrentFrame() const;
 
 	uint64_t GetMegaBufferRebuilds() const { return m_MegaBufferRebuilds; }
 	bool ReadBasePassTriangles(uint64_t& triangles) const;

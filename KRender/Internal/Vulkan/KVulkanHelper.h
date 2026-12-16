@@ -19,6 +19,7 @@ namespace KVulkanHelper
 	typedef std::vector<VulkanBindingDetail> VulkanBindingDetailList;
 
 	bool FindMemoryType(VkPhysicalDevice physicalDevice, uint32_t typeFilter, VkMemoryPropertyFlags properties, uint32_t& idx);
+	bool FindMemoryType(VkPhysicalDevice physicalDevice, uint32_t typeFilter, VkMemoryPropertyFlags requiredProperties, VkMemoryPropertyFlags preferredProperties, uint32_t& idx, VkDeviceSize minPreferredHeapSize = 0, VkMemoryPropertyFlags fallbackPreferredProperties = 0);
 
 	bool TextureTypeToVkImageType(TextureType textureType, VkImageType& imageType, VkImageViewType& imageViewType);
 	bool PixelFormatToVkFormat(PixelFormat pixelFormat, VkFormat& vkFormat);

@@ -480,7 +480,7 @@ namespace
 		IKStorageBufferPtr outBuffer;
 		Check(KRenderGlobal::RenderDevice->CreateStorageBuffer(outBuffer) &&
 			outBuffer->InitMemory(result.size() * sizeof(glm::vec4), result.data()) &&
-			outBuffer->InitDevice(false, true, true), "Create readback buffer");
+			outBuffer->InitDevice(false, true, true, true), "Create readback buffer");
 
 		IKSamplerPtr sampler;
 		Check(KRenderGlobal::RenderDevice->CreateSampler(sampler), "Create readback sampler");
@@ -518,7 +518,7 @@ namespace
 		IKStorageBufferPtr outBuffer;
 		Check(KRenderGlobal::RenderDevice->CreateStorageBuffer(outBuffer) &&
 			outBuffer->InitMemory(result.size() * sizeof(glm::vec4), result.data()) &&
-			outBuffer->InitDevice(false, true, true), "Create 2D readback buffer");
+			outBuffer->InitDevice(false, true, true, true), "Create 2D readback buffer");
 
 		IKSamplerPtr sampler;
 		Check(KRenderGlobal::RenderDevice->CreateSampler(sampler), "Create 2D readback sampler");
@@ -1097,7 +1097,7 @@ namespace
 		std::vector<BenchPixelMetricGPU> hostMetrics(static_cast<size_t>(W) * H);
 		Check(KRenderGlobal::RenderDevice->CreateStorageBuffer(metricBuffer) &&
 			metricBuffer->InitMemory(hostMetrics.size() * sizeof(BenchPixelMetricGPU), nullptr) &&
-			metricBuffer->InitDevice(false, true, true), "Create bench metric buffer");
+			metricBuffer->InitDevice(false, true, true, true), "Create bench metric buffer");
 
 		IKComputePipelinePtr benchPipe;
 		Check(KRenderGlobal::RenderDevice->CreateComputePipeline(benchPipe), "Create bench pipeline");

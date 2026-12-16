@@ -75,7 +75,7 @@ public:
 	// 初始化内存数据 通常用于异步IO
 	virtual bool InitMemory(uint64_t bufferSize, const void* pInitData);
 
-	virtual bool InitDevice(bool indirect, bool hostVisible, bool persistent = true) = 0;
+	virtual bool InitDevice(bool indirect, bool hostVisible, bool persistent = true, bool hostReadback = false) = 0;
 	virtual bool UnInit() = 0;
 
 	virtual bool IsIndirect() { return m_bIndirect; }

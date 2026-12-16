@@ -57,7 +57,7 @@ static void RunCanary(uint32_t frameCount, bool negativeControl)
 	{
 		device->CreateStorageBuffer(outputs[branch]);
 		outputs[branch]->InitMemory(initial.size() * sizeof(uint32_t), initial.data());
-		Check(outputs[branch]->InitDevice(false, true), "Create branch readback buffer");
+		Check(outputs[branch]->InitDevice(false, true, true, true), "Create branch readback buffer");
 		device->CreateComputePipeline(pipelines[branch]);
 		pipelines[branch]->BindSampler(0, input->GetFrameBuffer(), sampler, true);
 		pipelines[branch]->BindStorageBuffer(1, outputs[branch], COMPUTE_RESOURCE_OUT, true);

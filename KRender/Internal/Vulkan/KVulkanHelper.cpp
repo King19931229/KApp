@@ -5,21 +5,57 @@
 
 namespace KVulkanHelper
 {
-	bool FindMemoryType(VkPhysicalDevice physicalDevice, uint32_t typeFilter, VkMemoryPropertyFlags properties, uint32_t& idx)
+	bool FindMemoryType(VkPhysicalDevice physicalDevice, uint32_t typeFilter, VkMemoryPropertyFlags requiredProperties, VkMemoryPropertyFlags preferredProperties, uint32_t& idx, VkDeviceSize minPreferredHeapSize, VkMemoryPropertyFlags fallbackPreferredProperties)
 	{
 		VkPhysicalDeviceMemoryProperties memProperties;
 		vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memProperties);
+		if (preferredProperties != 0)
+		{
+			const VkMemoryPropertyFlags combined = requiredProperties | preferredProperties;
+			for (uint32_t i = 0; i < memProperties.memoryTypeCount; i++)
+			{
+				if ((typeFilter & (1u << i)) &&
+					(memProperties.memoryTypes[i].propertyFlags & combined) == combined)
+				{
+					const uint32_t heapIdx = memProperties.memoryTypes[i].heapIndex;
+					if (heapIdx < memProperties.memoryHeapCount &&
+						memProperties.memoryHeaps[heapIdx].size >= minPreferredHeapSize)
+					{
+						idx = i;
+						return true;
+					}
+				}
+			}
+		}
+		if (fallbackPreferredProperties != 0)
+		{
+			const VkMemoryPropertyFlags fallbackCombined = requiredProperties | fallbackPreferredProperties;
+			for (uint32_t i = 0; i < memProperties.memoryTypeCount; i++)
+			{
+				if ((typeFilter & (1u << i)) &&
+					(memProperties.memoryTypes[i].propertyFlags & fallbackCombined) == fallbackCombined)
+				{
+					idx = i;
+					return true;
+				}
+			}
+		}
 		for (uint32_t i = 0; i < memProperties.memoryTypeCount; i++)
 		{
 			// 1.typeFilter是否与内存类型兼容
 			// 2.propertyFlags内存属性是否完整包含所需properties
-			if ((typeFilter & (1 << i))	&& (memProperties.memoryTypes[i].propertyFlags & properties) == properties)
+			if ((typeFilter & (1u << i)) && (memProperties.memoryTypes[i].propertyFlags & requiredProperties) == requiredProperties)
 			{
 				idx = i;
 				return true;
 			}
 		}
 		return false;
+	}
+
+	bool FindMemoryType(VkPhysicalDevice physicalDevice, uint32_t typeFilter, VkMemoryPropertyFlags properties, uint32_t& idx)
+	{
+		return FindMemoryType(physicalDevice, typeFilter, properties, 0, idx, 0, 0);
 	}
 
 	bool TextureTypeToVkImageType(TextureType textureType, VkImageType& imageType, VkImageViewType& imageViewType)

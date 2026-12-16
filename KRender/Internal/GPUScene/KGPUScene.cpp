@@ -908,6 +908,7 @@ void KGPUScene::RebuildInstance()
 		entity->transformDirty = false;
 	}
 	m_InstancesDirty = true;
+	m_LastInstanceUploadFrame = UINT32_MAX;
 
 	size_t instanceBufferCount = std::max((size_t)GPUSCENE_GROUP_SIZE,
 		(size_t)KMath::SmallestPowerOf2GreaterEqualThan(m_Instances.size()));
@@ -915,7 +916,7 @@ void KGPUScene::RebuildInstance()
 	{
 		m_InstanceDataBuffer->UnInit();
 		m_InstanceDataBuffer->InitMemory(uint64_t(instanceBufferCount) * sizeof(KGPUSceneInstance), nullptr);
-		m_InstanceDataBuffer->InitDevice(false, true, false);
+		m_InstanceDataBuffer->InitDevice(false, false, false);
 	}
 
 	if (m_InstanceLODBuffer->GetBufferSize() < uint64_t(instanceBufferCount) * sizeof(glm::uvec4))
@@ -1076,7 +1077,7 @@ void KGPUScene::InitializeBuffers()
 
 	KRenderGlobal::RenderDevice->CreateStorageBuffer(m_InstanceDataBuffer);
 	m_InstanceDataBuffer->InitMemory(sizeof(KGPUSceneInstance), nullptr);
-	m_InstanceDataBuffer->InitDevice(false, true, false);
+	m_InstanceDataBuffer->InitDevice(false, false, false);
 	m_InstanceDataBuffer->SetDebugName("GPUSceneInstanceData");
 
 	KRenderGlobal::RenderDevice->CreateStorageBuffer(m_InstanceLODBuffer);
@@ -1277,6 +1278,7 @@ bool KGPUScene::UnInit()
 	m_LastUploadedMaterialRevision = UINT64_MAX;
 	m_MaterialParamsDirty = true;
 	m_InstancesDirty = true;
+	m_LastInstanceUploadFrame = UINT32_MAX;
 	m_HasBasePassDrawArgs = false;
 
 	for (uint32_t i = 0; i < VF_SCENE_COUNT; ++i)
@@ -1313,11 +1315,13 @@ bool KGPUScene::UnInit()
 	return true;
 }
 
-void KGPUScene::RebuildDirtyBuffer()
+bool KGPUScene::RebuildDirtyBuffer()
 {
+	bool flushed = false;
 	if (m_DataDirtyBits)
 	{
 		FLUSH_INFLIGHT_RENDER_JOB();
+		flushed = true;
 		UnInitShadowDrawSets();
 		RebuildEntityDataIndex();
 	}
@@ -1344,8 +1348,10 @@ void KGPUScene::RebuildDirtyBuffer()
 		++m_SnapshotRevision;
 		m_MaterialParamsDirty = true;
 		m_InstancesDirty = true;
+		m_LastInstanceUploadFrame = UINT32_MAX;
 	}
 	m_DataDirtyBits = 0;
+	return flushed;
 }
 
 void KGPUScene::UpdateInstanceDataBuffer(KRHICommandList& commandList, const KMeshLODView&)
@@ -1400,11 +1406,25 @@ void KGPUScene::UpdateInstanceDataBuffer(KRHICommandList& commandList, const KMe
 		}
 		m_InstancesDirty = false;
 
-		// m_InstanceDataBuffer is host-visible & per-frame ring-buffered (persistent = false):
-		// writing the full CPU mirror into this frame's dedicated ring slot has zero GPU wait/stall,
-		// zero cross-frame WAR hazard, and prevents stale/uninitialized lazily-allocated ring slots.
-		commandList.UpdateStorageBuffer(m_InstanceDataBuffer, m_Instances.data(), 0,
-			uint64_t(m_Instances.size()) * sizeof(KGPUSceneInstance));
+		// m_InstanceDataBuffer is pure DEVICE_LOCAL & per-frame ring-buffered (persistent = false):
+		// record an async vkCmdCopyBuffer + TRANSFER->COMPUTE|VERTEX|FRAGMENT barrier directly inside
+		// the active primary command buffer (zero vkWaitForFences stall, zero cross-frame WAR/ABA hazard,
+		// full VRAM bandwidth on all GPUs).
+		m_LastInstanceUploadFrame = KRenderGlobal::CurrentFrameNum;
+		std::vector<KGPUSceneInstance> uploadInstances = m_Instances;
+		commandList.AddLowLevelRenderJob(
+			[storage = m_InstanceDataBuffer, instances = std::move(uploadInstances)](IKCommandBufferPtr buffer)
+			{
+				if (buffer && storage && !instances.empty())
+				{
+					const bool uploaded = buffer->UpdateStorageBuffer(
+						storage,
+						instances.data(),
+						0,
+						uint64_t(instances.size()) * sizeof(KGPUSceneInstance));
+					ASSERT_RESULT(uploaded);
+				}
+			});
 	}
 }
 
@@ -1422,9 +1442,9 @@ bool KGPUScene::Execute(KRHICommandList& commandList, IKRenderScene* scene, cons
 		return false;
 	}
 
-	RebuildDirtyBuffer();
+	const bool flushedInFlight = RebuildDirtyBuffer();
+	UpdateMaterialParameterBuffers(commandList, flushedInFlight);
 	UpdateInstanceDataBuffer(commandList, lodView);
-	UpdateMaterialParameterBuffers(commandList);
 
 	uint32_t megaShaderNum = (uint32_t)m_MegaShaders.size();
 	if (megaShaderNum == 0)
@@ -1598,7 +1618,7 @@ bool KGPUScene::Execute(KRHICommandList& commandList, IKRenderScene* scene, cons
 	return true;
 }
 
-void KGPUScene::UpdateMaterialParameterBuffers(KRHICommandList& commandList)
+void KGPUScene::UpdateMaterialParameterBuffers(KRHICommandList& commandList, bool alreadyFlushed)
 {
 	const uint64_t materialRevision = KRenderGlobal::GetMaterialRevision();
 	if (!m_MaterialParamsDirty && materialRevision == m_LastUploadedMaterialRevision)
@@ -1606,7 +1626,10 @@ void KGPUScene::UpdateMaterialParameterBuffers(KRHICommandList& commandList)
 		return;
 	}
 	// Drain in-flight GPU reads of persistent material parameter buffers before overwriting (only runs on material edit/rebuild).
-	FLUSH_INFLIGHT_RENDER_JOB();
+	if (!alreadyFlushed)
+	{
+		FLUSH_INFLIGHT_RENDER_JOB();
+	}
 	m_MaterialParamsDirty = false;
 	m_LastUploadedMaterialRevision = materialRevision;
 
@@ -2085,6 +2108,11 @@ bool KGPUScene::FindInstanceBySubMesh(IKEntity* entity, const KSubMeshPtr& subMe
 		}
 	}
 	return false;
+}
+
+bool KGPUScene::IsInstanceDataReadyForCurrentFrame() const
+{
+	return !m_Instances.empty() && m_LastInstanceUploadFrame == KRenderGlobal::CurrentFrameNum;
 }
 
 KGPUSceneComputeView KGPUScene::GetComputeResourceView() const

@@ -602,7 +602,7 @@ namespace KVulkanHeapAllocator
 				alignment = KNumerical::LCM(alignment, ALLOC_FACTOR);
 				const VkDeviceSize minSize = KMath::DivideAndRoundUp(sizeToFit, ALLOC_FACTOR) * ALLOC_FACTOR;
 
-				PageInfo* pPage = Find(sizeToFit, alignment, type);
+				PageInfo* pPage = Find(sizeToFit, alignment, type, persistentMap);
 				if(!pPage)
 				{
 					// 当前所有page里找不到足够空间 分配一个新的插入到最后 保证heap总空间2倍递增
@@ -638,6 +638,9 @@ namespace KVulkanHeapAllocator
 				// 把多余的空间分裂出来 尽量节省实际分配的内存
 				if(pPage->vkMemroy == VK_NULL_HANDLE)
 				{
+					// Ensure an unallocated (freed/merged) page adopts the requested persistentMap mode
+					// before allocating VkDeviceMemory so mapped & unmapped allocations never share a VkDeviceMemory.
+					pPage->persistentMap = persistentMap ? 1 : 0;
 					VkDeviceSize newPageSize = std::min(pPage->size, std::max(minSize, MIN_PAGE_SIZE[memoryHeapIndex]));
 					Split(pPage, newPageSize);
 				}
@@ -694,12 +697,13 @@ namespace KVulkanHeapAllocator
 			}
 		}
 
-		PageInfo* Find(VkDeviceSize sizeToFit, VkDeviceSize alignment, MemoryAllocateType type)
+		PageInfo* Find(VkDeviceSize sizeToFit, VkDeviceSize alignment, MemoryAllocateType type, bool persistentMap)
 		{
 			PageInfo* pTemp = pHead[type];
 			while(pTemp)
 			{
-				if(pTemp->size >= sizeToFit)
+				if(pTemp->size >= sizeToFit &&
+					(pTemp->vkMemroy == VK_NULL_HANDLE || (pTemp->persistentMap != 0) == persistentMap))
 				{
 					if(pTemp->HasSpace(sizeToFit, alignment))
 					{

@@ -71,6 +71,7 @@ bool KVulkanCommandPool::Init(QueueCategory queue, uint32_t index, CommmandBuffe
 	}
 
 	m_QueueFamilyIndex = (*queueFamilyIndices)[index];
+	m_QueueCategory = queue;
 	m_Flags = flags;
 	m_ResetMode = resetMode;
 	CreateBlock();
@@ -155,6 +156,7 @@ IKCommandBufferPtr KVulkanCommandPool::Request(CommandBufferLevel level)
 		++usage.currentActive;
 	}
 	static_cast<KVulkanCommandBuffer*>(buffer.get())->m_FrameNum = frameNum;
+	static_cast<KVulkanCommandBuffer*>(buffer.get())->m_QueueCategory = m_QueueCategory;
 	return buffer;
 }
 
@@ -257,6 +259,7 @@ bool KVulkanCommandBuffer::Init(VkCommandPool pool, CommandBufferLevel level)
 	allocInfo.commandBufferCount = 1;
 	allocInfo.commandPool = m_ParentPool;
 	VK_ASSERT_RESULT(vkAllocateCommandBuffers(KVulkanGlobal::device, &allocInfo, &m_CommandBuffer));
+	m_FrameNum = KRenderGlobal::CurrentFrameNum;
 	return true;
 }
 

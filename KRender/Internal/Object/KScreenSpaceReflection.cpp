@@ -377,6 +377,11 @@ bool KScreenSpaceReflection::CanUseRayQuery(KGPUSceneComputeView& outView, std::
 		return false;
 	}
 	supported = true;
+	if (!KRenderGlobal::GPUScene.IsActiveForScene(KRenderGlobal::Renderer.GetScene()) ||
+		!KRenderGlobal::GPUScene.IsInstanceDataReadyForCurrentFrame())
+	{
+		return false;
+	}
 	outView = KRenderGlobal::GPUScene.GetComputeResourceView();
 	if (!outView.valid || !outView.materialTextureImages || !outView.materialTextureSamplers ||
 		outView.materialTextureImages->empty() ||
