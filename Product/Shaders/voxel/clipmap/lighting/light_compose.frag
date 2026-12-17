@@ -9,8 +9,8 @@ layout(location = 0) out vec4 outImage;
 
 const ivec2 blockSize = ivec2(2, 3);
 const ivec2 splitSize = ivec2(4, 4);
-const float coneWeights[6] = float[6](PI / 4.0, 3.0 * PI / 20.0, 3.0 * PI / 20.0,
-	3.0 * PI / 20.0, 3.0 * PI / 20.0, 3.0 * PI / 20.0);
+const float coneWeights[6] = float[6](0.20 * PI, 0.16 * PI, 0.16 * PI,
+	0.16 * PI, 0.16 * PI, 0.16 * PI);
 
 layout(binding = BINDING_OBJECT) uniform Object_DYN_UNIFORM
 {

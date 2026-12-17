@@ -145,7 +145,8 @@ vec3 BRDF(Light light, vec3 normal, vec3 albedo)
 		nDotL = max(dot(normal, light.direction), 0.0f);
 	}
 
-	return light.diffuse * albedo * nDotL;
+	// Physically energy-conserving dielectric Lambertian BRDF: (1 - F0) * albedo / PI * NdotL
+	return light.diffuse * albedo * (0.96f / PI) * nDotL;
 }
 
 float Visibility(vec3 position)
@@ -340,12 +341,24 @@ void main()
 	// add emission
 	albedo.rgb += emissive;
 
+	// Anisotropic back-face masking: a Lambertian surface emits across its entire front hemisphere (front + orthogonal faces),
+	// and only blocks emission out of its strictly back-facing side (dot < -0.1) to prevent underside/back-face leaks.
+	const vec3 faceNormals[6] = vec3[6](
+		vec3( 1.0,  0.0,  0.0),
+		vec3(-1.0,  0.0,  0.0),
+		vec3( 0.0,  1.0,  0.0),
+		vec3( 0.0, -1.0,  0.0),
+		vec3( 0.0,  0.0,  1.0),
+		vec3( 0.0,  0.0, -1.0)
+	);
+	vec3 nUnit = (dot(normal, normal) > 1e-6) ? normalize(normal) : vec3(0.0, 1.0, 0.0);
+
 	for (uint face = 0; face < 6; ++face)
 	{
 		ivec3 faceWritePos = writePos + GetFaceOffset(face);
 		float visibility = imageLoad(voxelVisibility, faceWritePos).r;
-		// resotre the visibility
-		albedo.a = visibility;
-		imageStore(voxelRadiance, faceWritePos, albedo);
+		float faceEmit = smoothstep(-0.5, -0.1, dot(faceNormals[face], nUnit));
+		// Restore visibility in alpha so opacity/occlusion is unaffected on back faces
+		imageStore(voxelRadiance, faceWritePos, vec4(albedo.rgb * faceEmit, visibility));
 	}
 }

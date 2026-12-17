@@ -13,28 +13,31 @@
 #define PI 3.14159265359
 #endif
 
-const float GI_DIFFUSE_APERTURE = 0.57735;
-const float GI_BOUNCE_STRENGTH  = 10.0;
+// 6-cone hemisphere layout with elevation=36.9 deg (y=0.60) and aperture=0.45 so mip footprint
+// (0.45 * dst) never dips below cone center height (2*voxel + 0.60 * dst) -> eliminates surface self-intersection.
+const float GI_DIFFUSE_APERTURE = 0.45;
+const float GI_BOUNCE_STRENGTH  = 1.0;
 const float GI_AO_FALLOFF       = 725.0;
 const float GI_AO_ALPHA         = 0.01;
 const float GI_SAMPLING_FACTOR  = 1.0;
 
 const vec3 GI_DIFFUSE_CONE_DIRECTIONS[6] = vec3[6](
-	vec3( 0.0,      1.0,  0.0),
-	vec3( 0.0,      0.5,  0.866025),
-	vec3( 0.823639, 0.5,  0.267617),
-	vec3( 0.509037, 0.5, -0.7006629),
-	vec3(-0.509037, 0.5, -0.7006629),
-	vec3(-0.823639, 0.5,  0.267617)
+	vec3( 0.0,       1.0,  0.0),
+	vec3( 0.0,       0.6,  0.8),
+	vec3( 0.760845,  0.6,  0.247214),
+	vec3( 0.470228,  0.6, -0.647214),
+	vec3(-0.470228,  0.6, -0.647214),
+	vec3(-0.760845,  0.6,  0.247214)
 );
 
+// Exact cosine-weighted solid angles (sum = PI): top cone [0..26.6 deg] = 0.20*PI, 5 side cones = 0.16*PI each.
 const float GI_DIFFUSE_CONE_WEIGHTS[6] = float[6](
-	PI / 4.0,
-	3.0 * PI / 20.0,
-	3.0 * PI / 20.0,
-	3.0 * PI / 20.0,
-	3.0 * PI / 20.0,
-	3.0 * PI / 20.0
+	0.20 * PI,
+	0.16 * PI,
+	0.16 * PI,
+	0.16 * PI,
+	0.16 * PI,
+	0.16 * PI
 );
 
 bool GI_IsFiniteVec3(vec3 v)
@@ -180,8 +183,9 @@ vec4 GI_TraceCone(vec3 position, vec3 normal, vec3 direction, float aperture, ve
 	}
 
 	vec3 weight = direction * direction;
-	float dst = baseVoxelSize * exp2(startLevel);
-	vec3 startPosition = position + normal * dst;
+	float startVoxel = baseVoxelSize * exp2(startLevel);
+	float dst = startVoxel;
+	vec3 startPosition = position + normal * (2.0 * startVoxel);
 	vec4 coneSample = vec4(0.0);
 	float occlusion = 0.0;
 	float curSegmentLength = dst;
@@ -287,7 +291,7 @@ vec4 GI_TraceCone(vec3 position, vec3 normal, vec3 direction, float aperture, ve
 	float voxelWorldSize = 2.0 / (invExtent * float(volDim));
 	vec3 weight = direction * direction;
 	float dst = voxelWorldSize;
-	vec3 startPosition = position + normal * dst;
+	vec3 startPosition = position + normal * (2.0 * voxelWorldSize);
 	vec4 coneSample = vec4(0.0);
 	float occlusion = 0.0;
 	float maxDistance = GI_SVO_CB.miscs3[2] / invExtent;
@@ -382,8 +386,11 @@ vec4 GI_EvaluateDiffuse(
 				GI_DIFFUSE_CONE_DIRECTIONS[i].z * up);
 #if GI_BACKEND == GI_BACKEND_CLIPMAP
 			float w = GI_DIFFUSE_CONE_WEIGHTS[i] / PI;
+#elif GI_BACKEND == GI_BACKEND_SVO
+			// SVO stores (PI * L) in unorm4x8 to preserve 8-bit precision; divide by PI for cone normalization and PI for radiance L.
+			float w = GI_DIFFUSE_CONE_WEIGHTS[i] / (PI * PI);
 #else
-			float w = GI_DIFFUSE_CONE_WEIGHTS[i];
+			float w = GI_DIFFUSE_CONE_WEIGHTS[i] / PI;
 #endif
 			diffuseTrace += GI_TraceCone(position, N, coneDir, GI_DIFFUSE_APERTURE, cameraPos, traceOcclusion) * w;
 		}
@@ -408,10 +415,6 @@ vec3 GI_QueryDiffuseIndirect(vec3 position, vec3 normal, vec3 albedo, float meta
 	}
 	float unusedWeight = 1.0;
 	vec3 gi = GI_EvaluateDiffuse(position, normal, albedo, cameraPos, false, -1, unusedWeight).rgb;
-#if GI_BACKEND == GI_BACKEND_SVO
-	// Matches SVO light_pass.frag output tone compression into giMask.
-	gi = gi / (gi + vec3(1.0));
-#endif
 	return GI_SanitizeVec3(gi);
 #endif
 }
@@ -427,7 +430,11 @@ vec3 GI_QuerySpecularIndirect(vec3 position, vec3 normal, vec3 reflectDir, float
 		return vec3(0.0);
 	}
 	float aperture = clamp(tan(0.5 * PI * max(roughness, 0.08)), 0.08, 1.0);
-	return GI_SanitizeVec3(GI_TraceCone(position, normal, reflectDir, aperture, cameraPos, false).rgb);
+	vec3 spec = GI_TraceCone(position, normal, reflectDir, aperture, cameraPos, false).rgb;
+#if GI_BACKEND == GI_BACKEND_SVO
+	spec *= (1.0 / PI);
+#endif
+	return GI_SanitizeVec3(spec);
 #endif
 }
 

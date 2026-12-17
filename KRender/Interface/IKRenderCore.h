@@ -51,6 +51,8 @@ struct IKRenderCore
 	virtual uint64_t GetEditorViewportTexture() = 0;
 	// Call after Wait() and after releasing the scene's references.
 	virtual void CollectUnusedResources() = 0;
+	// Call after a scene finishes loading so scene-scale-dependent GI clipmaps adapt cleanly.
+	virtual void OnSceneLoaded() {}
 };
 typedef std::unique_ptr<IKRenderCore> IKRenderCorePtr;
 

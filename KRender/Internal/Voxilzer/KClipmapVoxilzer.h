@@ -93,6 +93,7 @@ public:
 	const glm::ivec3& GetMin() const { return m_Region.min; }
 	const glm::ivec3& GetMax() const { return  m_Region.max; }
 	float GetVoxelSize() const { return m_VoxelSize; }
+	inline void SetVoxelSize(float voxelSize) { m_VoxelSize = voxelSize; }
 
 	uint32_t GetMinUpdateChange() const { return m_MinUpdateChange;	}
 	uint32_t GetExtent() const { return m_Extent; }	
@@ -287,7 +288,7 @@ public:
 	IKFrameBufferPtr GetVoxelRadiance() { return m_VoxelRadiance ? m_VoxelRadiance->GetFrameBuffer() : nullptr; }
 	IKFrameBufferPtr GetVoxelVisibility() { return m_VoxelVisibility ? m_VoxelVisibility->GetFrameBuffer() : nullptr; }
 
-	bool Init(IKRenderScene* scene, const KCamera* camera, uint32_t dimension, uint32_t levelCount,	uint32_t baseVoxelSize, uint32_t width, uint32_t height, float ratio);
+	bool Init(IKRenderScene* scene, const KCamera* camera, uint32_t dimension, uint32_t levelCount, float baseVoxelSize, uint32_t width, uint32_t height, float ratio);
 	bool UnInit();
 	bool IsInit() const { return m_Scene != nullptr; }
 	void MarkDirty() { m_VoxelEmpty = true; }

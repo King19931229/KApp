@@ -97,6 +97,7 @@ public:
 private:
 	bool RecreateScreenTargets(uint32_t width, uint32_t height);
 	bool BindScreenTargetsToPipelines();
+	bool EnsureTraceSlot1Pipelines();
 	void UpdateUniformBuffer(KRHICommandList& commandList, const glm::vec3& sunDirToLight);
 	void DispatchInvalidate(KRHICommandList& commandList, uint32_t level, const KClipmapIntBox& logicalBox);
 
@@ -133,7 +134,7 @@ private:
 	IKComputePipelinePtr m_ResetArgsPipeline;
 	IKComputePipelinePtr m_InjectPipeline;
 	IKComputePipelinePtr m_ResolvePipeline;
-	std::array<IKComputePipelinePtr, 2> m_TracePipelines;
+	std::array<std::array<IKComputePipelinePtr, 2>, 2> m_TracePipelines; // [sdfSlot][currND]
 	std::array<IKComputePipelinePtr, 2> m_TemporalPipelines;
 	std::array<IKComputePipelinePtr, 2> m_AtrousFromHistoryPipelines;
 	std::array<IKComputePipelinePtr, 2> m_AtrousPingPipelines; // Atrous[0] -> Atrous[1]
@@ -151,6 +152,7 @@ private:
 
 	// State tracking for cache invalidation
 	uint64_t m_LastSDFUpdateSequence = 0;
+	uint64_t m_BoundSDFResourceRevision = 0;
 	uint64_t m_LastMaterialRevision = 0;
 	uint32_t m_LastExecutedFrameNum = UINT32_MAX;
 	glm::vec3 m_LastSunDirToLight = glm::vec3(0.0f, 1.0f, 0.0f);
@@ -177,7 +179,9 @@ private:
 	uint32_t m_AtrousPasses = 3u;
 	float m_NormalBiasVoxels = 1.25f;
 	float m_GIIntensity = 1.0f;
-	float m_SkyIntensity = 0.25f;
+	// Deferred lighting already applies Sky IBL (IBL_FACTOR * kD * diffuseIrradiance * albedo);
+	// default skyIntensity = 0.0 avoids double-counting sky and keeps MeshSDF vs GBufferFlood aligned.
+	float m_SkyIntensity = 0.0f;
 	float m_RadianceTemporalAlpha = 1.0f;
 	float m_TemporalAlpha = 0.10f;
 	float m_HistoryMaxFrames = 16.0f;

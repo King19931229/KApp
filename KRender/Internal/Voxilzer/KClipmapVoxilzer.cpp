@@ -5,6 +5,8 @@
 #include "Internal/ECS/Component/KRenderComponent.h"
 #include "Internal/ECS/Component/KTransformComponent.h"
 #include "KBase/Interface/IKLog.h"
+#include <algorithm>
+#include <cmath>
 
 const VertexFormat KClipmapVoxilzer::ms_VertexFormats[1] = { VF_DEBUG_POINT };
 
@@ -440,7 +442,7 @@ void KClipmapVoxilzer::UpdateVoxelBuffer(KRHICommandList& commandList)
 	// storeVisibility
 	miscs[2] = true;
 	// normalWeightedLambert
-	miscs[3] = 1;
+	miscs[3] = 0;
 
 	glm::uvec4 miscs2(0);
 	// levelCount
@@ -692,10 +694,24 @@ void KClipmapVoxilzer::VoxelizeStaticScene(KRHICommandList& commandList)
 						{
 							glm::mat4 model;
 							uint32_t level;
+							uint32_t srgbToLinear;
+							uint32_t pad[2];
 						} objectData;
 
 						objectData.model = finalTran;
 						objectData.level = level;
+						objectData.srgbToLinear = 0u;
+						objectData.pad[0] = 0u;
+						objectData.pad[1] = 0u;
+						if (const IKMaterialTextureBinding* texBinding = command.textureBinding)
+						{
+							IKTexturePtr diffuseTex;
+							IKSamplerPtr diffuseSampler;
+							if (texBinding->GetTextureForBinding(MTS_DIFFUSE, diffuseTex, diffuseSampler) && diffuseTex)
+							{
+								objectData.srgbToLinear = KPixelFormatHelper::IsSRGBFormat(diffuseTex->GetTextureFormat()) ? 0u : 1u;
+							}
+						}
 
 						KDynamicConstantBufferUsage objectUsage;
 						objectUsage.binding = SHADER_BINDING_OBJECT;
@@ -833,6 +849,30 @@ void KClipmapVoxilzer::InjectPropagation(KRHICommandList& commandList)
 bool KClipmapVoxilzer::PrepareVoxelUpdates()
 {
 	const bool fullUpdate = m_VoxelEmpty || m_VoxelDebugVoxelize;
+	if (fullUpdate && m_Scene)
+	{
+		KAABBBox sceneBox;
+		m_Scene->GetSceneObjectBound(sceneBox);
+		if (!sceneBox.IsNull())
+		{
+			const glm::vec3 ext = sceneBox.GetExtend();
+			const float maxExt = std::max(ext.x, std::max(ext.y, ext.z));
+			if (std::isfinite(maxExt) && maxExt > 1e-3f)
+			{
+				// Adapt base voxel size to scene extent (matching SVO_GI's 128-voxel base scale)
+				// so small scenes (e.g. CS2 Inferno ext=250 -> h0=1.95) don't collapse into 1-2 giant voxels.
+				const float desiredBase = std::max(0.5f, std::min(32.0f, maxExt / 128.0f));
+				if (std::abs(desiredBase - m_BaseVoxelSize) > 1e-3f)
+				{
+					m_BaseVoxelSize = desiredBase;
+					for (uint32_t i = 0; i < m_ClipLevelCount; ++i)
+					{
+						m_ClipLevels[i].SetVoxelSize(m_BaseVoxelSize * static_cast<float>(1u << i));
+					}
+				}
+			}
+		}
+	}
 	for (uint32_t i = 0; i < m_ClipLevelCount; ++i)
 	{
 		KClipmapVoxilzerLevel& level = m_ClipLevels[i];
@@ -1359,7 +1399,7 @@ bool KClipmapVoxilzer::DebugRender(IKRenderPassPtr renderPass, KRHICommandList& 
 	return m_LightDebugDrawer.Render(renderPass, commandList);
 }
 
-bool KClipmapVoxilzer::Init(IKRenderScene* scene, const KCamera* camera, uint32_t dimension, uint32_t levelCount, uint32_t baseVoxelSize, uint32_t width, uint32_t height, float ratio)
+bool KClipmapVoxilzer::Init(IKRenderScene* scene, const KCamera* camera, uint32_t dimension, uint32_t levelCount, float baseVoxelSize, uint32_t width, uint32_t height, float ratio)
 {
 	UnInit();
 

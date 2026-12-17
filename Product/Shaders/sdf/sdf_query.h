@@ -267,7 +267,8 @@ SDFTraceResult SDF_TraceRay(vec3 ro, vec3 rd, float tMin, float tMax, uint maxSt
 		}
 
 		float truncWorld = truncVoxels * voxelSize;
-		float effectiveScale = (d >= 0.90 * truncWorld) ? 1.0 : stepScale;
+		bool useConservativeEmptyStep = ((sdfQuery.gridParams.w & 2u) != 0u);
+		float effectiveScale = (!useConservativeEmptyStep && d >= 0.90 * truncWorld) ? 1.0 : stepScale;
 		float stepLen = max(d * effectiveScale, minStepScale * voxelSize);
 
 		prevT = t;
@@ -314,7 +315,8 @@ vec3 SDF_EstimateHitNormal(vec3 hitPosW, vec3 rayDir, int preferredLevel)
 	uint level = uint(clamp(preferredLevel, 0, int(levelCount) - 1));
 	float voxelSize = sdfQuery.levelMinAndVoxelSize[level].w;
 	// Bias slightly onto the incoming ray side so unsigned thin walls yield clean front-facing gradients.
-	vec3 samplePos = hitPosW - rayDir * (0.35 * voxelSize);
+	float frontBias = ((sdfQuery.gridParams.w & 1u) != 0u) ? 0.55 : 0.35;
+	vec3 samplePos = hitPosW - rayDir * (frontBias * voxelSize);
 	return SDF_EstimateNormal(samplePos, int(level));
 }
 

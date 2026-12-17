@@ -606,13 +606,57 @@ void KRenderImGui::Run()
 			ImGui::Checkbox("Enable", &sdf.GetEnable());
 			if (sdf.IsReady())
 			{
+				const char* buildModeNames[] = {
+					"MeshSDF (Sparse Brick)",
+					"GBuffer Flood (Dynamic)"
+				};
+				int buildMode = static_cast<int>(sdf.GetBuildMode());
+				if (ImGui::Combo("Build Backend", &buildMode, buildModeNames, 2))
+				{
+					sdf.SetBuildMode(static_cast<KGlobalSDFBuildMode>(buildMode));
+				}
+
+				if (sdf.GetBuildMode() == KGlobalSDFBuildMode::GBufferFlood)
+				{
+					auto& cfg = sdf.GetFloodConfig();
+					const char* seedModeNames[] = {
+						"Unsigned Occupancy (0.0)",
+						"Unsigned Dist (Euclidean)",
+						"Signed 2-Voxel (GeoN)"
+					};
+					int seedMode = static_cast<int>(cfg.seedMode);
+					if (ImGui::Combo("Flood Seed Mode", &seedMode, seedModeNames, 3))
+					{
+						cfg.seedMode = static_cast<KSDFloodSeedMode>(seedMode);
+					}
+					int iterations = static_cast<int>(cfg.iterations);
+					if (ImGui::SliderInt("Flood Iterations (K)", &iterations, 1, 8))
+					{
+						cfg.iterations = static_cast<uint32_t>(iterations);
+					}
+					ImGui::Checkbox("26 Neighbors (off = 6 Face)", &cfg.use26Neighbors);
+					ImGui::Checkbox("Signed Propagation (off = 1-voxel Shell)", &cfg.signedPropagation);
+					ImGui::Checkbox("Coarse-to-Fine Boundary", &cfg.enableCoarseToFine);
+					ImGui::Checkbox("Allow Sky Empty Clear", &cfg.allowSkyEmpty);
+					ImGui::SliderFloat("Validate Depth Tol (voxels)", &cfg.depthToleranceVoxels, 0.0f, 4.0f);
+					if (ImGui::Button("Invalidate Flood History"))
+					{
+						sdf.InvalidateFloodHistory();
+					}
+					ImGui::Text("Active Ping-Pong Slot: %s | Flood Supported: %s",
+						sdf.GetActiveSDFSlot() == 0u ? "A (0)" : "B (1)",
+						sdf.IsFloodSupported() ? "Yes" : "No");
+					ImGui::Separator();
+				}
+
 				const char* debugViewNames[] = {
 					"Off",
 					"3D Slice (Corner)",
 					"Sphere Trace Normal",
 					"Sphere Trace Hit Level",
 					"Sphere Trace Step Count",
-					"GBuffer Depth Error"
+					"GBuffer Depth Error",
+					"3D Seed Slice (Flood)"
 				};
 				int debugView = static_cast<int>(sdf.GetDebugView());
 				if (ImGui::Combo("Debug View", &debugView, debugViewNames, static_cast<int>(KGlobalSDFClipmap::DV_COUNT)))
@@ -620,7 +664,8 @@ void KRenderImGui::Run()
 					sdf.GetDebugView() = static_cast<uint32_t>(debugView);
 				}
 
-				if (sdf.GetDebugView() == KGlobalSDFClipmap::DV_SLICE)
+				if (sdf.GetDebugView() == KGlobalSDFClipmap::DV_SLICE ||
+					sdf.GetDebugView() == KGlobalSDFClipmap::DV_SEED_SLICE)
 				{
 					int level = static_cast<int>(sdf.GetSliceLevel());
 					const int maxLevel = static_cast<int>(sdf.GetGrid().GetLevelCount()) - 1;
@@ -635,8 +680,13 @@ void KRenderImGui::Run()
 						sdf.GetSliceAxis() = static_cast<uint32_t>(axis);
 					}
 					ImGui::SliderFloat("Slice Position", &sdf.GetSlicePosition(), 0.0f, 1.0f);
+					if (sdf.GetDebugView() == KGlobalSDFClipmap::DV_SEED_SLICE)
+					{
+						ImGui::TextUnformatted("Green: ~0 seed | Cyan/Blue: +seed | Red: -seed | Black: INVALID");
+					}
 				}
-				else if (sdf.GetDebugView() >= KGlobalSDFClipmap::DV_NORMAL)
+				else if (sdf.GetDebugView() >= KGlobalSDFClipmap::DV_NORMAL &&
+					sdf.GetDebugView() <= KGlobalSDFClipmap::DV_GBUFFER_DIFF)
 				{
 					int maxSteps = static_cast<int>(sdf.GetTraceMaxSteps());
 					if (ImGui::SliderInt("Max Steps", &maxSteps, 8, 256))

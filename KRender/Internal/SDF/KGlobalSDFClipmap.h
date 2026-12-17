@@ -8,9 +8,35 @@
 #include "Internal/Object/KDebugDrawer.h"
 #include "Internal/Render/KRHICommandList.h"
 #include "Internal/SDF/KClipmapGrid.h"
+#include <array>
 #include <cstdint>
 #include <unordered_map>
 #include <vector>
+
+enum class KGlobalSDFBuildMode : uint32_t
+{
+	MeshSDF = 0,
+	GBufferFlood = 1
+};
+
+enum class KSDFloodSeedMode : uint32_t
+{
+	UnsignedOccupancy = 0, // A0: single-cell 0.0 occupancy seed
+	UnsignedPlane = 1,     // A1: single-cell exact Euclidean ||C - P|| / h (zero normal noise/bloat)
+	Signed2Voxel = 2       // B:  normal-straddled 2-voxel (q0 + opposite face neighbor along N)
+};
+
+struct KSDFloodConfig
+{
+	uint32_t iterations = 1u;
+	bool use26Neighbors = true;
+	KSDFloodSeedMode seedMode = KSDFloodSeedMode::Signed2Voxel;
+	bool signedPropagation = false;
+	bool enableCoarseToFine = true;
+	bool allowSkyEmpty = true;
+	float depthToleranceVoxels = 0.15f;
+	float depthToleranceBase = 0.10f;
+};
 
 struct KSDFInstanceDescGPU
 {
@@ -42,7 +68,8 @@ public:
 		DV_HIT_LEVEL = 3,
 		DV_STEP_COUNT = 4,
 		DV_GBUFFER_DIFF = 5,
-		DV_COUNT = 6
+		DV_SEED_SLICE = 6,
+		DV_COUNT = 7
 	};
 
 	static constexpr uint32_t MAX_LEVELS = KClipmapGrid::MAX_LEVELS;
@@ -58,22 +85,41 @@ public:
 	void UnInit();
 	void Resize(uint32_t width, uint32_t height);
 
+	// Pre-GBuffer update (active in MeshSDF mode).
 	void Update(KRHICommandList& commandList, const KCamera* cameraOverride = nullptr);
+	// Post-GBuffer / Post-HiZ update (active in GBufferFlood mode).
+	void UpdatePostGBuffer(KRHICommandList& commandList, const KCamera* cameraOverride = nullptr);
 	// Dispatches active debug visualization (runs after GBuffer is transitioned to SHADER_READ_ONLY).
 	void UpdateDebug(KRHICommandList& commandList);
 	bool DebugRender(IKRenderPassPtr renderPass, KRHICommandList& commandList);
 
 	void RequestFullRebuild();
+	void InvalidateFloodHistory();
+	bool SetBaseVoxelSize(float baseVoxelSize);
+	void AdaptBaseVoxelSizeToScene();
 
 	bool IsReady() const { return m_Initialized; }
+	bool HasFloodResources() const { return m_FloodResourcesReady; }
+	bool IsFloodSupported() const;
 	const KClipmapGrid& GetGrid() const { return m_Grid; }
 	float GetTruncationVoxels() const { return m_TruncationVoxels; }
 
+	KGlobalSDFBuildMode GetBuildMode() const { return m_BuildMode; }
+	bool SetBuildMode(KGlobalSDFBuildMode mode);
+	KSDFloodConfig& GetFloodConfig() { return m_FloodConfig; }
+	const KSDFloodConfig& GetFloodConfig() const { return m_FloodConfig; }
+	uint32_t GetActiveSDFSlot() const { return m_ReadSDFIndex; }
+	uint64_t GetSDFResourceRevision() const { return m_SDFResourceRevision; }
+
 	IKFrameBufferPtr GetSDFVolume(uint32_t level) const;
+	IKFrameBufferPtr GetSDFVolumeSlot(uint32_t slot, uint32_t level) const;
 	std::vector<IKFrameBufferPtr> GetSDFVolumes() const;
+	std::vector<IKFrameBufferPtr> GetSDFVolumesSlot(uint32_t slot) const;
+	IKFrameBufferPtr GetSeedVolume(uint32_t level) const;
 	IKSamplerPtr GetVolumeSampler() const { return m_VolumeSampler ? *m_VolumeSampler : nullptr; }
 	IKUniformBufferPtr GetQueryUniformBuffer() const { return m_QueryUniformBuffer; }
 	IKFrameBufferPtr GetTraceDebugTarget() const { return m_TraceDebugTarget ? m_TraceDebugTarget->GetFrameBuffer() : nullptr; }
+	IKFrameBufferPtr GetSliceDebugTarget() const { return m_DebugTarget ? m_DebugTarget->GetFrameBuffer() : nullptr; }
 
 	// Controls (exposed to ImGui & tests)
 	bool& GetEnable() { return m_Enable; }
@@ -133,10 +179,14 @@ private:
 	void RefreshTrackedEntity(TrackedEntity& tracked, bool emitDirty);
 
 	bool EnsureStorageBuffer(IKStorageBufferPtr& buffer, size_t& capacity, size_t requiredCount, size_t elemSize, const char* name);
+	bool EnsureFloodResources();
+	void ReleaseFloodResources();
 	bool RecreateTraceDebugTarget(uint32_t width, uint32_t height);
 	bool BindMeshSDFResources(KRHICommandList& commandList);
+	void UpdateFlood(KRHICommandList& commandList, const KCamera* activeCamera);
 	void UpdateQueryUniformBuffer(KRHICommandList& commandList);
 	void DispatchSliceDebug(KRHICommandList& commandList);
+	void DispatchSeedSliceDebug(KRHICommandList& commandList);
 	void DispatchTraceDebug(KRHICommandList& commandList);
 
 	IKRenderScene* m_Scene = nullptr;
@@ -146,9 +196,12 @@ private:
 	uint32_t m_ViewportWidth = 1;
 	uint32_t m_ViewportHeight = 1;
 
-	std::vector<IKRenderTargetPtr> m_SDFVolumes;
+	std::vector<IKRenderTargetPtr> m_SDFVolumes;     // Slot 0 (A)
+	std::vector<IKRenderTargetPtr> m_SDFPongVolumes; // Slot 1 (B, lazily allocated for GBufferFlood)
+	std::vector<IKRenderTargetPtr> m_SeedVolumes;    // PF_R32_UINT persistent Seed volumes (lazily allocated)
 	KSamplerRef m_VolumeSampler;
 	IKUniformBufferPtr m_QueryUniformBuffer;
+	IKUniformBufferPtr m_FloodGridUniformBuffer;
 
 	IKStorageBufferPtr m_InstanceBuffer;
 	size_t m_InstanceBufferCapacity = 0;
@@ -156,14 +209,21 @@ private:
 	size_t m_DirtyIndexBufferCapacity = 0;
 
 	IKComputePipelinePtr m_UpdatePipeline;
-	IKComputePipelinePtr m_SliceDebugPipeline;
-	IKComputePipelinePtr m_TraceDebugPipeline;
+	IKComputePipelinePtr m_SeedValidatePipeline;
+	IKComputePipelinePtr m_SeedInjectResetPipeline;
+	IKComputePipelinePtr m_SeedInjectWritePipeline;
+	IKComputePipelinePtr m_FloodPipeline[2];
+	IKComputePipelinePtr m_SliceDebugPipeline[2];
+	IKComputePipelinePtr m_SeedSliceDebugPipeline;
+	IKComputePipelinePtr m_TraceDebugPipeline[2];
 
 	IKRenderTargetPtr m_DebugTarget;
 	KRTDebugDrawer m_DebugDrawer;
 	IKRenderTargetPtr m_TraceDebugTarget;
 	KRTDebugDrawer m_TraceDebugDrawer;
 	IKFrameBufferPtr m_BoundGBuffer0;
+	IKFrameBufferPtr m_BoundHiZMinBuffer;
+	IKSamplerPtr m_BoundHiZSampler;
 
 	EntityObserverFunc m_OnSceneChangedFunc;
 	RenderComponentObserverFunc m_OnRenderComponentChangedFunc;
@@ -174,6 +234,18 @@ private:
 	std::vector<KAABBBox> m_LastFrameEntityDirtyBoxes;
 	uint64_t m_UpdateSequence = 0;
 	bool m_LastFrameFullRebuild = false;
+
+	KGlobalSDFBuildMode m_BuildMode = KGlobalSDFBuildMode::MeshSDF;
+	KSDFloodConfig m_FloodConfig;
+	KSDFloodSeedMode m_LastFloodSeedMode = KSDFloodSeedMode::Signed2Voxel;
+	bool m_LastFloodSignedPropagation = false;
+	uint32_t m_ReadSDFIndex = 0u;
+	uint64_t m_SDFResourceRevision = 1u;
+	std::array<KClipmapIntBox, MAX_LEVELS> m_PreviousLevelBounds{};
+	std::array<bool, MAX_LEVELS> m_FloodHistoryValid{};
+	bool m_FloodHistoryReady = false;
+	bool m_FloodResourcesReady = false;
+	bool m_FloodInitFailed = false;
 
 	uint64_t m_BoundMeshSDFRevision = 0;
 	uint64_t m_TotalGPUMemoryBytes = 0;

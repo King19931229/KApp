@@ -1,0 +1,289 @@
+#include "sdf/sdf_common.h"
+#include "numerical.h"
+
+#ifndef SDF_CLIPMAP_LEVEL_COUNT
+#define SDF_CLIPMAP_LEVEL_COUNT 4
+#endif
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
+
+layout(binding = 0) uniform sampler2D HiZMinBuffer;
+
+layout(std140, binding = 1) uniform CameraInfo
+{
+#include "camera_fields.h"
+} camera;
+
+layout(std140, binding = 2) uniform SDFFloodGridUBO
+{
+	SDF_FLOOD_GRID_UBO_FIELDS
+} floodGrid;
+
+layout(binding = 3, r32ui) uniform uimage3D SeedVolumes[SDF_CLIPMAP_LEVEL_COUNT];
+layout(binding = 4, r16f) uniform writeonly image3D SDFVolumesA[SDF_CLIPMAP_LEVEL_COUNT];
+layout(binding = 5, r16f) uniform writeonly image3D SDFVolumesB[SDF_CLIPMAP_LEVEL_COUNT];
+
+uint LoadSeed(uint level, ivec3 phys)
+{
+	if (level == 0u) return imageLoad(SeedVolumes[0], phys).r;
+#if SDF_CLIPMAP_LEVEL_COUNT > 1
+	if (level == 1u) return imageLoad(SeedVolumes[1], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 2
+	if (level == 2u) return imageLoad(SeedVolumes[2], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 3
+	if (level == 3u) return imageLoad(SeedVolumes[3], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 4
+	if (level == 4u) return imageLoad(SeedVolumes[4], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 5
+	if (level == 5u) return imageLoad(SeedVolumes[5], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 6
+	if (level == 6u) return imageLoad(SeedVolumes[6], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 7
+	if (level == 7u) return imageLoad(SeedVolumes[7], phys).r;
+#endif
+	return SDF_INVALID_SEED;
+}
+
+void StoreSeed(uint level, ivec3 phys, uint val)
+{
+	uvec4 v = uvec4(val, 0u, 0u, 0u);
+	if (level == 0u) { imageStore(SeedVolumes[0], phys, v); return; }
+#if SDF_CLIPMAP_LEVEL_COUNT > 1
+	if (level == 1u) { imageStore(SeedVolumes[1], phys, v); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 2
+	if (level == 2u) { imageStore(SeedVolumes[2], phys, v); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 3
+	if (level == 3u) { imageStore(SeedVolumes[3], phys, v); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 4
+	if (level == 4u) { imageStore(SeedVolumes[4], phys, v); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 5
+	if (level == 5u) { imageStore(SeedVolumes[5], phys, v); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 6
+	if (level == 6u) { imageStore(SeedVolumes[6], phys, v); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 7
+	if (level == 7u) { imageStore(SeedVolumes[7], phys, v); return; }
+#endif
+}
+
+void StoreBothSDF(uint level, ivec3 phys, float val)
+{
+	vec4 v = vec4(val, 0.0, 0.0, 0.0);
+	if (level == 0u)
+	{
+		imageStore(SDFVolumesA[0], phys, v);
+		imageStore(SDFVolumesB[0], phys, v);
+		return;
+	}
+#if SDF_CLIPMAP_LEVEL_COUNT > 1
+	if (level == 1u)
+	{
+		imageStore(SDFVolumesA[1], phys, v);
+		imageStore(SDFVolumesB[1], phys, v);
+		return;
+	}
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 2
+	if (level == 2u)
+	{
+		imageStore(SDFVolumesA[2], phys, v);
+		imageStore(SDFVolumesB[2], phys, v);
+		return;
+	}
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 3
+	if (level == 3u)
+	{
+		imageStore(SDFVolumesA[3], phys, v);
+		imageStore(SDFVolumesB[3], phys, v);
+		return;
+	}
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 4
+	if (level == 4u)
+	{
+		imageStore(SDFVolumesA[4], phys, v);
+		imageStore(SDFVolumesB[4], phys, v);
+		return;
+	}
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 5
+	if (level == 5u)
+	{
+		imageStore(SDFVolumesA[5], phys, v);
+		imageStore(SDFVolumesB[5], phys, v);
+		return;
+	}
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 6
+	if (level == 6u)
+	{
+		imageStore(SDFVolumesA[6], phys, v);
+		imageStore(SDFVolumesB[6], phys, v);
+		return;
+	}
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 7
+	if (level == 7u)
+	{
+		imageStore(SDFVolumesA[7], phys, v);
+		imageStore(SDFVolumesB[7], phys, v);
+		return;
+	}
+#endif
+}
+
+// Conservative empty-space check using 32-bit HiZMinBuffer (jittered viewProj, standard Vulkan NDC [0,1]).
+// Uses inner 0.35h box around voxel center so HiZ mip footprint does not bleed into nearby roofs while
+// strictly preserving all occluded seeds (minSceneViewZ < centerViewZ) and off-screen seeds.
+bool IsVoxelConfirmedEmpty(vec3 center, float h)
+{
+	vec3 halfExt = vec3(0.35 * h);
+	vec3 bmin = center - halfExt;
+	vec3 bmax = center + halfExt;
+
+	float centerViewZ = -(camera.view * vec4(center, 1.0)).z;
+	if (!SDF_IsFinite1(centerViewZ) || centerViewZ <= 0.0)
+	{
+		return false;
+	}
+
+	vec2 uvMin = vec2(1e30);
+	vec2 uvMax = vec2(-1e30);
+
+	for (uint c = 0u; c < 8u; ++c)
+	{
+		vec3 corner = vec3(
+			((c & 1u) != 0u) ? bmax.x : bmin.x,
+			((c & 2u) != 0u) ? bmax.y : bmin.y,
+			((c & 4u) != 0u) ? bmax.z : bmin.z);
+
+		vec4 clip = camera.viewProj * vec4(corner, 1.0);
+		if (clip.w <= 1e-5)
+		{
+			return false;
+		}
+		vec3 ndc = clip.xyz / clip.w;
+		if (!SDF_IsFinite3(ndc))
+		{
+			return false;
+		}
+		// Any corner outside frustum -> UNKNOWN, keep seed conservatively.
+		if (ndc.x < -1.0 || ndc.x > 1.0 || ndc.y < -1.0 || ndc.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0)
+		{
+			return false;
+		}
+
+		vec2 uv = ndc.xy * 0.5 + vec2(0.5);
+		uvMin = min(uvMin, uv);
+		uvMax = max(uvMax, uv);
+	}
+
+	int maxMip = max(int(floodGrid.tolerances.z), 0);
+	int selectedMip = maxMip;
+	ivec2 tMin = ivec2(0);
+	ivec2 tMax = ivec2(0);
+
+	for (int m = 0; m <= maxMip; ++m)
+	{
+		ivec2 mipSize = textureSize(HiZMinBuffer, m);
+		ivec2 cMin = clamp(ivec2(floor(uvMin * vec2(mipSize))), ivec2(0), mipSize - ivec2(1));
+		ivec2 cMax = clamp(ivec2(floor(uvMax * vec2(mipSize))), ivec2(0), mipSize - ivec2(1));
+		selectedMip = m;
+		tMin = cMin;
+		tMax = cMax;
+		if ((cMax.x - cMin.x) <= 3 && (cMax.y - cMin.y) <= 3)
+		{
+			break;
+		}
+	}
+
+	float minSceneDepth = 1.0;
+	for (int y = tMin.y; y <= tMax.y; ++y)
+	{
+		for (int x = tMin.x; x <= tMax.x; ++x)
+		{
+			float d = texelFetch(HiZMinBuffer, ivec2(x, y), selectedMip).r;
+			if (!SDF_IsFinite1(d))
+			{
+				return false;
+			}
+			minSceneDepth = min(minSceneDepth, d);
+		}
+	}
+
+	if (minSceneDepth >= 1.0 - 1e-6)
+	{
+		return floodGrid.tolerances.w > 0.5;
+	}
+
+	float minSceneViewZ = NonLinearDepthToViewZ(camera.proj, minSceneDepth);
+	if (!SDF_IsFinite1(minSceneViewZ))
+	{
+		return false;
+	}
+
+	float eps = floodGrid.tolerances.y + floodGrid.tolerances.x * h;
+	return minSceneViewZ > (centerViewZ + 0.35 * h + eps);
+}
+
+void main()
+{
+	uint dimU = floodGrid.gridAndRenderSize.x;
+	uint levelCount = min(floodGrid.gridAndRenderSize.y, uint(SDF_CLIPMAP_LEVEL_COUNT));
+	uint groupsPerLevelZ = max(dimU >> 2u, 1u);
+	uint level = gl_WorkGroupID.z / groupsPerLevelZ;
+	if (level >= levelCount)
+	{
+		return;
+	}
+
+	ivec3 local = ivec3(
+		int(gl_GlobalInvocationID.x),
+		int(gl_GlobalInvocationID.y),
+		int(gl_GlobalInvocationID.z - level * groupsPerLevelZ * 4u));
+	int dim = int(dimU);
+	if (any(greaterThanEqual(local, ivec3(dim))))
+	{
+		return;
+	}
+
+	int dimMask = dim - 1;
+	SDFFloodLevelDesc lvl = floodGrid.levels[level];
+	ivec3 q = lvl.currentMinAndDim.xyz + local;
+	ivec3 phys = SDF_PositiveModPow2(q, dimMask);
+
+	bool fullReset = (lvl.currentMaxAndFullReset.w != 0) || (lvl.previousMinAndHistoryValid.w == 0);
+	if (fullReset || !SDF_InsideBounds(q, lvl.previousMinAndHistoryValid.xyz, lvl.previousMaxAndReserved.xyz))
+	{
+		float truncVoxels = lvl.voxelSizeAndTrunc.y;
+		StoreSeed(level, phys, SDF_INVALID_SEED);
+		StoreBothSDF(level, phys, truncVoxels);
+		return;
+	}
+
+	uint oldSeed = LoadSeed(level, phys);
+	if (!SDF_IsValidSeed(oldSeed))
+	{
+		return;
+	}
+
+	float h = lvl.voxelSizeAndTrunc.x;
+	vec3 center = (vec3(q) + vec3(0.5)) * h;
+
+	if (IsVoxelConfirmedEmpty(center, h))
+	{
+		StoreSeed(level, phys, SDF_INVALID_SEED);
+	}
+}

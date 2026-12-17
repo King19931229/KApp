@@ -31,12 +31,13 @@ const vec3 propagationDirections[] =
 	vec3(-0.754996f, 0.5f, -0.4330128f)
 };
 
+// Normalized cosine-weighted hemisphere cone weights (sum = 1.0): preserves (PI * L) units in SVO unorm4x8 storage.
 const float diffuseConeWeights[] =
 {
-	PI / 3.0f,
-	2.0f * PI / 9.0f,
-	2.0f * PI / 9.0f,
-	2.0f * PI / 9.0f,
+	1.0f / 3.0f,
+	2.0f / 9.0f,
+	2.0f / 9.0f,
+	2.0f / 9.0f,
 };
 
 vec4 TraceCone(vec3 position, vec3 direction, float aperture)

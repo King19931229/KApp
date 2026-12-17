@@ -358,11 +358,7 @@ void main()
 	compositeLighting += emissive;
 	// -- this could be done in a post-process pass -- 
 
-	// Reinhard tone mapping
-	compositeLighting = compositeLighting / (compositeLighting + 1.0f);
-	// gamma correction
-	// convert to gamma space
-	// compositeLighting = pow(compositeLighting, vec3(1.0 / gamma));
-
-	fragColor = vec4(compositeLighting, 1.0f);
+	// Output linear HDR indirect radiance into PF_R16G16B16A16_FLOAT giMask (matching Clipmap GI and SDFGI).
+	// Deferred lighting + HDRPostProcess handle final tone mapping uniformly across all GI backends.
+	fragColor = vec4(max(compositeLighting, vec3(0.0)), 1.0f);
 }

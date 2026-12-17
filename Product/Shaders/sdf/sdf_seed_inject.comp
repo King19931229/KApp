@@ -1,0 +1,451 @@
+#include "sdf/sdf_common.h"
+
+#ifndef SDF_CLIPMAP_LEVEL_COUNT
+#define SDF_CLIPMAP_LEVEL_COUNT 4
+#endif
+
+#ifndef SDF_INJECT_RESET_ONLY
+#define SDF_INJECT_RESET_ONLY 0
+#endif
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D HiZMinBuffer;
+layout(binding = 1) uniform sampler2D GBuffer0;
+
+layout(std140, binding = 2) uniform CameraInfo
+{
+#include "camera_fields.h"
+} camera;
+
+layout(std140, binding = 3) uniform SDFFloodGridUBO
+{
+	SDF_FLOOD_GRID_UBO_FIELDS
+} floodGrid;
+
+layout(binding = 4, r32ui) uniform coherent uimage3D SeedVolumes[SDF_CLIPMAP_LEVEL_COUNT];
+
+// Workgroup-local coalescing eliminates L2 global atomic contention on coarse levels and close-up surfaces.
+shared uint s_DomKey;
+#if !SDF_INJECT_RESET_ONLY
+shared uint s_DomVal;
+#endif
+
+#if SDF_INJECT_RESET_ONLY
+void StoreResetSeed(uint level, ivec3 phys)
+{
+	// Writing a single constant SDF_INVALID_SEED needs no RMW atomic; plain imageStore eliminates L2 atomic stalls.
+	uvec4 v = uvec4(SDF_INVALID_SEED, 0u, 0u, 0u);
+	if (level == 0u) { imageStore(SeedVolumes[0], phys, v); return; }
+#if SDF_CLIPMAP_LEVEL_COUNT > 1
+	if (level == 1u) { imageStore(SeedVolumes[1], phys, v); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 2
+	if (level == 2u) { imageStore(SeedVolumes[2], phys, v); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 3
+	if (level == 3u) { imageStore(SeedVolumes[3], phys, v); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 4
+	if (level == 4u) { imageStore(SeedVolumes[4], phys, v); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 5
+	if (level == 5u) { imageStore(SeedVolumes[5], phys, v); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 6
+	if (level == 6u) { imageStore(SeedVolumes[6], phys, v); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 7
+	if (level == 7u) { imageStore(SeedVolumes[7], phys, v); return; }
+#endif
+}
+#else
+void AtomicMinSeed(uint level, ivec3 phys, uint val)
+{
+	if (level == 0u) { imageAtomicMin(SeedVolumes[0], phys, val); return; }
+#if SDF_CLIPMAP_LEVEL_COUNT > 1
+	if (level == 1u) { imageAtomicMin(SeedVolumes[1], phys, val); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 2
+	if (level == 2u) { imageAtomicMin(SeedVolumes[2], phys, val); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 3
+	if (level == 3u) { imageAtomicMin(SeedVolumes[3], phys, val); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 4
+	if (level == 4u) { imageAtomicMin(SeedVolumes[4], phys, val); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 5
+	if (level == 5u) { imageAtomicMin(SeedVolumes[5], phys, val); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 6
+	if (level == 6u) { imageAtomicMin(SeedVolumes[6], phys, val); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 7
+	if (level == 7u) { imageAtomicMin(SeedVolumes[7], phys, val); return; }
+#endif
+}
+#endif
+
+vec3 ReconstructWorldPos(ivec2 pix, ivec2 size, float deviceDepth)
+{
+	vec2 uv = (vec2(pix) + vec2(0.5)) / vec2(size);
+	vec3 ndc = vec3(uv * 2.0 - vec2(1.0), deviceDepth);
+	vec4 worldH = camera.viewInv * (camera.projInv * vec4(ndc, 1.0));
+	return worldH.xyz / worldH.w;
+}
+
+// Geometric normal from 32-bit depth neighbors, face-forwarded toward camera and falling back at silhouettes.
+vec3 ReconstructGeometricNormal(ivec2 pix, ivec2 size, float centerDepth, vec3 centerPos, vec3 viewDir, vec3 gbNormal)
+{
+	vec3 fallbackN = normalize(gbNormal);
+	if (dot(fallbackN, viewDir) < 0.0)
+	{
+		fallbackN = -fallbackN;
+	}
+	if (pix.x <= 0 || pix.y <= 0 || pix.x + 1 >= size.x || pix.y + 1 >= size.y)
+	{
+		return fallbackN;
+	}
+
+	float dL = texelFetch(HiZMinBuffer, pix + ivec2(-1, 0), 0).r;
+	float dR = texelFetch(HiZMinBuffer, pix + ivec2( 1, 0), 0).r;
+	float dD = texelFetch(HiZMinBuffer, pix + ivec2( 0,-1), 0).r;
+	float dU = texelFetch(HiZMinBuffer, pix + ivec2( 0, 1), 0).r;
+
+	bool useR = abs(dR - centerDepth) < abs(dL - centerDepth);
+	bool useU = abs(dU - centerDepth) < abs(dD - centerDepth);
+	float dX = useR ? dR : dL;
+	float dY = useU ? dU : dD;
+	if (dX <= 0.0 || dX >= 1.0 - 1e-6 || dY <= 0.0 || dY >= 1.0 - 1e-6)
+	{
+		return fallbackN;
+	}
+
+	vec3 pX = ReconstructWorldPos(pix + ivec2(useR ? 1 : -1, 0), size, dX);
+	vec3 pY = ReconstructWorldPos(pix + ivec2(0, useU ? 1 : -1), size, dY);
+	if (!SDF_IsFinite3(pX) || !SDF_IsFinite3(pY))
+	{
+		return fallbackN;
+	}
+
+	vec3 dPdx = useR ? (pX - centerPos) : (centerPos - pX);
+	vec3 dPdy = useU ? (pY - centerPos) : (centerPos - pY);
+	vec3 crossN = cross(dPdx, dPdy);
+	float lenSq = dot(crossN, crossN);
+	if (lenSq <= 1e-10)
+	{
+		return fallbackN;
+	}
+
+	vec3 geoN = crossN * inversesqrt(lenSq);
+	if (dot(geoN, viewDir) < 0.0)
+	{
+		geoN = -geoN;
+	}
+	if (dot(geoN, fallbackN) < 0.25)
+	{
+		return fallbackN;
+	}
+	return geoN;
+}
+
+ivec3 DominantNormalAxis(vec3 N)
+{
+	vec3 a = abs(N);
+	if (a.x >= a.y && a.x >= a.z)
+	{
+		return ivec3(N.x >= 0.0 ? 1 : -1, 0, 0);
+	}
+	if (a.y >= a.z)
+	{
+		return ivec3(0, N.y >= 0.0 ? 1 : -1, 0);
+	}
+	return ivec3(0, 0, N.z >= 0.0 ? 1 : -1);
+}
+
+// Must be called in workgroup-uniform control flow across all 64 threads.
+#if SDF_INJECT_RESET_ONLY
+void EmitResetCoalesced(uint level, uint dimU, bool hasCand, ivec3 phys)
+{
+	uint localIdx = gl_LocalInvocationIndex;
+	if (localIdx == 0u)
+	{
+		s_DomKey = 0xFFFFFFFFu;
+	}
+	barrier();
+
+	uint key = 0xFFFFFFFFu;
+	if (hasCand)
+	{
+		key = (uint(phys.z) * dimU + uint(phys.y)) * dimU + uint(phys.x);
+		atomicMin(s_DomKey, key);
+	}
+	barrier();
+
+	uint domKey = s_DomKey;
+	if (hasCand && key != domKey)
+	{
+		StoreResetSeed(level, phys);
+	}
+	if (localIdx == 0u && domKey != 0xFFFFFFFFu)
+	{
+		ivec3 domPhys = ivec3(
+			int(domKey % dimU),
+			int((domKey / dimU) % dimU),
+			int(domKey / (dimU * dimU)));
+		StoreResetSeed(level, domPhys);
+	}
+	barrier();
+}
+#else
+void EmitWriteCoalesced(uint level, uint dimU, bool hasCand, ivec3 phys, uint packedVal)
+{
+	uint localIdx = gl_LocalInvocationIndex;
+	if (localIdx == 0u)
+	{
+		s_DomKey = 0xFFFFFFFFu;
+		s_DomVal = SDF_INVALID_SEED;
+	}
+	barrier();
+
+	uint key = 0xFFFFFFFFu;
+	if (hasCand)
+	{
+		key = (uint(phys.z) * dimU + uint(phys.y)) * dimU + uint(phys.x);
+		atomicMin(s_DomKey, key);
+	}
+	barrier();
+
+	uint domKey = s_DomKey;
+	if (hasCand)
+	{
+		if (key == domKey)
+		{
+			atomicMin(s_DomVal, packedVal);
+		}
+		else
+		{
+			AtomicMinSeed(level, phys, packedVal);
+		}
+	}
+	barrier();
+
+	if (localIdx == 0u && domKey != 0xFFFFFFFFu)
+	{
+		ivec3 domPhys = ivec3(
+			int(domKey % dimU),
+			int((domKey / dimU) % dimU),
+			int(domKey / (dimU * dimU)));
+		AtomicMinSeed(level, domPhys, s_DomVal);
+	}
+	barrier();
+}
+#endif
+
+void main()
+{
+	ivec2 renderSize = ivec2(floodGrid.gridAndRenderSize.zw);
+	uint packedStridePhase = uint(floodGrid.levels[0].previousMaxAndReserved.w);
+	int pixelStride = max(int(packedStridePhase & 0xFFFFu), 1);
+	uint framePhase = (packedStridePhase >> 16u) & 0xFFFFu;
+	ivec2 phaseOff = (pixelStride > 1)
+		? ivec2(int(framePhase % uint(pixelStride)), int((framePhase / uint(pixelStride)) % uint(pixelStride)))
+		: ivec2(0, 0);
+	ivec2 pix = ivec2(gl_GlobalInvocationID.xy) * pixelStride + phaseOff;
+	uint seedMode = floodGrid.floodConfig.x;
+	uint levelCount = min(floodGrid.gridAndRenderSize.y, uint(SDF_CLIPMAP_LEVEL_COUNT));
+	uint dimU = floodGrid.gridAndRenderSize.x;
+	int dimMask = int(dimU) - 1;
+
+	bool validPixel = false;
+	bool allowBackSeed = false;
+	vec3 P = vec3(0.0);
+	vec3 N = vec3(0.0, 1.0, 0.0);
+	ivec3 domAxis = ivec3(0, 1, 0);
+
+	// Reset and Write MUST filter identical valid pixels so Reset clears precisely the voxels Write populates.
+	bool isSigned2Voxel = (seedMode == SDF_SEED_MODE_SIGNED_2VOXEL);
+	bool needNormal = isSigned2Voxel;
+	vec3 camPos = (camera.viewInv * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+
+	if (all(lessThan(pix, renderSize)))
+	{
+		float deviceDepth = texelFetch(HiZMinBuffer, pix, 0).r;
+		if (SDF_IsFinite1(deviceDepth) && deviceDepth > 0.0 && deviceDepth < 1.0 - 1e-6)
+		{
+			vec3 worldPos = ReconstructWorldPos(pix, renderSize, deviceDepth);
+			if (SDF_IsFinite3(worldPos))
+			{
+				if (!needNormal)
+				{
+					P = worldPos;
+					validPixel = true;
+				}
+				else
+				{
+					vec4 gb0 = texelFetch(GBuffer0, pix, 0);
+					vec3 gbNormal = gb0.xyz;
+					if (SDF_IsFinite3(gbNormal) && dot(gbNormal, gbNormal) >= 1e-6)
+					{
+						vec3 viewVec = camPos - worldPos;
+						float viewLenSq = dot(viewVec, viewVec);
+						vec3 viewDir = (viewLenSq > 1e-10) ? (viewVec * inversesqrt(viewLenSq)) : vec3(0.0, 0.0, 1.0);
+						P = worldPos;
+						N = ReconstructGeometricNormal(pix, renderSize, deviceDepth, worldPos, viewDir, gbNormal);
+						validPixel = SDF_IsFinite3(N);
+						if (validPixel)
+						{
+							domAxis = DominantNormalAxis(N);
+							// Suppress opposite-side neighbor only at extreme grazing silhouettes to avoid lateral bleed
+							// while keeping oblique corridor walls watertight for GI hemisphere rays.
+							allowBackSeed = (dot(N, viewDir) >= 0.12);
+						}
+					}
+				}
+			}
+		}
+	}
+
+	for (uint level = 0u; level < levelCount; ++level)
+	{
+		// Per-level hierarchical subsampling inside the 8x8 workgroup cuts coarse-level L2 atomic contention by up to 64x.
+		// Rotating the active lane with framePhase fills coarse levels completely over a few frames while keeping Reset & Write identical.
+		bool levelActive = true;
+		if (level == 1u)
+		{
+			uvec2 p1 = uvec2(framePhase & 1u, (framePhase >> 1u) & 1u);
+			levelActive = (((gl_LocalInvocationID.x ^ p1.x) | (gl_LocalInvocationID.y ^ p1.y)) & 1u) == 0u;
+		}
+		else if (level == 2u)
+		{
+			uvec2 p2 = uvec2(framePhase & 3u, (framePhase >> 2u) & 3u);
+			levelActive = (((gl_LocalInvocationID.x ^ p2.x) | (gl_LocalInvocationID.y ^ p2.y)) & 3u) == 0u;
+		}
+		else if (level >= 3u)
+		{
+			levelActive = (gl_LocalInvocationIndex == (framePhase & 63u));
+		}
+
+		SDFFloodLevelDesc lvl = floodGrid.levels[level];
+		float h = lvl.voxelSizeAndTrunc.x;
+		float truncVoxels = lvl.voxelSizeAndTrunc.y;
+		float invH = lvl.voxelSizeAndTrunc.w;
+		ivec3 bmin = lvl.currentMinAndDim.xyz;
+		ivec3 bmax = lvl.currentMaxAndFullReset.xyz;
+
+		vec3 worldMin = vec3(bmin) * h;
+		vec3 worldMax = vec3(bmax) * h;
+		float bandMargin = isSigned2Voxel ? h : 0.0;
+		bool inLevelRange = validPixel && levelActive &&
+			all(greaterThanEqual(P, worldMin - vec3(bandMargin))) &&
+			all(lessThan(P, worldMax + vec3(bandMargin)));
+
+		// Candidate 0: the voxel strictly containing P (zero tangential extrapolation).
+		ivec3 q0 = ivec3(0);
+		float d0 = 0.0;
+		bool has0 = false;
+		ivec3 phys0 = ivec3(0);
+		uint packed0 = SDF_INVALID_SEED;
+
+		if (inLevelRange)
+		{
+			q0 = ivec3(floor(P * invH));
+			if (seedMode != SDF_SEED_MODE_UNSIGNED_OCCUPANCY)
+			{
+				vec3 C0 = (vec3(q0) + vec3(0.5)) * h;
+				vec3 v0 = C0 - P;
+				if (isSigned2Voxel)
+				{
+					d0 = dot(v0, N) * invH;
+				}
+				else
+				{
+					// Exact Euclidean point-to-voxel-center distance:
+					// min_P ||C0 - P|| equals exact plane distance on continuous surfaces,
+					// eliminates corner/edge plane extrapolation bloat, and needs zero GBuffer/normal reads.
+					d0 = length(v0) * invH;
+				}
+			}
+			if (SDF_InsideBounds(q0, bmin, bmax) && SDF_IsFinite1(d0))
+			{
+				phys0 = SDF_PositiveModPow2(q0, dimMask);
+				has0 = true;
+#if !SDF_INJECT_RESET_ONLY
+				float clamped0 = (seedMode == SDF_SEED_MODE_UNSIGNED_OCCUPANCY)
+					? 0.0
+					: (isSigned2Voxel ? clamp(d0, -truncVoxels, truncVoxels) : min(d0, truncVoxels));
+				packed0 = SDF_PackSeed(clamped0);
+#endif
+			}
+		}
+
+		// Coarse levels (>= 2) have <= 4 active threads per workgroup: emit directly without workgroup barriers.
+#if SDF_INJECT_RESET_ONLY
+		if (level >= 2u)
+		{
+			if (has0) { StoreResetSeed(level, phys0); }
+		}
+		else
+		{
+			EmitResetCoalesced(level, dimU, has0, phys0);
+		}
+#else
+		if (level >= 2u)
+		{
+			if (has0) { AtomicMinSeed(level, phys0, packed0); }
+		}
+		else
+		{
+			EmitWriteCoalesced(level, dimU, has0, phys0, packed0);
+		}
+#endif
+
+		// Candidate 1 (Signed 2-Voxel only): single face-adjacent voxel strictly on the opposite side along N.
+		if (isSigned2Voxel)
+		{
+			bool has1 = false;
+			ivec3 phys1 = ivec3(0);
+			uint packed1 = SDF_INVALID_SEED;
+
+			if (inLevelRange && allowBackSeed && SDF_IsFinite1(d0))
+			{
+				ivec3 q1 = (d0 >= 0.0) ? (q0 - domAxis) : (q0 + domAxis);
+				if (SDF_InsideBounds(q1, bmin, bmax))
+				{
+					vec3 C1 = (vec3(q1) + vec3(0.5)) * h;
+					float d1 = dot(C1 - P, N) * invH;
+					// Only emit if q1 strictly brackets the opposite side (or stays close to surface).
+					if (SDF_IsFinite1(d1) && abs(d1) <= 1.05 && ((d0 >= 0.0 && d1 <= 0.0) || (d0 < 0.0 && d1 >= 0.0)))
+					{
+						phys1 = SDF_PositiveModPow2(q1, dimMask);
+						has1 = true;
+#if !SDF_INJECT_RESET_ONLY
+						packed1 = SDF_PackSeed(clamp(d1, -truncVoxels, truncVoxels));
+#endif
+					}
+				}
+			}
+
+#if SDF_INJECT_RESET_ONLY
+			if (level >= 2u)
+			{
+				if (has1) { StoreResetSeed(level, phys1); }
+			}
+			else
+			{
+				EmitResetCoalesced(level, dimU, has1, phys1);
+			}
+#else
+			if (level >= 2u)
+			{
+				if (has1) { AtomicMinSeed(level, phys1, packed1); }
+			}
+			else
+			{
+				EmitWriteCoalesced(level, dimU, has1, phys1, packed1);
+			}
+#endif
+		}
+	}
+}

@@ -1,0 +1,303 @@
+#include "sdf/sdf_common.h"
+
+#ifndef SDF_CLIPMAP_LEVEL_COUNT
+#define SDF_CLIPMAP_LEVEL_COUNT 4
+#endif
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 4) in;
+
+layout(binding = 0, r32ui) uniform readonly uimage3D SeedVolumes[SDF_CLIPMAP_LEVEL_COUNT];
+layout(binding = 1, r16f) uniform readonly image3D PingVolumes[SDF_CLIPMAP_LEVEL_COUNT];
+layout(binding = 2, r16f) uniform writeonly image3D PongVolumes[SDF_CLIPMAP_LEVEL_COUNT];
+
+layout(std140, binding = 3) uniform SDFFloodGridUBO
+{
+	SDF_FLOOD_GRID_UBO_FIELDS
+} floodGrid;
+
+// 10x10x6 shared tile (8x8x4 active voxels + 1-voxel halo) = 2400 bytes -> high SM occupancy.
+shared float s_Tile[600];
+shared uint s_TileHasNear;
+
+const float SQRT2 = 1.41421356237;
+const float SQRT3 = 1.73205080757;
+
+// Ordered: 6 face (0..5), 12 edge (6..17), 8 corner (18..25). Excludes (0,0,0).
+const ivec3 kNeighborOff[26] = ivec3[26](
+	ivec3(-1,  0,  0), ivec3( 1,  0,  0),
+	ivec3( 0, -1,  0), ivec3( 0,  1,  0),
+	ivec3( 0,  0, -1), ivec3( 0,  0,  1),
+
+	ivec3(-1, -1,  0), ivec3( 1, -1,  0), ivec3(-1,  1,  0), ivec3( 1,  1,  0),
+	ivec3(-1,  0, -1), ivec3( 1,  0, -1), ivec3(-1,  0,  1), ivec3( 1,  0,  1),
+	ivec3( 0, -1, -1), ivec3( 0,  1, -1), ivec3( 0, -1,  1), ivec3( 0,  1,  1),
+
+	ivec3(-1, -1, -1), ivec3( 1, -1, -1), ivec3(-1,  1, -1), ivec3( 1,  1, -1),
+	ivec3(-1, -1,  1), ivec3( 1, -1,  1), ivec3(-1,  1,  1), ivec3( 1,  1,  1)
+);
+
+const float kNeighborCost[26] = float[26](
+	1.0, 1.0, 1.0, 1.0, 1.0, 1.0,
+	SQRT2, SQRT2, SQRT2, SQRT2,
+	SQRT2, SQRT2, SQRT2, SQRT2,
+	SQRT2, SQRT2, SQRT2, SQRT2,
+	SQRT3, SQRT3, SQRT3, SQRT3,
+	SQRT3, SQRT3, SQRT3, SQRT3
+);
+
+uint LoadSeed(uint level, ivec3 phys)
+{
+	if (level == 0u) return imageLoad(SeedVolumes[0], phys).r;
+#if SDF_CLIPMAP_LEVEL_COUNT > 1
+	if (level == 1u) return imageLoad(SeedVolumes[1], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 2
+	if (level == 2u) return imageLoad(SeedVolumes[2], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 3
+	if (level == 3u) return imageLoad(SeedVolumes[3], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 4
+	if (level == 4u) return imageLoad(SeedVolumes[4], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 5
+	if (level == 5u) return imageLoad(SeedVolumes[5], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 6
+	if (level == 6u) return imageLoad(SeedVolumes[6], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 7
+	if (level == 7u) return imageLoad(SeedVolumes[7], phys).r;
+#endif
+	return SDF_INVALID_SEED;
+}
+
+float LoadPing(uint level, ivec3 phys)
+{
+	if (level == 0u) return imageLoad(PingVolumes[0], phys).r;
+#if SDF_CLIPMAP_LEVEL_COUNT > 1
+	if (level == 1u) return imageLoad(PingVolumes[1], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 2
+	if (level == 2u) return imageLoad(PingVolumes[2], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 3
+	if (level == 3u) return imageLoad(PingVolumes[3], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 4
+	if (level == 4u) return imageLoad(PingVolumes[4], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 5
+	if (level == 5u) return imageLoad(PingVolumes[5], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 6
+	if (level == 6u) return imageLoad(PingVolumes[6], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 7
+	if (level == 7u) return imageLoad(PingVolumes[7], phys).r;
+#endif
+	return 0.0;
+}
+
+void StorePong(uint level, ivec3 phys, float val)
+{
+	vec4 v = vec4(val, 0.0, 0.0, 0.0);
+	if (level == 0u) { imageStore(PongVolumes[0], phys, v); return; }
+#if SDF_CLIPMAP_LEVEL_COUNT > 1
+	if (level == 1u) { imageStore(PongVolumes[1], phys, v); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 2
+	if (level == 2u) { imageStore(PongVolumes[2], phys, v); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 3
+	if (level == 3u) { imageStore(PongVolumes[3], phys, v); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 4
+	if (level == 4u) { imageStore(PongVolumes[4], phys, v); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 5
+	if (level == 5u) { imageStore(PongVolumes[5], phys, v); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 6
+	if (level == 6u) { imageStore(PongVolumes[6], phys, v); return; }
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 7
+	if (level == 7u) { imageStore(PongVolumes[7], phys, v); return; }
+#endif
+}
+
+float TileAbs(int baseIdx, int dx, int dy, int dz)
+{
+	return abs(s_Tile[baseIdx + dz * 100 + dy * 10 + dx]);
+}
+
+void main()
+{
+	uint dimU = floodGrid.gridAndRenderSize.x;
+	uint levelCount = min(floodGrid.gridAndRenderSize.y, uint(SDF_CLIPMAP_LEVEL_COUNT));
+	uint groupsPerLevelZ = max(dimU >> 2u, 1u);
+	uint level = gl_WorkGroupID.z / groupsPerLevelZ;
+	if (level >= levelCount)
+	{
+		return;
+	}
+
+	int dim = int(dimU);
+	int dimMask = dim - 1;
+	SDFFloodLevelDesc lvl = floodGrid.levels[level];
+	ivec3 currentMin = lvl.currentMinAndDim.xyz;
+	ivec3 currentMax = lvl.currentMaxAndFullReset.xyz;
+	float h = lvl.voxelSizeAndTrunc.x;
+	float T = lvl.voxelSizeAndTrunc.y;
+	float invH = lvl.voxelSizeAndTrunc.w;
+
+	ivec3 groupOrigin = ivec3(
+		int(gl_WorkGroupID.x * 8u),
+		int(gl_WorkGroupID.y * 8u),
+		int((gl_WorkGroupID.z - level * groupsPerLevelZ) * 4u));
+
+	if (gl_LocalInvocationIndex == 0u)
+	{
+		s_TileHasNear = 0u;
+	}
+	barrier();
+
+	// Collaboratively load 10x10x6 tile (256 threads -> 2..3 loads/thread, Po2 bitmask addressing).
+	float nearThresh = T - 1e-3;
+	for (uint idx = gl_LocalInvocationIndex; idx < 600u; idx += 256u)
+	{
+		int tx = int(idx % 10u);
+		int ty = int((idx / 10u) % 10u);
+		int tz = int(idx / 100u);
+		ivec3 qLoad = currentMin + groupOrigin + ivec3(tx - 1, ty - 1, tz - 1);
+		float v = T;
+		if (SDF_InsideBounds(qLoad, currentMin, currentMax))
+		{
+			v = LoadPing(level, SDF_PositiveModPow2(qLoad, dimMask));
+			if (abs(v) < nearThresh)
+			{
+				atomicOr(s_TileHasNear, 1u);
+			}
+		}
+		s_Tile[idx] = v;
+	}
+	barrier();
+
+	ivec3 local = groupOrigin + ivec3(gl_LocalInvocationID.xyz);
+	if (any(greaterThanEqual(local, ivec3(dim))))
+	{
+		return;
+	}
+
+	ivec3 q = currentMin + local;
+	ivec3 phys = SDF_PositiveModPow2(q, dimMask);
+
+	uint seedMode = floodGrid.floodConfig.x;
+	bool use26 = (floodGrid.floodConfig.y != 0u);
+	bool signedProp = (floodGrid.floodConfig.z != 0u);
+
+	uint seed = LoadSeed(level, phys);
+	if (SDF_IsValidSeed(seed))
+	{
+		float d = SDF_UnpackSeed(seed);
+		float outSeed = (seedMode == SDF_SEED_MODE_SIGNED_2VOXEL || signedProp)
+			? clamp(d, -T, T)
+			: min(abs(d), T);
+		StorePong(level, phys, outSeed);
+		return;
+	}
+
+	ivec3 tileBase = ivec3(gl_LocalInvocationID.xyz) + ivec3(1);
+	int baseIdx = tileBase.z * 100 + tileBase.y * 10 + tileBase.x;
+	bool isInterior = all(greaterThan(local, ivec3(0))) && all(lessThan(local, ivec3(dim - 1)));
+
+	// Fast path (~95.4% of voxels, zero divergence in interior workgroups): branchless unrolled shared-tile Bellman step.
+	if (isInterior && !signedProp)
+	{
+		// Empty-tile early-out: skips all 6/26 shared-memory neighbor loads on far-field air tiles.
+		if (s_TileHasNear == 0u)
+		{
+			StorePong(level, phys, T);
+			return;
+		}
+		float mFace = min(
+			min(min(TileAbs(baseIdx, -1, 0, 0), TileAbs(baseIdx, 1, 0, 0)),
+			    min(TileAbs(baseIdx, 0, -1, 0), TileAbs(baseIdx, 0, 1, 0))),
+			min(TileAbs(baseIdx, 0, 0, -1), TileAbs(baseIdx, 0, 0, 1)));
+		float bestAbs = min(T, mFace + 1.0);
+
+		if (use26)
+		{
+			float mEdge0 = min(
+				min(min(TileAbs(baseIdx, -1, -1, 0), TileAbs(baseIdx, 1, -1, 0)),
+				    min(TileAbs(baseIdx, -1,  1, 0), TileAbs(baseIdx, 1,  1, 0))),
+				min(min(TileAbs(baseIdx, -1, 0, -1), TileAbs(baseIdx, 1, 0, -1)),
+				    min(TileAbs(baseIdx, -1, 0,  1), TileAbs(baseIdx, 1, 0,  1))));
+			float mEdge1 = min(
+				min(TileAbs(baseIdx, 0, -1, -1), TileAbs(baseIdx, 0, 1, -1)),
+				min(TileAbs(baseIdx, 0, -1,  1), TileAbs(baseIdx, 0, 1,  1)));
+			bestAbs = min(bestAbs, min(mEdge0, mEdge1) + SQRT2);
+
+			float mCorner0 = min(
+				min(TileAbs(baseIdx, -1, -1, -1), TileAbs(baseIdx, 1, -1, -1)),
+				min(TileAbs(baseIdx, -1,  1, -1), TileAbs(baseIdx, 1,  1, -1)));
+			float mCorner1 = min(
+				min(TileAbs(baseIdx, -1, -1,  1), TileAbs(baseIdx, 1, -1,  1)),
+				min(TileAbs(baseIdx, -1,  1,  1), TileAbs(baseIdx, 1,  1,  1)));
+			bestAbs = min(bestAbs, min(mCorner0, mCorner1) + SQRT3);
+		}
+
+		StorePong(level, phys, bestAbs);
+		return;
+	}
+
+	// Boundary / Signed-propagation path (supports coarse-to-fine lookup & deterministic sign tie-break).
+	bool enableCoarseToFine = (floodGrid.floodConfig.w != 0u);
+	int neighborCount = use26 ? 26 : 6;
+	vec3 C = (vec3(q) + vec3(0.5)) * h;
+
+	float bestAbs = T;
+	float bestSign = 1.0;
+
+	for (int k = 0; k < neighborCount; ++k)
+	{
+		ivec3 off = kNeighborOff[k];
+		ivec3 qn = q + off;
+		float candidate = T;
+		float signN = 1.0;
+
+		if (isInterior || SDF_InsideBounds(qn, currentMin, currentMax))
+		{
+			ivec3 tCoord = tileBase + off;
+			float d = s_Tile[tCoord.z * 100 + tCoord.y * 10 + tCoord.x];
+			candidate = abs(d) + kNeighborCost[k];
+			signN = (d < 0.0) ? -1.0 : 1.0;
+		}
+		else if (enableCoarseToFine && (level + 1u) < levelCount)
+		{
+			for (uint j = level + 1u; j < levelCount; ++j)
+			{
+				ivec3 qj = qn >> int(j - level);
+				SDFFloodLevelDesc coarseLvl = floodGrid.levels[j];
+				if (SDF_InsideBounds(qj, coarseLvl.currentMinAndDim.xyz, coarseLvl.currentMaxAndFullReset.xyz))
+				{
+					float dCoarse = LoadPing(j, SDF_PositiveModPow2(qj, dimMask));
+					float hj = coarseLvl.voxelSizeAndTrunc.x;
+					vec3 coarseCenter = (vec3(qj) + vec3(0.5)) * hj;
+					candidate = (abs(dCoarse) * hj + length(coarseCenter - C)) * invH;
+					signN = (dCoarse < 0.0) ? -1.0 : 1.0;
+					break;
+				}
+			}
+		}
+
+		if (candidate < bestAbs || (candidate == bestAbs && candidate < T && signN > bestSign))
+		{
+			bestAbs = candidate;
+			bestSign = signN;
+		}
+	}
+
+	float outVal = signedProp ? ((bestAbs >= T) ? T : (bestSign * bestAbs)) : bestAbs;
+	StorePong(level, phys, outVal);
+}

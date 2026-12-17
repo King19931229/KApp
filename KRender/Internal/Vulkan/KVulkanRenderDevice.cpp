@@ -772,6 +772,11 @@ bool KVulkanRenderDevice::CreateLogicalDevice()
 		deviceFeatures.shaderInt64 = VK_TRUE;
 		// 即使没有使用MSAA的StorageImage 验证层还是会报错
 		deviceFeatures.shaderStorageImageMultisample = VK_TRUE;
+		// r16f/r16ui 等扩展 StorageImage 格式需要显式开启该特性（GlobalSDF/MeshSDF 等依赖）
+		if (m_PhysicalDevice.deviceFeatures.shaderStorageImageExtendedFormats)
+		{
+			deviceFeatures.shaderStorageImageExtendedFormats = VK_TRUE;
+		}
 		// 查询各项异性支持
 		if (m_PhysicalDevice.deviceProperties.limits.maxSamplerAnisotropy > 0.0f)
 		{
@@ -1837,6 +1842,7 @@ bool KVulkanRenderDevice::QueryProperty(KRenderDeviceProperties** ppProperty)
 		m_Properties.r16fStorageImageSupport = false;
 		m_Properties.rgba16fStorageImageSupport = false;
 		m_Properties.r32uiStorageImageSupport = false;
+		m_Properties.r32uiStorageImageAtomic3DSupport = false;
 		m_Properties.r32fStorageImageSupport = false;
 		m_Properties.rgba8UnormColorAttachmentSupport = false;
 		m_Properties.maxColorAttachments = 0;
@@ -1855,6 +1861,24 @@ bool KVulkanRenderDevice::QueryProperty(KRenderDeviceProperties** ppProperty)
 			m_Properties.r32uiStorageImageSupport = KVulkanHelper::IsFormatSupported(KVulkanGlobal::physicalDevice,
 				VK_FORMAT_R32_UINT, VK_IMAGE_TILING_OPTIMAL, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
 				VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT);
+			if (m_Properties.r32uiStorageImageSupport &&
+				KVulkanHelper::IsFormatSupported(KVulkanGlobal::physicalDevice,
+					VK_FORMAT_R32_UINT, VK_IMAGE_TILING_OPTIMAL, VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT))
+			{
+				VkImageFormatProperties imgProps = {};
+				const VkImageUsageFlags storage3DUsage =
+					VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT |
+					VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+				m_Properties.r32uiStorageImageAtomic3DSupport =
+					(vkGetPhysicalDeviceImageFormatProperties(
+						KVulkanGlobal::physicalDevice,
+						VK_FORMAT_R32_UINT,
+						VK_IMAGE_TYPE_3D,
+						VK_IMAGE_TILING_OPTIMAL,
+						storage3DUsage,
+						VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT,
+						&imgProps) == VK_SUCCESS);
+			}
 			m_Properties.r32fStorageImageSupport = KVulkanHelper::IsFormatSupported(KVulkanGlobal::physicalDevice,
 				VK_FORMAT_R32_SFLOAT, VK_IMAGE_TILING_OPTIMAL, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT |
 				VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT);

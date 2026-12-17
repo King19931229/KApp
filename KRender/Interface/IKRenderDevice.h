@@ -19,6 +19,7 @@ struct KRenderDeviceProperties
 	bool r16fStorageImageSupport;
 	bool rgba16fStorageImageSupport;
 	bool r32uiStorageImageSupport;
+	bool r32uiStorageImageAtomic3DSupport;
 	bool r32fStorageImageSupport;
 	bool rgba8UnormColorAttachmentSupport;
 	uint32_t maxColorAttachments;
@@ -42,6 +43,7 @@ struct KRenderDeviceProperties
 		r16fStorageImageSupport = false;
 		rgba16fStorageImageSupport = false;
 		r32uiStorageImageSupport = false;
+		r32uiStorageImageAtomic3DSupport = false;
 		r32fStorageImageSupport = false;
 		rgba8UnormColorAttachmentSupport = false;
 		maxColorAttachments = 0;

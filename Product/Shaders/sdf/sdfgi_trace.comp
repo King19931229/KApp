@@ -245,6 +245,14 @@ void main()
 		if (hit.status == SDF_TRACE_HIT)
 		{
 			vec4 cached = QueryRadianceCache(hit.hitPos, hit.hitLevel);
+			if (cached.a <= 0.5)
+			{
+				// MeshSDF front-side hitEps bloat can stop ~0.5v in front of the injected surface voxel:
+				// probe 0.5v forward along rayDir once so MeshSDF and GBufferFlood align on visible walls.
+				uint hitLvl = uint(clamp(hit.hitLevel, 0, int(levelCount) - 1));
+				float hitVox = sdfgi.levelMinAndVoxelSize[hitLvl].w;
+				cached = QueryRadianceCache(hit.hitPos + rayDir * (0.5 * hitVox), hit.hitLevel);
+			}
 			if (cached.a > 0.5)
 			{
 				irradianceSum += cached.rgb;

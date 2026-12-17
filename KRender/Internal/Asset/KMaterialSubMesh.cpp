@@ -280,6 +280,92 @@ bool KMaterialSubMesh::CreateVirtualFeedbackPipeline()
 	return true;
 }
 
+bool KMaterialSubMesh::CreateVoxelPipelineForStage(RenderStage stage)
+{
+	if (stage != RENDER_STAGE_VOXEL && stage != RENDER_STAGE_SPARSE_VOXEL && stage != RENDER_STAGE_CLIPMAP_VOXEL)
+	{
+		return false;
+	}
+	if ((stage == RENDER_STAGE_VOXEL || stage == RENDER_STAGE_SPARSE_VOXEL) && !KRenderGlobal::Voxilzer.IsInit())
+	{
+		return false;
+	}
+	if (stage == RENDER_STAGE_CLIPMAP_VOXEL && !KRenderGlobal::ClipmapVoxilzer.IsInit())
+	{
+		return false;
+	}
+	if (!m_SubMesh || !m_SubMesh->m_pVertexData)
+	{
+		return false;
+	}
+
+	SAFE_UNINIT(m_Pipelines[stage]);
+	m_PipelinesPreqReady[stage] = false;
+
+	IKPipelinePtr& pipeline = m_Pipelines[stage];
+	const KVertexData* vertexData = m_SubMesh->m_pVertexData;
+	if (vertexData->vertexFormats.size() > UINT32_MAX) return false;
+
+	KRenderGlobal::RenderDevice->CreatePipeline(pipeline);
+
+	pipeline->SetVertexBinding((vertexData->vertexFormats).data(), static_cast<uint32_t>(vertexData->vertexFormats.size()));
+
+	pipeline->SetPrimitiveTopology(PT_TRIANGLE_LIST);
+	pipeline->SetBlendEnable(false);
+	pipeline->SetCullMode(CM_NONE);
+	pipeline->SetFrontFace(FF_COUNTER_CLOCKWISE);
+	pipeline->SetPolygonMode(PM_FILL);
+	pipeline->SetColorWrite(true, true, true, true);
+	pipeline->SetDepthFunc(CF_NEVER, false, false);
+
+	if (stage == RENDER_STAGE_VOXEL)
+	{
+		pipeline->SetShader(ST_VERTEX, *m_VoxelVSShader);
+		pipeline->SetShader(ST_GEOMETRY, *m_VoxelGSShader);
+		pipeline->SetShader(ST_FRAGMENT, *m_VoxelFSShader);
+
+		IKUniformBufferPtr voxelBuffer = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_VOXEL);
+		pipeline->SetConstantBuffer(CBT_VOXEL, ST_VERTEX | ST_GEOMETRY | ST_FRAGMENT, voxelBuffer);
+
+		pipeline->SetStorageImage(SHADER_BINDING_TEXTURE3, KRenderGlobal::Voxilzer.GetVoxelAlbedo(), PF_R32_UINT);
+		pipeline->SetStorageImage(SHADER_BINDING_TEXTURE4, KRenderGlobal::Voxilzer.GetVoxelNormal(), PF_R32_UINT);
+		pipeline->SetStorageImage(SHADER_BINDING_TEXTURE5, KRenderGlobal::Voxilzer.GetVoxelEmissive(), PF_R32_UINT);
+		pipeline->SetStorageImage(SHADER_BINDING_TEXTURE6, KRenderGlobal::Voxilzer.GetStaticFlag(), PF_UNKNOWN);
+	}
+	else if (stage == RENDER_STAGE_SPARSE_VOXEL)
+	{
+		pipeline->SetShader(ST_VERTEX, *m_VoxelVSShader);
+		pipeline->SetShader(ST_GEOMETRY, *m_VoxelGSShader);
+		pipeline->SetShader(ST_FRAGMENT, *m_VoxelSparseFSShader);
+
+		IKUniformBufferPtr voxelBuffer = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_VOXEL);
+		pipeline->SetConstantBuffer(CBT_VOXEL, ST_VERTEX | ST_GEOMETRY | ST_FRAGMENT, voxelBuffer);
+
+		pipeline->SetStorageBuffer(SHADER_BINDING_TEXTURE3, ST_FRAGMENT, KRenderGlobal::Voxilzer.GetCounterBuffer());
+		pipeline->SetStorageBuffer(SHADER_BINDING_TEXTURE4, ST_FRAGMENT, KRenderGlobal::Voxilzer.GetFragmentlistBuffer());
+		pipeline->SetStorageBuffer(SHADER_BINDING_TEXTURE5, ST_FRAGMENT, KRenderGlobal::Voxilzer.GetCountOnlyBuffer());
+		pipeline->SetStorageImage(SHADER_BINDING_TEXTURE6, KRenderGlobal::Voxilzer.GetStaticFlag(), PF_UNKNOWN);
+	}
+	else
+	{
+		pipeline->SetShader(ST_VERTEX, *m_VoxelClipmapVSShader);
+		pipeline->SetShader(ST_GEOMETRY, *m_VoxelClipmapGSShader);
+		pipeline->SetShader(ST_FRAGMENT, *m_VoxelClipmapFSShader);
+
+		IKUniformBufferPtr voxelClipmapBuffer = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_VOXEL_CLIPMAP);
+		pipeline->SetConstantBuffer(CBT_VOXEL_CLIPMAP, ST_VERTEX | ST_GEOMETRY | ST_FRAGMENT, voxelClipmapBuffer);
+
+		pipeline->SetStorageImage(SHADER_BINDING_TEXTURE3, KRenderGlobal::ClipmapVoxilzer.GetVoxelAlbedo(), PF_R32_UINT);
+		pipeline->SetStorageImage(SHADER_BINDING_TEXTURE4, KRenderGlobal::ClipmapVoxilzer.GetVoxelNormal(), PF_R32_UINT);
+		pipeline->SetStorageImage(SHADER_BINDING_TEXTURE5, KRenderGlobal::ClipmapVoxilzer.GetVoxelEmissive(), PF_R32_UINT);
+		pipeline->SetStorageImage(SHADER_BINDING_TEXTURE6, KRenderGlobal::ClipmapVoxilzer.GetVoxelVisibility(), PF_UNKNOWN);
+		pipeline->SetStorageImage(SHADER_BINDING_TEXTURE7, KRenderGlobal::ClipmapVoxilzer.GetStaticFlag(), PF_UNKNOWN);
+	}
+
+	ASSERT_RESULT(pipeline->Init());
+	return true;
+}
+
 bool KMaterialSubMesh::CreateVoxelPipeline()
 {
 	ASSERT_RESULT(KRenderGlobal::ShaderManager.Acquire(ST_VERTEX, "voxel/svo/voxelzation/voxelzation.vert", m_VoxelVSShader, KRenderGlobal::EnableAsyncShaderCompile));
@@ -294,69 +380,7 @@ bool KMaterialSubMesh::CreateVoxelPipeline()
 
 	for (RenderStage stage : {RENDER_STAGE_VOXEL, RENDER_STAGE_SPARSE_VOXEL, RENDER_STAGE_CLIPMAP_VOXEL})
 	{
-		SAFE_UNINIT(m_Pipelines[stage]);
-
-		IKPipelinePtr& pipeline = m_Pipelines[stage];
-		const KVertexData* vertexData = m_SubMesh->m_pVertexData;
-		if (vertexData->vertexFormats.size() > UINT32_MAX) return false;
-
-		KRenderGlobal::RenderDevice->CreatePipeline(pipeline);
-
-		pipeline->SetVertexBinding((vertexData->vertexFormats).data(), static_cast<uint32_t>(vertexData->vertexFormats.size()));
-
-		pipeline->SetPrimitiveTopology(PT_TRIANGLE_LIST);
-		pipeline->SetBlendEnable(false);
-		pipeline->SetCullMode(CM_NONE);
-		pipeline->SetFrontFace(FF_COUNTER_CLOCKWISE);
-		pipeline->SetPolygonMode(PM_FILL);
-		pipeline->SetColorWrite(true, true, true, true);
-		pipeline->SetDepthFunc(CF_NEVER, false, false);
-
-		if (stage == RENDER_STAGE_VOXEL)
-		{
-			pipeline->SetShader(ST_VERTEX, *m_VoxelVSShader);
-			pipeline->SetShader(ST_GEOMETRY, *m_VoxelGSShader);
-			pipeline->SetShader(ST_FRAGMENT, *m_VoxelFSShader);
-
-			IKUniformBufferPtr voxelBuffer = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_VOXEL);
-			pipeline->SetConstantBuffer(CBT_VOXEL, ST_VERTEX | ST_GEOMETRY | ST_FRAGMENT, voxelBuffer);
-
-			pipeline->SetStorageImage(SHADER_BINDING_TEXTURE3, KRenderGlobal::Voxilzer.GetVoxelAlbedo(), PF_R32_UINT);
-			pipeline->SetStorageImage(SHADER_BINDING_TEXTURE4, KRenderGlobal::Voxilzer.GetVoxelNormal(), PF_R32_UINT);
-			pipeline->SetStorageImage(SHADER_BINDING_TEXTURE5, KRenderGlobal::Voxilzer.GetVoxelEmissive(), PF_R32_UINT);
-			pipeline->SetStorageImage(SHADER_BINDING_TEXTURE6, KRenderGlobal::Voxilzer.GetStaticFlag(), PF_UNKNOWN);
-		}
-		else if (stage == RENDER_STAGE_SPARSE_VOXEL)
-		{
-			pipeline->SetShader(ST_VERTEX, *m_VoxelVSShader);
-			pipeline->SetShader(ST_GEOMETRY, *m_VoxelGSShader);
-			pipeline->SetShader(ST_FRAGMENT, *m_VoxelSparseFSShader);
-
-			IKUniformBufferPtr voxelBuffer = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_VOXEL);
-			pipeline->SetConstantBuffer(CBT_VOXEL, ST_VERTEX | ST_GEOMETRY | ST_FRAGMENT, voxelBuffer);
-
-			pipeline->SetStorageBuffer(SHADER_BINDING_TEXTURE3, ST_FRAGMENT, KRenderGlobal::Voxilzer.GetCounterBuffer());
-			pipeline->SetStorageBuffer(SHADER_BINDING_TEXTURE4, ST_FRAGMENT, KRenderGlobal::Voxilzer.GetFragmentlistBuffer());
-			pipeline->SetStorageBuffer(SHADER_BINDING_TEXTURE5, ST_FRAGMENT, KRenderGlobal::Voxilzer.GetCountOnlyBuffer());
-			pipeline->SetStorageImage(SHADER_BINDING_TEXTURE6, KRenderGlobal::Voxilzer.GetStaticFlag(), PF_UNKNOWN);
-		}
-		else
-		{
-			pipeline->SetShader(ST_VERTEX, *m_VoxelClipmapVSShader);
-			pipeline->SetShader(ST_GEOMETRY, *m_VoxelClipmapGSShader);
-			pipeline->SetShader(ST_FRAGMENT, *m_VoxelClipmapFSShader);
-
-			IKUniformBufferPtr voxelClipmapBuffer = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_VOXEL_CLIPMAP);
-			pipeline->SetConstantBuffer(CBT_VOXEL_CLIPMAP, ST_VERTEX | ST_GEOMETRY | ST_FRAGMENT, voxelClipmapBuffer);
-
-			pipeline->SetStorageImage(SHADER_BINDING_TEXTURE3, KRenderGlobal::ClipmapVoxilzer.GetVoxelAlbedo(), PF_R32_UINT);
-			pipeline->SetStorageImage(SHADER_BINDING_TEXTURE4, KRenderGlobal::ClipmapVoxilzer.GetVoxelNormal(), PF_R32_UINT);
-			pipeline->SetStorageImage(SHADER_BINDING_TEXTURE5, KRenderGlobal::ClipmapVoxilzer.GetVoxelEmissive(), PF_R32_UINT);
-			pipeline->SetStorageImage(SHADER_BINDING_TEXTURE6, KRenderGlobal::ClipmapVoxilzer.GetVoxelVisibility(), PF_UNKNOWN);
-			pipeline->SetStorageImage(SHADER_BINDING_TEXTURE7, KRenderGlobal::ClipmapVoxilzer.GetStaticFlag(), PF_UNKNOWN);
-		}
-
-		ASSERT_RESULT(pipeline->Init());
+		CreateVoxelPipelineForStage(stage);
 	}
 
 	return true;
@@ -474,6 +498,13 @@ bool KMaterialSubMesh::GetRenderCommand(RenderStage stage, KRenderCommand& comma
 	}
 
 	IKPipelinePtr pipeline = m_Pipelines[stage];
+	if (!pipeline && (stage == RENDER_STAGE_VOXEL || stage == RENDER_STAGE_SPARSE_VOXEL || stage == RENDER_STAGE_CLIPMAP_VOXEL))
+	{
+		if (CreateVoxelPipelineForStage(stage))
+		{
+			pipeline = m_Pipelines[stage];
+		}
+	}
 	if (pipeline)
 	{
 		const IKMaterialTextureBinding* textureBinding = m_Material ? m_Material->GetTextureBinding().get() : nullptr;

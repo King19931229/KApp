@@ -31,17 +31,31 @@ const ivec3 anisoOffsets[] = ivec3[8]
 	ivec3(0, 0, 0)
 );
 
-void FetchTexels(ivec3 pos, inout vec4 val[8]) 
+void FetchTexels(ivec3 pos, inout vec4 val[8], inout vec3 norms[8]) 
 {
 	for(int i = 0; i < 8; i++)
 	{
 #if USE_OCTREE
 		vec3 octreePos = (vec3(pos + anisoOffsets[i]) + vec3(0.5)) / volumeDimension;
 		val[i] = SampleOctreeRadiance(volumeDimension, octreePos);
+		vec3 encN = SampleOctreeNormal(volumeDimension, octreePos).xyz;
+		vec3 decN = DecodeNormal(encN);
+		norms[i] = (dot(decN, decN) > 1e-6) ? normalize(decN) : vec3(0.0, 1.0, 0.0);
 #else
 		val[i] = texelFetch(voxelBase, pos + anisoOffsets[i], 0);
+		norms[i] = vec3(0.0);
 #endif
 	}
+}
+
+vec4 MaskFace(vec4 v, vec3 n, vec3 faceNormal)
+{
+#if USE_OCTREE
+	float emit = smoothstep(-0.5, -0.1, dot(faceNormal, n));
+	return vec4(v.rgb * emit, v.a);
+#else
+	return v;
+#endif
 }
 
 layout(binding = BINDING_OBJECT)
@@ -59,54 +73,62 @@ void main()
 	ivec3 writePos = ivec3(gl_GlobalInvocationID);
 	ivec3 sourcePos = writePos * 2;
 	vec4 values[8];
+	vec3 norms[8];
 
-	FetchTexels(sourcePos, values);
-	// x -
+	FetchTexels(sourcePos, values, norms);
+	vec4 f[8];
+	// x - (ray going -X sees +X surface normal)
+	for (int i = 0; i < 8; ++i) f[i] = MaskFace(values[i], norms[i], vec3(1.0, 0.0, 0.0));
 	imageStore(voxelMipmap[0], writePos, 
 	(
-		values[0] + values[4] * (1 - values[0].a) + 
-		values[1] + values[5] * (1 - values[1].a) +
-		values[2] + values[6] * (1 - values[2].a) +
-		values[3] + values[7] * (1 - values[3].a)) * 0.25f
+		f[0] + f[4] * (1 - f[0].a) + 
+		f[1] + f[5] * (1 - f[1].a) +
+		f[2] + f[6] * (1 - f[2].a) +
+		f[3] + f[7] * (1 - f[3].a)) * 0.25f
 	);
-	// x +
+	// x + (ray going +X sees -X surface normal)
+	for (int i = 0; i < 8; ++i) f[i] = MaskFace(values[i], norms[i], vec3(-1.0, 0.0, 0.0));
 	imageStore(voxelMipmap[1], writePos, 
 	(
-		values[4] + values[0] * (1 - values[4].a) +
-		values[5] + values[1] * (1 - values[5].a) +
-		values[6] + values[2] * (1 - values[6].a) +
-		values[7] + values[3] * (1 - values[7].a)) * 0.25f
+		f[4] + f[0] * (1 - f[4].a) +
+		f[5] + f[1] * (1 - f[5].a) +
+		f[6] + f[2] * (1 - f[6].a) +
+		f[7] + f[3] * (1 - f[7].a)) * 0.25f
 	);
-	// y -
+	// y - (ray going -Y sees +Y surface normal)
+	for (int i = 0; i < 8; ++i) f[i] = MaskFace(values[i], norms[i], vec3(0.0, 1.0, 0.0));
 	imageStore(voxelMipmap[2], writePos, 
 	(
-		values[0] + values[2] * (1 - values[0].a) +
-		values[1] + values[3] * (1 - values[1].a) +
-		values[5] + values[7] * (1 - values[5].a) +
-		values[4] + values[6] * (1 - values[4].a)) * 0.25f
+		f[0] + f[2] * (1 - f[0].a) +
+		f[1] + f[3] * (1 - f[1].a) +
+		f[5] + f[7] * (1 - f[5].a) +
+		f[4] + f[6] * (1 - f[4].a)) * 0.25f
 	);
-	// y +
+	// y + (ray going +Y sees -Y surface normal)
+	for (int i = 0; i < 8; ++i) f[i] = MaskFace(values[i], norms[i], vec3(0.0, -1.0, 0.0));
 	imageStore(voxelMipmap[3], writePos, 
 	(
-		values[2] + values[0] * (1 - values[2].a) +
-		values[3] + values[1] * (1 - values[3].a) +
-		values[7] + values[5] * (1 - values[7].a) +
-		values[6] + values[4] * (1 - values[6].a)) * 0.25f
+		f[2] + f[0] * (1 - f[2].a) +
+		f[3] + f[1] * (1 - f[3].a) +
+		f[7] + f[5] * (1 - f[7].a) +
+		f[6] + f[4] * (1 - f[6].a)) * 0.25f
 	);
-	// z -
+	// z - (ray going -Z sees +Z surface normal)
+	for (int i = 0; i < 8; ++i) f[i] = MaskFace(values[i], norms[i], vec3(0.0, 0.0, 1.0));
 	imageStore(voxelMipmap[4], writePos, 
 	(
-		values[0] + values[1] * (1 - values[0].a) +
-		values[2] + values[3] * (1 - values[2].a) +
-		values[4] + values[5] * (1 - values[4].a) +
-		values[6] + values[7] * (1 - values[6].a)) * 0.25f
+		f[0] + f[1] * (1 - f[0].a) +
+		f[2] + f[3] * (1 - f[2].a) +
+		f[4] + f[5] * (1 - f[4].a) +
+		f[6] + f[7] * (1 - f[6].a)) * 0.25f
 	);
-	// z +
+	// z + (ray going +Z sees -Z surface normal)
+	for (int i = 0; i < 8; ++i) f[i] = MaskFace(values[i], norms[i], vec3(0.0, 0.0, -1.0));
 	imageStore(voxelMipmap[5], writePos, 
 	(
-		values[1] + values[0] * (1 - values[1].a) +
-		values[3] + values[2] * (1 - values[3].a) +
-		values[5] + values[4] * (1 - values[5].a) +
-		values[7] + values[6] * (1 - values[7].a)) * 0.25f
+		f[1] + f[0] * (1 - f[1].a) +
+		f[3] + f[2] * (1 - f[3].a) +
+		f[5] + f[4] * (1 - f[5].a) +
+		f[7] + f[6] * (1 - f[7].a)) * 0.25f
 	);
 }

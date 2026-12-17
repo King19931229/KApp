@@ -133,4 +133,5 @@ public:
 	void SetEditorViewport(const KEditorViewport& viewport) override;
 	uint64_t GetEditorViewportTexture() override;
 	void CollectUnusedResources() override;
+	void OnSceneLoaded() override;
 };

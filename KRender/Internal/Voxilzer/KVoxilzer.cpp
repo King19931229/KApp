@@ -232,7 +232,7 @@ void KVoxilzer::UpdateProjectionMatrices(KRHICommandListBase& commandList)
 	// storeVisibility
 	miscs[1] = 1;
 	// normalWeightedLambert
-	miscs[2] = 1;
+	miscs[2] = 0;
 	// checkBoundaries
 	miscs[3] = 1;
 
@@ -249,8 +249,8 @@ void KVoxilzer::UpdateProjectionMatrices(KRHICommandListBase& commandList)
 	miscs3[0] = 0;
 	// traceShadowHit
 	miscs3[1] = 0.5f;
-	// maxTracingDistanceGlobal
-	miscs3[2] = 0.10f;
+	// maxTracingDistanceGlobal (0.50 covers cross-courtyard/street bounces without prematurely truncating cones)
+	miscs3[2] = 0.50f;
 
 	KConstantDefinition::VOXEL VOXEL;
 	for (uint32_t i = 0; i < 3; ++i)
@@ -333,7 +333,7 @@ void KVoxilzer::SetupVoxelReleatedData()
 	m_VoxelRenderPass->SetClearColor(0, { 0.0f, 0.0f, 0.0f, 0.0f });
 	m_VoxelRenderPass->Init();
 
-	m_LightPassTarget->InitFromColor(m_Width, m_Height, 1, 1, PF_R8G8B8A8_UNORM);
+	m_LightPassTarget->InitFromColor(m_Width, m_Height, 1, 1, PF_R16G16B16A16_FLOAT);
 	m_LightPassRenderPass->UnInit();
 	m_LightPassRenderPass->SetColorAttachment(0, m_LightPassTarget->GetFrameBuffer());
 	m_LightPassRenderPass->SetClearColor(0, { 0.0f, 0.0f, 0.0f, 0.0f });
@@ -659,7 +659,7 @@ void KVoxilzer::SetupOctreeMipmapPipeline()
 void KVoxilzer::Resize(uint32_t width, uint32_t height)
 {
 	m_LightPassTarget->UnInit();
-	m_LightPassTarget->InitFromColor(width, height, 1, 1, PF_R8G8B8A8_UNORM);
+	m_LightPassTarget->InitFromColor(width, height, 1, 1, PF_R16G16B16A16_FLOAT);
 
 	m_LightPassRenderPass->UnInit();
 	m_LightPassRenderPass->SetColorAttachment(0, m_LightPassTarget->GetFrameBuffer());
@@ -838,8 +838,21 @@ void KVoxilzer::VoxelizeStaticScene(KRHICommandListBase& commandList)
 					struct ObjectData
 					{
 						glm::mat4 model;
+						uint32_t srgbToLinear;
+						uint32_t pad[3];
 					}objectData;
 					objectData.model = finalTran;
+					objectData.srgbToLinear = 0u;
+					objectData.pad[0] = objectData.pad[1] = objectData.pad[2] = 0u;
+					if (const IKMaterialTextureBinding* texBinding = command.textureBinding)
+					{
+						IKTexturePtr diffuseTex;
+						IKSamplerPtr diffuseSampler;
+						if (texBinding->GetTextureForBinding(MTS_DIFFUSE, diffuseTex, diffuseSampler) && diffuseTex)
+						{
+							objectData.srgbToLinear = KPixelFormatHelper::IsSRGBFormat(diffuseTex->GetTextureFormat()) ? 0u : 1u;
+						}
+					}
 
 
 					KDynamicConstantBufferUsage objectUsage;
@@ -920,11 +933,24 @@ void KVoxilzer::VoxelizeStaticSceneCounter(KRHICommandListBase& commandList, boo
 				if (materialSubMesh->GetRenderCommand(RENDER_STAGE_SPARSE_VOXEL, command))
 				{
 					const glm::mat4& finalTran = transform->GetFinal_RenderThread();
-					const glm::mat4& prevFinalTran = transform->GetPrevFinal_RenderThread();
-
-					KConstantDefinition::OBJECT objectData;
-					objectData.MODEL = finalTran;
-					objectData.PRVE_MODEL = prevFinalTran;
+					struct ObjectData
+					{
+						glm::mat4 model;
+						uint32_t srgbToLinear;
+						uint32_t pad[3];
+					}objectData;
+					objectData.model = finalTran;
+					objectData.srgbToLinear = 0u;
+					objectData.pad[0] = objectData.pad[1] = objectData.pad[2] = 0u;
+					if (const IKMaterialTextureBinding* texBinding = command.textureBinding)
+					{
+						IKTexturePtr diffuseTex;
+						IKSamplerPtr diffuseSampler;
+						if (texBinding->GetTextureForBinding(MTS_DIFFUSE, diffuseTex, diffuseSampler) && diffuseTex)
+						{
+							objectData.srgbToLinear = KPixelFormatHelper::IsSRGBFormat(diffuseTex->GetTextureFormat()) ? 0u : 1u;
+						}
+					}
 
 					KDynamicConstantBufferUsage objectUsage;
 					objectUsage.binding = SHADER_BINDING_OBJECT;

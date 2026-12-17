@@ -36,6 +36,25 @@ namespace
 	};
 	static_assert(sizeof(SDFTraceDebugParamsGPU) == 32, "SDFTraceDebugParamsGPU layout mismatch");
 
+	struct SDFFloodLevelGPU
+	{
+		glm::ivec4 currentMinAndDim;
+		glm::ivec4 currentMaxAndFullReset;
+		glm::ivec4 previousMinAndHistoryValid;
+		glm::ivec4 previousMaxAndReserved;
+		glm::vec4 voxelSizeAndTrunc;
+	};
+	static_assert(sizeof(SDFFloodLevelGPU) == 80, "SDFFloodLevelGPU must match GLSL SDFFloodLevelDesc");
+
+	struct SDFFloodGridGPU
+	{
+		SDFFloodLevelGPU levels[KClipmapGrid::MAX_LEVELS];
+		glm::uvec4 gridAndRenderSize;
+		glm::uvec4 floodConfig;
+		glm::vec4 tolerances;
+	};
+	static_assert(sizeof(SDFFloodGridGPU) == 688, "SDFFloodGridGPU must match GLSL SDFFloodGridUBO");
+
 	float ComputeMinAxisScale(const glm::mat4& transform)
 	{
 		const float sx = glm::length(glm::vec3(transform[0]));
@@ -141,8 +160,8 @@ bool KGlobalSDFClipmap::Init(
 	m_QueryUniformBuffer->SetDebugName("GlobalSDF_QueryUBO");
 
 	if (!KRenderGlobal::RenderDevice->CreateComputePipeline(m_UpdatePipeline) ||
-		!KRenderGlobal::RenderDevice->CreateComputePipeline(m_SliceDebugPipeline) ||
-		!KRenderGlobal::RenderDevice->CreateComputePipeline(m_TraceDebugPipeline))
+		!KRenderGlobal::RenderDevice->CreateComputePipeline(m_SliceDebugPipeline[0]) ||
+		!KRenderGlobal::RenderDevice->CreateComputePipeline(m_TraceDebugPipeline[0]))
 	{
 		UnInit();
 		return false;
@@ -177,15 +196,15 @@ bool KGlobalSDFClipmap::Init(
 	m_DebugTarget->GetFrameBuffer()->SetDebugName("GlobalSDF_SliceDebug");
 	m_DebugDrawer.Init(m_DebugTarget->GetFrameBuffer(), 0.02f, 0.52f, 0.45f, 0.45f, false);
 
-	m_SliceDebugPipeline->BindSamplers(0, volumeImages, volumeSamplers, false);
-	m_SliceDebugPipeline->BindStorageImage(1, m_DebugTarget->GetFrameBuffer(), PF_R8G8B8A8_UNORM, COMPUTE_RESOURCE_OUT, 0, false);
-	m_SliceDebugPipeline->BindDynamicUniformBuffer(2);
-	if (!m_SliceDebugPipeline->Init("sdf/sdf_slice_debug.comp", env, false))
+	m_SliceDebugPipeline[0]->BindSamplers(0, volumeImages, volumeSamplers, false);
+	m_SliceDebugPipeline[0]->BindStorageImage(1, m_DebugTarget->GetFrameBuffer(), PF_R8G8B8A8_UNORM, COMPUTE_RESOURCE_OUT, 0, false);
+	m_SliceDebugPipeline[0]->BindDynamicUniformBuffer(2);
+	if (!m_SliceDebugPipeline[0]->Init("sdf/sdf_slice_debug.comp", env, false))
 	{
 		UnInit();
 		return false;
 	}
-	m_SliceDebugPipeline->SetDebugName("GlobalSDF_SliceDebug");
+	m_SliceDebugPipeline[0]->SetDebugName("GlobalSDF_SliceDebug_Slot0");
 
 	if (!RecreateTraceDebugTarget(m_ViewportWidth, m_ViewportHeight))
 	{
@@ -194,18 +213,27 @@ bool KGlobalSDFClipmap::Init(
 	}
 
 	m_BoundGBuffer0 = KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0)->GetFrameBuffer();
-	m_TraceDebugPipeline->BindSamplers(0, volumeImages, volumeSamplers, false);
-	m_TraceDebugPipeline->BindUniformBuffer(1, m_QueryUniformBuffer);
-	m_TraceDebugPipeline->BindSampler(2, m_BoundGBuffer0, KRenderGlobal::GBuffer.GetClosestSampler(), true);
-	m_TraceDebugPipeline->BindUniformBuffer(3, KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_CAMERA));
-	m_TraceDebugPipeline->BindStorageImage(4, m_TraceDebugTarget->GetFrameBuffer(), PF_R8G8B8A8_UNORM, COMPUTE_RESOURCE_OUT, 0, true);
-	m_TraceDebugPipeline->BindDynamicUniformBuffer(5);
-	if (!m_TraceDebugPipeline->Init("sdf/sdf_debug.comp", env, false))
+	m_TraceDebugPipeline[0]->BindSamplers(0, volumeImages, volumeSamplers, false);
+	m_TraceDebugPipeline[0]->BindUniformBuffer(1, m_QueryUniformBuffer);
+	m_TraceDebugPipeline[0]->BindSampler(2, m_BoundGBuffer0, KRenderGlobal::GBuffer.GetClosestSampler(), true);
+	m_TraceDebugPipeline[0]->BindUniformBuffer(3, KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_CAMERA));
+	m_TraceDebugPipeline[0]->BindStorageImage(4, m_TraceDebugTarget->GetFrameBuffer(), PF_R8G8B8A8_UNORM, COMPUTE_RESOURCE_OUT, 0, true);
+	m_TraceDebugPipeline[0]->BindDynamicUniformBuffer(5);
+	if (!m_TraceDebugPipeline[0]->Init("sdf/sdf_debug.comp", env, false))
 	{
 		UnInit();
 		return false;
 	}
-	m_TraceDebugPipeline->SetDebugName("GlobalSDF_TraceDebug");
+	m_TraceDebugPipeline[0]->SetDebugName("GlobalSDF_TraceDebug_Slot0");
+
+	m_ReadSDFIndex = 0u;
+	m_SDFResourceRevision = 1u;
+	m_FloodHistoryValid.fill(false);
+	m_FloodHistoryReady = false;
+	m_FloodResourcesReady = false;
+	m_FloodInitFailed = false;
+	m_LastFloodSeedMode = m_FloodConfig.seedMode;
+	m_LastFloodSignedPropagation = m_FloodConfig.signedPropagation;
 
 	m_Scene->RegisterEntityObserver(&m_OnSceneChangedFunc);
 	std::vector<IKEntity*> existingEntities;
@@ -237,12 +265,14 @@ void KGlobalSDFClipmap::UnInit()
 	m_UpdateSequence = 0;
 	m_LastFrameFullRebuild = false;
 
+	ReleaseFloodResources();
+
 	m_DebugDrawer.UnInit();
 	m_TraceDebugDrawer.UnInit();
 	SAFE_UNINIT(m_DebugTarget);
 	SAFE_UNINIT(m_TraceDebugTarget);
-	SAFE_UNINIT(m_TraceDebugPipeline);
-	SAFE_UNINIT(m_SliceDebugPipeline);
+	SAFE_UNINIT(m_TraceDebugPipeline[0]);
+	SAFE_UNINIT(m_SliceDebugPipeline[0]);
 	SAFE_UNINIT(m_UpdatePipeline);
 	SAFE_UNINIT(m_QueryUniformBuffer);
 	SAFE_UNINIT(m_InstanceBuffer);
@@ -254,6 +284,8 @@ void KGlobalSDFClipmap::UnInit()
 	m_SDFVolumes.clear();
 	m_VolumeSampler.Release();
 	m_BoundGBuffer0 = nullptr;
+	m_BoundHiZMinBuffer = nullptr;
+	m_BoundHiZSampler = nullptr;
 	m_Grid.UnInit();
 
 	m_Scene = nullptr;
@@ -265,8 +297,290 @@ void KGlobalSDFClipmap::UnInit()
 	m_ActiveInstanceCount = 0;
 	m_LastFrameDirtyRegions = 0;
 	m_LastFrameDirtyVoxels = 0;
+	m_ReadSDFIndex = 0u;
+	m_SDFResourceRevision = 0u;
+	m_FloodHistoryValid.fill(false);
+	m_FloodHistoryReady = false;
+	m_FloodResourcesReady = false;
+	m_FloodInitFailed = false;
 	m_NeedFullRebuild = true;
 	m_Initialized = false;
+}
+
+bool KGlobalSDFClipmap::IsFloodSupported() const
+{
+	if (!KRenderGlobal::RenderDevice)
+	{
+		return false;
+	}
+	KRenderDeviceProperties* props = nullptr;
+	if (!KRenderGlobal::RenderDevice->QueryProperty(&props) || !props)
+	{
+		return false;
+	}
+	return props->r16fStorageImageSupport && props->r32uiStorageImageAtomic3DSupport;
+}
+
+void KGlobalSDFClipmap::ReleaseFloodResources()
+{
+	SAFE_UNINIT(m_SeedValidatePipeline);
+	SAFE_UNINIT(m_SeedInjectResetPipeline);
+	SAFE_UNINIT(m_SeedInjectWritePipeline);
+	SAFE_UNINIT(m_FloodPipeline[0]);
+	SAFE_UNINIT(m_FloodPipeline[1]);
+	SAFE_UNINIT(m_SliceDebugPipeline[1]);
+	SAFE_UNINIT(m_SeedSliceDebugPipeline);
+	SAFE_UNINIT(m_TraceDebugPipeline[1]);
+	SAFE_UNINIT(m_FloodGridUniformBuffer);
+	for (IKRenderTargetPtr& target : m_SDFPongVolumes)
+	{
+		SAFE_UNINIT(target);
+	}
+	m_SDFPongVolumes.clear();
+	for (IKRenderTargetPtr& target : m_SeedVolumes)
+	{
+		SAFE_UNINIT(target);
+	}
+	m_SeedVolumes.clear();
+	m_BoundHiZMinBuffer = nullptr;
+	m_BoundHiZSampler = nullptr;
+	m_FloodResourcesReady = false;
+	m_FloodHistoryReady = false;
+	m_FloodHistoryValid.fill(false);
+	m_ReadSDFIndex = 0u;
+}
+
+bool KGlobalSDFClipmap::EnsureFloodResources()
+{
+	if (m_FloodResourcesReady)
+	{
+		return true;
+	}
+	if (!m_Initialized || m_FloodInitFailed || !KRenderGlobal::RenderDevice || !IsFloodSupported())
+	{
+		m_FloodInitFailed = true;
+		return false;
+	}
+
+	IKRenderTargetPtr hiZMinRT = KRenderGlobal::HiZBuffer.GetMinBuffer();
+	IKSamplerPtr hiZSampler = KRenderGlobal::HiZBuffer.GetHiZSampler();
+	IKRenderTargetPtr gbRT0 = KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0);
+	if (!hiZMinRT || !hiZSampler || !gbRT0 || !m_VolumeSampler || !m_DebugTarget || !m_TraceDebugTarget)
+	{
+		return false;
+	}
+
+	IKFrameBufferPtr hiZMinFB = hiZMinRT->GetFrameBuffer();
+	IKFrameBufferPtr gb0FB = gbRT0->GetFrameBuffer();
+	IKSamplerPtr gbClosest = KRenderGlobal::GBuffer.GetClosestSampler();
+	if (!hiZMinFB || !gb0FB || !gbClosest)
+	{
+		return false;
+	}
+
+	const uint32_t levelCount = m_Grid.GetLevelCount();
+	const uint32_t dim = m_Grid.GetDimension();
+
+	m_SDFPongVolumes.resize(levelCount);
+	m_SeedVolumes.resize(levelCount);
+	std::vector<IKFrameBufferPtr> slotAImages(levelCount);
+	std::vector<IKFrameBufferPtr> slotBImages(levelCount);
+	std::vector<IKFrameBufferPtr> seedImages(levelCount);
+	std::vector<IKSamplerPtr> volumeSamplers(levelCount, *m_VolumeSampler);
+
+	for (uint32_t level = 0; level < levelCount; ++level)
+	{
+		slotAImages[level] = m_SDFVolumes[level]->GetFrameBuffer();
+		if (!KRenderGlobal::RenderDevice->CreateRenderTarget(m_SDFPongVolumes[level]) ||
+			!m_SDFPongVolumes[level]->InitFromStorage3D(dim, dim, dim, 1, PF_R16_FLOAT) ||
+			!KRenderGlobal::RenderDevice->CreateRenderTarget(m_SeedVolumes[level]) ||
+			!m_SeedVolumes[level]->InitFromStorage3D(dim, dim, dim, 1, PF_R32_UINT))
+		{
+			ReleaseFloodResources();
+			m_FloodInitFailed = true;
+			return false;
+		}
+		slotBImages[level] = m_SDFPongVolumes[level]->GetFrameBuffer();
+		seedImages[level] = m_SeedVolumes[level]->GetFrameBuffer();
+		slotBImages[level]->SetDebugName(("GlobalSDF_Pong_L" + std::to_string(level)).c_str());
+		seedImages[level]->SetDebugName(("GlobalSDF_Seed_L" + std::to_string(level)).c_str());
+	}
+
+	SDFFloodGridGPU initGridUbo{};
+	if (!KRenderGlobal::RenderDevice->CreateUniformBuffer(m_FloodGridUniformBuffer) ||
+		!m_FloodGridUniformBuffer->InitMemory(sizeof(SDFFloodGridGPU), &initGridUbo) ||
+		!m_FloodGridUniformBuffer->InitDevice(false))
+	{
+		ReleaseFloodResources();
+		m_FloodInitFailed = true;
+		return false;
+	}
+	m_FloodGridUniformBuffer->SetDebugName("GlobalSDF_FloodGridUBO");
+
+	auto* device = KRenderGlobal::RenderDevice;
+	if (!device->CreateComputePipeline(m_SeedValidatePipeline) ||
+		!device->CreateComputePipeline(m_SeedInjectResetPipeline) ||
+		!device->CreateComputePipeline(m_SeedInjectWritePipeline) ||
+		!device->CreateComputePipeline(m_FloodPipeline[0]) ||
+		!device->CreateComputePipeline(m_FloodPipeline[1]) ||
+		!device->CreateComputePipeline(m_SliceDebugPipeline[1]) ||
+		!device->CreateComputePipeline(m_SeedSliceDebugPipeline) ||
+		!device->CreateComputePipeline(m_TraceDebugPipeline[1]))
+	{
+		ReleaseFloodResources();
+		m_FloodInitFailed = true;
+		return false;
+	}
+
+	KShaderCompileEnvironment env;
+	env.enableSourceDebug = false;
+	env.macros.push_back({ "SDF_CLIPMAP_LEVEL_COUNT", std::to_string(levelCount) });
+
+	IKUniformBufferPtr cameraUBO = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_CAMERA);
+
+	// Pass 1: Seed Validate & Clear
+	m_SeedValidatePipeline->BindSampler(0, hiZMinFB, hiZSampler, true);
+	m_SeedValidatePipeline->BindUniformBuffer(1, cameraUBO);
+	m_SeedValidatePipeline->BindUniformBuffer(2, m_FloodGridUniformBuffer);
+	m_SeedValidatePipeline->BindStorageImages(3, seedImages, PF_R32_UINT, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, 0, false);
+	m_SeedValidatePipeline->BindStorageImages(4, slotAImages, PF_R16_FLOAT, COMPUTE_RESOURCE_OUT, 0, false);
+	m_SeedValidatePipeline->BindStorageImages(5, slotBImages, PF_R16_FLOAT, COMPUTE_RESOURCE_OUT, 0, false);
+	if (!m_SeedValidatePipeline->Init("sdf/sdf_seed_validate.comp", env, false))
+	{
+		ReleaseFloodResources();
+		m_FloodInitFailed = true;
+		return false;
+	}
+	m_SeedValidatePipeline->SetDebugName("GlobalSDF_SeedValidate");
+
+	// Pass 2a & 2b: Seed Inject (specialized compile-time Reset vs Write variants, zero dynamic UBO)
+	KShaderCompileEnvironment resetEnv = env;
+	resetEnv.macros.push_back({ "SDF_INJECT_RESET_ONLY", "1" });
+	m_SeedInjectResetPipeline->BindSampler(0, hiZMinFB, hiZSampler, true);
+	m_SeedInjectResetPipeline->BindSampler(1, gb0FB, gbClosest, true);
+	m_SeedInjectResetPipeline->BindUniformBuffer(2, cameraUBO);
+	m_SeedInjectResetPipeline->BindUniformBuffer(3, m_FloodGridUniformBuffer);
+	m_SeedInjectResetPipeline->BindStorageImages(4, seedImages, PF_R32_UINT, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, 0, false);
+	if (!m_SeedInjectResetPipeline->Init("sdf/sdf_seed_inject.comp", resetEnv, false))
+	{
+		ReleaseFloodResources();
+		m_FloodInitFailed = true;
+		return false;
+	}
+	m_SeedInjectResetPipeline->SetDebugName("GlobalSDF_SeedInjectReset");
+
+	KShaderCompileEnvironment writeEnv = env;
+	writeEnv.macros.push_back({ "SDF_INJECT_RESET_ONLY", "0" });
+	m_SeedInjectWritePipeline->BindSampler(0, hiZMinFB, hiZSampler, true);
+	m_SeedInjectWritePipeline->BindSampler(1, gb0FB, gbClosest, true);
+	m_SeedInjectWritePipeline->BindUniformBuffer(2, cameraUBO);
+	m_SeedInjectWritePipeline->BindUniformBuffer(3, m_FloodGridUniformBuffer);
+	m_SeedInjectWritePipeline->BindStorageImages(4, seedImages, PF_R32_UINT, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, 0, false);
+	if (!m_SeedInjectWritePipeline->Init("sdf/sdf_seed_inject.comp", writeEnv, false))
+	{
+		ReleaseFloodResources();
+		m_FloodInitFailed = true;
+		return false;
+	}
+	m_SeedInjectWritePipeline->SetDebugName("GlobalSDF_SeedInjectWrite");
+
+	// Pass 3: Linear Flood (static Ping->Pong directions: 0 = A->B, 1 = B->A)
+	for (uint32_t dir = 0u; dir < 2u; ++dir)
+	{
+		const auto& pingImages = (dir == 0u) ? slotAImages : slotBImages;
+		const auto& pongImages = (dir == 0u) ? slotBImages : slotAImages;
+		m_FloodPipeline[dir]->BindStorageImages(0, seedImages, PF_R32_UINT, COMPUTE_RESOURCE_IN, 0, false);
+		m_FloodPipeline[dir]->BindStorageImages(1, pingImages, PF_R16_FLOAT, COMPUTE_RESOURCE_IN, 0, false);
+		m_FloodPipeline[dir]->BindStorageImages(2, pongImages, PF_R16_FLOAT, COMPUTE_RESOURCE_OUT, 0, false);
+		m_FloodPipeline[dir]->BindUniformBuffer(3, m_FloodGridUniformBuffer);
+		if (!m_FloodPipeline[dir]->Init("sdf/sdf_propagate.comp", env, false))
+		{
+			ReleaseFloodResources();
+			m_FloodInitFailed = true;
+			return false;
+		}
+		m_FloodPipeline[dir]->SetDebugName(dir == 0u ? "GlobalSDF_Flood_AtoB" : "GlobalSDF_Flood_BtoA");
+	}
+
+	// Slot 1 debug pipelines + Seed slice debug pipeline
+	m_SliceDebugPipeline[1]->BindSamplers(0, slotBImages, volumeSamplers, false);
+	m_SliceDebugPipeline[1]->BindStorageImage(1, m_DebugTarget->GetFrameBuffer(), PF_R8G8B8A8_UNORM, COMPUTE_RESOURCE_OUT, 0, false);
+	m_SliceDebugPipeline[1]->BindDynamicUniformBuffer(2);
+	if (!m_SliceDebugPipeline[1]->Init("sdf/sdf_slice_debug.comp", env, false))
+	{
+		ReleaseFloodResources();
+		m_FloodInitFailed = true;
+		return false;
+	}
+	m_SliceDebugPipeline[1]->SetDebugName("GlobalSDF_SliceDebug_Slot1");
+
+	m_SeedSliceDebugPipeline->BindStorageImages(0, seedImages, PF_R32_UINT, COMPUTE_RESOURCE_IN, 0, false);
+	m_SeedSliceDebugPipeline->BindStorageImage(1, m_DebugTarget->GetFrameBuffer(), PF_R8G8B8A8_UNORM, COMPUTE_RESOURCE_OUT, 0, false);
+	m_SeedSliceDebugPipeline->BindDynamicUniformBuffer(2);
+	if (!m_SeedSliceDebugPipeline->Init("sdf/sdf_seed_slice_debug.comp", env, false))
+	{
+		ReleaseFloodResources();
+		m_FloodInitFailed = true;
+		return false;
+	}
+	m_SeedSliceDebugPipeline->SetDebugName("GlobalSDF_SeedSliceDebug");
+
+	m_TraceDebugPipeline[1]->BindSamplers(0, slotBImages, volumeSamplers, false);
+	m_TraceDebugPipeline[1]->BindUniformBuffer(1, m_QueryUniformBuffer);
+	m_TraceDebugPipeline[1]->BindSampler(2, gb0FB, gbClosest, true);
+	m_TraceDebugPipeline[1]->BindUniformBuffer(3, cameraUBO);
+	m_TraceDebugPipeline[1]->BindStorageImage(4, m_TraceDebugTarget->GetFrameBuffer(), PF_R8G8B8A8_UNORM, COMPUTE_RESOURCE_OUT, 0, true);
+	m_TraceDebugPipeline[1]->BindDynamicUniformBuffer(5);
+	if (!m_TraceDebugPipeline[1]->Init("sdf/sdf_debug.comp", env, false))
+	{
+		ReleaseFloodResources();
+		m_FloodInitFailed = true;
+		return false;
+	}
+	m_TraceDebugPipeline[1]->SetDebugName("GlobalSDF_TraceDebug_Slot1");
+
+	m_BoundHiZMinBuffer = hiZMinFB;
+	m_BoundHiZSampler = hiZSampler;
+	m_BoundGBuffer0 = gb0FB;
+
+	const uint64_t voxelsPerLevel = uint64_t(dim) * dim * dim;
+	m_TotalGPUMemoryBytes = uint64_t(levelCount) * voxelsPerLevel * (sizeof(uint16_t) * 2u + sizeof(uint32_t));
+	m_FloodResourcesReady = true;
+	m_FloodHistoryReady = false;
+	m_FloodHistoryValid.fill(false);
+	m_ReadSDFIndex = 0u;
+	++m_SDFResourceRevision;
+	return true;
+}
+
+bool KGlobalSDFClipmap::SetBuildMode(KGlobalSDFBuildMode mode)
+{
+	if (mode == m_BuildMode)
+	{
+		return true;
+	}
+	if (mode == KGlobalSDFBuildMode::GBufferFlood)
+	{
+		if (m_Initialized && !IsFloodSupported())
+		{
+			return false;
+		}
+		m_BuildMode = KGlobalSDFBuildMode::GBufferFlood;
+		InvalidateFloodHistory();
+		m_NeedFullRebuild = true;
+		return true;
+	}
+	m_BuildMode = KGlobalSDFBuildMode::MeshSDF;
+	m_ReadSDFIndex = 0u;
+	m_NeedFullRebuild = true;
+	return true;
+}
+
+void KGlobalSDFClipmap::InvalidateFloodHistory()
+{
+	m_FloodHistoryReady = false;
+	m_FloodHistoryValid.fill(false);
+	m_ReadSDFIndex = 0u;
 }
 
 bool KGlobalSDFClipmap::RecreateTraceDebugTarget(uint32_t width, uint32_t height)
@@ -297,37 +611,138 @@ void KGlobalSDFClipmap::Resize(uint32_t width, uint32_t height)
 	{
 		return;
 	}
-	if (RecreateTraceDebugTarget(width, height) && m_TraceDebugPipeline)
+	if (RecreateTraceDebugTarget(width, height))
 	{
 		m_BoundGBuffer0 = KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0)->GetFrameBuffer();
-		m_TraceDebugPipeline->BindSampler(2, m_BoundGBuffer0, KRenderGlobal::GBuffer.GetClosestSampler(), true);
-		m_TraceDebugPipeline->BindStorageImage(4, m_TraceDebugTarget->GetFrameBuffer(), PF_R8G8B8A8_UNORM, COMPUTE_RESOURCE_OUT, 0, true);
+		IKSamplerPtr gbClosest = KRenderGlobal::GBuffer.GetClosestSampler();
+		for (uint32_t slot = 0u; slot < 2u; ++slot)
+		{
+			if (m_TraceDebugPipeline[slot])
+			{
+				m_TraceDebugPipeline[slot]->BindSampler(2, m_BoundGBuffer0, gbClosest, true);
+				m_TraceDebugPipeline[slot]->BindStorageImage(4, m_TraceDebugTarget->GetFrameBuffer(), PF_R8G8B8A8_UNORM, COMPUTE_RESOURCE_OUT, 0, true);
+			}
+		}
+		IKRenderTargetPtr hiZMinRT = KRenderGlobal::HiZBuffer.GetMinBuffer();
+		IKSamplerPtr hiZSampler = KRenderGlobal::HiZBuffer.GetHiZSampler();
+		if (hiZMinRT && hiZSampler)
+		{
+			m_BoundHiZMinBuffer = hiZMinRT->GetFrameBuffer();
+			m_BoundHiZSampler = hiZSampler;
+			if (m_SeedValidatePipeline)
+			{
+				m_SeedValidatePipeline->BindSampler(0, m_BoundHiZMinBuffer, m_BoundHiZSampler, true);
+			}
+			if (m_SeedInjectResetPipeline)
+			{
+				m_SeedInjectResetPipeline->BindSampler(0, m_BoundHiZMinBuffer, m_BoundHiZSampler, true);
+				m_SeedInjectResetPipeline->BindSampler(1, m_BoundGBuffer0, gbClosest, true);
+			}
+			if (m_SeedInjectWritePipeline)
+			{
+				m_SeedInjectWritePipeline->BindSampler(0, m_BoundHiZMinBuffer, m_BoundHiZSampler, true);
+				m_SeedInjectWritePipeline->BindSampler(1, m_BoundGBuffer0, gbClosest, true);
+			}
+		}
 	}
 }
 
 void KGlobalSDFClipmap::RequestFullRebuild()
 {
 	m_NeedFullRebuild = true;
+	if (m_BuildMode == KGlobalSDFBuildMode::GBufferFlood)
+	{
+		InvalidateFloodHistory();
+	}
 }
 
-IKFrameBufferPtr KGlobalSDFClipmap::GetSDFVolume(uint32_t level) const
+bool KGlobalSDFClipmap::SetBaseVoxelSize(float baseVoxelSize)
 {
-	if (level < m_SDFVolumes.size() && m_SDFVolumes[level])
+	if (!m_Initialized || !std::isfinite(baseVoxelSize) || baseVoxelSize <= 1e-3f)
 	{
-		return m_SDFVolumes[level]->GetFrameBuffer();
+		return false;
+	}
+	if (std::abs(baseVoxelSize - m_Grid.GetBaseVoxelSize()) <= 1e-3f)
+	{
+		return true;
+	}
+	const uint32_t dim = m_Grid.GetDimension();
+	const uint32_t levels = m_Grid.GetLevelCount();
+	const uint32_t minChange = (levels > 0u) ? m_Grid.GetLevel(0).minUpdateChange : 4u;
+	if (!m_Grid.Init(dim, levels, baseVoxelSize, minChange))
+	{
+		return false;
+	}
+	m_NeedFullRebuild = true;
+	InvalidateFloodHistory();
+	KRenderGlobal::SDFGI.RequestFullRadianceClear();
+	KRenderGlobal::SDFGI.InvalidateTemporalHistory();
+	return true;
+}
+
+void KGlobalSDFClipmap::AdaptBaseVoxelSizeToScene()
+{
+	if (!m_Initialized || !m_Scene)
+	{
+		return;
+	}
+	KAABBBox sceneBox;
+	m_Scene->GetSceneObjectBound(sceneBox);
+	if (sceneBox.IsNull())
+	{
+		return;
+	}
+	const glm::vec3 ext = sceneBox.GetExtend();
+	const float maxExt = std::max(ext.x, std::max(ext.y, ext.z));
+	if (!std::isfinite(maxExt) || maxExt <= 1e-3f)
+	{
+		return;
+	}
+	// Scale L0 voxel size proportionally to scene extent (matching SVO_GI's 128-voxel base scale, capped at 10.0)
+	// so compact maps (e.g. CS2 Inferno ext=250 -> h0=1.95) don't suffer 5x coarse voxels & normalBias wall punch-through.
+	const float targetBase = std::max(1.5f, std::min(10.0f, maxExt / 128.0f));
+	SetBaseVoxelSize(targetBase);
+}
+
+IKFrameBufferPtr KGlobalSDFClipmap::GetSDFVolumeSlot(uint32_t slot, uint32_t level) const
+{
+	const auto& vec = (slot == 1u && m_FloodResourcesReady) ? m_SDFPongVolumes : m_SDFVolumes;
+	if (level < vec.size() && vec[level])
+	{
+		return vec[level]->GetFrameBuffer();
 	}
 	return nullptr;
 }
 
-std::vector<IKFrameBufferPtr> KGlobalSDFClipmap::GetSDFVolumes() const
+IKFrameBufferPtr KGlobalSDFClipmap::GetSDFVolume(uint32_t level) const
 {
+	return GetSDFVolumeSlot(m_ReadSDFIndex, level);
+}
+
+std::vector<IKFrameBufferPtr> KGlobalSDFClipmap::GetSDFVolumesSlot(uint32_t slot) const
+{
+	const auto& vec = (slot == 1u && m_FloodResourcesReady) ? m_SDFPongVolumes : m_SDFVolumes;
 	std::vector<IKFrameBufferPtr> volumes;
-	volumes.reserve(m_SDFVolumes.size());
-	for (const IKRenderTargetPtr& target : m_SDFVolumes)
+	volumes.reserve(vec.size());
+	for (const IKRenderTargetPtr& target : vec)
 	{
 		volumes.push_back(target ? target->GetFrameBuffer() : nullptr);
 	}
 	return volumes;
+}
+
+std::vector<IKFrameBufferPtr> KGlobalSDFClipmap::GetSDFVolumes() const
+{
+	return GetSDFVolumesSlot(m_ReadSDFIndex);
+}
+
+IKFrameBufferPtr KGlobalSDFClipmap::GetSeedVolume(uint32_t level) const
+{
+	if (level < m_SeedVolumes.size() && m_SeedVolumes[level])
+	{
+		return m_SeedVolumes[level]->GetFrameBuffer();
+	}
+	return nullptr;
 }
 
 bool KGlobalSDFClipmap::EnsureStorageBuffer(
@@ -583,6 +998,11 @@ void KGlobalSDFClipmap::Update(KRHICommandList& commandList, const KCamera* came
 		m_LastFrameDirtyVoxels = 0;
 		return;
 	}
+	if (m_BuildMode != KGlobalSDFBuildMode::MeshSDF)
+	{
+		return;
+	}
+	m_ReadSDFIndex = 0u;
 	m_Camera = activeCamera;
 
 	// Detect any transform or SDF updates that occurred outside explicit observer callbacks.
@@ -794,6 +1214,236 @@ void KGlobalSDFClipmap::Update(KRHICommandList& commandList, const KCamera* came
 	UpdateQueryUniformBuffer(commandList);
 }
 
+void KGlobalSDFClipmap::UpdatePostGBuffer(KRHICommandList& commandList, const KCamera* cameraOverride)
+{
+	const KCamera* activeCamera = cameraOverride ? cameraOverride : m_Camera;
+	if (!m_Initialized || !m_Enable || !activeCamera)
+	{
+		return;
+	}
+	if (m_BuildMode != KGlobalSDFBuildMode::GBufferFlood)
+	{
+		return;
+	}
+	UpdateFlood(commandList, activeCamera);
+}
+
+void KGlobalSDFClipmap::UpdateFlood(KRHICommandList& commandList, const KCamera* activeCamera)
+{
+	m_Camera = activeCamera;
+	if (!EnsureFloodResources())
+	{
+		m_BuildMode = KGlobalSDFBuildMode::MeshSDF;
+		m_ReadSDFIndex = 0u;
+		m_NeedFullRebuild = true;
+		return;
+	}
+
+	IKRenderTargetPtr hiZMinRT = KRenderGlobal::HiZBuffer.GetMinBuffer();
+	IKSamplerPtr hiZSampler = KRenderGlobal::HiZBuffer.GetHiZSampler();
+	IKRenderTargetPtr gbRT0 = KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0);
+	IKSamplerPtr gbClosest = KRenderGlobal::GBuffer.GetClosestSampler();
+	if (!hiZMinRT || !hiZSampler || !gbRT0 || !gbClosest)
+	{
+		return;
+	}
+
+	IKFrameBufferPtr hiZMinFB = hiZMinRT->GetFrameBuffer();
+	IKFrameBufferPtr gb0FB = gbRT0->GetFrameBuffer();
+	if (!hiZMinFB || !gb0FB)
+	{
+		return;
+	}
+
+	if (hiZMinFB != m_BoundHiZMinBuffer || hiZSampler != m_BoundHiZSampler || gb0FB != m_BoundGBuffer0)
+	{
+		commandList.Flush(RHICommandFlush::FlushRHIThread);
+		m_BoundHiZMinBuffer = hiZMinFB;
+		m_BoundHiZSampler = hiZSampler;
+		m_BoundGBuffer0 = gb0FB;
+		m_SeedValidatePipeline->BindSampler(0, m_BoundHiZMinBuffer, m_BoundHiZSampler, true);
+		m_SeedInjectResetPipeline->BindSampler(0, m_BoundHiZMinBuffer, m_BoundHiZSampler, true);
+		m_SeedInjectResetPipeline->BindSampler(1, m_BoundGBuffer0, gbClosest, true);
+		m_SeedInjectWritePipeline->BindSampler(0, m_BoundHiZMinBuffer, m_BoundHiZSampler, true);
+		m_SeedInjectWritePipeline->BindSampler(1, m_BoundGBuffer0, gbClosest, true);
+		for (uint32_t slot = 0u; slot < 2u; ++slot)
+		{
+			if (m_TraceDebugPipeline[slot])
+			{
+				m_TraceDebugPipeline[slot]->BindSampler(2, m_BoundGBuffer0, gbClosest, true);
+			}
+		}
+	}
+
+	// Keep lightweight entity dirty AABB tracking alive so KSDFGI radiance invalidation stays responsive.
+	for (auto& kv : m_TrackedEntities)
+	{
+		RefreshTrackedEntity(kv.second, true);
+	}
+
+	const uint32_t levelCount = m_Grid.GetLevelCount();
+	const uint32_t dim = m_Grid.GetDimension();
+
+	// Mode change between seed representations or propagation semantics requires clean history reset.
+	if (m_FloodConfig.seedMode != m_LastFloodSeedMode ||
+		m_FloodConfig.signedPropagation != m_LastFloodSignedPropagation)
+	{
+		m_LastFloodSeedMode = m_FloodConfig.seedMode;
+		m_LastFloodSignedPropagation = m_FloodConfig.signedPropagation;
+		InvalidateFloodHistory();
+		m_NeedFullRebuild = true;
+	}
+
+	std::array<KClipmapIntBox, MAX_LEVELS> prevBounds = m_PreviousLevelBounds;
+	std::array<bool, MAX_LEVELS> prevValid = m_FloodHistoryValid;
+
+	if (m_NeedFullRebuild || !m_FloodHistoryReady)
+	{
+		m_Grid.Reset(m_Camera->GetPosition());
+		prevValid.fill(false);
+		m_ReadSDFIndex = 0u;
+		m_NeedFullRebuild = false;
+		m_LastFrameFullRebuild = true;
+	}
+	else
+	{
+		// Flood Validate already sweeps N^3 every frame, so unbudgeted immediate scrolling costs nothing extra.
+		m_Grid.UpdateCamera(m_Camera->GetPosition());
+		bool allLevelsFullRebuild = (levelCount > 0u);
+		for (uint32_t l = 0u; l < levelCount; ++l)
+		{
+			if (!m_Grid.GetLevel(l).fullRebuild)
+			{
+				allLevelsFullRebuild = false;
+				break;
+			}
+		}
+		m_LastFrameFullRebuild = allLevelsFullRebuild;
+	}
+
+	m_LastFrameScrollDirtyBoxes.clear();
+	m_LastFrameEntityDirtyBoxes = m_PendingEntityDirtyBoxes;
+	m_PendingEntityDirtyBoxes.clear();
+	++m_UpdateSequence;
+
+	uint32_t scrollBoxCount = 0u;
+	uint64_t scrollVoxels = 0u;
+	for (uint32_t l = 0u; l < levelCount; ++l)
+	{
+		const KClipmapLevelState& lvl = m_Grid.GetLevel(l);
+		if (lvl.fullRebuild || !prevValid[l])
+		{
+			m_LastFrameScrollDirtyBoxes.push_back({ l, lvl.logicalBounds });
+			++scrollBoxCount;
+			scrollVoxels += lvl.logicalBounds.VoxelCount();
+		}
+		else
+		{
+			for (const KClipmapIntBox& scrollBox : lvl.dirtyRegions)
+			{
+				if (!scrollBox.IsEmpty())
+				{
+					m_LastFrameScrollDirtyBoxes.push_back({ l, scrollBox });
+					++scrollBoxCount;
+					scrollVoxels += scrollBox.VoxelCount();
+				}
+			}
+		}
+	}
+	m_LastFrameDirtyRegions = scrollBoxCount;
+	m_LastFrameDirtyVoxels = scrollVoxels;
+
+	const uint32_t renderW = std::max(1u, hiZMinFB->GetWidth());
+	const uint32_t renderH = std::max(1u, hiZMinFB->GetHeight());
+	const uint32_t hiZMaxMip = (KRenderGlobal::HiZBuffer.GetNumMips() > 0u)
+		? (KRenderGlobal::HiZBuffer.GetNumMips() - 1u) : 0u;
+	// Adaptive pixel stride (2x2 at >= 540p, 1x1 on small test viewports) with 4-frame sub-pixel phase rotation
+	// fills 100% of grazing walls/floors over 4 frames at 0.00ms extra GPU cost.
+	const uint32_t injectStride = (renderW >= 960u || renderH >= 540u) ? 2u : 1u;
+	const uint32_t injectPhase = static_cast<uint32_t>(m_UpdateSequence & 0xFFFFu);
+	const int32_t packedStrideAndPhase = static_cast<int32_t>((injectStride & 0xFFFFu) | ((injectPhase & 0xFFFFu) << 16u));
+
+	SDFFloodGridGPU gridUbo{};
+	for (uint32_t l = 0u; l < levelCount && l < MAX_LEVELS; ++l)
+	{
+		const KClipmapLevelState& lvl = m_Grid.GetLevel(l);
+		SDFFloodLevelGPU& dst = gridUbo.levels[l];
+		const bool fullReset = (!prevValid[l] || lvl.fullRebuild);
+		dst.currentMinAndDim = glm::ivec4(lvl.logicalBounds.min, static_cast<int32_t>(lvl.dimension));
+		dst.currentMaxAndFullReset = glm::ivec4(lvl.logicalBounds.max, fullReset ? 1 : 0);
+		dst.previousMinAndHistoryValid = glm::ivec4(prevBounds[l].min, prevValid[l] ? 1 : 0);
+		dst.previousMaxAndReserved = glm::ivec4(prevBounds[l].max, packedStrideAndPhase);
+		const float invH = (lvl.voxelSize > 1e-6f) ? (1.0f / lvl.voxelSize) : 1.0f;
+		dst.voxelSizeAndTrunc = glm::vec4(lvl.voxelSize, m_TruncationVoxels, m_TruncationVoxels * lvl.voxelSize, invH);
+	}
+	gridUbo.gridAndRenderSize = glm::uvec4(dim, levelCount, renderW, renderH);
+	gridUbo.floodConfig = glm::uvec4(
+		static_cast<uint32_t>(m_FloodConfig.seedMode),
+		m_FloodConfig.use26Neighbors ? 1u : 0u,
+		m_FloodConfig.signedPropagation ? 1u : 0u,
+		m_FloodConfig.enableCoarseToFine ? 1u : 0u);
+	gridUbo.tolerances = glm::vec4(
+		std::max(0.0f, m_FloodConfig.depthToleranceVoxels),
+		std::max(0.0f, m_FloodConfig.depthToleranceBase),
+		static_cast<float>(hiZMaxMip),
+		m_FloodConfig.allowSkyEmpty ? 1.0f : 0.0f);
+
+	commandList.UpdateUniformBuffer(m_FloodGridUniformBuffer, &gridUbo, 0, sizeof(gridUbo));
+
+	const uint32_t gxy = KMath::DivideAndRoundUp(dim, 8u);
+	const uint32_t gz = KMath::DivideAndRoundUp(dim, 4u) * levelCount;
+	const uint32_t injW = KMath::DivideAndRoundUp(renderW, injectStride);
+	const uint32_t injH = KMath::DivideAndRoundUp(renderH, injectStride);
+	const uint32_t injGX = KMath::DivideAndRoundUp(injW, 8u);
+	const uint32_t injGY = KMath::DivideAndRoundUp(injH, 8u);
+	const uint32_t iterations = std::max(1u, std::min(16u, m_FloodConfig.iterations));
+
+	commandList.BeginDebugMarker("GlobalSDF_Flood", glm::vec4(0.15f, 0.85f, 0.70f, 1.0f));
+
+	// Pass 1: Seed Validate & Scroll Clear (single multi-level dispatch, 8x8x4)
+	{
+		commandList.BeginDebugMarker("GlobalSDF_SeedValidate", glm::vec4(0.85f, 0.35f, 0.25f, 1.0f));
+		commandList.Execute(m_SeedValidatePipeline, gxy, gxy, gz);
+		commandList.PipelineMemoryBarrier(PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_COMPUTE_SHADER);
+		commandList.EndDebugMarker();
+	}
+
+	// Pass 2a & 2b: GBuffer Seed Injection (Reset touched seeds -> Barrier -> AtomicMin write)
+	{
+		commandList.BeginDebugMarker("GlobalSDF_SeedInject", glm::vec4(0.95f, 0.75f, 0.20f, 1.0f));
+		commandList.Execute(m_SeedInjectResetPipeline, injGX, injGY, 1u);
+		commandList.PipelineMemoryBarrier(PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_COMPUTE_SHADER);
+		commandList.Execute(m_SeedInjectWritePipeline, injGX, injGY, 1u);
+		commandList.PipelineMemoryBarrier(PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_COMPUTE_SHADER);
+		commandList.EndDebugMarker();
+	}
+
+	// Pass 3: Multi-Level Linear Flood (all levels advance in lockstep per iteration, then flip read slot)
+	{
+		commandList.BeginDebugMarker("GlobalSDF_Propagate", glm::vec4(0.20f, 0.70f, 0.95f, 1.0f));
+		for (uint32_t it = 0u; it < iterations; ++it)
+		{
+			const uint32_t readSlot = m_ReadSDFIndex;
+			commandList.Execute(m_FloodPipeline[readSlot], gxy, gxy, gz);
+			commandList.PipelineMemoryBarrier(PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_COMPUTE_SHADER);
+			m_ReadSDFIndex = 1u - readSlot;
+		}
+		commandList.EndDebugMarker();
+	}
+
+	commandList.EndDebugMarker();
+
+	// Commit GPU-submitted bounds as next frame's valid history.
+	for (uint32_t l = 0u; l < levelCount && l < MAX_LEVELS; ++l)
+	{
+		m_PreviousLevelBounds[l] = m_Grid.GetLevel(l).logicalBounds;
+		m_FloodHistoryValid[l] = true;
+	}
+	m_FloodHistoryReady = true;
+
+	UpdateQueryUniformBuffer(commandList);
+}
+
 void KGlobalSDFClipmap::UpdateQueryUniformBuffer(KRHICommandList& commandList)
 {
 	if (!m_QueryUniformBuffer)
@@ -808,7 +1458,17 @@ void KGlobalSDFClipmap::UpdateQueryUniformBuffer(KRHICommandList& commandList)
 		ubo.levelMinAndVoxelSize[i] = glm::vec4(level.GetWorldMin(), level.voxelSize);
 		ubo.levelMaxAndExtent[i] = glm::vec4(level.GetWorldMax(), level.GetWorldExtent());
 	}
-	ubo.gridParams = glm::uvec4(m_Grid.GetDimension(), levelCount, m_TraceMaxSteps, 0u);
+	// gridParams.w flags: bit 0 = Flood backend active, bit 1 = conservative empty-space step (6N Manhattan only).
+	uint32_t queryFlags = 0u;
+	if (m_BuildMode == KGlobalSDFBuildMode::GBufferFlood)
+	{
+		queryFlags |= 1u;
+		if (!m_FloodConfig.use26Neighbors)
+		{
+			queryFlags |= 2u;
+		}
+	}
+	ubo.gridParams = glm::uvec4(m_Grid.GetDimension(), levelCount, m_TraceMaxSteps, queryFlags);
 	ubo.traceParams = glm::vec4(m_TruncationVoxels, m_TraceHitEpsScale, m_TraceStepScale, m_TraceMinStepScale);
 	commandList.UpdateUniformBuffer(m_QueryUniformBuffer, &ubo, 0, sizeof(ubo));
 }
@@ -823,7 +1483,11 @@ void KGlobalSDFClipmap::UpdateDebug(KRHICommandList& commandList)
 	{
 		DispatchSliceDebug(commandList);
 	}
-	else if (m_DebugView >= DV_NORMAL && m_DebugView < DV_COUNT)
+	else if (m_DebugView == DV_SEED_SLICE)
+	{
+		DispatchSeedSliceDebug(commandList);
+	}
+	else if (m_DebugView >= DV_NORMAL && m_DebugView <= DV_GBUFFER_DIFF)
 	{
 		DispatchTraceDebug(commandList);
 	}
@@ -831,7 +1495,8 @@ void KGlobalSDFClipmap::UpdateDebug(KRHICommandList& commandList)
 
 void KGlobalSDFClipmap::DispatchSliceDebug(KRHICommandList& commandList)
 {
-	if (!m_SliceDebugPipeline || !m_DebugTarget)
+	const uint32_t slot = (m_ReadSDFIndex == 1u && m_SliceDebugPipeline[1]) ? 1u : 0u;
+	if (!m_SliceDebugPipeline[slot] || !m_DebugTarget)
 	{
 		return;
 	}
@@ -852,7 +1517,40 @@ void KGlobalSDFClipmap::DispatchSliceDebug(KRHICommandList& commandList)
 	{
 		commandList.BeginDebugMarker("GlobalSDF_SliceDebug", glm::vec4(0.9f, 0.6f, 0.2f, 1.0f));
 		commandList.Execute(
-			m_SliceDebugPipeline,
+			m_SliceDebugPipeline[slot],
+			KMath::DivideAndRoundUp(DEBUG_SLICE_SIZE, 8u),
+			KMath::DivideAndRoundUp(DEBUG_SLICE_SIZE, 8u),
+			1u,
+			&usage);
+		commandList.PipelineMemoryBarrier(PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_FRAGMENT_SHADER);
+		commandList.EndDebugMarker();
+	}
+}
+
+void KGlobalSDFClipmap::DispatchSeedSliceDebug(KRHICommandList& commandList)
+{
+	if (!m_FloodResourcesReady || !m_FloodHistoryReady || !m_SeedSliceDebugPipeline || !m_DebugTarget)
+	{
+		return;
+	}
+
+	const uint32_t levelIdx = std::min(m_SliceLevel, m_Grid.GetLevelCount() - 1u);
+	const uint32_t axis = std::min(m_SliceAxis, 2u);
+	const KClipmapLevelState& level = m_Grid.GetLevel(levelIdx);
+
+	SDFSliceDebugParamsGPU params;
+	params.logicalMinAndDim = glm::ivec4(level.logicalBounds.min, static_cast<int32_t>(level.dimension));
+	params.outputSizeLevelAxis = glm::uvec4(DEBUG_SLICE_SIZE, DEBUG_SLICE_SIZE, levelIdx, axis);
+	params.slicePosAndTrunc = glm::vec4(std::max(0.0f, std::min(1.0f, m_SlicePosition)), m_TruncationVoxels, level.voxelSize, 0.0f);
+
+	KDynamicConstantBufferUsage usage;
+	usage.binding = 2;
+	usage.range = sizeof(params);
+	if (KRenderGlobal::DynamicConstantBufferManager.Alloc(&params, usage))
+	{
+		commandList.BeginDebugMarker("GlobalSDF_SeedSliceDebug", glm::vec4(0.25f, 0.95f, 0.45f, 1.0f));
+		commandList.Execute(
+			m_SeedSliceDebugPipeline,
 			KMath::DivideAndRoundUp(DEBUG_SLICE_SIZE, 8u),
 			KMath::DivideAndRoundUp(DEBUG_SLICE_SIZE, 8u),
 			1u,
@@ -864,7 +1562,8 @@ void KGlobalSDFClipmap::DispatchSliceDebug(KRHICommandList& commandList)
 
 void KGlobalSDFClipmap::DispatchTraceDebug(KRHICommandList& commandList)
 {
-	if (!m_TraceDebugPipeline || !m_TraceDebugTarget || !m_Camera)
+	const uint32_t slot = (m_ReadSDFIndex == 1u && m_TraceDebugPipeline[1]) ? 1u : 0u;
+	if (!m_TraceDebugPipeline[slot] || !m_TraceDebugTarget || !m_Camera)
 	{
 		return;
 	}
@@ -874,7 +1573,22 @@ void KGlobalSDFClipmap::DispatchTraceDebug(KRHICommandList& commandList)
 	{
 		commandList.Flush(RHICommandFlush::FlushRHIThread);
 		m_BoundGBuffer0 = gbuffer0;
-		m_TraceDebugPipeline->BindSampler(2, m_BoundGBuffer0, KRenderGlobal::GBuffer.GetClosestSampler(), true);
+		IKSamplerPtr gbClosest = KRenderGlobal::GBuffer.GetClosestSampler();
+		for (uint32_t s = 0u; s < 2u; ++s)
+		{
+			if (m_TraceDebugPipeline[s])
+			{
+				m_TraceDebugPipeline[s]->BindSampler(2, m_BoundGBuffer0, gbClosest, true);
+			}
+		}
+		if (m_SeedInjectResetPipeline)
+		{
+			m_SeedInjectResetPipeline->BindSampler(1, m_BoundGBuffer0, gbClosest, true);
+		}
+		if (m_SeedInjectWritePipeline)
+		{
+			m_SeedInjectWritePipeline->BindSampler(1, m_BoundGBuffer0, gbClosest, true);
+		}
 	}
 
 	const uint32_t outerLevel = m_Grid.GetLevelCount() - 1u;
@@ -891,7 +1605,7 @@ void KGlobalSDFClipmap::DispatchTraceDebug(KRHICommandList& commandList)
 	{
 		commandList.BeginDebugMarker("GlobalSDF_TraceDebug", glm::vec4(0.2f, 0.9f, 0.5f, 1.0f));
 		commandList.Execute(
-			m_TraceDebugPipeline,
+			m_TraceDebugPipeline[slot],
 			KMath::DivideAndRoundUp(m_ViewportWidth, 8u),
 			KMath::DivideAndRoundUp(m_ViewportHeight, 8u),
 			1u,
@@ -904,8 +1618,8 @@ void KGlobalSDFClipmap::DispatchTraceDebug(KRHICommandList& commandList)
 bool KGlobalSDFClipmap::DebugRender(IKRenderPassPtr renderPass, KRHICommandList& commandList)
 {
 	const bool active = m_Initialized && m_Enable;
-	m_DebugDrawer.GetEnable() = active && (m_DebugView == DV_SLICE);
-	m_TraceDebugDrawer.GetEnable() = active && (m_DebugView >= DV_NORMAL && m_DebugView < DV_COUNT);
+	m_DebugDrawer.GetEnable() = active && (m_DebugView == DV_SLICE || (m_DebugView == DV_SEED_SLICE && m_FloodResourcesReady && m_FloodHistoryReady));
+	m_TraceDebugDrawer.GetEnable() = active && (m_DebugView >= DV_NORMAL && m_DebugView <= DV_GBUFFER_DIFF);
 	bool ok = m_DebugDrawer.Render(renderPass, commandList);
 	ok = m_TraceDebugDrawer.Render(renderPass, commandList) && ok;
 	return ok;

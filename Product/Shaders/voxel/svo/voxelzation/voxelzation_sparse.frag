@@ -26,6 +26,13 @@ layout(binding = BINDING_TEXTURE4) writeonly buffer uuFragmentList { uvec4 uFrag
 layout(binding = BINDING_TEXTURE5) readonly buffer uuCountOnly { uint uCountOnly; };
 layout(binding = BINDING_TEXTURE6, r8) uniform image3D staticVoxelFlag;
 
+layout(binding = BINDING_OBJECT)
+uniform Object_DYN_UNIFORM
+{
+	mat4 model;
+	uint srgbToLinear;
+}object;
+
 #if 0
 uniform struct Material
 {
@@ -62,8 +69,11 @@ void main()
 	// alpha cutoff
 	if(opacity > 0.0f)
 	{
-		// albedo is in srgb space, bring back to linear
-		albedo.rgb = albedo.rgb;// * material.diffuse;
+		// Match BasePass sRGB->Linear decode for UNORM diffuse textures
+		if (object.srgbToLinear != 0u)
+		{
+			albedo.rgb = pow(max(albedo.rgb, vec3(0.0)), vec3(2.2));
+		}
 		// premultiplied alpha
 		albedo.rgb *= opacity;
 		albedo.a = 1.0f;

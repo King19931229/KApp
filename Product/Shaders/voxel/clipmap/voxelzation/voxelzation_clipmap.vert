@@ -9,6 +9,7 @@ uniform Object_DYN_UNIFORM
 {
 	mat4 model;
 	uint level;
+	uint srgbToLinear;
 }object;
 
 layout(location = 0) out Vertex

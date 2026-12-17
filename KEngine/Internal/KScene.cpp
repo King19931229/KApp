@@ -228,6 +228,11 @@ bool KScene::Load(const char* filename)
 			}
 		}
 
+		if (IKRenderCore* renderCore = KEngineGlobal::Engine->GetRenderCore())
+		{
+			renderCore->OnSceneLoaded();
+		}
+
 		return true;
 	}
 	return false;

@@ -317,6 +317,16 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 	m_RHICommandList.SetCommandBuffer(m_ParallelGraphics.pool->Request(CBL_PRIMARY));
 	m_RHICommandList.BeginRecord();
 	{
+		// Build current-frame HiZ Min/Max pyramid up front so GlobalSDF GBufferFlood Validate/Inject
+		// and SSR can all consume exact 32-bit hardware depth without redundant copies.
+		{
+			KScopedDrawStatsStage hiZStats(m_RHICommandList, hiZStage);
+			KRenderGlobal::HiZBuffer.Construct(m_RHICommandList);
+		}
+		if (mainView)
+		{
+			KRenderGlobal::GlobalSDFClipmap.UpdatePostGBuffer(m_RHICommandList, m_Camera);
+		}
 		// Update CSM shadow mask before GI so SDFGI Screen Radiance Injection can read current-frame shadows.
 		KRenderGlobal::CascadedShadowMap.UpdateMask(m_RHICommandList);
 		if (KRenderGlobal::GIMethod == KRenderGlobal::SDF_GI)
@@ -346,10 +356,6 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 		{
 			KScopedDrawStatsStage statsStage(m_RHICommandList, postProcessStage);
 			KRenderGlobal::VolumetricFog.Execute(m_RHICommandList);
-			{
-				KScopedDrawStatsStage hiZStats(m_RHICommandList, hiZStage);
-				KRenderGlobal::HiZBuffer.Construct(m_RHICommandList);
-			}
 			KRenderGlobal::ScreenSpaceReflection.Execute(m_RHICommandList, mainView, cameraOutdate);
 		}
 	}

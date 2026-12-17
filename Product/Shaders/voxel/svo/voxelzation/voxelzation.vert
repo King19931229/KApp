@@ -8,6 +8,7 @@ layout(binding = BINDING_OBJECT)
 uniform Object_DYN_UNIFORM
 {
 	mat4 model;
+	uint srgbToLinear;
 }object;
 
 layout(location = 0) out Vertex

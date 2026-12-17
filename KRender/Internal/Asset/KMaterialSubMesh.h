@@ -39,6 +39,7 @@ protected:
 	bool CreateVirtualFeedbackPipeline();
 	bool CreateShadowPipeline();
 	bool CreateVoxelPipeline();
+	bool CreateVoxelPipelineForStage(RenderStage stage);
 
 	bool SetupMaterialGeneratedCode(std::string& code);
 public:

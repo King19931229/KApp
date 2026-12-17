@@ -43,12 +43,13 @@ const vec3 propagationDirections[] =
 	vec3(-0.754996f, 0.5f, -0.4330128f)
 };
 
+// Normalized cosine-weighted hemisphere cone weights (sum = 1.0 = integral(cos theta d_omega) / PI)
 const float diffuseConeWeights[] =
 {
-	PI / 3.0f,
-	2.0f * PI / 9.0f,
-	2.0f * PI / 9.0f,
-	2.0f * PI / 9.0f,
+	1.0f / 3.0f,
+	2.0f / 9.0f,
+	2.0f / 9.0f,
+	2.0f / 9.0f,
 };
 
 vec3 VoxelToWorld(vec3 pos)

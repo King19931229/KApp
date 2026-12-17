@@ -729,6 +729,25 @@ void KRenderCore::CollectUnusedResources()
 	FLUSH_RENDER_COMMAND();
 }
 
+void KRenderCore::OnSceneLoaded()
+{
+	ENQUEUE_RENDER_COMMAND(KRenderCore_OnSceneLoaded)([]()
+	{
+		KRenderGlobal::GlobalSDFClipmap.AdaptBaseVoxelSizeToScene();
+		if (KRenderGlobal::ClipmapVoxilzer.IsInit())
+		{
+			KRenderGlobal::ClipmapVoxilzer.MarkDirty();
+		}
+		if (KRenderGlobal::Voxilzer.IsInit())
+		{
+			KRenderGlobal::Voxilzer.MarkDirty();
+		}
+		KRenderGlobal::SDFGI.RequestFullRadianceClear();
+		KRenderGlobal::SDFGI.InvalidateTemporalHistory();
+	});
+	FLUSH_RENDER_COMMAND();
+}
+
 bool KRenderCore::RegisterSecordaryWindow(IKRenderWindowPtr& window)
 {
 	if (!IsInRenderThread())

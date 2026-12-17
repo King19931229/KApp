@@ -40,6 +40,7 @@ uniform Object_DYN_UNIFORM
 {
 	mat4 model;
 	uint level;
+	uint srgbToLinear;
 } object;
 
 #define IMAGE_ATOMIC_RGBA_AVG_DECL(grid)\
@@ -95,8 +96,11 @@ void main()
 	// alpha cutoff
 	if(opacity > 0.0f)
 	{
-		// albedo is in srgb space, bring back to linear
-		albedo.rgb = albedo.rgb;// * material.diffuse;
+		// Match BasePass MaterialSRGBToLinear: decode UNORM sRGB diffuse textures to linear space.
+		if (object.srgbToLinear != 0u)
+		{
+			albedo.rgb = pow(max(albedo.rgb, vec3(0.0)), vec3(2.2));
+		}
 		// premultiplied alpha
 		albedo.rgb *= opacity;
 		albedo.a = 1.0f;

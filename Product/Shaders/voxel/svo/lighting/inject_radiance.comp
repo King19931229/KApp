@@ -98,7 +98,8 @@ vec3 BRDF(Light light, vec3 normal, vec3 albedo)
 		nDotL = max(dot(normal, light.direction), 0.0f);
 	}
 
-	return light.diffuse * albedo * nDotL;
+	// SVO stores (PI * L) in unorm4x8 for 8-bit dynamic range; (1 - F0) * albedo * NdotL matches PBR dielectric diffuse * PI.
+	return light.diffuse * albedo * 0.96f * nDotL;
 }
 
 float Visibility(vec3 position)

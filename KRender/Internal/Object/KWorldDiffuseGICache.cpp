@@ -39,8 +39,7 @@ KWorldDiffuseGICache::ScreenInput KWorldDiffuseGICache::GetScreenInput()
 		target = KRenderGlobal::SDFGI.GetFinalMask();
 		return { target ? target->GetFrameBuffer() : nullptr, false };
 	}
-	const bool reinhard = KRenderGlobal::GIMethod == KRenderGlobal::SVO_GI;
-	if (reinhard && KRenderGlobal::Voxilzer.IsInit() && KRenderGlobal::Voxilzer.GetEnable())
+	if (KRenderGlobal::GIMethod == KRenderGlobal::SVO_GI && KRenderGlobal::Voxilzer.IsInit() && KRenderGlobal::Voxilzer.GetEnable())
 	{
 		target = KRenderGlobal::Voxilzer.GetFinalMask();
 	}
@@ -48,7 +47,7 @@ KWorldDiffuseGICache::ScreenInput KWorldDiffuseGICache::GetScreenInput()
 	{
 		target = KRenderGlobal::ClipmapVoxilzer.GetFinalMask();
 	}
-	return { target ? target->GetFrameBuffer() : nullptr, reinhard };
+	return { target ? target->GetFrameBuffer() : nullptr, false };
 }
 
 bool KWorldDiffuseGICache::Init()
