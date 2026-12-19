@@ -15,6 +15,9 @@ protected:
 	std::unordered_map<IKGraphTaskEvent*, IKGraphTaskEventRef> m_HeldTasks;
 	static thread_local NamedThread::Type m_ThreadIdTLS;
 
+	IKGraphTaskEventRef CreateTask(const IKTaskWorkPtr& work, NamedThread::Type thread,
+		const IKGraphTaskEventRef* prerequisites, size_t count, bool hold, const char* debugResource);
+
 	const char* TaskThreadPriorityName(TaskThreadPriority priority)
 	{
 		switch (priority)
@@ -36,9 +39,25 @@ public:
 	virtual void Init() override;
 	virtual void UnInit() override;
 	virtual IKGraphTaskEventRef CreateAndDispatch(IKTaskWorkPtr work, NamedThread::Type thread,
-		const std::vector<IKGraphTaskEventRef>& prerequisites, const char* debugResource = nullptr) override;
+		const std::vector<IKGraphTaskEventRef>& prerequisites, const char* debugResource = nullptr) override
+	{
+		return CreateTask(work, thread, prerequisites.data(), prerequisites.size(), false, debugResource);
+	}
+	virtual IKGraphTaskEventRef CreateAndDispatch(IKTaskWorkPtr work, NamedThread::Type thread,
+		std::initializer_list<IKGraphTaskEventRef> prerequisites, const char* debugResource = nullptr) override
+	{
+		return CreateTask(work, thread, prerequisites.begin(), prerequisites.size(), false, debugResource);
+	}
 	virtual IKGraphTaskEventRef CreateAndHold(IKTaskWorkPtr work, NamedThread::Type thread,
-		const std::vector<IKGraphTaskEventRef>& prerequisites, const char* debugResource = nullptr) override;
+		const std::vector<IKGraphTaskEventRef>& prerequisites, const char* debugResource = nullptr) override
+	{
+		return CreateTask(work, thread, prerequisites.data(), prerequisites.size(), true, debugResource);
+	}
+	virtual IKGraphTaskEventRef CreateAndHold(IKTaskWorkPtr work, NamedThread::Type thread,
+		std::initializer_list<IKGraphTaskEventRef> prerequisites, const char* debugResource = nullptr) override
+	{
+		return CreateTask(work, thread, prerequisites.begin(), prerequisites.size(), true, debugResource);
+	}
 	virtual void Dispatch(IKGraphTaskEventRef taskEvent) override;
 	virtual void AddTask(IKGraphTaskRef task, NamedThread::Type thread) override;
 	virtual void AttachToThread(NamedThread::Type thread) override;

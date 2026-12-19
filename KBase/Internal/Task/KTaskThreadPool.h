@@ -1,5 +1,6 @@
 #pragma once
 #include "Interface/Task/IKAsyncTask.h"
+#include "KTaskNodeCache.h"
 #include "Publish/KWaitTrace.h"
 #include "Publish/KSystem.h"
 #include <list>
@@ -12,6 +13,7 @@ class KTaskThreadPool : public IKTaskThreadPool
 protected:
 	std::vector<std::thread> m_Workers;
 	std::list<IKAsyncTaskRef> m_Tasks;
+	KTaskNodeCache<IKAsyncTaskRef> m_NodeCache;
 
 	mutable std::mutex m_QueueMutex;
 	std::condition_variable m_Condition;
@@ -25,7 +27,7 @@ protected:
 		{
 			return false;
 		}
-		m_Tasks.remove_if([task](const IKAsyncTaskRef& queued) { return queued.Get() == task; });
+		m_NodeCache.Remove(m_Tasks, task);
 		return true;
 	}
 
@@ -43,8 +45,7 @@ protected:
 				{
 					return;
 				}
-				task = std::move(m_Tasks.front());
-				m_Tasks.pop_front();
+				task = m_NodeCache.PopFront(m_Tasks);
 			}
 			task->DoWork();
 		}
@@ -79,6 +80,7 @@ public:
 			std::lock_guard<std::mutex> lock(m_QueueMutex);
 			m_NumWorkers = 0;
 			pending.swap(m_Tasks);
+			m_NodeCache.Clear();
 		}
 		m_Condition.notify_all();
 		for (const auto& task : pending)
@@ -101,7 +103,7 @@ public:
 			task->Abandon();
 			return;
 		}
-		m_Tasks.push_back(task);
+		m_NodeCache.PushBack(m_Tasks, task);
 		lock.unlock();
 		m_Condition.notify_one();
 	}

@@ -481,7 +481,7 @@ void KDeferredRenderer::BuildMaterialSubMeshInstance(DeferredRenderStage renderS
 			const glm::vec3& cameraPos = m_Camera->GetPosition();
 			const glm::vec3& cameraForward = m_Camera->GetForward();
 
-			assert(lhs.instanceData.size() == rhs.instanceData.size() == 1);
+			assert(lhs.instanceData.size() == 1 && rhs.instanceData.size() == 1);
 			const glm::vec3 lhsPos = glm::vec3(lhs.instanceData[0].ROW0[3], lhs.instanceData[0].ROW1[3], lhs.instanceData[0].ROW2[3]);
 			const glm::vec3 rhsPos = glm::vec3(rhs.instanceData[0].ROW0[3], rhs.instanceData[0].ROW1[3], rhs.instanceData[0].ROW2[3]);
 
@@ -504,6 +504,7 @@ void KDeferredRenderer::PopulateRenderCommand(DeferredRenderStage deferredRender
 
 	std::vector<KMaterialSubMeshInstance> subMeshInstances;
 	BuildMaterialSubMeshInstance(deferredRenderStage, cullRes, subMeshInstances, lodView);
+	renderCommands.reserve(subMeshInstances.size());
 
 	for (KMaterialSubMeshInstance& subMeshInstance : subMeshInstances)
 	{
@@ -591,7 +592,7 @@ void KDeferredRenderer::PopulateRenderCommand(DeferredRenderStage deferredRender
 
 			for (size_t idx = 0; idx < instances.size(); ++idx)
 			{
-				KRenderCommand command = baseCommand;
+				KRenderCommand command = (idx + 1 == instances.size()) ? std::move(baseCommand) : baseCommand;
 
 				const KVertexDefinition::INSTANCE_DATA_MATRIX4F& instance = instances[idx];
 
@@ -870,10 +871,6 @@ void KDeferredRenderer::ForwardTransprant(KRHICommandList& commandList, const st
 void KDeferredRenderer::DebugObject(KRHICommandList& commandList, const std::vector<IKEntity*>& cullRes, bool stableDepth)
 {
 	const auto renderPass = stableDepth ? m_StableDebugPass : m_RenderPass[DRS_STATE_DEBUG_OBJECT];
-	commandList.BeginDebugMarker(GDeferredRenderStageDescription[DRS_STATE_DEBUG_OBJECT].debugMarker, glm::vec4(1));
-	commandList.BeginRenderPass(renderPass, SUBPASS_CONTENTS_INLINE, m_DrawStatsStages[DRS_STATE_DEBUG_OBJECT]);
-	commandList.SetViewport(renderPass->GetViewPort());
-
 	std::vector<KRenderCommand> commands;
 	std::vector<glm::vec3> positions;
 	std::vector<size_t> sortedIndices;
@@ -962,6 +959,19 @@ void KDeferredRenderer::DebugObject(KRHICommandList& commandList, const std::vec
 			}
 		}
 	}
+
+	// Foreground clears its own depth. Only debug geometry needs the TAA depth copy.
+	if (commands.empty() && m_RenderCallFuncs[DRS_STATE_DEBUG_OBJECT].empty())
+	{
+		return;
+	}
+	if (stableDepth)
+	{
+		KRenderGlobal::TemporalAntiAliasing.ResolveOverlayDepth(commandList);
+	}
+	commandList.BeginDebugMarker(GDeferredRenderStageDescription[DRS_STATE_DEBUG_OBJECT].debugMarker, glm::vec4(1));
+	commandList.BeginRenderPass(renderPass, SUBPASS_CONTENTS_INLINE, m_DrawStatsStages[DRS_STATE_DEBUG_OBJECT]);
+	commandList.SetViewport(renderPass->GetViewPort());
 
 	const glm::vec3& cameraPos = m_Camera->GetPosition();
 	const glm::vec3& cameraForward = m_Camera->GetForward();

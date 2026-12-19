@@ -61,6 +61,10 @@ public:
 	// Registers CPU sparse-brick KMeshSDFData into the global 3D Brick Atlas and returns its MeshSDFDesc index (slot 0 = dummy).
 	uint32_t RegisterOrGet(const std::shared_ptr<KMeshSDFData>& sdfData);
 
+	bool HasAtlasPressure() const { return m_MissingBricks != 0; }
+	// On success all consumers must refresh their descriptor indices before dispatch.
+	bool ReclaimUnused(const std::vector<bool>& referenced, KRHICommandList& commandList);
+
 	// Executes pending brick batch uploads into GlobalBrickAtlas and updates Desc / Indirection SSBOs.
 	void FlushPendingUploads(KRHICommandList& commandList);
 
@@ -106,6 +110,8 @@ private:
 	uint64_t m_ResourceRevision = 0;
 	uint64_t m_TotalGPUMemoryBytes = 0;
 	uint32_t m_NextAtlasSlot = 0;
+	uint32_t m_MissingBricks = 0;
+	bool m_WarnedFull = false;
 	bool m_DescBufferDirty = false;
 	bool m_IndirectionBufferDirty = false;
 

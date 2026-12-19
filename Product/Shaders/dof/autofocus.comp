@@ -18,11 +18,12 @@ uniform Object_DYN_UNIFORM
 	vec4 opticsParams;
 	// x: pixelsPerUnit, y: workScale, z: float(viewIndex), w: float(resetMode)
 	vec4 viewAndReset;
+	vec4 inputFlags;
 } object;
 
 bool IsBackgroundSample(vec4 gbuffer0Data)
 {
-	if (camera.temporalParameters.x > 0.5)
+	if (DofUsesViewDepth(object.inputFlags.x))
 	{
 		return !DofFinite(gbuffer0Data.r) || !(gbuffer0Data.r > 0.0);
 	}
@@ -154,7 +155,7 @@ void main()
 			{
 				continue;
 			}
-			float d = DofViewDepth(gbuffer0Data);
+			float d = DofViewDepth(gbuffer0Data, object.inputFlags.x);
 			if (!DofFinite(d) || !(d > 0.0))
 			{
 				continue;

@@ -236,6 +236,10 @@ void KRenderImGui::Run()
 			ImGui::Checkbox("AsyncCompute", &KRenderGlobal::EnableAsyncCompute);
 			ImGui::Checkbox("RHIImmediate", &KRenderGlobal::EnableRHIImmediate);
 			ImGui::Checkbox("UseGPUScene", &KRenderGlobal::EnableGPUScene);
+			if (!KRenderGlobal::EnableGPUScene)
+			{
+				ImGui::Checkbox("Auto GPU raster for large scenes", &KRenderGlobal::AutoGPUDrivenRaster);
+			}
 			int lodMode = KRenderGlobal::StaticMeshLODOverride + 1;
 			if (ImGui::Combo("Static mesh LOD", &lodMode, "Auto\0LOD0\0LOD1\0LOD2\0"))
 			{
@@ -798,6 +802,11 @@ void KRenderImGui::Run()
 						if (ImGui::SliderInt("Inject Stride", &stride, 1, 2))
 						{
 							sdfgi.GetInjectStride() = static_cast<uint32_t>(stride);
+						}
+						bool bounceIBL = sdfgi.GetBounceDiffuseIBL();
+						if (ImGui::Checkbox("Bounce Diffuse IBL", &bounceIBL))
+						{
+							sdfgi.SetBounceDiffuseIBL(bounceIBL);
 						}
 						ImGui::SliderFloat("GI Intensity", &sdfgi.GetGIIntensity(), 0.0f, 4.0f);
 						ImGui::SliderFloat("Sky Intensity", &sdfgi.GetSkyIntensity(), 0.0f, 2.0f);

@@ -277,7 +277,7 @@ namespace KVulkanInitializer
 		accelerationStructure.deviceAddress = KVulkanGlobal::vkGetAccelerationStructureDeviceAddressKHR(KVulkanGlobal::device, &accelerationDeviceAddressInfo);
 	}
 
-	void BuildBottomUpVkAccelerationStructure(VkAccelerationStructureBuildGeometryInfoKHR accelerationStructureBuildGeometryInfo, VkAccelerationStructureBuildSizesInfoKHR accelerationStructureBuildSizesInfo, uint32_t numTriangles)
+	void BuildBottomUpVkAccelerationStructure(VkAccelerationStructureBuildGeometryInfoKHR accelerationStructureBuildGeometryInfo, VkAccelerationStructureBuildSizesInfoKHR accelerationStructureBuildSizesInfo, const uint32_t* triangleCounts)
 	{
 		VkBuffer scratchBufferHandle = VK_NULL_HANDEL;
 		VkDeviceAddress scratchBufferAddress = VK_NULL_HANDEL;
@@ -319,12 +319,12 @@ namespace KVulkanInitializer
 
 		accelerationStructureBuildGeometryInfo.scratchData.deviceAddress = scratchBufferAddress;
 
-		VkAccelerationStructureBuildRangeInfoKHR accelerationStructureBuildRangeInfo = {};
-		accelerationStructureBuildRangeInfo.primitiveCount = numTriangles;
-		accelerationStructureBuildRangeInfo.primitiveOffset = 0;
-		accelerationStructureBuildRangeInfo.firstVertex = 0;
-		accelerationStructureBuildRangeInfo.transformOffset = 0;
-		std::vector<VkAccelerationStructureBuildRangeInfoKHR*> accelerationBuildStructureRangeInfos = { &accelerationStructureBuildRangeInfo };
+		std::vector<VkAccelerationStructureBuildRangeInfoKHR> ranges(accelerationStructureBuildGeometryInfo.geometryCount);
+		for (size_t i = 0; i < ranges.size(); ++i)
+		{
+			ranges[i].primitiveCount = triangleCounts[i];
+		}
+		const VkAccelerationStructureBuildRangeInfoKHR* rangeData = ranges.data();
 
 		VkCommandBuffer commandBuffer;
 		BeginSingleTimeCommand(KVulkanGlobal::graphicsCommandPool, commandBuffer);
@@ -333,7 +333,7 @@ namespace KVulkanInitializer
 				commandBuffer,
 				1,
 				&accelerationStructureBuildGeometryInfo,
-				accelerationBuildStructureRangeInfos.data());
+				&rangeData);
 		}
 		EndSingleTimeCommand(KVulkanGlobal::graphicsCommandPool, commandBuffer);
 

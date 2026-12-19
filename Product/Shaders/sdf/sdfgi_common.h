@@ -28,7 +28,8 @@
 	vec4 denoiseConfig;       /* x = temporalAlpha, y = historyMaxFrames, z = atrousNormalSigma, w = atrousDepthSigma */ \
 	vec4 sunDirAndRadAlpha;   /* xyz = sunDirToLight, w = radianceTemporalAlpha */ \
 	uvec4 debugAndSlice;      /* x = debugView, y = sliceLevel, z = sliceAxis, w = historyValid */ \
-	vec4 slicePosAndMaxDist;  /* x = slicePos, y = maxTraceDist, z = reserved, w = reserved */
+	vec4 slicePosAndMaxDist;  /* x = slicePos, y = maxTraceDist, z = diffuse IBL bounce, w = reserved */ \
+	vec4 floodCenter;         /* xyz = unsnapped grid anchor */
 
 int SDFGI_PositiveModScalar(int x, int dim)
 {
@@ -43,6 +44,11 @@ int SDFGI_PositiveModScalar(int x, int dim)
 
 ivec3 SDFGI_PositiveMod(ivec3 logicalCoord, int dim)
 {
+	// Clipmap dimensions are normally powers of two. Masking also wraps negative coordinates.
+	if ((dim & (dim - 1)) == 0)
+	{
+		return logicalCoord & ivec3(dim - 1);
+	}
 	return ivec3(
 		SDFGI_PositiveModScalar(logicalCoord.x, dim),
 		SDFGI_PositiveModScalar(logicalCoord.y, dim),

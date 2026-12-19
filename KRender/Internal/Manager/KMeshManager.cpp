@@ -112,7 +112,7 @@ void KMeshManager::AcquireFromAsset(const std::string& path, bool async, const s
 
 	IKTaskGraphManager* graph = GetTaskGraphManager();
 	bool cached = false;
-	IKGraphTaskEventRef lookup = graph->CreateAndDispatch(IKTaskWorkPtr(new KLambdaTaskWork([&]()
+	IKGraphTaskEventRef lookup = graph->CreateAndDispatch(MakeLambdaTaskWork([&]()
 	{
 		KMeshRef mesh;
 		cached = FindCached(path.c_str(), mesh);
@@ -120,7 +120,7 @@ void KMeshManager::AcquireFromAsset(const std::string& path, bool async, const s
 		{
 			onLoaded(mesh);
 		}
-	}, "Look up mesh asset")), NamedThread::RENDER_THREAD, {}, path.c_str());
+	}, "Look up mesh asset"), NamedThread::RENDER_THREAD, {}, path.c_str());
 	lookup->WaitForCompletion();
 	if (cached)
 	{
@@ -129,17 +129,17 @@ void KMeshManager::AcquireFromAsset(const std::string& path, bool async, const s
 
 	KMeshRawData data;
 	bool imported = false;
-	IKGraphTaskEventRef importTask = graph->CreateAndDispatch(IKTaskWorkPtr(new KLambdaTaskWork([&]()
+	IKGraphTaskEventRef importTask = graph->CreateAndDispatch(MakeLambdaTaskWork([&]()
 	{
 		imported = KMesh::ImportAsset(path, data);
-	}, "Import mesh asset")), NamedThread::ANY_THREAD, {}, path.c_str());
-	IKGraphTaskEventRef publishTask = graph->CreateAndDispatch(IKTaskWorkPtr(new KLambdaTaskWork([&]()
+	}, "Import mesh asset"), NamedThread::ANY_THREAD, {}, path.c_str());
+	IKGraphTaskEventRef publishTask = graph->CreateAndDispatch(MakeLambdaTaskWork([&]()
 	{
 		if (imported)
 		{
 			publish(&data);
 		}
-	}, "Publish mesh asset")), NamedThread::RENDER_THREAD, { importTask }, path.c_str());
+	}, "Publish mesh asset"), NamedThread::RENDER_THREAD, { importTask }, path.c_str());
 	publishTask->WaitForCompletion();
 }
 

@@ -432,7 +432,21 @@ bool KPostProcessManager::Execute(unsigned int chainImageIndex, IKSwapChain* swa
 	static const auto uiStage = KRenderGlobal::Statistics.RegisterDrawStatsStage("UI");
 	KPostProcessPass* endPass = nullptr;
 
-	KClearValue clearValue = { { 0,0,0,0 },{ 1, 0 } };
+	// With no post-process nodes the start pass would just copy RGBA16F to
+	// another same-size RGBA16F target and immediately sample it again.
+	auto* start = static_cast<KPostProcessPass*>(m_StartPointPass.get());
+	const auto finalColor = KRenderGlobal::DeferredRenderer.GetFinal()->GetFrameBuffer();
+	const bool direct = !KRenderGlobal::InEditor && m_AllNodes.size() == 1 &&
+		start->GetFormat() == PF_R16G16B16A16_FLOAT && start->GetMSAA() == 1 && start->GetScale() == 1.0f &&
+		finalColor->GetWidth() == swapChain->GetWidth() && finalColor->GetHeight() == swapChain->GetHeight();
+	commandList.Transition(finalColor, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER,
+		IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
+	if (!direct)
+	{
+		KRenderGlobal::DeferredRenderer.DrawFinalResult(start->GetRenderPass(), commandList);
+		commandList.Transition(start->GetRenderTarget()->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+			PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
+	}
 
 	IterPostProcessGraph([=, &endPass, &commandList](IKPostProcessNode* node)
 	{
@@ -474,7 +488,8 @@ bool KPostProcessManager::Execute(unsigned int chainImageIndex, IKSwapChain* swa
 		commandList.BeginRenderPass(renderPass, SUBPASS_CONTENTS_INLINE, mainChainStage);
 		commandList.SetViewport(renderPass->GetViewPort());
 		KRenderCommand command;
-		if (!KRenderGlobal::InEditor && PopulateRenderCommand(command, endPass->GetScreenDrawPipeline(), renderPass))
+		if (!KRenderGlobal::InEditor && PopulateRenderCommand(command,
+			direct ? KRenderGlobal::DeferredRenderer.GetFinalDrawPipeline() : endPass->GetScreenDrawPipeline(), renderPass))
 		{
 			commandList.Render(command);
 		}
@@ -487,6 +502,8 @@ bool KPostProcessManager::Execute(unsigned int chainImageIndex, IKSwapChain* swa
 		commandList.EndDebugMarker();
 	}
 
+	commandList.Transition(finalColor, PIPELINE_STAGE_FRAGMENT_SHADER, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+		IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_COLOR_ATTACHMENT);
 	return true;
 }
 

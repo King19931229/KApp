@@ -144,9 +144,13 @@ void main()
 		}
 		selectedMeshIndex = (chosenLevel == 0u) ? lodInfo.x : ((chosenLevel == 1u) ? lodInfo.y : lodInfo.z);
 	}
-	InstanceSelectedMesh[instanceIndex] = selectedMeshIndex;
 
 	FrustumCullData cullData = BoxCullFrustumGeneral(boundCenter.xyz, boundHalfExtend.xyz, localToWorld, worldToClip, true, false);
+	// Forced view LOD applies to visible meshes. Offscreen casters use the
+	// same base fallback as CPU draws, independent of Hi-Z occlusion.
+	InstanceSelectedMesh[instanceIndex] = camera.forcedLOD >= 0 && !cullData.bIsVisible
+		? baseMeshIndex : selectedMeshIndex;
+
 
 	// Conservative previous-frame HiZ occlusion culling for static instances only (dynamic instances always pass to avoid disocclusion pop-in).
 	bool isStatic = InstanceData[instanceIndex].boundMin.w > 0.5;

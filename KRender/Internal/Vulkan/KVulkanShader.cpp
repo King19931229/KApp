@@ -54,7 +54,7 @@ void KVulkanShader::WaitLoadTask()
 	if (m_LoadTask)
 	{
 		m_LoadTask->WaitForCompletion();
-		m_LoadTask.Release();
+		m_LoadTask.reset();
 	}
 }
 
@@ -596,10 +596,10 @@ bool KVulkanShader::InitFromFile(ShaderType type, const std::string& path, bool 
 
 	if (async)
 	{
-		m_LoadTask = GetTaskGraphManager()->CreateAndDispatch(IKTaskWorkPtr(new KLambdaTaskWork([this]()
+		m_LoadTask = GetTaskGraphManager()->CreateAndDispatch(MakeLambdaTaskWork([this]()
 		{
 			LoadFromFile();
-		}, "Load shader from file")), NamedThread::ANY_THREAD, {}, m_Path.c_str());
+		}, "Load shader from file"), NamedThread::ANY_THREAD, {}, m_Path.c_str());
 		if (!m_LoadTask)
 		{
 			m_ResourceState = RS_UNLOADED;
@@ -623,10 +623,10 @@ bool KVulkanShader::InitFromString(ShaderType type, const std::vector<char>& cod
 
 	if (async)
 	{
-		m_LoadTask = GetTaskGraphManager()->CreateAndDispatch(IKTaskWorkPtr(new KLambdaTaskWork([this, code]()
+		m_LoadTask = GetTaskGraphManager()->CreateAndDispatch(MakeLambdaTaskWork([this, code]()
 		{
 			LoadFromString(code);
-		}, "Load shader from source")), NamedThread::ANY_THREAD, {});
+		}, "Load shader from source"), NamedThread::ANY_THREAD, {});
 		if (!m_LoadTask)
 		{
 			m_ResourceState = RS_UNLOADED;

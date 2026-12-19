@@ -126,7 +126,7 @@ float RTEvaluateOpacityCandidateAlpha(in RTOpacityInstance inst, in rayQueryEXT 
 
 bool RTShouldConfirmOpacityCandidate(in rayQueryEXT rayQuery, inout uint seed)
 {
-	uint instIdx = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rayQuery, false));
+	uint instIdx = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rayQuery, false)) + uint(rayQueryGetIntersectionGeometryIndexEXT(rayQuery, false));
 	if (instIdx >= uint(OpacityInstances.length()))
 	{
 		return true;

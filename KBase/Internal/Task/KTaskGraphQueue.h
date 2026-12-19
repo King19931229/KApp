@@ -1,5 +1,6 @@
 #pragma once
 #include "KTaskGraph.h"
+#include "KTaskNodeCache.h"
 #include <array>
 #include <condition_variable>
 #include <list>
@@ -11,6 +12,7 @@ class KGraphTaskQueue : public IKGraphTaskQueue
 	using TaskList = std::list<IKGraphTaskRef>;
 	using PriorityLists = std::array<TaskList, TASK_PRIORITY_NUM>;
 	std::array<PriorityLists, TASK_THREAD_PRIORITY_NUM + 1> m_Tasks;
+	KTaskNodeCache<IKGraphTaskRef> m_NodeCache;
 	mutable std::mutex m_QueueMutex;
 	std::condition_variable m_Ready;
 	bool m_Done = true;
@@ -39,6 +41,7 @@ public:
 		TaskList pending;
 		{
 			std::lock_guard<std::mutex> lock(m_QueueMutex);
+			m_NodeCache.Clear();
 			for (auto& group : m_Tasks)
 			{
 				for (auto& tasks : group)
@@ -84,11 +87,11 @@ public:
 			return;
 		}
 		// An earlier cancellation prevents insertion. A later one removes the task under this lock.
-		if (!static_cast<KGraphTask*>(task.Get())->TrySetTaskQueue(this))
+		if (!static_cast<KGraphTask*>(task.get())->TrySetTaskQueue(this))
 		{
 			return;
 		}
-		m_Tasks[group][priority].push_back(std::move(task));
+		m_NodeCache.PushBack(m_Tasks[group][priority], std::move(task));
 		lock.unlock();
 		if (group == 0)
 		{
@@ -108,7 +111,7 @@ public:
 		{
 			for (auto& tasks : group)
 			{
-				tasks.remove(task);
+				m_NodeCache.Remove(tasks, task.get());
 			}
 		}
 	}
@@ -129,9 +132,7 @@ public:
 				auto& tasks = local.empty() ? m_Tasks[0][priority] : local;
 				if (!tasks.empty())
 				{
-					auto task = std::move(tasks.front());
-					tasks.pop_front();
-					return task;
+					return m_NodeCache.PopFront(tasks);
 				}
 			}
 			if (!wait)

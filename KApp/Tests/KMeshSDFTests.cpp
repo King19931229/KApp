@@ -683,6 +683,230 @@ namespace
 		return ReadClipmapVoxelRGBA(grid, level, volume, worldPos).r;
 	}
 
+	void AtlasSwitch(bool cold, bool testGI, bool nativeSize, const char* motionPrefix = nullptr, bool rail = false, bool distant = false, bool atrium = false)
+	{
+		// Optional integration test using the sample picker assets. Their combined
+		// brick count exceeds the atlas capacity, but either fits on its own.
+		KRenderGlobal::EnableAsyncShaderCompile = false;
+		if (atrium) KRenderGlobal::EnableGPUScene = true;
+		KEngineGlobal::CreateEngine();
+		auto engine = KEngineGlobal::Engine;
+		Check(engine != nullptr, "CreateEngine failed");
+
+		KEngineOptions options;
+		options.window.type = KEngineOptions::WindowInitializeInformation::TYPE_DEFAULT;
+		options.window.width = nativeSize ? 3840 : (testGI ? 960 : 256);
+		options.window.height = nativeSize ? 2040 : (testGI ? 510 : 256);
+		auto window = CreateRenderWindow(RENDER_WINDOW_HEADLESS);
+		Check(window != nullptr && engine->Init(std::move(window), options), "Engine headless Init failed");
+
+		auto core = engine->GetRenderCore();
+		Check(core != nullptr, "RenderCore null");
+
+		IKRenderer::OnWindowRenderCallback renderCB = [core, rail, distant, atrium](IKRenderer* renderer, uint32_t)
+		{
+			// PNG readback time must not change the temporal filter between captures.
+			if (rail || distant || atrium) KRenderGlobal::TemporalAntiAliasing.SetFrameDeltaTime(1.f / 60.f);
+			renderer->SetSceneCamera(core->GetRenderScene(), core->GetCamera());
+			renderer->SetCameraCubeDisplay(false);
+			KRenderGlobal::Renderer.SetUIOverlay(nullptr);
+		};
+
+		KRenderGlobal::Renderer.SetCallback(core->GetMainWindow(), &renderCB);
+		auto& sdf = KRenderGlobal::GlobalSDFClipmap;
+		sdf.GetEnable() = true;
+		Check(sdf.SetBuildMode(KGlobalSDFBuildMode::MeshSDF), "Select MeshSDF");
+		sdf.GetDebugView() = KGlobalSDFClipmap::DV_OFF;
+		KRenderGlobal::GIMethod = KRenderGlobal::SDF_GI;
+		auto& gi = KRenderGlobal::SDFGI;
+		gi.GetEnable() = true;
+		gi.GetDebugView() = KSDFGI::DV_OFF;
+		gi.GetMaxTraceSteps() = 48;
+		gi.GetSkyIntensity() = 0;
+		gi.GetRaysPerPixel() = 2;
+		gi.GetAtrousPasses() = 3;
+		gi.GetInjectStride() = 1;
+		core->GetCamera()->SetPerspective(glm::radians(60.f), float(options.window.width) / options.window.height, 0.5f, 2000.f);
+		core->GetCamera()->SetPosition(glm::vec3(0, 0, 80));
+		core->GetCamera()->LookAt(glm::vec3(0), glm::vec3(0, 1, 0));
+		bool ok = true;
+		for (int i = cold ? 1 : 0; i < 2; ++i)
+		{
+			IKEntityPtr entity = KECS::EntityManager->CreateEntity();
+			IKTransformComponent* transform = nullptr;
+			IKRenderComponent* render = nullptr;
+			KAABBBox bound;
+			Check(entity->RegisterComponent(CT_TRANSFORM, &transform) &&
+				entity->RegisterComponent(CT_RENDER, &render) &&
+				render->InitAsAsset(i && !atrium ? "Models/scenes/bonza/Bonza.gltf" : "Models/scenes/sponza/Sponza01.gltf", false)
+				&& render->GetLocalBound(bound), "Load atlas fixture");
+			const auto e = bound.GetExtend();
+			transform->SetFinal(glm::scale(glm::mat4(1), glm::vec3((rail ? 4540.f : (motionPrefix && !distant && !atrium ? 4880.f : 1000.f)) / std::max({ e.x, e.y, e.z }))) *
+				glm::translate(glm::mat4(1), -bound.GetCenter()));
+			Check(engine->GetScene()->Add(entity), "Add atlas fixture");
+			while (KRenderGlobal::MeshSDFManager.GetPendingBakeCount() > 0u)
+			{
+				std::this_thread::sleep_for(std::chrono::milliseconds(50));
+			}
+			if (atrium)
+			{
+				auto camera = core->GetCamera();
+				KRenderGlobal::EnableGPUScene = true;
+				KRenderGlobal::CascadedShadowMap.InvalidateStatic();
+				camera->SetPerspective(glm::radians(45.f), float(options.window.width) / options.window.height, 6.1f, 6750.f);
+				if (std::getenv("SPONZA_RTR"))
+					KRenderGlobal::ScreenSpaceReflection.GetReflectionMode() = KScreenSpaceReflection::REFLECTION_MODE_RTR;
+				if (std::getenv("SPONZA_NO_RT")) KRenderGlobal::ScreenSpaceReflection.GetEnable() = false;
+				if (std::getenv("SPONZA_NO_TAA")) KRenderGlobal::TemporalAntiAliasing.GetEnable() = false;
+				// Traverse the reflected skylight, reverse at frame 16 and hold
+				// the original pose from frame 32 to measure residual trails.
+				for (int frame = 0; frame < 48; ++frame)
+				{
+					float offset = 2.f * std::max(0, std::min(frame, 32 - frame));
+					glm::vec3 pos(0.f, 175.f, -12.f + offset);
+					camera->SetPosition(pos);
+					Check(camera->LookAt(pos + glm::vec3(-4, -100, 0), glm::vec3(-1, 0.04f, 0)), "Sponza camera");
+					const std::string path = std::string(motionPrefix) + std::to_string(frame) + ".png";
+					Check(KRenderApplication::RunHeadless(*core, frame ? 1 : 64, path.c_str()), "Capture Sponza reflection");
+				}
+			}
+			else if (distant)
+			{
+				auto camera = core->GetCamera();
+				camera->SetPerspective(glm::radians(45.f), float(options.window.width) / options.window.height, 1.f, 24000.f);
+				if (std::getenv("BONZA_NO_REFLECTION")) KRenderGlobal::ScreenSpaceReflection.GetEnable() = false;
+				if (std::getenv("BONZA_NO_GI")) gi.GetEnable() = false;
+				for (int frame = 0; frame < 64; ++frame)
+				{
+					float x = 3100.f - 38.f * std::min({frame, 54 - std::min(frame, 54), 24});
+					camera->SetPosition(glm::vec3(x, 112.f, 0));
+					camera->LookAt(glm::vec3(0, 112.f, 0), glm::vec3(0,1,0));
+					const std::string path = std::string(motionPrefix) + std::to_string(frame) + ".png";
+					Check(KRenderApplication::RunHeadless(*core, frame ? 1 : 40, path.c_str()), "Capture distant Bonza");
+				}
+			}
+			else if (rail)
+			{
+				auto camera = core->GetCamera();
+				camera->SetPerspective(glm::radians(45.f), float(options.window.width) / options.window.height, 6.f, 24000.f);
+				// Track both handrails through subpixel vertical motion, then stop.
+				for (int frame = 0; frame < 40; ++frame)
+				{
+					glm::vec3 pos(260.f, 25.f + 0.36f * std::min(frame, 31), -1360.f);
+					camera->SetPosition(pos);
+					camera->LookAt(pos + glm::vec3(-0.21f, -0.25f, 1.f) * 100.f, glm::vec3(0, 1, 0));
+					const std::string path = std::string(motionPrefix) + std::to_string(frame) + ".png";
+					Check(KRenderApplication::RunHeadless(*core, frame ? 1 : 32, path.c_str()), "Capture railing");
+				}
+			}
+			else if (motionPrefix)
+			{
+				// Retreat from the exterior ledge across two Flood cascade boundaries.
+				sdf.GetFloodConfig().seedMode = KSDFloodSeedMode::UnsignedOccupancy;
+				Check(sdf.SetBuildMode(KGlobalSDFBuildMode::GBufferFlood), "Enable exterior Flood");
+				gi.GetRaysPerPixel() = 1;
+				gi.GetGIIntensity() = 4.f;
+				auto camera = core->GetCamera();
+				camera->SetPerspective(glm::radians(45.f), float(options.window.width) / options.window.height, 6.f, 24000.f);
+				glm::vec3 anchor(0);
+				for (int frame = 0; frame <= 86; ++frame)
+				{
+					const float x = 2060.f + std::min(frame, 74) * 30.f;
+					camera->SetPosition(glm::vec3(x, 540, 0));
+					camera->LookAt(glm::vec3(0, 540, 0), glm::vec3(0, 1, 0));
+					const std::string path = std::string(motionPrefix) + std::to_string(frame) + ".png";
+					Check(KRenderApplication::RunHeadless(*core, frame ? 1 : 42, path.c_str()), "Capture exterior GI");
+					if (frame == 32) anchor = sdf.GetFloodCenter();
+					if (frame > 32) ok &= glm::length(sdf.GetFloodCenter() - anchor) < 0.01f;
+				}
+			}
+			else
+			{
+				for (float intensity : { 0.f, 4.f })
+				{
+					gi.GetGIIntensity() = intensity;
+					Check(KRenderApplication::RunHeadless(*core, 12, nullptr), "Render atlas fixture");
+					double sum = 0;
+					for (const auto& px : ReadImage2D(gi.GetFinalMask()->GetFrameBuffer()))
+					{
+						sum += px.x + px.y + px.z;
+					}
+					std::printf("[Atlas] scene=%d active=%u bricks=%u intensity=%g sum=%g\n", i,
+						sdf.GetActiveInstanceCount(), KRenderGlobal::MeshSDFManager.GetAllocatedBrickCount(), intensity, sum);
+					ok &= sdf.GetActiveInstanceCount() == 1u;
+					if (i == 1)
+					{
+						ok &= std::isfinite(sum) && (intensity > 0 ? sum > 0 : sum == 0);
+					}
+				}
+				if (testGI && i == 1)
+				{
+					using namespace KRenderGlobal;
+					// Look across the wooden floor at the wall beside the two planters.
+					core->GetCamera()->SetPerspective(glm::radians(45.f), float(options.window.width) / options.window.height, 6.f, 7000.f);
+					core->GetCamera()->SetPosition(glm::vec3(4, -1, -41));
+					core->GetCamera()->LookAt(glm::vec3(-189, -70, -3), glm::vec3(0, 1, 0));
+					// Isolate indirect diffuse before exposure, tone mapping and depth of field.
+					DeferredRenderer.SetDebugOption(DRD_INDIRECT);
+					auto readIndirect = []()
+					{
+						auto color = KRenderGlobal::GBuffer.GetSceneColor()->GetFrameBuffer();
+						auto& cmd = KRenderGlobal::ImmediateCommandList;
+						cmd.BeginRecord();
+						cmd.Transition(color, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_COMPUTE_SHADER,
+							IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
+						cmd.EndRecord();
+						auto pixels = ReadImage2D(color);
+						cmd.BeginRecord();
+						cmd.Transition(color, PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+							IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_COLOR_ATTACHMENT);
+						cmd.EndRecord();
+						// Measure the shaded wall only. Bright highlights elsewhere used to mask failures.
+						const uint32_t k = color->GetWidth() / 960;
+						double sum = 0;
+						for (uint32_t y = 230 * k; y < 275 * k; ++y)
+						{
+							for (uint32_t x = 500 * k; x < 606 * k; ++x)
+							{
+								const auto& px = pixels[y * color->GetWidth() + x];
+								sum += px.r + px.g + px.b;
+							}
+						}
+						return sum / (3.0 * 45 * 106 * k * k);
+					};
+					bool flood = false;
+					for (auto method : { SDF_GI, SDF_GI, CLIPMAP_GI, SVO_GI, NONE_GI, SDF_GI })
+					{
+						GIMethod = method;
+						if (method == SDF_GI)
+						{
+							Check(sdf.SetBuildMode(flood ? KGlobalSDFBuildMode::GBufferFlood : KGlobalSDFBuildMode::MeshSDF), "Select SDF backend");
+							flood = true;
+						}
+						gi.GetGIIntensity() = 0.f;
+						Check(KRenderApplication::RunHeadless(*core, 16, nullptr), "Settle GI switch");
+						const double dark = readIndirect();
+						gi.GetGIIntensity() = 4.f;
+						Check(KRenderApplication::RunHeadless(*core, 4, nullptr), "Raise GI intensity");
+						const double lit = readIndirect();
+						std::printf("[GI switch] method=%d intensity0=%g intensity4=%g\n", int(method), dark, lit);
+						std::fflush(stdout);
+						ok &= std::isfinite(lit) && (method == NONE_GI ? lit == dark : lit > dark + 0.001);
+					}
+					DeferredRenderer.SetDebugOption(DRD_NONE);
+				}
+			}
+			engine->GetScene()->Remove(entity);
+			entity->UnRegisterAllComponent();
+			KECS::EntityManager->ReleaseEntity(entity);
+		}
+		KRenderGlobal::Renderer.RemoveCallback(core->GetMainWindow());
+		engine->Wait();
+		engine->UnInit();
+		KEngineGlobal::DestroyEngine();
+		Check(ok, "Atlas switch lost GI");
+	}
+
 	void TestGlobalSDFGpu(const std::string& gpuFixtureObj)
 	{
 		// 1. Create and bake a 64x64x64 world-unit box OBJ before starting the engine (BakeSDF owns its temp FS).
@@ -895,6 +1119,8 @@ namespace
 			Check(sdfgi.IsReady(), "KSDFGI must be ready after engine Init");
 			sdfgi.GetEnable() = true;
 			sdfgi.GetSkyIntensity() = 0.0f;
+			// Isolate direct-light transport for the valid-black cache test.
+			sdfgi.SetBounceDiffuseIBL(false);
 			sdfgi.GetGIIntensity() = 1.0f;
 			sdfgi.GetRaysPerPixel() = 8u;
 			sdfgi.GetInjectStride() = 1u;
@@ -974,6 +1200,12 @@ namespace
 			Check(radWallDark.a > 0.5f && wallDarkLuma < 0.01f, "Shadowed wall must be cached valid black (A=1, luma~0)");
 			Check(radEmptyAir.a < 0.1f, "Uncached empty air must remain A=0");
 			Check(wallSamples > 0 && wallBounceLuma > 0.002f, "Shadowed wall must receive 1-bounce indirect diffuse from sunlit floor");
+			sdfgi.SetBounceDiffuseIBL(true);
+			Check(KRenderApplication::RunHeadless(*core, 6, nullptr), "Bounce environment diffuse from surfaces");
+			const auto envVolume = ReadVolume3D(sdfgi.GetRadianceVolume(0));
+			const auto envFloor = ReadClipmapVoxelRGBA(globalSDF.GetGrid(), 0, envVolume, glm::vec3(0.0f, -31.5f, 0.0f));
+			Check(envFloor.r > radFloor.r && envFloor.g > radFloor.g && envFloor.b > radFloor.b,
+				"Diffuse environment must contribute to surface radiance with sky misses disabled");
 
 			// Remove sunlit floor and verify dynamic radiance invalidation clears old floor voxels.
 			Check(engine->GetScene()->Remove(floorEntity), "Remove floor entity");
@@ -3232,6 +3464,29 @@ int main(int argc, char** argv)
 	{
 		for (int i = 1; i < argc; ++i)
 		{
+			if (argv[i] && std::strcmp(argv[i], "--sponza-reflection") == 0)
+			{
+				Check(i + 1 < argc, "Sponza capture requires a prefix");
+				AtlasSwitch(true, true, i + 2 < argc && std::strcmp(argv[i + 2], "native") == 0, argv[i + 1], false, false, true);
+				return 0;
+			}
+			if (argv[i] && (std::strcmp(argv[i], "--bonza-motion") == 0 || std::strcmp(argv[i], "--bonza-rail") == 0 || std::strcmp(argv[i], "--bonza-distant") == 0))
+			{
+				Check(i + 1 < argc, "Bonza capture requires an output path prefix");
+				AtlasSwitch(true, true, i + 2 < argc && std::strcmp(argv[i + 2], "native") == 0, argv[i + 1],
+					std::strcmp(argv[i], "--bonza-rail") == 0, std::strcmp(argv[i], "--bonza-distant") == 0);
+				return 0;
+			}
+			if (argv[i] && std::strcmp(argv[i], "--gi-switch") == 0)
+			{
+				AtlasSwitch(true, true, i + 1 < argc && std::strcmp(argv[i + 1], "native") == 0);
+				return 0;
+			}
+			if (argv[i] && std::strcmp(argv[i], "--atlas-switch") == 0)
+			{
+				AtlasSwitch(i + 1 < argc && std::strcmp(argv[i + 1], "cold") == 0, false, false);
+				return 0;
+			}
 			if (argv[i] && std::strcmp(argv[i], "--move-stress") == 0)
 			{
 				std::string scenePath = "d:/KApp/Product/Scenes/Inferno-GPU.scene";

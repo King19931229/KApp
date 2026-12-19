@@ -10,6 +10,7 @@
 #include "KBase/Interface/IKLog.h"
 #include "KBase/Publish/KFileTool.h"
 #include <atomic>
+#include <chrono>
 #ifdef _WIN32
 #include <Windows.h>
 #else
@@ -32,6 +33,13 @@ namespace KRenderApplication
 	{
 		KRenderGlobal::StaticMeshLODOverride = lodOverride;
 		KRenderGlobal::EnableGPUScene = gpuScene;
+	}
+
+	void ConfigureSceneRendering(bool autoGPUDrivenRaster, bool useGBufferFlood)
+	{
+		KRenderGlobal::AutoGPUDrivenRaster = autoGPUDrivenRaster;
+		KRenderGlobal::GlobalSDFClipmap.SetBuildMode(useGBufferFlood ?
+			KGlobalSDFBuildMode::GBufferFlood : KGlobalSDFBuildMode::MeshSDF);
 	}
 
 	bool PreparePaths(std::string& scene, std::string& output, std::string& error)
@@ -92,10 +100,14 @@ namespace KRenderApplication
 		IKSwapChain* swapChain = window->GetSwapChain();
 		if (!swapChain) return false;
 		std::atomic<uint32_t> completed { 0 }, lastImage { 0 };
+		constexpr uint32_t warmup = 60;
+		std::chrono::steady_clock::time_point start, finish;
 		KDevicePresentCallback presented = [&](uint32_t image, uint32_t)
 		{
 			lastImage = image;
-			++completed;
+			const uint32_t frame = ++completed;
+			if (frame == warmup) start = std::chrono::steady_clock::now();
+			if (frame == frames) finish = std::chrono::steady_clock::now();
 		};
 		bool registered = false;
 		ENQUEUE_RENDER_COMMAND(RegisterHeadlessPresent)([&]() { registered = swapChain->RegisterPostPresentCallback(&presented); });
@@ -157,6 +169,11 @@ namespace KRenderApplication
 				KG_LOGE(LM_RENDER, "Cannot save headless output: %s", output);
 				return false;
 			}
+		}
+		if (frames > warmup && finish > start)
+		{
+			const double ms = std::chrono::duration<double, std::milli>(finish - start).count() / (frames - warmup);
+			KG_LOG(LM_RENDER, "Headless throughput after %u warmup frames: %.3f ms/frame (%.2f FPS)", warmup, ms, 1000.0 / ms);
 		}
 		KG_LOG(LM_RENDER, "Headless completed %u frames", completed.load());
 		return true;

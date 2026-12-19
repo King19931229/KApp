@@ -1,4 +1,6 @@
 #include "sdf/sdfgi_common.h"
+#include "shading/shading_public.h"
+layout(binding = 11) uniform samplerCube DiffuseIrradiance;
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -96,21 +98,26 @@ void main()
 					ivec3 localCoord = clamp(ivec3(floor((worldPos - levelMin) / voxelSize)), ivec3(0), ivec3(dim - 1));
 					ivec3 logicalCoord = logicalMin + localCoord;
 					vec3 N = normalize(worldNormal);
-					vec3 albedo = clamp(DecodeBaseColor(texelFetch(GBuffer2, pixel, 0)), vec3(0.0), vec3(1.0));
+					vec4 material = texelFetch(GBuffer2, pixel, 0);
+					vec3 albedo = clamp(DecodeBaseColor(material), vec3(0.0), vec3(1.0));
 					float metallic = clamp(DecodeMetal(texelFetch(GBuffer3, pixel, 0)), 0.0, 1.0);
 					vec3 emissive = max(DecodeEmissive(texelFetch(GBuffer4, pixel, 0)), vec3(0.0));
 					float shadow = (injectParams.levelStridePhase.w != 0u)
 						? clamp(texelFetch(ShadowMask, pixel, 0).r, 0.0, 1.0)
 						: 1.0;
 
-					// Pure linear HDR view-independent direct diffuse outgoing radiance + emissive.
-					// Strictly excludes specular highlight, IBL, previous GI, fog, and tonemap/exposure.
+					// Bounce the diffuse light actually incident on this surface. Use normal-incidence
+					// Fresnel for a view-independent cache. Ray misses still use Sky Intensity alone.
 					vec3 L = normalize(sdfgi.sunDirAndRadAlpha.xyz);
 					float NdotL = max(dot(N, L), 0.0);
 					vec3 F0 = mix(vec3(0.04), albedo, metallic);
 					vec3 diffuseBRDF = (vec3(1.0) - F0) * (1.0 - metallic) * albedo / SDFGI_PI;
 					vec3 directDiffuse = diffuseBRDF * NdotL * shadow;
-					vec3 outgoingRadiance = directDiffuse + emissive;
+					vec3 environment = sdfgi.slicePosAndMaxDist.z > 0.0
+						? textureLod(DiffuseIrradiance, -N, 0.0).rgb : vec3(0.0);
+					vec3 diffuseIBL = (1.0 - F0) * (1.0 - metallic) * albedo *
+						(IBL_FACTOR * DecodeAO(material)) * environment;
+					vec3 outgoingRadiance = directDiffuse + diffuseIBL + emissive;
 					if (SDFGI_IsFinite3(outgoingRadiance))
 					{
 						vec3 clampedL = clamp(outgoingRadiance, vec3(0.0), vec3(32.0));

@@ -533,6 +533,8 @@ void KVoxilzer::SetupRadiancePipeline()
 
 	injectRadiancePipeline->BindUniformBuffer(SHADER_BINDING_GLOBAL, globalBuffer);
 	injectRadiancePipeline->BindUniformBuffer(SHADER_BINDING_VOXEL, voxelBuffer);
+	injectRadiancePipeline->BindSampler(SHADER_BINDING_TEXTURE5, KRenderGlobal::CubeMap.GetDiffuseIrradiance()->GetFrameBuffer(),
+		KRenderGlobal::CubeMap.GetDiffuseIrradianceSampler(), false);
 
 	if (m_VoxelUseOctree)
 	{

@@ -1596,7 +1596,8 @@ bool KDepthOfField::Execute(KRHICommandList& commandList, Input sceneColor, Inpu
 	objectData.dofParams2 = glm::vec4(
 		m_Enable && validParams ? 1.0f : 0.0f,
 		float(debugView),
-		useTile ? 1.0f : 0.0f,
+		// Bit 0 enables tile debug. Bit 1 identifies linear view depth.
+		float((useTile ? 1u : 0u) | (stableDepth.target ? 2u : 0u)),
 		useAutoFocus ? float(autoFocusViewIndex + 1u) : 0.0f);
 
 	auto ToReadOnly = [&](IKRenderTargetPtr& target)
@@ -1737,7 +1738,9 @@ bool KDepthOfField::Execute(KRHICommandList& commandList, Input sceneColor, Inpu
 				glm::vec4 controlParams;
 				glm::vec4 opticsParams;
 				glm::vec4 viewAndReset;
+				glm::vec4 inputFlags;
 			} afData = {};
+			afData.inputFlags = glm::vec4(objectData.dofParams2.z, 0, 0, 0);
 			afData.sampleAndTime = glm::vec4(
 				m_AutoFocusSettings.focusUV.x,
 				m_AutoFocusSettings.focusUV.y,

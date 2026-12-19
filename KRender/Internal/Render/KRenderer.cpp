@@ -1,4 +1,5 @@
 #include "KRenderer.h"
+#include "Internal/KFrameProfile.h"
 #include "KRenderUtil.h"
 #include "Internal/KRenderGlobal.h"
 #include "Internal/KRenderThread.h"
@@ -192,6 +193,7 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 	static const auto hiZStage = KRenderGlobal::Statistics.RegisterDrawStatsStage("Hi-Z");
 	static const auto postProcessStage = KRenderGlobal::Statistics.RegisterDrawStatsStage("PostProcess");
 
+	KFrameProfile::Scope viewProfile("ViewAndCull", KRenderGlobal::CurrentFrameNum);
 	UpdateCamera();
 	const bool cameraOutdate = m_ViewFrame.resetHistory;
 	const uint64_t materialRevision = KRenderGlobal::GetMaterialRevision();
@@ -234,22 +236,30 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 	m_RHICommandList.SetCommandBuffer(m_PreGraphics.pool->Request(CBL_PRIMARY));
 	bool gpuScene = false;
 
+	viewProfile.Finish();
 	m_RHICommandList.BeginRecord();
 	{
-		KRenderGlobal::VirtualTextureManager.Update(m_RHICommandList, cullRes, view.selection);
-		gpuScene = KRenderGlobal::GPUScene.Execute(m_RHICommandList, m_Scene, m_CullCamera, view.selection, mainView);
-		if (mainView)
 		{
-			m_MainUsesGPUScene = gpuScene;
+			KFrameProfile::Scope profile("Scene", KRenderGlobal::CurrentFrameNum);
+			KRenderGlobal::VirtualTextureManager.Update(m_RHICommandList, cullRes, view.selection);
+			gpuScene = KRenderGlobal::GPUScene.Execute(m_RHICommandList, m_Scene, m_CullCamera, view.selection, mainView);
+			if (mainView)
+			{
+				m_MainUsesGPUScene = gpuScene;
+			}
 		}
 
-		KRenderGlobal::CascadedShadowMap.UpdateShadowMap(m_RHICommandList, view.selection);
+		{
+			KFrameProfile::Scope profile("Shadows", KRenderGlobal::CurrentFrameNum);
+			KRenderGlobal::CascadedShadowMap.UpdateShadowMap(m_RHICommandList, view.selection);
 
-		m_RHICommandList.SetThreadCommandPools(m_PreGraphics.threadPools);
-		m_RHICommandList.SetMultiThreadPool(&m_RenderJobExecuteThreadPool);
+			m_RHICommandList.SetThreadCommandPools(m_PreGraphics.threadPools);
+			m_RHICommandList.SetMultiThreadPool(&m_RenderJobExecuteThreadPool);
 
-		KRenderGlobal::CascadedShadowMap.UpdateCasters(m_RHICommandList, view.selection, gpuScene);
+			KRenderGlobal::CascadedShadowMap.UpdateCasters(m_RHICommandList, view.selection, gpuScene);
+		}
 
+		KFrameProfile::Scope baseProfile("BuildBase", KRenderGlobal::CurrentFrameNum);
 		KRenderGlobal::RayTraceManager.Execute(m_RHICommandList);
 
 		if (KRenderGlobal::GIMethod == KRenderGlobal::SVO_GI && KRenderGlobal::Voxilzer.IsInit())
@@ -307,6 +317,7 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 
 	m_RHICommandList.BeginRecord();
 	{
+		KFrameProfile::Scope profile("BuildAO", KRenderGlobal::CurrentFrameNum);
 		KRenderGlobal::RTAO.Execute(m_RHICommandList);
 	}
 
@@ -317,6 +328,7 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 	m_RHICommandList.SetCommandBuffer(m_ParallelGraphics.pool->Request(CBL_PRIMARY));
 	m_RHICommandList.BeginRecord();
 	{
+		KFrameProfile::Scope profile("BuildParallel", KRenderGlobal::CurrentFrameNum);
 		// Build current-frame HiZ Min/Max pyramid up front so GlobalSDF GBufferFlood Validate/Inject
 		// and SSR can all consume exact 32-bit hardware depth without redundant copies.
 		{
@@ -368,6 +380,7 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 
 	m_RHICommandList.BeginRecord();
 	{
+		KFrameProfile::Scope profile("BuildPost", KRenderGlobal::CurrentFrameNum);
 		m_RHICommandList.Transition(KRenderGlobal::GBuffer.GetAOTarget()->GetFrameBuffer(), PIPELINE_STAGE_ALL_COMMANDS, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_GENERAL, IMAGE_LAYOUT_SHADER_READ_ONLY);
 
 		KRenderGlobal::DeferredRenderer.DeferredLighting(m_RHICommandList, mainView);
@@ -383,6 +396,7 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 		m_RHICommandList.SetThreadCommandPools(m_PostGraphics.threadPools);
 		m_RHICommandList.SetMultiThreadPool(&m_RenderJobExecuteThreadPool);
 
+		KFrameProfile::Scope forwardProfile("BuildForward", KRenderGlobal::CurrentFrameNum);
 		KRenderGlobal::DeferredRenderer.SkyPass(m_RHICommandList);
 		KRenderGlobal::DeferredRenderer.ForwardOpaque(m_RHICommandList, cullRes);
 		bool hasTransparent = false;
@@ -395,11 +409,15 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 				break;
 			}
 		}
-		if (hasTransparent || KRenderGlobal::DeferredRenderer.HasForwardTransparentCallbacks())
+		// Sorted alpha blends into SceneColor directly. Only normal depth
+		// peeling samples a copy. Preserve the snapshot for custom callbacks.
+		const bool needsPeelingCopy = hasTransparent && GetActiveDepthPeelingMethod() == KRenderGlobal::NORMAL_DEPTH_PEELING;
+		if (needsPeelingCopy || KRenderGlobal::DeferredRenderer.HasForwardTransparentCallbacks())
 		{
 			KRenderGlobal::DeferredRenderer.CopyOpaqueColor(m_RHICommandList);
 		}
 		KRenderGlobal::DeferredRenderer.ForwardTransprant(m_RHICommandList, cullRes, hasTransparent);
+		forwardProfile.Finish();
 
 		//
 		bool hdrExecuted = false;
@@ -429,10 +447,15 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 		KRenderGlobal::DeferredRenderer.PostProcessResult(m_RHICommandList,
 			hdrExecuted ? KRenderGlobal::HDRPostProcess.GetFinal() : KRenderGlobal::DepthOfField.GetFinal());
 
-		if (m_ViewFrame.taaActive)
-		{
-			KRenderGlobal::TemporalAntiAliasing.ResolveOverlayDepth(m_RHICommandList);
-		}
+		// The built-in depth-tested callback only draws voxel debug views.
+		const bool drawVoxels = (KRenderGlobal::GIMethod == KRenderGlobal::SVO_GI &&
+			KRenderGlobal::Voxilzer.IsInit() && KRenderGlobal::Voxilzer.IsVoxelDrawEnable()) ||
+			(KRenderGlobal::GIMethod == KRenderGlobal::CLIPMAP_GI &&
+			KRenderGlobal::ClipmapVoxilzer.IsInit() && KRenderGlobal::ClipmapVoxilzer.IsVoxelDrawEnable());
+		if (drawVoxels)
+			KRenderGlobal::DeferredRenderer.AddCallFunc(DRS_STATE_DEBUG_OBJECT, &m_DebugCallFunc);
+		else
+			KRenderGlobal::DeferredRenderer.RemoveCallFunc(DRS_STATE_DEBUG_OBJECT, &m_DebugCallFunc);
 		KRenderGlobal::DeferredRenderer.DebugObject(m_RHICommandList, cullRes, m_ViewFrame.taaActive);
 		// Foreground clears and writes depth as an attachment. Keep depth and
 		// stencil in the same layout and order its writes after DebugObject.
@@ -444,18 +467,6 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 		KRenderGlobal::DeferredRenderer.Foreground(m_RHICommandList, m_ViewFrame.taaActive);
 
 		// 绘制Final
-		{
-			IKRenderTargetPtr offscreenTarget = ((KPostProcessPass*)KRenderGlobal::PostProcessManager.GetStartPointPass().get())->GetRenderTarget();
-			IKRenderPassPtr renderPass = ((KPostProcessPass*)KRenderGlobal::PostProcessManager.GetStartPointPass().get())->GetRenderPass();
-
-			m_RHICommandList.Transition(KRenderGlobal::DeferredRenderer.GetFinal()->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
-
-			KRenderGlobal::DeferredRenderer.DrawFinalResult(renderPass, m_RHICommandList);
-
-			m_RHICommandList.Transition(offscreenTarget->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
-
-			m_RHICommandList.Transition(KRenderGlobal::DeferredRenderer.GetFinal()->GetFrameBuffer(), PIPELINE_STAGE_FRAGMENT_SHADER, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_COLOR_ATTACHMENT);
-		}
 
 		KRenderGlobal::PostProcessManager.Execute(chainImageIndex, m_SwapChain, m_UIOverlay, m_RHICommandList);
 	}
@@ -615,7 +626,6 @@ bool KRenderer::Init(const KRendererInitContext& initContext)
 
 	KRenderGlobal::DeferredRenderer.AddCallFunc(DRS_STAGE_MAIN_BASE_PASS, &m_BasePassMainCallFunc);
 	KRenderGlobal::DeferredRenderer.AddCallFunc(DRS_STAGE_POST_BASE_PASS, &m_BasePassPostCallFunc);
-	KRenderGlobal::DeferredRenderer.AddCallFunc(DRS_STATE_DEBUG_OBJECT, &m_DebugCallFunc);
 	KRenderGlobal::DeferredRenderer.AddCallFunc(DRS_STATE_FOREGROUND, &m_ForegroundCallFunc);
 
 	m_Camera = camera;

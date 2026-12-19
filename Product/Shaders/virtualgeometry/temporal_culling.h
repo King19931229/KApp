@@ -4,12 +4,8 @@
 
 FrustumCullData CullTemporalBox(vec3 center, vec3 extent, mat4 localToWorld)
 {
-	// Expanded physical frustum, raster-aligned rectangle/depth for current HiZ.
-	FrustumCullData cull = BoxCullFrustumGeneral(center, extent, localToWorld, worldToClip, true, true);
-	FrustumCullData frustum = BoxCullFrustumGeneral(center, extent, localToWorld, cullWorldToClip, true, false);
-	cull.bIsVisible = cull.bIsVisible && frustum.bIsVisible;
-	cull.bFrustumSideCulled = frustum.bFrustumSideCulled;
-	return cull;
+	// Callers only use visibility; TemporalHZBVisible computes its raster rectangle separately.
+	return BoxCullFrustumGeneral(center, extent, localToWorld, cullWorldToClip, true, false);
 }
 
 bool TemporalHZBVisible(vec3 center, vec3 extent, mat4 localToWorld, mat4 previousLocalToWorld)

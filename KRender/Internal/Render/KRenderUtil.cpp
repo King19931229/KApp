@@ -152,6 +152,16 @@ namespace KRenderUtil
 						continue;
 					}
 
+					// A whole imported city can be one visible entity. Reject rigid
+					// submeshes against the same jitter-expanded planes as GPUScene.
+					const auto mesh = materialSubMesh->GetSubMesh();
+					if (stage == RENDER_STAGE_TRANSPRANT && mesh && mesh->GetBound().IsDefault() &&
+						render->GetMesh()->GetType() == MRT_EXTERNAL_ASSET &&
+						!KRenderGlobal::Renderer.GetCullingCamera().CheckVisible(mesh->GetBound().Transform(finalTransform.MODEL)))
+					{
+						continue;
+					}
+
 					KMaterialSubMeshInstance instance;
 					instance.materialSubMesh = materialSubMesh;
 					instance.instanceData.push_back(instanceData);
@@ -161,7 +171,7 @@ namespace KRenderUtil
 		}
 
 		// Equal-depth transparent draws follow collection order.
-		std::stable_sort(instances.begin(), instances.end(), comp);
+		if (entities.size() > 1) std::stable_sort(instances.begin(), instances.end(), comp);
 	}
 
 	bool AssignRenderStageBinding(KRenderCommand& command, RenderStage renderStage, uint32_t debugOption)

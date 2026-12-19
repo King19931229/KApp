@@ -286,28 +286,28 @@ void KRHICommandList::Flush(RHICommandFlush::Type flushType)
 
 	if (flushType >= RHICommandFlush::DispatchToRHIThread)
 	{
-		if (m_AsyncTask.Get() && !m_AsyncTask->IsCompleted())
+		if (m_AsyncTask && !m_AsyncTask->IsCompleted())
 		{
-			IKGraphTaskEventRef task = GetTaskGraphManager()->CreateAndDispatch(IKTaskWorkPtr(new KRHICommandTaskWork(*this, m_CommandHead)),
+			IKGraphTaskEventRef task = GetTaskGraphManager()->CreateAndDispatch(std::make_shared<KRHICommandTaskWork>(*this, m_CommandHead),
 				NamedThread::RHI_THREAD, { m_AsyncTask });
-			m_AsyncTask = task;
+			m_AsyncTask = std::move(task);
 		}
 		else
 		{
-			m_AsyncTask = GetTaskGraphManager()->CreateAndDispatch(IKTaskWorkPtr(new KRHICommandTaskWork(*this, m_CommandHead)), NamedThread::RHI_THREAD, {});
+			m_AsyncTask = GetTaskGraphManager()->CreateAndDispatch(std::make_shared<KRHICommandTaskWork>(*this, m_CommandHead), NamedThread::RHI_THREAD, {});
 		}
 		m_CommandHead = nullptr;
 		m_CommandNext = &m_CommandHead;
 	}
 	if (flushType >= RHICommandFlush::FlushRHIThread)
 	{
-		if (m_AsyncTask.Get())
+		if (m_AsyncTask)
 		{
 			if (!m_AsyncTask->IsCompleted())
 			{
 				m_AsyncTask->WaitForCompletion();
 			}
-			m_AsyncTask.Release();
+			m_AsyncTask.reset();
 		}
 	}
 }

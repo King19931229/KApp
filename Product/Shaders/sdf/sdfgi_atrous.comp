@@ -33,6 +33,26 @@ void main()
 	}
 
 	int stepWidth = int(max(params.sizeAndStep.z, 1u));
+	// A zero footprint is invariant under the normalized bilateral kernel.
+	// Keep the sample count in alpha and do not approximate near-black values.
+	vec3 taps[9];
+	bool black = all(equal(centerVal.rgb, vec3(0)));
+	for (int dy = -1; dy <= 1; ++dy)
+	{
+		for (int dx = -1; dx <= 1; ++dx)
+		{
+			if (dx == 0 && dy == 0) continue;
+			ivec2 q = clamp(px + ivec2(dx, dy) * stepWidth, ivec2(0), halfSize - 1);
+			vec3 c = texelFetch(InputIrradiance, q, 0).rgb;
+			taps[(dy + 1) * 3 + dx + 1] = c;
+			black = black && all(equal(c, vec3(0)));
+		}
+	}
+	if (black)
+	{
+		imageStore(OutputIrradiance, px, centerVal);
+		return;
+	}
 	float normalSigma = max(params.sigmas.x, 1.0);
 	float depthSigma = max(params.sigmas.y, 1e-4);
 	float lumaSigma = max(params.sigmas.z, 0.1);
@@ -66,7 +86,7 @@ void main()
 			float relDepth = abs(tapND.w - centerDepth) / max(centerDepth * depthSigma * float(stepWidth), 1e-4);
 			float wZ = exp(-relDepth);
 
-			vec3 tapRGB = texelFetch(InputIrradiance, tapPx, 0).rgb;
+			vec3 tapRGB = taps[(dy + 1) * 3 + dx + 1];
 			if (!SDFGI_IsFinite3(tapRGB))
 			{
 				continue;

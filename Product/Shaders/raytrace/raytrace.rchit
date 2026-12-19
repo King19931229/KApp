@@ -21,7 +21,7 @@ layout(buffer_reference, scalar) readonly buffer Materials { RayTraceMaterial m[
 void main()
 {
 	// Object data
-	SceneDesc  objResource = sceneDesc.i[gl_InstanceCustomIndexEXT];
+	SceneDesc  objResource = sceneDesc.i[gl_InstanceCustomIndexEXT + gl_GeometryIndexEXT];
 	Indices    indices     = Indices(objResource.indexAddress);
 	Vertices   vertices    = Vertices(objResource.vertexAddress);
 	Materials  materials   = Materials(objResource.materialAddress);

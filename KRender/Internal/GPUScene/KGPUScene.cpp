@@ -908,6 +908,7 @@ void KGPUScene::RebuildInstance()
 		entity->transformDirty = false;
 	}
 	m_InstancesDirty = true;
+	m_UploadSnapshot.reset();
 	m_LastInstanceUploadFrame = UINT32_MAX;
 
 	size_t instanceBufferCount = std::max((size_t)GPUSCENE_GROUP_SIZE,
@@ -1278,6 +1279,7 @@ bool KGPUScene::UnInit()
 	m_LastUploadedMaterialRevision = UINT64_MAX;
 	m_MaterialParamsDirty = true;
 	m_InstancesDirty = true;
+	m_UploadSnapshot.reset();
 	m_LastInstanceUploadFrame = UINT32_MAX;
 	m_HasBasePassDrawArgs = false;
 
@@ -1348,6 +1350,7 @@ bool KGPUScene::RebuildDirtyBuffer()
 		++m_SnapshotRevision;
 		m_MaterialParamsDirty = true;
 		m_InstancesDirty = true;
+		m_UploadSnapshot.reset();
 		m_LastInstanceUploadFrame = UINT32_MAX;
 	}
 	m_DataDirtyBits = 0;
@@ -1381,6 +1384,7 @@ void KGPUScene::UpdateInstanceDataBuffer(KRHICommandList& commandList, const KMe
 
 			if (needUpdate)
 			{
+				m_UploadSnapshot.reset();
 				for (auto& subMesh : entity->subMeshes)
 				{
 					if (entity->transformDirty)
@@ -1411,17 +1415,22 @@ void KGPUScene::UpdateInstanceDataBuffer(KRHICommandList& commandList, const KMe
 		// the active primary command buffer (zero vkWaitForFences stall, zero cross-frame WAR/ABA hazard,
 		// full VRAM bandwidth on all GPUs).
 		m_LastInstanceUploadFrame = KRenderGlobal::CurrentFrameNum;
-		std::vector<KGPUSceneInstance> uploadInstances = m_Instances;
+		// Reuse immutable CPU data across ring uploads. Queued jobs retain their own revision.
+		if (!m_UploadSnapshot)
+		{
+			++m_ShadowRevision;
+			m_UploadSnapshot = std::make_shared<const std::vector<KGPUSceneInstance>>(m_Instances);
+		}
 		commandList.AddLowLevelRenderJob(
-			[storage = m_InstanceDataBuffer, instances = std::move(uploadInstances)](IKCommandBufferPtr buffer)
+			[storage = m_InstanceDataBuffer, instances = m_UploadSnapshot](IKCommandBufferPtr buffer)
 			{
-				if (buffer && storage && !instances.empty())
+				if (buffer && storage && !instances->empty())
 				{
 					const bool uploaded = buffer->UpdateStorageBuffer(
 						storage,
-						instances.data(),
+						instances->data(),
 						0,
-						uint64_t(instances.size()) * sizeof(KGPUSceneInstance));
+						uint64_t(instances->size()) * sizeof(KGPUSceneInstance));
 					ASSERT_RESULT(uploaded);
 				}
 			});
@@ -1430,7 +1439,11 @@ void KGPUScene::UpdateInstanceDataBuffer(KRHICommandList& commandList, const KMe
 
 bool KGPUScene::Execute(KRHICommandList& commandList, IKRenderScene* scene, const KCamera& camera, const KMeshLODView& lodView, bool mainView)
 {
-	if (!KRenderGlobal::EnableGPUScene || scene != m_Scene || m_SubMeshes.empty())
+	// Thousands of distinct materials make per-draw descriptor updates and recording
+	// CPU-bound. Batch base and shadow draws without changing the RT reflection path.
+	constexpr size_t autoRasterMaterialThreshold = 1024;
+	const bool autoRaster = KRenderGlobal::AutoGPUDrivenRaster && m_Materials.size() >= autoRasterMaterialThreshold;
+	if ((!KRenderGlobal::EnableGPUScene && !autoRaster) || scene != m_Scene || m_SubMeshes.empty())
 	{
 		if (mainView) m_HasPrevHiZCam = false;
 		return false;
@@ -1516,6 +1529,21 @@ bool KGPUScene::Execute(KRHICommandList& commandList, IKRenderScene* scene, cons
 		cameraObjectUsage.nearPlane = lodCamera->GetNear();
 		cameraObjectUsage.isOrtho = (lodCamera->GetProjectiveMode() == KCamera::PM_ORTHO) ? 1u : 0u;
 		cameraObjectUsage.updateLODHistory = mainView ? 1u : 0u;
+		// Shadow group scatter reads the main cull's selected mesh. Track all
+		// inputs to SelectLODLevel, including view switches and forced LOD.
+		const glm::vec2 lodProjection(cameraObjectUsage.projScaleY, cameraObjectUsage.nearPlane);
+		const bool ortho = cameraObjectUsage.isOrtho != 0;
+		if (m_ShadowLODView != cameraObjectUsage.view || m_ShadowLODProjection != lodProjection ||
+			m_ShadowForcedLOD != cameraObjectUsage.forcedLOD || m_ShadowOrtho != ortho || m_ShadowMainView != mainView)
+		{
+			m_ShadowLODView = cameraObjectUsage.view;
+			m_ShadowLODProjection = lodProjection;
+			m_ShadowForcedLOD = cameraObjectUsage.forcedLOD;
+			m_ShadowOrtho = ortho;
+			m_ShadowMainView = mainView;
+			++m_ShadowRevision;
+		}
+
 
 		const auto& viewFrame = KRenderGlobal::Renderer.GetViewFrameState();
 		if (mainView)
@@ -1630,6 +1658,13 @@ void KGPUScene::UpdateMaterialParameterBuffers(KRHICommandList& commandList, boo
 	{
 		FLUSH_INFLIGHT_RENDER_JOB();
 	}
+	// Imported PBR has rigid shadow vertices and texture/parameter-only
+	// opacity. File-defined shaders and streaming virtual textures may vary over time.
+	++m_ShadowRevision;
+	m_CacheableShadowMaterials = std::all_of(m_Materials.begin(), m_Materials.end(),
+		[](const MaterialItem& item) { return item.material && item.material->GetPath().empty(); }) &&
+		std::none_of(m_MegaShaders.begin(), m_MegaShaders.end(),
+			[](const MegaShaderItem& shader) { return shader.hasVirtualTexture; });
 	m_MaterialParamsDirty = false;
 	m_LastUploadedMaterialRevision = materialRevision;
 

@@ -138,10 +138,10 @@ void KEImGuiEditor::PostGame(std::function<void()> action)
 {
 	if (m_AcceptActions)
 	{
-		GetTaskGraphManager()->CreateAndDispatch(IKTaskWorkPtr(new KLambdaTaskWork([this, action]()
+		GetTaskGraphManager()->CreateAndDispatch(MakeLambdaTaskWork([this, action = std::move(action)]()
 		{
 			if (m_AcceptActions) action();
-		})), NamedThread::GAME_THREAD, {});
+		}), NamedThread::GAME_THREAD, {});
 	}
 }
 

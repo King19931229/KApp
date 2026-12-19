@@ -13,42 +13,16 @@ public:
 	virtual void ShutDown() override;
 };
 
-typedef std::function<void()> RenderTaskFunctionType;
-
-template<typename TaskName>
-inline void EnqueueRenderCommand(RenderTaskFunctionType command)
+template<typename TaskName, typename Command>
+inline void EnqueueRenderCommand(Command command)
 {
-	struct KRenderThreadTaskWork : public IKTaskWork
+	if (IsInRenderThread())
 	{
-		RenderTaskFunctionType task;
-
-		KRenderThreadTaskWork(RenderTaskFunctionType inTask)
-			: task(inTask)
-		{}
-
-		void DoWork() override
-		{
-			task();
-		}
-
-		void Abandon() override 
-		{}
-
-		const char* GetDebugInfo() override
-		{
-			return TaskName::GetName();
-		}
-	};
-
-	if (!IsInRenderThread())
-	{
-		GetTaskGraphManager()->CreateAndDispatch(IKTaskWorkPtr(new KTaskWork<KRenderThreadTaskWork>(command)), NamedThread::RENDER_THREAD, {});
+		command();
+		return;
 	}
-	else
-	{
-		KRenderThreadTaskWork work(command);
-		work.DoWork();
-	}
+	GetTaskGraphManager()->CreateAndDispatch(MakeLambdaTaskWork(std::move(command), TaskName::GetName()),
+		NamedThread::RENDER_THREAD, {});
 }
 
 #define ENQUEUE_RENDER_COMMAND(Name)\
@@ -62,7 +36,8 @@ inline void EnqueueRenderCommand(RenderTaskFunctionType command)
 {\
 	if (!IsInRenderThread())\
 	{\
-		IKGraphTaskEventRef completeEvent = GetTaskGraphManager()->CreateAndDispatch(IKTaskWorkPtr(new KEmptyTaskWork("Render queue flush marker")), NamedThread::RENDER_THREAD, {});\
+		static const IKTaskWorkPtr marker = std::make_shared<KEmptyTaskWork>("Render queue flush marker");\
+		IKGraphTaskEventRef completeEvent = GetTaskGraphManager()->CreateAndDispatch(marker, NamedThread::RENDER_THREAD, {});\
 		completeEvent->WaitForCompletion();\
 	}\
 }

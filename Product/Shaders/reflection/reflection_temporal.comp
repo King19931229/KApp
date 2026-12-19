@@ -287,10 +287,43 @@ float ProjectPrevLinearDepth(ivec2 gbPixel, ivec2 gbSize, ivec2 hiZSize, vec4 g0
 	return (prevClip.w > 1e-5) ? NonLinearDepthToLinearDepth(prevProj, prevClip.z / prevClip.w) : 0.0;
 }
 
+// Reuse the 3x3 spatial support across neighboring lanes. Keep the center
+// reconstruction separate: the Hi-Z pixel can use a different UV for NPOT inputs.
+const uint kTileSide = REFLECTION_SCREEN_GROUP_SIZE + 2u;
+shared vec4 s_Color[kTileSide * kTileSide];
+shared vec4 s_Normal[kTileSide * kTileSide];
+shared vec4 s_WorldHit[kTileSide * kTileSide];
+
+void LoadSpatialTile(ivec2 fullSize)
+{
+	ivec2 gbSize = textureSize(GBuffer0, 0);
+	ivec2 hiZSize = textureSize(HiZMin, 0);
+	vec2 invSize = 1.0 / vec2(fullSize);
+	ivec2 origin = ivec2(gl_WorkGroupID.xy * REFLECTION_SCREEN_GROUP_SIZE) - 1;
+	for (uint i = gl_LocalInvocationIndex; i < kTileSide * kTileSide; i += REFLECTION_SCREEN_GROUP_SIZE * REFLECTION_SCREEN_GROUP_SIZE)
+	{
+		ivec2 p = clamp(origin + ivec2(i % kTileSide, i / kTileSide), ivec2(0), fullSize - 1);
+		vec4 v = imageLoad(CurrentResolvedColor, p);
+		s_Color[i] = (any(isnan(v)) || any(isinf(v))) ? vec4(0.0) : v;
+		vec2 uv = (vec2(p) + 0.5) * invSize;
+		ivec2 gb = clamp(ivec2(uv * vec2(gbSize)), ivec2(0), gbSize - 1);
+		ivec2 hz = hiZSize == gbSize ? gb : clamp(ivec2(uv * vec2(hiZSize)), ivec2(0), hiZSize - 1);
+		vec4 g = texelFetch(GBuffer0, gb, 0);
+		float lenSq = dot(g.xyz, g.xyz);
+		s_Normal[i] = DecodeDepth(g) < 0.9999 && lenSq > 1e-6 ? vec4(g.xyz * inversesqrt(lenSq), 1.0) : vec4(0.0);
+		float raw;
+		bool preciseDepth;
+		vec3 world = ReflectionDepthPosition(gb, hz, g, raw, preciseDepth);
+		s_WorldHit[i] = vec4(world, DecodeResolvedHitT(imageLoad(CurrentResolvedHitInfo, p)));
+	}
+	barrier();
+}
+
 void main()
 {
 	uint fullW = temporalParams.sizeAndFlags.x;
 	uint fullH = temporalParams.sizeAndFlags.y;
+	LoadSpatialTile(ivec2(fullW, fullH));
 	if (gl_GlobalInvocationID.x >= fullW || gl_GlobalInvocationID.y >= fullH)
 	{
 		return;
@@ -422,36 +455,15 @@ void main()
 			{
 				continue;
 			}
-			vec4 v = imageLoad(CurrentResolvedColor, nc);
-			if (any(isnan(v)) || any(isinf(v)))
-			{
-				v = vec4(0.0);
-			}
+			ivec2 loc = ivec2(gl_LocalInvocationID.xy) + 1 + ivec2(dx, dy);
+			int slot = loc.y * int(kTileSide) + loc.x;
+			vec4 v = s_Color[slot];
 			bool isCenter = (dx == 0 && dy == 0);
 			if (!isCenter)
 			{
-				if (v.a <= 1e-4)
-				{
-					continue;
-				}
-				vec2 nUV = (vec2(nc) + vec2(0.5)) * invScreenSize;
-				ivec2 nGbPx = clamp(ivec2(nUV * vec2(gbSize)), ivec2(0), gbSize - ivec2(1));
-				vec4 nG0 = texelFetch(GBuffer0, nGbPx, 0);
-				float nDepth = DecodeDepth(nG0);
-				float nNLen = dot(nG0.xyz, nG0.xyz);
-				if (nDepth >= 0.9999 || nNLen <= 1e-6)
-				{
-					continue;
-				}
-				vec3 nNormal = nG0.xyz * inversesqrt(nNLen);
-				if (dot(curNormal, nNormal) < 0.70)
-				{
-					continue;
-				}
-				ivec2 nHiZPx = (hiZSize == gbSize) ? nGbPx : clamp(ivec2(nUV * vec2(hiZSize)), ivec2(0), hiZSize - ivec2(1));
-				float nRawDepth;
-				bool nHasPreciseDepth;
-				vec3 nWorldPos = ReflectionDepthPosition(nGbPx, nHiZPx, nG0, nRawDepth, nHasPreciseDepth);
+				vec4 n = s_Normal[slot];
+				if (v.a <= 1e-4 || n.w == 0.0 || dot(curNormal, n.xyz) < 0.70) continue;
+				vec3 nWorldPos = s_WorldHit[slot].xyz;
 				if (abs(dot(nWorldPos - curWorldPos, curGeoNormal)) > curPlaneTol)
 				{
 					continue;
@@ -465,7 +477,7 @@ void main()
 			spatialTmSqMean += vTm * vTm;
 			spatialWeightSum += 1.0;
 
-			float nh = DecodeResolvedHitT(imageLoad(CurrentResolvedHitInfo, nc));
+			float nh = s_WorldHit[slot].w;
 			if (nh > 1e-3)
 			{
 				sumInvHitT += 1.0 / nh;
@@ -651,6 +663,27 @@ void main()
 		maxAccumFrames = min(maxAccumFrames, mseOptFrames);
 	}
 
+	// Surface reprojection follows the reflector, but the visibility of
+	// a reflected opening can change much faster than the BRDF lobe.
+	// Translation only: jitter and pure rotation should retain history.
+	float parallaxPixels = parallaxSin / max(thetaPx, 1e-6);
+	float motion = smoothstep(0.02, 0.9, parallaxPixels);
+	if (motion > 0.0 && !usedVirtual && current.a > 1e-4 && roughness > 0.04)
+	{
+		float difference = length(TaaTonemap(history.rgb) - spatialTmMean);
+		float noise = length(spatialTmStdDev);
+		float mismatch = smoothstep(0.2, 1.2, difference / (noise + 0.005));
+		float support = smoothstep(2.0, 7.0, spatialWeightSum);
+		float opening = 1.0 - smoothstep(0.55, 1.0, hitFrac);
+		float response = mix(0.12, 0.8, mismatch * support);
+		response = max(response, 0.55 * opening * support);
+		maxAccumFrames = min(maxAccumFrames, 1.0 / max(0.001, motion * response));
+
+		// Reuse same-plane taps to offset the loss of temporal samples.
+		float spatialBlend = motion * smoothstep(0.08, 0.32, roughness) * support;
+		current = mix(current, spatialMean, spatialBlend);
+		currentSquared = mix(currentSquared, spatialSqMean, spatialBlend);
+	}
 	float weight = hasHistory ? geomWeight : 0.0;
 	float tssp = hasHistory ? min(historyTspp + currentTspp, maxAccumFrames) : currentTspp;
 	if (hasHistory && geomWeight < 0.75)

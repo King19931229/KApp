@@ -110,7 +110,7 @@ protected:
 	IKPipelinePtr m_CombineReceiverPipeline;
 
 	IKRenderPassPtr m_StaticReceiverPass;
-	IKRenderPassPtr m_StaticDirectReceiverPass;
+	IKRenderPassPtr m_DirectReceiverPass;
 	IKRenderPassPtr m_DynamicReceiverPass;
 	IKRenderPassPtr m_CombineReceiverPass;
 
@@ -142,6 +142,9 @@ protected:
 		glm::vec3 center = glm::vec3(0.0f);
 		bool dirty = true;
 		bool initialized = false;
+		std::shared_ptr<KGPUSceneShadowCullParameters> cachedCull;
+		uint64_t cachedRevision = 0;
+		glm::vec2 cachedBias = glm::vec2(0);
 	};
 	std::vector<Cascade> m_StaticCascadeds;
 	std::vector<Cascade> m_DynamicCascadeds;
@@ -174,6 +177,7 @@ protected:
 
 	bool m_StaticShouldUpdate;
 	uint32_t m_StaticUpdateMaskThisFrame;
+	bool m_HasStaticCasters = false;
 	bool m_HasDynamicCasters;
 	bool m_DynamicCleared;
 	float m_LastEffectiveShadowRange;
@@ -190,7 +194,8 @@ protected:
 	EntityObserverFunc m_OnSceneChanged;
 
 	float ComputeEffectiveShadowRange(const KAABBBox& sceneBound) const;
-	bool DetectDynamicCasters() const;
+	std::unordered_map<IKEntity*, std::vector<uint8_t>> m_StaticCasterLevels;
+	void DetectCasters(const KMeshLODView& lodView);
 
 	void UpdateDynamicCascades();
 	void UpdateStaticCascades();

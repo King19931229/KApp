@@ -165,7 +165,8 @@ void main()
 
 	int stepCount = 0;
 	int currentMip = mostDetailMip;
-	ivec2 baseMipSizeInt = textureSize(HiZMin, mostDetailMip);
+	// Vulkan mip dimensions use integer floor division, including odd extents.
+	ivec2 baseMipSizeInt = max(hiZSize0Int >> mostDetailMip, ivec2(1));
 	vec2 baseMipResolution = vec2(baseMipSizeInt);
 	ivec2 mipSizeInt = baseMipSizeInt;
 	vec2 currentMipResolution = baseMipResolution;
@@ -199,7 +200,7 @@ void main()
 		currentMip = skippedTile ? min(currentMip + 1, maxHiZMip) : (currentMip - 1);
 		if (currentMip >= mostDetailMip)
 		{
-			mipSizeInt = textureSize(HiZMin, currentMip);
+			mipSizeInt = max(hiZSize0Int >> currentMip, ivec2(1));
 			currentMipResolution = vec2(mipSizeInt);
 			invCurrentMipResolution = vec2(1.0) / currentMipResolution;
 		}

@@ -34,7 +34,7 @@ float DofLocalNearMax(sampler2D gbuffer0, ivec2 workPixel, vec4 dofParams, vec4 
 			{
 				continue;
 			}
-			float distance = DofViewDepth(texelFetch(gbuffer0, sourcePixel, 0));
+			float distance = DofViewDepth(texelFetch(gbuffer0, sourcePixel, 0), dofParams2.z);
 			float signedCoC = DofSignedCoC(distance, dofParams, dofParams2);
 			maximum = max(maximum, max(-signedCoC, 0.0));
 		}
@@ -74,7 +74,7 @@ DofPreprocessResult DofPreprocessWorkPixel(
 			}
 			++sampleCount;
 			vec4 gbuffer0Data = texelFetch(gbuffer0, sourcePixel, 0);
-			float distance = DofViewDepth(gbuffer0Data);
+			float distance = DofViewDepth(gbuffer0Data, dofParams2.z);
 			float signedCoC = DofSignedCoC(distance, dofParams, dofParams2);
 			float nearWeight = max(-signedCoC, 0.0);
 			float farWeight = max(signedCoC, 0.0);

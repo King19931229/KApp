@@ -16,6 +16,7 @@ struct KRenderDeviceProperties
 	bool raytraceSupport;
 	bool meshShaderSupport;
 	bool debugMarkerSupport;
+	bool computeSubgroupReduction = false;
 	bool r16fStorageImageSupport;
 	bool rgba16fStorageImageSupport;
 	bool r32uiStorageImageSupport;

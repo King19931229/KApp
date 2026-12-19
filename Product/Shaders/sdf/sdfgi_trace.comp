@@ -1,8 +1,15 @@
 #define SDF_QUERY_SAMPLER_BINDING 0
 #define SDF_QUERY_UBO_BINDING 1
 
-#include "sdf/sdf_query.h"
 #include "sdf/sdfgi_common.h"
+#define SDF_USE_TRACE_BOUNDS
+layout(std430, binding = 9) readonly buffer TraceBounds
+{
+	uvec4 args[SDFGI_MAX_CLIPMAP_LEVELS];
+	uvec4 lo[SDFGI_MAX_CLIPMAP_LEVELS];
+	uvec4 hi[SDFGI_MAX_CLIPMAP_LEVELS];
+} bounds;
+#include "sdf/sdf_query.h"
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -213,12 +220,32 @@ void main()
 	}
 
 	uint levelCount = min(sdfgi.gridAndFrame.y, uint(SDFGI_CLIPMAP_LEVEL_COUNT));
+	// Fade Flood cascades with one stochastic level choice per half-resolution pixel.
+	// Use the continuous anchor, independent of the snapped texture origins.
+	bool flood = (sdfQuery.gridParams.w & 1u) != 0u;
+	vec3 center = sdfgi.floodCenter.xyz;
+	vec3 delta = abs(worldPos - center);
+	float dist = max(delta.x, max(delta.y, delta.z));
+	uint minLevel = 0u;
 	float localVoxelSize = sdfgi.levelMinAndVoxelSize[levelCount - 1u].w;
 	for (uint l = 0u; l < levelCount; ++l)
 	{
 		if (SDF_ContainsLevel(worldPos, l, 0.5))
 		{
 			localVoxelSize = sdfgi.levelMinAndVoxelSize[l].w;
+			if (flood)
+			{
+				minLevel = l;
+				float radius = 0.5 * float(sdfgi.gridAndFrame.x) * localVoxelSize;
+				float fade = smoothstep(0.59, 0.86, dist / radius);
+				uint seed = SDFGI_WangHash(uint(halfPx.x) + uint(halfPx.y) * 65537u);
+				float xi = fract(float(seed & 65535u) / 65536.0 + float(sdfgi.gridAndFrame.z & 1023u) * 0.618034);
+				if (l + 1u < levelCount && xi < fade)
+				{
+					minLevel = l + 1u;
+					localVoxelSize = sdfgi.levelMinAndVoxelSize[minLevel].w;
+				}
+			}
 			break;
 		}
 	}
@@ -241,7 +268,7 @@ void main()
 		vec2 xi = SDFGI_BlueNoiseish2D(uvec2(halfPx), frameIndex, r);
 		vec3 rayDir = SDFGI_SampleCosineHemisphere(xi, N);
 
-		SDFTraceResult hit = SDF_TraceRay(rayOrigin, rayDir, tStart, maxTraceDist, maxSteps);
+		SDFTraceResult hit = SDF_TraceRay(rayOrigin, rayDir, tStart, maxTraceDist, maxSteps, skyIntensity == 0.0, minLevel);
 		if (hit.status == SDF_TRACE_HIT)
 		{
 			vec4 cached = QueryRadianceCache(hit.hitPos, hit.hitLevel);

@@ -42,16 +42,14 @@ KFrameSync::~KFrameSync()
 
 void KFrameSync::Sync()
 {
-	m_Event[m_CurrentIdx] = GetTaskGraphManager()->CreateAndDispatch(
-		IKTaskWorkPtr(new KEmptyTaskWork("Frame sync marker")),
-		NamedThread::RENDER_THREAD, {}
-	);
+	static const IKTaskWorkPtr marker = std::make_shared<KEmptyTaskWork>("Frame sync marker");
+	m_Event[m_CurrentIdx] = GetTaskGraphManager()->CreateAndDispatch(marker, NamedThread::RENDER_THREAD, {});
 
 	m_CurrentIdx = (m_CurrentIdx + 1) % 2;
 
 	if (m_Event[m_CurrentIdx])
 	{
 		m_Event[m_CurrentIdx]->WaitForCompletion();
-		m_Event[m_CurrentIdx].Release();
+		m_Event[m_CurrentIdx].reset();
 	}
 }

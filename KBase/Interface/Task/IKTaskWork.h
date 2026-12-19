@@ -1,6 +1,7 @@
 #pragma once
 #include <memory>
 #include <functional>
+#include <type_traits>
 #include <utility>
 
 struct IKTaskWork
@@ -51,11 +52,12 @@ struct KEmptyTaskWork : public IKTaskWork
 	const char* GetDebugInfo() override { return name; }
 };
 
-struct KLambdaTaskWork : public IKTaskWork
+template<typename Function>
+struct KCallableTaskWork : public IKTaskWork
 {
-	std::function<void()> function;
+	Function function;
 	const char* name;
-	KLambdaTaskWork(std::function<void()> task, const char* taskName = "Lambda task")
+	KCallableTaskWork(Function task, const char* taskName = "Lambda task")
 		: function(std::move(task)), name(taskName)
 	{}
 
@@ -66,5 +68,13 @@ struct KLambdaTaskWork : public IKTaskWork
 
 	const char* GetDebugInfo() override { return name; }
 };
+
+using KLambdaTaskWork = KCallableTaskWork<std::function<void()>>;
+
+template<typename Function>
+IKTaskWorkPtr MakeLambdaTaskWork(Function&& task, const char* taskName = "Lambda task")
+{
+	return std::make_shared<KCallableTaskWork<std::decay_t<Function>>>(std::forward<Function>(task), taskName);
+}
 
 IKTaskWorkPtr CreateTaskWork(IKTaskWork* work);

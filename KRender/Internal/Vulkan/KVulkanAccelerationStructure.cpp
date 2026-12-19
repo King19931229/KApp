@@ -25,6 +25,102 @@ KVulkanAccelerationStructure::~KVulkanAccelerationStructure()
 	ASSERT_RESULT(!m_VertexBuffer);
 }
 
+namespace
+{
+	void BuildTriangleBLAS(KVulkanInitializer::AccelerationStructureHandle& blas,
+		const VkAccelerationStructureGeometryKHR* geometries, const uint32_t* counts, uint32_t count)
+	{
+		VkAccelerationStructureBuildGeometryInfoKHR build{};
+		build.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
+		build.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+		build.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
+		build.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
+		build.geometryCount = count;
+		build.pGeometries = geometries;
+		VkAccelerationStructureBuildSizesInfoKHR sizes{};
+		sizes.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
+		KVulkanGlobal::vkGetAccelerationStructureBuildSizesKHR(KVulkanGlobal::device,
+			VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR, &build, counts, &sizes);
+		KVulkanInitializer::CreateVkAccelerationStructure(build.type, sizes, blas);
+		blas.sizeInfo = sizes;
+		build.dstAccelerationStructure = blas.handle;
+		KVulkanInitializer::BuildBottomUpVkAccelerationStructure(build, sizes, counts);
+	}
+
+	void ReleaseBLAS(KVulkanInitializer::AccelerationStructureHandle& blas)
+	{
+		if (!blas.handle) return;
+		KVulkanGlobal::vkDestroyAccelerationStructureKHR(KVulkanGlobal::device, blas.handle, nullptr);
+		vkDestroyBuffer(KVulkanGlobal::device, blas.buffer, nullptr);
+		KVulkanHeapAllocator::Free(blas.allocInfo);
+		blas = {};
+	}
+}
+
+// A city split by material has thousands of overlapping instance bounds. Let the
+// driver build a spatial hierarchy across those triangles. Geometry i retains its
+// own primitive IDs and indexes material/opacity tables at instanceCustomIndex + i.
+void KVulkanAccelerationStructure::BatchInstances(const std::vector<BottomASTransformTuple>& sources,
+	std::vector<VkAccelerationStructureInstanceKHR>& instances, bool& update)
+{
+	constexpr size_t minBatch = 128;
+	size_t written = 0, batchIndex = 0;
+	for (size_t first = 0; first < sources.size(); )
+	{
+		size_t end = first + 1;
+		while (end < sources.size() && end - first < 4096 &&
+			sources[end].mask == sources[first].mask && sources[end].transform == sources[first].transform &&
+			instances[end].instanceCustomIndex == instances[first].instanceCustomIndex + (end - first))
+		{
+			++end;
+		}
+		const size_t count = end - first;
+		if (count < minBatch)
+		{
+			for (; first < end; ++first) instances[written++] = instances[first];
+			continue;
+		}
+
+		if (batchIndex == m_Batches.size()) m_Batches.emplace_back();
+		auto& batch = m_Batches[batchIndex++];
+		bool reuse = update && batch.sources.size() == count;
+		for (size_t i = 0; reuse && i < count; ++i)
+		{
+			reuse = batch.sources[i].lock() == sources[first + i].as &&
+				batch.opaque[i] == sources[first + i].opaque;
+		}
+		if (!reuse)
+		{
+			update = false;
+			ReleaseBLAS(batch.blas);
+			std::vector<VkAccelerationStructureGeometryKHR> geometries(count);
+			std::vector<uint32_t> counts(count);
+			batch.sources.resize(count);
+			batch.opaque.resize(count);
+			for (size_t i = 0; i < count; ++i)
+			{
+				const auto& src = sources[first + i];
+				auto* mesh = static_cast<KVulkanAccelerationStructure*>(src.as.get());
+				geometries[i] = mesh->m_Geometry;
+				geometries[i].flags = src.opaque ? VK_GEOMETRY_OPAQUE_BIT_KHR : 0;
+				counts[i] = mesh->m_IndexCount / 3;
+				batch.sources[i] = src.as;
+				batch.opaque[i] = src.opaque;
+			}
+			BuildTriangleBLAS(batch.blas, geometries.data(), counts.data(), static_cast<uint32_t>(count));
+		}
+		auto instance = instances[first];
+		instance.flags &= ~(VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR | VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR);
+		instance.accelerationStructureReference = batch.blas.deviceAddress;
+		instances[written++] = instance;
+		first = end;
+	}
+	if (batchIndex != m_Batches.size()) update = false;
+	for (size_t i = batchIndex; i < m_Batches.size(); ++i) ReleaseBLAS(m_Batches[i].blas);
+	m_Batches.resize(batchIndex);
+	instances.resize(written);
+}
+
 bool KVulkanAccelerationStructure::InitBottomUp(VertexFormat format, IKVertexBufferPtr vertexBuffer, IKIndexBufferPtr indexBuffer, uint32_t indexStart, uint32_t indexCount)
 {
 	if (KVulkanGlobal::supportRaytrace)
@@ -81,32 +177,8 @@ bool KVulkanAccelerationStructure::InitBottomUp(VertexFormat format, IKVertexBuf
 			accelerationStructureGeometry.geometry.triangles.transformData.deviceAddress = 0;
 			accelerationStructureGeometry.geometry.triangles.transformData.hostAddress = nullptr;
 
-			// Get size info
-			VkAccelerationStructureBuildGeometryInfoKHR accelerationStructureBuildGeometryInfo = {};
-			accelerationStructureBuildGeometryInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
-			accelerationStructureBuildGeometryInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-			accelerationStructureBuildGeometryInfo.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR | VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
-			accelerationStructureBuildGeometryInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
-			accelerationStructureBuildGeometryInfo.geometryCount = 1;
-			accelerationStructureBuildGeometryInfo.pGeometries = &accelerationStructureGeometry;
-
-			VkAccelerationStructureBuildSizesInfoKHR accelerationStructureBuildSizesInfo = {};
-			accelerationStructureBuildSizesInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
-
-			KVulkanGlobal::vkGetAccelerationStructureBuildSizesKHR(
-				KVulkanGlobal::device,
-				VK_ACCELERATION_STRUCTURE_BUILD_TYPE_DEVICE_KHR,
-				&accelerationStructureBuildGeometryInfo,
-				&numTriangles,
-				&accelerationStructureBuildSizesInfo);
-
-			KVulkanInitializer::CreateVkAccelerationStructure(VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR, accelerationStructureBuildSizesInfo, m_BottomUpAS);
-			m_BottomUpAS.sizeInfo = accelerationStructureBuildSizesInfo;
-
-			accelerationStructureBuildGeometryInfo.srcAccelerationStructure = VK_NULL_HANDEL;
-			accelerationStructureBuildGeometryInfo.dstAccelerationStructure = m_BottomUpAS.handle;
-
-			KVulkanInitializer::BuildBottomUpVkAccelerationStructure(accelerationStructureBuildGeometryInfo, accelerationStructureBuildSizesInfo, numTriangles);
+			m_Geometry = accelerationStructureGeometry;
+			BuildTriangleBLAS(m_BottomUpAS, &m_Geometry, &numTriangles, 1);
 
 			if (m_DebugName.c_str())
 			{
@@ -291,6 +363,8 @@ bool KVulkanAccelerationStructure::BuildTopDown(const std::vector<BottomASTransf
 			instances.push_back(instance);
 		}
 
+		BatchInstances(bottomASs, instances, update);
+
 		uint32_t oldTLASInstanceHash = m_TLASInstancesHash;
 		m_TLASInstancesHash = ComputeInstanceHash();
 
@@ -454,15 +528,9 @@ bool KVulkanAccelerationStructure::UnInit()
 {
 	if (KVulkanGlobal::supportRaytrace)
 	{
-		if (m_BottomUpAS.handle != VK_NULL_HANDEL)
-		{
-			vkDestroyBuffer(KVulkanGlobal::device, m_BottomUpAS.buffer, nullptr);
-			m_BottomUpAS.buffer = VK_NULL_HANDEL;
-			KVulkanGlobal::vkDestroyAccelerationStructureKHR(KVulkanGlobal::device, m_BottomUpAS.handle, nullptr);
-			m_BottomUpAS.handle = VK_NULL_HANDEL;
-			KVulkanHeapAllocator::Free(m_BottomUpAS.allocInfo);
-		}
-		m_BottomUpAS.deviceAddress = VK_NULL_HANDEL;
+		ReleaseBLAS(m_BottomUpAS);
+		for (auto& batch : m_Batches) ReleaseBLAS(batch.blas);
+		m_Batches.clear();
 
 		if (m_TopDownAS.handle != VK_NULL_HANDEL)
 		{

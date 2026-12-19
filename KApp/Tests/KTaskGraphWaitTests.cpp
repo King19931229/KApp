@@ -1,5 +1,6 @@
 #include "KBase/Interface/Task/IKTaskGraph.h"
 #include "KBase/Interface/Task/IKAsyncTask.h"
+#include "KRender/Internal/KRenderThread.h"
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
@@ -165,6 +166,40 @@ static bool RunMixedDependencyCheck(IKTaskGraphManager& graph)
 	return registered && rejected && waiting && sealed && task->IsCompleted();
 }
 
+static bool RunPrerequisiteListCheck(IKTaskGraphManager& graph)
+{
+	const auto thread = NamedThread::RENDER_THREAD;
+	const auto work = std::make_shared<KEmptyTaskWork>();
+	const auto root = graph.CreateAndHold(work, thread, {});
+	std::vector<IKGraphTaskEventRef> inputs{root};
+	const auto first = graph.CreateAndDispatch(work, thread, inputs);
+	const auto second = graph.CreateAndHold(work, thread, inputs);
+	inputs.clear();
+	const auto last = graph.CreateAndDispatch(work, thread, {first, second});
+	graph.Dispatch(root);
+	graph.ProcessTaskUntilIdle(thread);
+	const bool waiting = first->IsCompleted() && !second->IsCompleted() && !last->IsCompleted();
+	graph.Dispatch(second);
+	graph.ProcessTaskUntilIdle(thread);
+	return waiting && last->IsCompleted();
+}
+
+static bool RunRenderCommandCheck(IKTaskGraphManager& graph)
+{
+	int value = 0;
+	bool ranInline = false;
+	graph.AttachToThread(NamedThread::GAME_THREAD);
+	ENQUEUE_RENDER_COMMAND(MoveOnly)([&value, &ranInline, data = std::make_unique<int>(42)]() mutable
+	{
+		ENQUEUE_RENDER_COMMAND(InlineMoveOnly)([&value, owned = std::move(data)] { value = *owned; });
+		ranInline = value == 42;
+	});
+	const bool queued = value == 0;
+	graph.AttachToThread(NamedThread::RENDER_THREAD);
+	graph.ProcessTaskUntilIdle(NamedThread::RENDER_THREAD);
+	return queued && ranInline;
+}
+
 static bool RunPriorityCheck(IKTaskGraphManager& graph)
 {
 	std::string order;
@@ -179,6 +214,34 @@ static bool RunPriorityCheck(IKTaskGraphManager& graph)
 	submit(NamedThread::HIGH_TASK_PRIORITY, '2');
 	graph.ProcessTaskUntilIdle(NamedThread::RENDER_THREAD);
 	return order == "H2NL";
+}
+
+static bool RunQueueBurstCheck(IKTaskGraphManager& graph)
+{
+	// A second burst reuses nodes and must still grow beyond the cache limit.
+	for (int round = 0; round < 2; ++round)
+	{
+		std::vector<int> expected, actual;
+		for (int i = 0; i < 512; ++i)
+		{
+			auto task = graph.CreateAndDispatch(std::make_shared<KLambdaTaskWork>([&, i] { actual.push_back(i); }),
+				NamedThread::RENDER_THREAD, {});
+			if (i % 17 == 0)
+			{
+				task->Abandon();
+			}
+			else
+			{
+				expected.push_back(i);
+			}
+		}
+		graph.ProcessTaskUntilIdle(NamedThread::RENDER_THREAD);
+		if (actual != expected)
+		{
+			return false;
+		}
+	}
+	return true;
 }
 
 static bool RunBusyGroupCheck(IKTaskGraphManager& graph)
@@ -275,11 +338,14 @@ static bool RunGraphShutdownCheck(IKTaskGraphManager& graph)
 	{
 		bool ran = false;
 		bool rejected = false;
+		KEvent entered, resume;
 		void DoWork() override { ran = true; }
 		void Abandon() override
 		{
 			const auto task = GetTaskGraphManager()->CreateAndDispatch(std::make_shared<KEmptyTaskWork>(), NamedThread::RHI_THREAD, {});
 			rejected = task->IsCompleted();
+			entered.Notify();
+			resume.Wait();
 		}
 	};
 	auto empty = std::make_shared<KEmptyTaskWork>();
@@ -302,11 +368,32 @@ static bool RunGraphShutdownCheck(IKTaskGraphManager& graph)
 	{
 		tail = graph.CreateAndDispatch(empty, NamedThread::RENDER_THREAD, {tail});
 	}
-	graph.UnInit();
+	// The RHI work is done, but its first dependent is still inside Abandon().
+	std::thread shutdown([&] { graph.UnInit(); });
+	resubmit->entered.Wait();
+	KEvent waiting, returned;
+	std::atomic_uint32_t waiters{0};
+	auto wait = [&]
+	{
+		if (++waiters == 2)
+		{
+			waiting.Notify();
+		}
+		rhi->WaitForCompletion();
+		returned.Notify();
+	};
+	std::thread first(wait), second(wait);
+	waiting.Wait();
+	const bool returnedEarly = returned.WaitFor(30);
+	resubmit->resume.Notify();
+	first.join();
+	second.join();
+	shutdown.join();
+	rhi->WaitForCompletion();
 	const auto rejected = graph.CreateAndDispatch(empty, NamedThread::ANY_THREAD, {});
 	const auto rejectedHold = graph.CreateAndHold(empty, NamedThread::ANY_THREAD, {});
 	return worker->IsCompleted() && dependent->IsCompleted() && rhi->IsCompleted() && render->IsCompleted()
-		&& !resubmit->ran && resubmit->rejected
+		&& !returnedEarly && !resubmit->ran && resubmit->rejected
 		&& tail->IsCompleted() && dropped.expired() && held->IsCompleted() && afterHeld->IsCompleted()
 		&& rejected->IsCompleted() && rejectedHold->IsCompleted();
 }
@@ -453,7 +540,8 @@ int main(int argc, char** argv)
 	{
 		success = RunDebugNameCheck(graph) && RunDependencyAndCancellationChecks(graph)
 			&& RunLateDependencyCheck(graph) && RunMixedDependencyCheck(graph)
-			&& RunPriorityCheck(graph) && RunBusyGroupCheck(graph) && RunHoldChecks(graph)
+			&& RunPrerequisiteListCheck(graph) && RunRenderCommandCheck(graph)
+			&& RunQueueBurstCheck(graph) && RunPriorityCheck(graph) && RunBusyGroupCheck(graph) && RunHoldChecks(graph)
 			&& RunNamedThreadCheck(graph) && RunGraphShutdownCheck(graph);
 	}
 	graph.UnInit();

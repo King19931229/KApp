@@ -292,7 +292,7 @@ bool IsMaterialAlphaBlend(uint materialID)
 
 bool RTShouldConfirmGPUSceneCandidate(in rayQueryEXT rq, uint mappingCount, inout uint seed)
 {
-	uint instIdx = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false));
+	uint instIdx = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false)) + uint(rayQueryGetIntersectionGeometryIndexEXT(rq, false));
 	if (instIdx >= mappingCount)
 	{
 		return true;
@@ -374,7 +374,7 @@ bool TraceSecondaryClosestHit(vec3 worldPos, vec3 geometricNormal, vec3 dir, uin
 
 	if (rayQueryGetIntersectionTypeEXT(specRQ, true) == gl_RayQueryCommittedIntersectionTriangleEXT)
 	{
-		outHit.instanceCustomIndex = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(specRQ, true));
+		outHit.instanceCustomIndex = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(specRQ, true)) + uint(rayQueryGetIntersectionGeometryIndexEXT(specRQ, true));
 		outHit.geometryIndex = uint(rayQueryGetIntersectionGeometryIndexEXT(specRQ, true));
 		outHit.primitiveID = uint(rayQueryGetIntersectionPrimitiveIndexEXT(specRQ, true));
 		outHit.flags = RT_INTERSECTION_FLAG_HIT |

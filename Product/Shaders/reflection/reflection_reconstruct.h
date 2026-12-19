@@ -10,7 +10,7 @@ vec2 SpatiotemporalLowDiscrepancy(ivec2 pixel, uint frameNum)
 	// Interleaved Gradient Noise (Jimenez 2014) provides high-frequency blue-like spatial distribution.
 	vec2 p = vec2(pixel);
 	float ign0 = fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
-	float ign1 = fract(52.9829189 * fract(dot(p + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));
+	float ign1 = fract(52.9829189 * fract(dot(vec2(-p.y, p.x) + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));
 
 	// R2 quasirandom golden-ratio temporal offset (repeats cleanly over 64 frames).
 	float f = float(frameNum & 63u);

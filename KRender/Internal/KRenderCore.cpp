@@ -1,4 +1,5 @@
 #include "KRenderCore.h"
+#include "KFrameProfile.h"
 
 #include "Interface/IKRenderWindow.h"
 #include "Interface/IKRenderDevice.h"
@@ -212,6 +213,7 @@ bool KRenderCore::InitController()
 			{
 				FLUSH_INFLIGHT_RENDER_JOB();
 				KRenderGlobal::PipelineManager.Reload();
+				KRenderGlobal::CascadedShadowMap.InvalidateStatic();
 				KRenderGlobal::TemporalAntiAliasing.Reload();
 				KRenderGlobal::HDRPostProcess.OnShadersReloaded();
 				KRenderGlobal::Renderer.InvalidateTemporalHistory();
@@ -480,7 +482,13 @@ void KRenderCore::Update()
 void KRenderCore::Render()
 {
 	auto& commandList = KRenderGlobal::Renderer.GetRHICommandList();
+	const auto waitStart = KFrameProfile::Enabled() ? KFrameProfile::Clock::now() : KFrameProfile::Clock::time_point{};
 	commandList.Flush(RHICommandFlush::FlushRHIThread);
+	if (KFrameProfile::Enabled())
+	{
+		KFrameProfile::Record(KRenderGlobal::CurrentFrameNum, "CPU", "WaitRHI", 0,
+			std::chrono::duration<double, std::milli>(KFrameProfile::Clock::now() - waitStart).count());
+	}
 
 	if (m_bTickShouldEnd)
 	{
@@ -524,11 +532,19 @@ void KRenderCore::Render()
 		m_EditorRenderHeight = editorHeight;
 	}
 
+	const auto profileFrame = KRenderGlobal::CurrentFrameNum;
 	uint32_t completedFrameNum = 0;
-	if (mainSwapChain->WaitForInFlightFrame(completedFrameNum))
+	bool completed;
 	{
+		KFrameProfile::Scope profile("FenceAndDeviceRelease", profileFrame);
+		completed = mainSwapChain->WaitForInFlightFrame(completedFrameNum);
+	}
+	if (completed)
+	{
+		KFrameProfile::Scope profile("RendererRelease", profileFrame);
 		KRenderGlobal::Renderer.ReleaseFrameResources(completedFrameNum);
 	}
+	KFrameProfile::Scope renderProfile("AcquireAndBuild", profileFrame);
 
 	uint32_t chainImageIndex = 0;
 	SwapChainAcquireResult acquireResult = mainSwapChain->AcquireNextImage(chainImageIndex);
@@ -910,14 +926,7 @@ bool KRenderCore::UpdateFrameTime()
 	}
 	else if (IsInRenderThread())
 	{
-		GetTaskGraphManager()->CreateAndDispatch
-		(
-			IKTaskWorkPtr(new KLambdaTaskWork([UpdateWindowFPS]()
-			{
-				UpdateWindowFPS();
-			})),
-			NamedThread::GAME_THREAD, {}
-		);
+		GetTaskGraphManager()->CreateAndDispatch(MakeLambdaTaskWork(std::move(UpdateWindowFPS)), NamedThread::GAME_THREAD, {});
 	}
 
 	return true;

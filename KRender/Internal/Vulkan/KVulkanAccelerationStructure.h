@@ -54,7 +54,17 @@ protected:
 	uint32_t m_IndexCount;
 	bool m_Index16Bit;
 
+	VkAccelerationStructureGeometryKHR m_Geometry{};
+	struct GeometryBatch
+	{
+		KVulkanInitializer::AccelerationStructureHandle blas;
+		std::vector<std::weak_ptr<IKAccelerationStructure>> sources;
+		std::vector<bool> opaque;
+	};
+	std::vector<GeometryBatch> m_Batches;
 	uint32_t m_TLASInstancesHash;
+	void BatchInstances(const std::vector<BottomASTransformTuple>& sources,
+		std::vector<VkAccelerationStructureInstanceKHR>& instances, bool& update);
 
 	uint32_t ComputeInstanceHash() const;
 	bool BuildTopDown(const std::vector<BottomASTransformTuple>& bottomASs, bool update);

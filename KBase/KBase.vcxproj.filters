@@ -316,6 +316,9 @@
     <ClInclude Include="Internal\Task\KTaskGraphQueue.h">
       <Filter>Internal\Task</Filter>
     </ClInclude>
+    <ClInclude Include="Internal\Task\KTaskNodeCache.h">
+      <Filter>Internal\Task</Filter>
+    </ClInclude>
     <ClInclude Include="Interface\Task\IKRunable.h" />
     <ClInclude Include="Internal\Task\KTaskGraphManager.h">
       <Filter>Internal\Task</Filter>

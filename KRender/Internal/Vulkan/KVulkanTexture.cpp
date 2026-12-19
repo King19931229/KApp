@@ -18,7 +18,7 @@ KVulkanTexture::KVulkanTexture()
 
 KVulkanTexture::~KVulkanTexture()
 {
-	ASSERT_RESULT(!m_DeviceLoadTask.Get() || m_DeviceLoadTask->IsCompleted());
+	ASSERT_RESULT(!m_DeviceLoadTask || m_DeviceLoadTask->IsCompleted());
 	ASSERT_RESULT(!m_bDeviceInit);
 }
 
@@ -35,7 +35,7 @@ void KVulkanTexture::ReleaseDevice()
 		{
 			m_DeviceLoadTask->Abandon();
 		}
-		m_DeviceLoadTask.Release();
+		m_DeviceLoadTask.reset();
 	}
 	if (m_bDeviceInit)
 	{
@@ -218,7 +218,7 @@ bool KVulkanTexture::InitDevice(bool async)
 	if (async)
 	{
 		m_DeviceLoadTask = GetTaskGraphManager()->CreateAndDispatch(
-			IKTaskWorkPtr(new KLambdaTaskWork(loadImpl, "Upload texture")), NamedThread::RENDER_THREAD, { m_MemoryLoadTask }, m_Path.c_str());
+			MakeLambdaTaskWork(std::move(loadImpl), "Upload texture"), NamedThread::RENDER_THREAD, { m_MemoryLoadTask }, m_Path.c_str());
 		return true;
 	}
 	else

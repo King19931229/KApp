@@ -1,6 +1,7 @@
 #pragma once
 #include "KBase/Interface/Task/IKTaskWork.h"
-#include "KBase/Publish/KReferenceHolder.h"
+#include <cstdint>
+#include <memory>
 
 struct IKTaskThreadPoolWork
 {
@@ -10,7 +11,7 @@ struct IKTaskThreadPoolWork
 };
 
 struct IKAsyncTask;
-typedef KReferenceHolder<IKAsyncTask*, true> IKAsyncTaskRef;
+using IKAsyncTaskRef = std::shared_ptr<IKAsyncTask>;
 
 struct IKTaskThreadPool
 {
@@ -46,5 +47,5 @@ extern IKAsyncTaskManager* GetAsyncTaskManager();
 inline void ParallelFor(std::function<void(uint32_t)> body, uint32_t num)
 {
 	IKAsyncTaskManager* taskManager = GetAsyncTaskManager();
-	taskManager->ParallelFor(body, num);
+	taskManager->ParallelFor(std::move(body), num);
 }

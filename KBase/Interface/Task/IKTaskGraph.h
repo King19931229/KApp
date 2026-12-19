@@ -2,12 +2,12 @@
 #include "KBase/Publish/KEvent.h"
 #include "KBase/Publish/KSemaphore.h"
 #include "KBase/Interface/Task/IKTaskWork.h"
-#include "KBase/Publish/KReferenceHolder.h"
+#include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <vector>
 
 #define KTASK_GRAPH_DEBUG_PRINT_LEVEL 0
-#define KTASK_GRAPH_DEBUG_UNIQUE 0
 
 enum TaskThreadPriority
 {
@@ -82,7 +82,7 @@ typedef std::shared_ptr<IKTaskGraphWork> IKTaskGraphWorkPtr;
 
 struct IKGraphTask;
 
-typedef KReferenceHolder<IKGraphTask*, true, KTASK_GRAPH_DEBUG_UNIQUE> IKGraphTaskRef;
+using IKGraphTaskRef = std::shared_ptr<IKGraphTask>;
 
 struct IKGraphTask
 {
@@ -93,7 +93,7 @@ struct IKGraphTask
 };
 
 struct IKGraphTaskEvent;
-typedef KReferenceHolder<IKGraphTaskEvent*, true, KTASK_GRAPH_DEBUG_UNIQUE> IKGraphTaskEventRef;
+using IKGraphTaskEventRef = std::shared_ptr<IKGraphTaskEvent>;
 
 struct IKGraphTaskEvent
 {
@@ -124,8 +124,12 @@ struct IKTaskGraphManager
 	virtual void UnInit() = 0;
 	virtual IKGraphTaskEventRef CreateAndDispatch(IKTaskWorkPtr work, NamedThread::Type thread,
 		const std::vector<IKGraphTaskEventRef>& prerequisites, const char* debugResource = nullptr) = 0;
+	virtual IKGraphTaskEventRef CreateAndDispatch(IKTaskWorkPtr work, NamedThread::Type thread,
+		std::initializer_list<IKGraphTaskEventRef> prerequisites, const char* debugResource = nullptr) = 0;
 	virtual IKGraphTaskEventRef CreateAndHold(IKTaskWorkPtr work, NamedThread::Type thread,
 		const std::vector<IKGraphTaskEventRef>& prerequisites, const char* debugResource = nullptr) = 0;
+	virtual IKGraphTaskEventRef CreateAndHold(IKTaskWorkPtr work, NamedThread::Type thread,
+		std::initializer_list<IKGraphTaskEventRef> prerequisites, const char* debugResource = nullptr) = 0;
 	virtual void Dispatch(IKGraphTaskEventRef taskEvent) = 0;
 	virtual void AddTask(IKGraphTaskRef task, NamedThread::Type thread) = 0;
 	virtual void AttachToThread(NamedThread::Type thread) = 0;

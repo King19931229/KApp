@@ -191,6 +191,14 @@ void KRayTraceScene::BuildBottomASListAndMappings(std::vector<IKAccelerationStru
 		m_OrderedHandles.push_back(pair.first);
 	}
 	std::sort(m_OrderedHandles.begin(), m_OrderedHandles.end());
+	// Keep visibility masks contiguous before assigning the shared shader table indices.
+	if (m_OrderedHandles.size() >= 128)
+	{
+		std::stable_sort(m_OrderedHandles.begin(), m_OrderedHandles.end(), [this](uint32_t a, uint32_t b)
+		{
+			return m_BottomASMap.at(a).tuple.mask < m_BottomASMap.at(b).tuple.mask;
+		});
+	}
 
 	ASSERT_RESULT(m_OrderedHandles.size() < (1u << 24));
 

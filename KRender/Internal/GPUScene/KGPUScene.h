@@ -235,8 +235,16 @@ protected:
 	std::vector<KGPUSceneMaterialRecord> m_MaterialRecords;
 	uint64_t m_MegaBufferRebuilds = 0;
 	uint64_t m_SnapshotRevision = 0;
+	uint64_t m_ShadowRevision = 0;
+	bool m_CacheableShadowMaterials = false;
+	glm::mat4 m_ShadowLODView = glm::mat4(1);
+	glm::vec2 m_ShadowLODProjection = glm::vec2(0);
+	int32_t m_ShadowForcedLOD = -1;
+	bool m_ShadowOrtho = false;
+	bool m_ShadowMainView = false;
 	uint64_t m_LastUploadedMaterialRevision = UINT64_MAX;
 	bool m_MaterialParamsDirty = true;
+	std::shared_ptr<const std::vector<KGPUSceneInstance>> m_UploadSnapshot;
 	bool m_InstancesDirty = true;
 	bool m_HasBasePassDrawArgs = false;
 
@@ -395,6 +403,11 @@ public:
 	bool FindInstance(IKEntity* entity, size_t subMeshSlot, InstanceLookup& outLookup) const;
 	bool FindInstanceBySubMesh(IKEntity* entity, const KSubMeshPtr& subMesh, InstanceLookup& outLookup) const;
 	KGPUSceneComputeView GetComputeResourceView() const;
+	bool GetShadowRevision(uint64_t& revision) const
+	{
+		revision = m_ShadowRevision;
+		return m_CacheableShadowMaterials && m_DataDirtyBits == 0 && !m_Instances.empty();
+	}
 	uint64_t GetSnapshotRevision() const { return m_SnapshotRevision; }
 	bool IsActiveForScene(const IKRenderScene* scene) const;
 	bool IsInstanceDataReadyForCurrentFrame() const;

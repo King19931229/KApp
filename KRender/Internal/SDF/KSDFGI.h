@@ -21,9 +21,10 @@ struct KSDFGIUniformGPU
 	glm::vec4 denoiseConfig;      // x = temporalAlpha, y = historyMaxFrames, z = atrousNormalSigma, w = atrousDepthSigma
 	glm::vec4 sunDirAndRadAlpha;  // xyz = sunDirToLight, w = radianceTemporalAlpha
 	glm::uvec4 debugAndSlice;     // x = debugView, y = sliceLevel, z = sliceAxis, w = historyValid
-	glm::vec4 slicePosAndMaxDist; // x = slicePos, y = maxTraceDist, z = reserved, w = reserved
+	glm::vec4 slicePosAndMaxDist; // x = slicePos, y = maxTraceDist, z = diffuse IBL bounce weight, w = reserved
+	glm::vec4 floodCenter;
 };
-static_assert(sizeof(KSDFGIUniformGPU) == 496, "KSDFGIUniformGPU must match GLSL SDFGIUniformUBO");
+static_assert(sizeof(KSDFGIUniformGPU) == 512, "KSDFGIUniformGPU must match GLSL SDFGIUniformUBO");
 
 class KSDFGI
 {
@@ -80,6 +81,15 @@ public:
 	uint32_t& GetAtrousPasses() { return m_AtrousPasses; }
 	float& GetNormalBiasVoxels() { return m_NormalBiasVoxels; }
 	float& GetGIIntensity() { return m_GIIntensity; }
+	bool GetBounceDiffuseIBL() const { return m_BounceDiffuseIBL; }
+	void SetBounceDiffuseIBL(bool enabled)
+	{
+		if (enabled != m_BounceDiffuseIBL)
+		{
+			m_BounceDiffuseIBL = enabled;
+			RequestFullRadianceClear();
+		}
+	}
 	float& GetSkyIntensity() { return m_SkyIntensity; }
 	float& GetRadianceTemporalAlpha() { return m_RadianceTemporalAlpha; }
 	float& GetTemporalAlpha() { return m_TemporalAlpha; }
@@ -132,6 +142,7 @@ private:
 	// Compute pipelines (pre-bound ping-pong slots -> zero per-frame descriptor rebuilds)
 	IKComputePipelinePtr m_InvalidatePipeline;
 	IKComputePipelinePtr m_ResetArgsPipeline;
+	std::array<IKComputePipelinePtr, 2> m_TraceBoundsPipelines;
 	IKComputePipelinePtr m_InjectPipeline;
 	IKComputePipelinePtr m_ResolvePipeline;
 	std::array<std::array<IKComputePipelinePtr, 2>, 2> m_TracePipelines; // [sdfSlot][currND]
@@ -179,6 +190,7 @@ private:
 	uint32_t m_AtrousPasses = 3u;
 	float m_NormalBiasVoxels = 1.25f;
 	float m_GIIntensity = 1.0f;
+	bool m_BounceDiffuseIBL = true;
 	// Deferred lighting already applies Sky IBL (IBL_FACTOR * kD * diffuseIrradiance * albedo);
 	// default skyIntensity = 0.0 avoids double-counting sky and keeps MeshSDF vs GBufferFlood aligned.
 	float m_SkyIntensity = 0.0f;

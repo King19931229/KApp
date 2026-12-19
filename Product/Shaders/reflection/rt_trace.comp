@@ -109,7 +109,7 @@ void main()
 	if (rayQueryGetIntersectionTypeEXT(rq, true) == gl_RayQueryCommittedIntersectionTriangleEXT)
 	{
 		RTIntersection hit;
-		hit.instanceCustomIndex = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true));
+		hit.instanceCustomIndex = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, true)) + uint(rayQueryGetIntersectionGeometryIndexEXT(rq, true));
 		hit.geometryIndex = uint(rayQueryGetIntersectionGeometryIndexEXT(rq, true));
 		hit.primitiveID = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, true));
 		hit.flags = RT_INTERSECTION_FLAG_HIT |

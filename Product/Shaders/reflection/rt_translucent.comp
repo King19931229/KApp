@@ -106,7 +106,7 @@ ivec2 ResolveMaterialPrimaryTextureSize(uint materialID)
 
 bool RTShouldConfirmShadowCandidate(in rayQueryEXT rq, uint mappingCount, inout uint seed)
 {
-	uint instIdx = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false));
+	uint instIdx = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false)) + uint(rayQueryGetIntersectionGeometryIndexEXT(rq, false));
 	if (instIdx >= mappingCount)
 	{
 		return true;
@@ -284,7 +284,7 @@ void main()
 
 		TranslucentHit h;
 		h.t = candT;
-		h.instanceCustomIndex = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false));
+		h.instanceCustomIndex = uint(rayQueryGetIntersectionInstanceCustomIndexEXT(rq, false)) + uint(rayQueryGetIntersectionGeometryIndexEXT(rq, false));
 		h.geometryIndex = uint(rayQueryGetIntersectionGeometryIndexEXT(rq, false));
 		h.primitiveID = uint(rayQueryGetIntersectionPrimitiveIndexEXT(rq, false));
 		h.barycentrics = rayQueryGetIntersectionBarycentricsEXT(rq, false);

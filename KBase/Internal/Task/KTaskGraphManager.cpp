@@ -63,21 +63,13 @@ void KTaskGraphManager::UnInit()
 	m_TaskThread.clear();
 }
 
-IKGraphTaskEventRef KTaskGraphManager::CreateAndDispatch(IKTaskWorkPtr work, NamedThread::Type thread,
-	const std::vector<IKGraphTaskEventRef>& prerequisites, const char* debugResource)
+IKGraphTaskEventRef KTaskGraphManager::CreateTask(const IKTaskWorkPtr& work, NamedThread::Type thread,
+	const IKGraphTaskEventRef* prerequisites, size_t count, bool hold, const char* debugResource)
 {
-	IKGraphTaskEventRef task(new KGraphTaskEvent(thread, work ? work->GetDebugInfo() : nullptr));
-	KGraphTaskEvent::Setup(task, work, prerequisites, m_WorkersPerGroup != 0, debugResource);
-	return task;
-}
-
-IKGraphTaskEventRef KTaskGraphManager::CreateAndHold(IKTaskWorkPtr work, NamedThread::Type thread,
-	const std::vector<IKGraphTaskEventRef>& prerequisites, const char* debugResource)
-{
-	IKGraphTaskEventRef task(new KGraphTaskEvent(thread, work ? work->GetDebugInfo() : nullptr, this));
+	IKGraphTaskEventRef task = std::make_shared<KGraphTaskEvent>(thread, work ? work->GetDebugInfo() : nullptr, hold ? this : nullptr);
 	const bool accepting = m_WorkersPerGroup != 0;
-	KGraphTaskEvent::Setup(task, work, prerequisites, accepting, debugResource);
-	if (!accepting)
+	KGraphTaskEvent::Setup(task, work, prerequisites, count, accepting, debugResource);
+	if (!hold || !accepting)
 	{
 		return task;
 	}
@@ -85,7 +77,7 @@ IKGraphTaskEventRef KTaskGraphManager::CreateAndHold(IKTaskWorkPtr work, NamedTh
 		std::lock_guard<std::mutex> lock(m_HoldLock);
 		if (m_WorkersPerGroup != 0)
 		{
-			m_HeldTasks.emplace(task.Get(), task);
+			m_HeldTasks.emplace(task.get(), task);
 			return task;
 		}
 	}
@@ -101,9 +93,9 @@ bool KTaskGraphManager::ReleaseHold(IKGraphTaskEvent* task)
 
 void KTaskGraphManager::Dispatch(IKGraphTaskEventRef taskEvent)
 {
-	if (ReleaseHold(taskEvent.Get()))
+	if (ReleaseHold(taskEvent.get()))
 	{
-		static_cast<KGraphTaskEvent*>(taskEvent.Get())->Dispatch();
+		static_cast<KGraphTaskEvent*>(taskEvent.get())->Dispatch();
 	}
 }
 

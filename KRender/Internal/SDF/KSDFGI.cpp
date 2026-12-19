@@ -35,6 +35,27 @@ namespace
 		glm::vec4 sigmas;
 	};
 	static_assert(sizeof(SDFGIAtrousParamsGPU) == 32, "SDFGIAtrousParamsGPU mismatch");
+
+	bool InitTraceBounds(IKComputePipelinePtr& pipeline, const KShaderCompileEnvironment& env,
+		const std::vector<IKFrameBufferPtr>& volumes, const std::vector<IKSamplerPtr>& samplers,
+		IKUniformBufferPtr query, IKUniformBufferPtr grid, IKStorageBufferPtr args)
+	{
+		SAFE_UNINIT(pipeline);
+		if (!KRenderGlobal::RenderDevice->CreateComputePipeline(pipeline))
+		{
+			return false;
+		}
+		pipeline->BindSamplers(0, volumes, samplers, false);
+		pipeline->BindUniformBuffer(1, query);
+		pipeline->BindUniformBuffer(2, grid);
+		pipeline->BindStorageBuffer(3, args, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, false);
+		if (!pipeline->Init("sdf/sdfgi_trace_bounds.comp", env, false))
+		{
+			SAFE_UNINIT(pipeline);
+			return false;
+		}
+		return true;
+	}
 }
 
 KSDFGI::KSDFGI() = default;
@@ -122,7 +143,8 @@ bool KSDFGI::Init(KGlobalSDFClipmap* sdfClipmap, uint32_t width, uint32_t height
 	}
 	m_ActiveVoxelListBuffer->SetDebugName("SDFGI_ActiveVoxelList");
 
-	std::array<glm::uvec4, KClipmapGrid::MAX_LEVELS> initArgs{};
+	// Indirect arguments followed by per-level min/max bounds for the trace pass.
+	std::array<glm::uvec4, 3 * KClipmapGrid::MAX_LEVELS> initArgs{};
 	for (auto& a : initArgs) a = glm::uvec4(0u, 1u, 1u, 0u);
 	if (!KRenderGlobal::RenderDevice->CreateStorageBuffer(m_ResolveDispatchArgsBuffer) ||
 		!m_ResolveDispatchArgsBuffer->InitMemory(sizeof(initArgs), initArgs.data()) ||
@@ -193,6 +215,8 @@ bool KSDFGI::Init(KGlobalSDFClipmap* sdfClipmap, uint32_t width, uint32_t height
 	m_InjectPipeline->BindStorageBuffer(8, m_AccumBuffer, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, false);
 	m_InjectPipeline->BindStorageBuffer(9, m_ActiveVoxelListBuffer, COMPUTE_RESOURCE_OUT, false);
 	m_InjectPipeline->BindStorageBuffer(10, m_ResolveDispatchArgsBuffer, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, false);
+	m_InjectPipeline->BindSampler(11, KRenderGlobal::CubeMap.GetDiffuseIrradiance()->GetFrameBuffer(),
+		KRenderGlobal::CubeMap.GetDiffuseIrradianceSampler(), false);
 
 	// 3. Resolve pipeline (indirect over active voxels only)
 	m_ResolvePipeline->BindStorageBuffer(0, m_AccumBuffer, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, false);
@@ -204,8 +228,16 @@ bool KSDFGI::Init(KGlobalSDFClipmap* sdfClipmap, uint32_t width, uint32_t height
 	// 4. Trace pipelines (ping-pong NormalDepth[0/1], static SDF slot 0; slot 1 lazily created when Flood activates)
 	std::vector<IKFrameBufferPtr> sdfVolumes = m_SDFClipmap->GetSDFVolumesSlot(0u);
 	std::vector<IKSamplerPtr> sdfSamplers(m_LevelCount, m_SDFClipmap->GetVolumeSampler());
+	if (!InitTraceBounds(m_TraceBoundsPipelines[0], env, sdfVolumes, sdfSamplers,
+		m_SDFClipmap->GetQueryUniformBuffer(), m_UniformBuffer, m_ResolveDispatchArgsBuffer))
+	{
+		UnInit();
+		return false;
+	}
+
 	for (uint32_t i = 0; i < 2; ++i)
 	{
+		m_TracePipelines[0][i]->BindStorageBuffer(9, m_ResolveDispatchArgsBuffer, COMPUTE_RESOURCE_IN, false);
 		m_TracePipelines[0][i]->BindSamplers(0, sdfVolumes, sdfSamplers, false);
 		m_TracePipelines[0][i]->BindUniformBuffer(1, m_SDFClipmap->GetQueryUniformBuffer());
 		m_TracePipelines[0][i]->BindSamplers(2, radImages, radSamplers, false);
@@ -290,7 +322,11 @@ bool KSDFGI::Init(KGlobalSDFClipmap* sdfClipmap, uint32_t width, uint32_t height
 	m_BoundSDFResourceRevision = m_SDFClipmap->GetSDFResourceRevision();
 	if (m_SDFClipmap->HasFloodResources())
 	{
-		EnsureTraceSlot1Pipelines();
+		if (!EnsureTraceSlot1Pipelines())
+		{
+			UnInit();
+			return false;
+		}
 	}
 
 	m_NeedFullRadianceClear = true;
@@ -336,6 +372,12 @@ bool KSDFGI::EnsureTraceSlot1Pipelines()
 	IKFrameBufferPtr rawFB = m_RawTraceTarget->GetFrameBuffer();
 	IKSamplerPtr gbClosest = KRenderGlobal::GBuffer.GetClosestSampler();
 
+	if (!InitTraceBounds(m_TraceBoundsPipelines[1], env, sdfSlot1, sdfSamplers,
+		m_SDFClipmap->GetQueryUniformBuffer(), m_UniformBuffer, m_ResolveDispatchArgsBuffer))
+	{
+		return false;
+	}
+
 	for (uint32_t curr = 0; curr < 2; ++curr)
 	{
 		SAFE_UNINIT(m_TracePipelines[1][curr]);
@@ -343,6 +385,7 @@ bool KSDFGI::EnsureTraceSlot1Pipelines()
 		{
 			return false;
 		}
+		m_TracePipelines[1][curr]->BindStorageBuffer(9, m_ResolveDispatchArgsBuffer, COMPUTE_RESOURCE_IN, false);
 		m_TracePipelines[1][curr]->BindSamplers(0, sdfSlot1, sdfSamplers, false);
 		m_TracePipelines[1][curr]->BindUniformBuffer(1, m_SDFClipmap->GetQueryUniformBuffer());
 		m_TracePipelines[1][curr]->BindSamplers(2, radImages, radSamplers, false);
@@ -372,6 +415,7 @@ void KSDFGI::UnInit()
 
 	SAFE_UNINIT(m_InvalidatePipeline);
 	SAFE_UNINIT(m_ResetArgsPipeline);
+	for (auto& bounds : m_TraceBoundsPipelines) SAFE_UNINIT(bounds);
 	SAFE_UNINIT(m_InjectPipeline);
 	SAFE_UNINIT(m_ResolvePipeline);
 	for (uint32_t i = 0; i < 2; ++i)
@@ -644,6 +688,7 @@ void KSDFGI::UpdateUniformBuffer(KRHICommandList& commandList, const glm::vec3& 
 		ubo.levelMaxAndExtent[i] = glm::vec4(lvl.GetWorldMax(), lvl.GetWorldExtent());
 		ubo.logicalMinAndDim[i] = glm::ivec4(lvl.logicalBounds.min, static_cast<int32_t>(lvl.dimension));
 	}
+	ubo.floodCenter = glm::vec4(m_SDFClipmap->GetFloodCenter(), 0.0f);
 	ubo.gridAndFrame = glm::uvec4(m_Dimension, m_LevelCount, m_FrameIndex, std::max(8u, m_MaxTraceSteps));
 	ubo.screenAndHalfSize = glm::uvec4(m_FullWidth, m_FullHeight, m_HalfWidth, m_HalfHeight);
 	ubo.traceConfig = glm::vec4(
@@ -665,7 +710,7 @@ void KSDFGI::UpdateUniformBuffer(KRHICommandList& commandList, const glm::vec3& 
 	ubo.slicePosAndMaxDist = glm::vec4(
 		std::max(0.0f, std::min(1.0f, m_SlicePosition)),
 		maxTraceDist,
-		0.0f,
+		m_BounceDiffuseIBL ? 1.0f : 0.0f,
 		0.0f);
 
 	commandList.UpdateUniformBuffer(m_UniformBuffer, &ubo, 0, sizeof(ubo));
@@ -738,10 +783,10 @@ void KSDFGI::Execute(KRHICommandList& commandList, const KCamera* camera, uint64
 
 	// Lazily initialize slot-1 Trace pipelines once when GBufferFlood allocates its Pong volumes.
 	if (m_SDFClipmap->HasFloodResources() &&
-		(!m_TracePipelines[1][0] || m_BoundSDFResourceRevision != m_SDFClipmap->GetSDFResourceRevision()))
+		(!m_TraceBoundsPipelines[1] || !m_TracePipelines[1][0] || m_BoundSDFResourceRevision != m_SDFClipmap->GetSDFResourceRevision()))
 	{
 		commandList.Flush(RHICommandFlush::FlushRHIThread);
-		EnsureTraceSlot1Pipelines();
+		if (!EnsureTraceSlot1Pipelines()) return;
 	}
 
 	// If SDFGI was disabled/skipped for one or more frames, invalidate temporal history.
@@ -881,6 +926,12 @@ void KSDFGI::Execute(KRHICommandList& commandList, const KCamera* camera, uint64
 	{
 		commandList.BeginDebugMarker("SDFGI_Trace", glm::vec4(0.25f, 0.85f, 0.45f, 1.0f));
 		const uint32_t sdfSlot = (m_SDFClipmap->GetActiveSDFSlot() == 1u && m_TracePipelines[1][currSlot]) ? 1u : 0u;
+		if (m_SkyIntensity <= 0.0f)
+		{
+			const uint32_t groups = KMath::DivideAndRoundUp(m_Dimension, 8u);
+			commandList.Execute(m_TraceBoundsPipelines[sdfSlot], groups, groups, groups * m_LevelCount);
+			commandList.PipelineMemoryBarrier(PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_COMPUTE_SHADER);
+		}
 		commandList.Execute(m_TracePipelines[sdfSlot][currSlot], halfGX, halfGY, 1u);
 		commandList.PipelineMemoryBarrier(PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_COMPUTE_SHADER);
 		commandList.EndDebugMarker();

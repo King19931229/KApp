@@ -78,6 +78,7 @@ public:
 
 	void DrawFinalResult(IKRenderPassPtr renderPass, KRHICommandList& commandList);
 
+	inline IKPipelinePtr GetFinalDrawPipeline() const { return m_DrawFinalPipeline; }
 	inline IKRenderTargetPtr GetFinal() { return m_FinalTarget; }
 
 	inline DeferredRenderDebug GetDebugOption() const { return m_DebugOption; }

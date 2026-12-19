@@ -28,6 +28,7 @@ const int TILE_WIDTH = TAA_GROUP_X + 2 * TAA_TILE_HALO;
 const int TILE_HEIGHT = TAA_GROUP_Y + 2 * TAA_TILE_HALO;
 const int TILE_PIXELS = TILE_WIDTH * TILE_HEIGHT;
 shared vec4 tileColor[TILE_PIXELS]; // Safe RGB, finite input flag.
+shared vec3 tileClipColor[TILE_PIXELS];
 shared vec4 tileMotion[TILE_PIXELS];
 shared vec2 tileSurface[TILE_PIXELS]; // View depth, reactive coverage.
 
@@ -61,6 +62,7 @@ void LoadCurrentTile()
 		vec4 motion = texelFetch(Motion, p, 0);
 		float d = texelFetch(SceneDepth, p, 0).r;
 		tileColor[index] = vec4(TaaSafeColor(color), TaaFinite(color) ? 1.0 : 0.0);
+		tileClipColor[index] = TaaRGBToYCoCg(TaaTonemap(tileColor[index].rgb));
 		tileMotion[index] = motion;
 		tileSurface[index] = vec2(ReconstructViewDepth(p, d, motion.w), texelFetch(Reactive, p, 0).r);
 	}
@@ -158,17 +160,26 @@ void main()
 	}
 
 	float depthGradient = 0.0;
+	bool silhouette = false;
+	float otherDepth = -1.0;
 	bool hardReactive = reactive >= 0.99;
 	bool needsDepthGradient = params.resolve.z > 0.5 && finiteInput && !hardReactive && !sky && motion.w > 1.5;
 	// Foreground motion dilation never substitutes a different surface's depth/validity.
 	for (int y = -1; y <= 1; ++y)
 	for (int x = -1; x <= 1; ++x)
 	{
-		ivec2 p = ClampPixel(representative + ivec2(x, y));
+		// The tile loader already clamps the two-texel halo.
+		ivec2 p = representative + ivec2(x, y);
 		if (needsDepthGradient)
 		{
 			float d = CurrentViewDepth(p);
 			vec4 neighborMotion = CurrentMotion(p);
+			if (!SameSurface(d, representativeDepth) && d > 0.0 && neighborMotion.w > 1.5 &&
+				length((neighborMotion.xy - motion.xy) * vec2(size)) < 0.5)
+			{
+				silhouette = true;
+				otherDepth = ExpectedDepth(neighborMotion);
+			}
 			if (SameSurface(d, representativeDepth) && neighborMotion.w > 1.5)
 				depthGradient = max(depthGradient, abs(ExpectedDepth(neighborMotion) - ExpectedDepth(motion)));
 		}
@@ -240,6 +251,10 @@ void main()
 			previousReactive = previousReactive || color.a <= 0.0;
 			bool valid = TaaFinite(d) && TaaFinite(color) && color.a > 0.0 &&
 				(sky ? d < 0.0 : (d > 0.0 && abs(d - expectedDepth) <= tolerance));
+			// Subpixel coverage can alternate between two layers moving together.
+			if (!valid && silhouette && reactive == 0.0 && color.a > 0.0 && TaaFinite(color) &&
+				SameSurface(d, otherDepth) && length(unjitteredMotion * vec2(size)) < 0.75)
+				valid = true;
 			if (!valid) continue;
 			float weight = (x == 0 ? 1.0 - f.x : f.x) * (y == 0 ? 1.0 - f.y : f.y);
 			history += weight * color.rgb;
@@ -259,8 +274,7 @@ void main()
 		for (int y = -1; y <= 1; ++y)
 		for (int x = -1; x <= 1; ++x)
 		{
-			ivec2 p = ClampPixel(pixel + ivec2(x, y));
-			vec3 color = TaaRGBToYCoCg(TaaTonemap(CurrentColor(p).rgb));
+			vec3 color = tileClipColor[TileIndex(pixel + ivec2(x, y))];
 			mean += color;
 			squareMean += color * color;
 			minimum = min(minimum, color);
@@ -287,6 +301,53 @@ void main()
 			currentWeight = max(currentWeight, reactive * mix(0.25, 0.85, motionFactor));
 		}
 		vec3 currentTM = TaaTonemap(current);
+		// A thin highlight can vanish from the clipping box for one jitter
+		// phase. Find the tangent of the edge in the existing shared tile.
+		float contrast = maximum.x - minimum.x;
+		if (!sky && reactive == 0.0 && !previousReactive && (silhouette || contrast > 0.008))
+		{
+			float center = tileClipColor[TileIndex(pixel)].x;
+			vec2 variation = vec2(0.0);
+			for (int side = -1; side <= 1; side += 2)
+			{
+				variation.x += abs(tileClipColor[TileIndex(pixel + ivec2(side, 0))].x - center);
+				variation.y += abs(tileClipColor[TileIndex(pixel + ivec2(0, side))].x - center);
+			}
+			float edge = smoothstep(0.008, 0.04, contrast);
+			float coherence = abs(variation.x - variation.y) / max(variation.x + variation.y, 1e-5);
+			ivec2 along = variation.x < variation.y ? ivec2(1, 0) : ivec2(0, 1);
+			// Filter parallel to the ridge. Keep the normal profile and reject
+			// taps on the background, invalid motion or transparent surfaces.
+			vec3 delta = vec3(0.0);
+			for (int side = -1; side <= 1; side += 2)
+			{
+				ivec2 q = pixel + side * along;
+				if (SameSurface(CurrentViewDepth(q), CurrentViewDepth(pixel)) &&
+					CurrentMotion(q).w > 1.5 && CurrentReactive(q) == 0.0)
+					delta += CurrentColor(q).rgb - centerColor.rgb;
+			}
+			currentTM = TaaTonemap(current + 0.28 * edge * coherence * delta *
+				(max(fraction.x, 1.0 - fraction.x) * max(fraction.y, 1.0 - fraction.y)));
+			// Relax clipping only for slow, depth-validated, mature history.
+			float trust = (silhouette ? 1.0 : edge) * smoothstep(0.1, 0.75, acceptedWeight) *
+				(1.0 - smoothstep(1.25, 4.0, motionPixels)) * smoothstep(1.0, 5.0, historyCount);
+			// Allow fast camera motion along a thin, tracked highlight when
+			// both sides agree on motion and the entire history footprint is valid.
+			if (motionPixels > 1.25 && acceptedWeight > 0.99 && historyCount >= 4.0)
+			{
+				vec4 left = CurrentMotion(pixel - along);
+				vec4 right = CurrentMotion(pixel + along);
+				vec2 disagreement = max(abs(left.xy - motion.xy), abs(right.xy - motion.xy));
+				float tracked = 1.0 - smoothstep(0.15, 0.55, length(disagreement * vec2(size)));
+				float ridge = edge * coherence * tracked * (1.0 - smoothstep(5.0, 10.0, motionPixels));
+				if (min(left.w, right.w) > 1.5 && SameSurface(CurrentViewDepth(pixel), representativeDepth))
+				{
+					trust = max(trust, 0.85 * ridge);
+					currentWeight = mix(currentWeight, max(params.resolve.y, 1.0 / (historyCount + 1.0)), ridge);
+				}
+			}
+			clippedTM += trust * 0.95 * clamp(historyTM - clippedTM, vec3(-0.12), vec3(0.12));
+		}
 		vec3 resolvedTM = mix(clippedTM, currentTM, clamp(currentWeight, 0.0, 1.0));
 		current = TaaInvTonemap(resolvedTM);
 	}

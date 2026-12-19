@@ -80,6 +80,7 @@
     <ClInclude Include="Internal\Task\KTaskGraphExecute.h" />
     <ClInclude Include="Internal\Task\KTaskGraphManager.h" />
     <ClInclude Include="Internal\Task\KTaskGraphQueue.h" />
+    <ClInclude Include="Internal\Task\KTaskNodeCache.h" />
     <ClInclude Include="Internal\Task\KTaskThreadPool.h" />
     <ClInclude Include="Internal\XML\KXMLAttribute.h" />
     <ClInclude Include="Internal\XML\KXMLDeclaration.h" />

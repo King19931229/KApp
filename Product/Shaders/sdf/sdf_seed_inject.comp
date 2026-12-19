@@ -1,3 +1,6 @@
+#if SDF_SEED_SUBGROUP
+#include "wave.h"
+#endif
 #include "sdf/sdf_common.h"
 
 #ifndef SDF_CLIPMAP_LEVEL_COUNT
@@ -24,12 +27,6 @@ layout(std140, binding = 3) uniform SDFFloodGridUBO
 } floodGrid;
 
 layout(binding = 4, r32ui) uniform coherent uimage3D SeedVolumes[SDF_CLIPMAP_LEVEL_COUNT];
-
-// Workgroup-local coalescing eliminates L2 global atomic contention on coarse levels and close-up surfaces.
-shared uint s_DomKey;
-#if !SDF_INJECT_RESET_ONLY
-shared uint s_DomVal;
-#endif
 
 #if SDF_INJECT_RESET_ONLY
 void StoreResetSeed(uint level, ivec3 phys)
@@ -164,6 +161,38 @@ ivec3 DominantNormalAxis(vec3 N)
 	return ivec3(0, 0, N.z >= 0.0 ? 1 : -1);
 }
 
+#if SDF_SEED_SUBGROUP
+// Coalesce the first active voxel per subgroup. The other voxels
+// still contribute individually, so min and reset retain identical results.
+#if SDF_INJECT_RESET_ONLY
+void EmitResetCoalesced(uint level, uint dimU, bool hasCand, ivec3 phys)
+{
+	if (!hasCand) return;
+	ivec3 first = subgroupBroadcastFirst(phys);
+	if (all(equal(phys, first)) && !subgroupElect()) return;
+	StoreResetSeed(level, phys);
+}
+#else
+void EmitWriteCoalesced(uint level, uint dimU, bool hasCand, ivec3 phys, uint packedVal)
+{
+	if (!hasCand) return;
+	ivec3 first = subgroupBroadcastFirst(phys);
+	if (all(equal(phys, first)))
+	{
+		uint best = subgroupMin(packedVal);
+		if (subgroupElect()) AtomicMinSeed(level, phys, best);
+	}
+	else AtomicMinSeed(level, phys, packedVal);
+}
+#endif
+
+#else
+// Workgroup-local coalescing eliminates L2 global atomic contention on coarse levels and close-up surfaces.
+shared uint s_DomKey;
+#if !SDF_INJECT_RESET_ONLY
+shared uint s_DomVal;
+#endif
+
 // Must be called in workgroup-uniform control flow across all 64 threads.
 #if SDF_INJECT_RESET_ONLY
 void EmitResetCoalesced(uint level, uint dimU, bool hasCand, ivec3 phys)
@@ -243,6 +272,8 @@ void EmitWriteCoalesced(uint level, uint dimU, bool hasCand, ivec3 phys, uint pa
 }
 #endif
 
+#endif
+
 void main()
 {
 	ivec2 renderSize = ivec2(floodGrid.gridAndRenderSize.zw);
@@ -307,6 +338,9 @@ void main()
 		}
 	}
 
+	#if SDF_SEED_SUBGROUP
+	if (!validPixel) return;
+#endif
 	for (uint level = 0u; level < levelCount; ++level)
 	{
 		// Per-level hierarchical subsampling inside the 8x8 workgroup cuts coarse-level L2 atomic contention by up to 64x.

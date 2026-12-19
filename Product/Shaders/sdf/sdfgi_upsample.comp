@@ -75,6 +75,21 @@ void main()
 		ivec2 baseHalf = ivec2(floor(halfPos));
 		vec2 frac = clamp(halfPos - vec2(baseHalf), vec2(0.0), vec2(1.0));
 
+		// When all four samples (including the fallback) are exactly black,
+		// neither bilateral weights nor material modulation can change the output.
+		vec3 samples[4];
+		bool black = true;
+		for (int i = 0; i < 4; ++i)
+		{
+			ivec2 q = min(baseHalf + ivec2(i & 1, i >> 1), halfSize - 1);
+			samples[i] = texelFetch(DenoisedIrradiance, q, 0).rgb;
+			black = black && all(equal(samples[i], vec3(0)));
+		}
+		if (black && sdfgi.debugAndSlice.x == SDFGI_DEBUG_OFF)
+		{
+			imageStore(FinalGIMask, fullPx, vec4(0, 0, 0, 1));
+			return;
+		}
 		vec3 sumIrr = vec3(0.0);
 		float sumW = 0.0;
 		for (int dy = 0; dy <= 1; ++dy)
@@ -93,7 +108,7 @@ void main()
 				float wZ = exp(-relZ);
 				float wB = wy * ((dx == 0) ? (1.0 - frac.x) : frac.x);
 				float w = max(wB, 0.01) * wN * wZ;
-				vec3 irr = max(texelFetch(DenoisedIrradiance, tap, 0).rgb, vec3(0.0));
+				vec3 irr = max(samples[dy * 2 + dx], vec3(0.0));
 				if (SDFGI_IsFinite3(irr))
 				{
 					sumIrr += irr * w;
@@ -108,7 +123,7 @@ void main()
 		}
 		else
 		{
-			denoisedIrr = max(texelFetch(DenoisedIrradiance, nearestHalf, 0).rgb, vec3(0.0));
+			denoisedIrr = max(samples[0], vec3(0.0));
 		}
 
 		// Re-modulate with full-res albedo (matches lighting_evaluate.h: indirectGI * (1 - metallic) * ao).

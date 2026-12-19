@@ -950,6 +950,15 @@ bool KVulkanRenderDevice::CreateLogicalDevice()
 
 		// 记录其它设备属性
 		{
+			VkPhysicalDeviceSubgroupProperties subgroup{};
+			subgroup.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+			VkPhysicalDeviceProperties2 properties{};
+			properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+			properties.pNext = &subgroup;
+			vkGetPhysicalDeviceProperties2(m_PhysicalDevice.device, &properties);
+			const auto required = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT;
+			m_Properties.computeSubgroupReduction = (subgroup.supportedStages & VK_SHADER_STAGE_COMPUTE_BIT) &&
+				(subgroup.supportedOperations & required) == required;
 			m_Properties.maxComputeWorkGroupCountX = m_PhysicalDevice.deviceProperties.limits.maxComputeWorkGroupCount[0];
 			m_Properties.storageBufferMaxRange = m_PhysicalDevice.deviceProperties.limits.maxStorageBufferRange;
 			m_Properties.uniformBufferMaxRange = (uint32_t)m_PhysicalDevice.deviceProperties.limits.maxUniformBufferRange;

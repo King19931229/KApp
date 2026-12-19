@@ -490,6 +490,21 @@ namespace
 	{
 		"Reflection Showcase / Alpha Foliage"
 	};
+	constexpr int GiBenchmarkSceneCount = 4;
+	const char* GiBenchmarkScenePaths[GiBenchmarkSceneCount] =
+	{
+		"GIBenchmark/CornellBox.gltf",
+		"GIBenchmark/CornellBoxGlossy.gltf",
+		"GIBenchmark/RGBLightGallery.gltf",
+		"sponza/Sponza01.gltf"
+	};
+	const char* GiBenchmarkSceneLabels[GiBenchmarkSceneCount] =
+	{
+		"GI Benchmark / Cornell Box",
+		"GI Benchmark / Cornell Box Glossy Spheres",
+		"GI Benchmark / RGB Light Gallery",
+		"GI Benchmark / Sponza Atrium"
+	};
 
 	struct ExampleSceneAsset
 	{
@@ -505,6 +520,11 @@ namespace
 			{
 				if (relativePath == ReflectionShowcaseScenePaths[i])
 					return ReflectionShowcaseSceneLabels[i];
+			}
+			for (int i = 0; i < GiBenchmarkSceneCount; ++i)
+			{
+				if (relativePath == GiBenchmarkScenePaths[i])
+					return GiBenchmarkSceneLabels[i];
 			}
 		}
 
@@ -523,14 +543,19 @@ namespace
 		return relativePath;
 	}
 
-	int GetReflectionShowcaseSceneOrder(const std::string& resourcePath)
+	int GetShowcaseSceneOrder(const std::string& resourcePath)
 	{
 		for (int i = 0; i < ReflectionShowcaseSceneCount; ++i)
 		{
 			if (resourcePath == std::string(ExampleSceneDirectory) + "/" + ReflectionShowcaseScenePaths[i])
 				return i;
 		}
-		return ReflectionShowcaseSceneCount;
+		for (int i = 0; i < GiBenchmarkSceneCount; ++i)
+		{
+			if (resourcePath == std::string(ExampleSceneDirectory) + "/" + GiBenchmarkScenePaths[i])
+				return ReflectionShowcaseSceneCount + i;
+		}
+		return ReflectionShowcaseSceneCount + GiBenchmarkSceneCount;
 	}
 
 	void CollectExampleScenes(const std::string& directory, const std::string& relativeDirectory,
@@ -617,8 +642,8 @@ namespace
 		}
 		std::sort(scenes.begin(), scenes.end(), [](const ExampleSceneAsset& left, const ExampleSceneAsset& right)
 		{
-			const int leftShowcaseOrder = GetReflectionShowcaseSceneOrder(left.resourcePath);
-			const int rightShowcaseOrder = GetReflectionShowcaseSceneOrder(right.resourcePath);
+			const int leftShowcaseOrder = GetShowcaseSceneOrder(left.resourcePath);
+			const int rightShowcaseOrder = GetShowcaseSceneOrder(right.resourcePath);
 			if (leftShowcaseOrder != rightShowcaseOrder)
 				return leftShowcaseOrder < rightShowcaseOrder;
 			if (left.label != right.label)
@@ -744,7 +769,7 @@ namespace
 			m_SceneScale = m_LastRequestedScale = 1.0f;
 			m_FrameRequested = false;
 			// ImGui runs on the render thread; the game thread owns scene entities.
-			GetTaskGraphManager()->CreateAndDispatch(IKTaskWorkPtr(new KLambdaTaskWork([this, index]()
+			GetTaskGraphManager()->CreateAndDispatch(MakeLambdaTaskWork([this, index]()
 			{
 				m_Engine.Wait();
 				UnloadScene(*m_Engine.GetScene());
@@ -754,7 +779,7 @@ namespace
 				m_FailedScene = loaded ? NoScene : index;
 				m_AppliedScale = 1.0f;
 				m_SwitchPending.store(false);
-			})), NamedThread::GAME_THREAD, {});
+			}), NamedThread::GAME_THREAD, {});
 		}
 
 		void RequestScale(float scale, bool frameScene)
@@ -764,7 +789,7 @@ namespace
 			m_LastRequestedScale = scale;
 			m_FrameRequested = false;
 			m_ScaleUpdatePending.store(true);
-			GetTaskGraphManager()->CreateAndDispatch(IKTaskWorkPtr(new KLambdaTaskWork([this, scale, frameScene]()
+			GetTaskGraphManager()->CreateAndDispatch(MakeLambdaTaskWork([this, scale, frameScene]()
 			{
 				m_Engine.Wait();
 				KAABBBox bound;
@@ -775,7 +800,7 @@ namespace
 						FrameScene(*m_Engine.GetRenderCore(), bound);
 				}
 				m_ScaleUpdatePending.store(false);
-			})), NamedThread::GAME_THREAD, {});
+			}), NamedThread::GAME_THREAD, {});
 		}
 	public:
 		ExampleScenePicker(IKEngine& engine, bool startupSceneLoaded)
@@ -851,6 +876,8 @@ int main(int argc, char** argv)
 {
 	KCommandLine commandLine;
 	commandLine.AddBool("headless", false, false, "Render without a system window");
+	commandLine.AddBool("cpu-draws", false, false, "Disable automatic GPU raster batching for large scenes");
+	commandLine.AddBool("sdf-flood", false, false, "Build GlobalSDF from the GBuffer");
 	commandLine.AddInt("width", 1280, "Output width");
 	commandLine.AddInt("height", 720, "Output height");
 	commandLine.AddInt("frames", 120, "Number of headless frames");
@@ -899,6 +926,7 @@ int main(int argc, char** argv)
 	glm::vec4 pos2 = camera.GetProjectiveMatrix() * pos;
 	*/
 
+	KRenderApplication::ConfigureSceneRendering(!commandLine.GetBool("cpu-draws"), commandLine.GetBool("sdf-flood"));
 	KEngineGlobal::CreateEngine();
 	IKEnginePtr engine = KEngineGlobal::Engine;
 

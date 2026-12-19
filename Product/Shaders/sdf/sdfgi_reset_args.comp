@@ -14,5 +14,7 @@ void main()
 	{
 		// Indirect dispatch args: (groupX=0, groupY=1, groupZ=1), w=activeVoxelCount=0
 		resolveArgs.levels[level] = uvec4(0u, 1u, 1u, 0u);
+		resolveArgs.levels[SDFGI_MAX_CLIPMAP_LEVELS + level] = uvec4(0xffffffffu);
+		resolveArgs.levels[2 * SDFGI_MAX_CLIPMAP_LEVELS + level] = uvec4(0u);
 	}
 }

@@ -154,7 +154,7 @@ void KCascadedShadowMap::ExecuteCasterUpdate(KRHICommandList& commandList, std::
 		m_StaticUpdateMaskThisFrame = 0u;
 	}
 
-	// Dynamic object is updated every frame only when dynamic casters exist
+	// Only persistent GPUScene targets with identical depth inputs can be reused.
 	if (m_HasDynamicCasters || !m_DynamicCleared)
 	{
 		for (uint32_t cascadedIndex = 0; cascadedIndex < (uint32_t)m_DynamicCascadeds.size(); ++cascadedIndex)
@@ -168,10 +168,34 @@ void KCascadedShadowMap::ExecuteCasterUpdate(KRHICommandList& commandList, std::
 			ASSERT_RESULT(renderPass->Init());
 
 			KRenderCommandList commands;
+			auto& cascade = m_DynamicCascadeds[cascadedIndex];
+			auto previous = std::move(cascade.cachedCull);
 			if (m_Enable && m_HasDynamicCasters && gpuScene)
 			{
-				KRenderGlobal::GPUScene.PrepareShadowCommands(commandList, renderPass, cascadedIndex, false,
-					MakeGPUSceneCullParameters(m_DynamicCascadeds[cascadedIndex]), commands);
+				const auto cull = MakeGPUSceneCullParameters(cascade);
+				const glm::vec2 bias(m_DepthBiasConstant[cascadedIndex], m_DepthBiasSlope[cascadedIndex]);
+				uint64_t revision = 0;
+				const bool cacheable = shadowTarget == cascade.rendertarget &&
+					KRenderGlobal::GPUScene.GetShadowRevision(revision);
+				// Compare every field read by shadow_instance_cull. GPUScene tracks
+				// the instance, material and main-view LOD inputs separately.
+				if (cacheable && previous && cascade.cachedRevision == revision && cascade.cachedBias == bias &&
+					previous->viewProj == cull.viewProj && previous->litMin == cull.litMin && previous->litMax == cull.litMax &&
+					previous->clipToReceiver == cull.clipToReceiver && previous->noReceivers == cull.noReceivers &&
+					previous->receiverMin == cull.receiverMin && previous->receiverMax == cull.receiverMax)
+				{
+					cascade.cachedCull = std::move(previous);
+					continue;
+				}
+				KRenderGlobal::GPUScene.PrepareShadowCommands(commandList, renderPass, cascadedIndex, false, cull, commands);
+				if (cacheable && !commands.empty())
+				{
+					if (!previous) previous = std::make_shared<KGPUSceneShadowCullParameters>();
+					*previous = cull;
+					cascade.cachedCull = std::move(previous);
+					cascade.cachedRevision = revision;
+					cascade.cachedBias = bias;
+				}
 			}
 			commandList.BeginDebugMarker("CSM_Dynamic_" + std::to_string(cascadedIndex), glm::vec4(1));
 
@@ -328,22 +352,23 @@ void KCascadedShadowMap::ExecuteMaskUpdate(KRHICommandList& commandList, std::fu
 	static const auto maskStage = KRenderGlobal::Statistics.RegisterDrawStatsStage("CSM_Mask");
 	KScopedDrawStatsStage statsStage(commandList, maskStage);
 
-	if (!m_HasDynamicCasters)
+	if (!m_HasDynamicCasters || !m_HasStaticCasters)
 	{
-		// Fast path: no dynamic shadow casters exist -> evaluate static CSM directly into COMBINE_MASK via its own render pass
-		// (never retargets m_StaticReceiverPass, preventing in-flight VkRenderPass/VkPipeline destruction on caster toggle).
+		// The missing layer clears to 1, the identity of min(). Both paths share
+		// the same final attachment, independent of the two intermediate passes.
+		const bool useStatic = !m_HasDynamicCasters;
 		IKRenderTargetPtr maskTarget = getMaskTarget(COMBINE_MASK);
-		IKRenderPassPtr renderPass = m_StaticDirectReceiverPass;
+		IKRenderPassPtr renderPass = m_DirectReceiverPass;
 
 		ASSERT_RESULT(maskTarget);
 		renderPass->SetColorAttachment(0, maskTarget->GetFrameBuffer());
 		renderPass->SetClearColor(0, { 1.0f, 1.0f, 1.0f, 1.0f });
 		ASSERT_RESULT(renderPass->Init());
 
-		commandList.BeginDebugMarker("CSM_Static_Mask_Direct", glm::vec4(1.0f));
+		commandList.BeginDebugMarker(useStatic ? "CSM_Static_Mask_Direct" : "CSM_Dynamic_Mask_Direct", glm::vec4(1.0f));
 		if (m_Enable)
 		{
-			UpdateMask(commandList, true, renderPass);
+			UpdateMask(commandList, useStatic, renderPass);
 		}
 		else
 		{
@@ -570,8 +595,10 @@ float KCascadedShadowMap::ComputeEffectiveShadowRange(const KAABBBox& sceneBound
 	return DEFAULT_RANGE;
 }
 
-bool KCascadedShadowMap::DetectDynamicCasters() const
+void KCascadedShadowMap::DetectCasters(const KMeshLODView& lodView)
 {
+	m_HasStaticCasters = m_HasDynamicCasters = false;
+	size_t staticCount = 0;
 	m_TempEntities.clear();
 	KRenderGlobal::Scene.GetAllEntities(m_TempEntities);
 	for (IKEntity* entity : m_TempEntities)
@@ -582,11 +609,29 @@ bool KCascadedShadowMap::DetectDynamicCasters() const
 		{
 			if (!transform->IsStatic())
 			{
-				return true;
+				m_HasDynamicCasters = true;
+				continue;
+			}
+			m_HasStaticCasters = true;
+			++staticCount;
+			// Invalidate on a resolved mesh change, not every camera movement
+			// within the hysteresis band. An absent view uses the base mesh.
+			const auto* levels = lodView.GetLevels(entity->GetID());
+			const size_t previousSize = m_StaticCasterLevels.size();
+			auto& cached = m_StaticCasterLevels[entity];
+			if (previousSize != m_StaticCasterLevels.size() || (levels ? cached != *levels : !cached.empty()))
+			{
+				m_StaticShouldUpdate = true;
+				if (levels) cached = *levels;
+				else cached.clear();
 			}
 		}
 	}
-	return false;
+	if (staticCount != m_StaticCasterLevels.size())
+	{
+		m_StaticShouldUpdate = true;
+		m_StaticCasterLevels.clear();
+	}
 }
 
 void KCascadedShadowMap::UpdateDynamicCascades()
@@ -810,6 +855,7 @@ void KCascadedShadowMap::UpdateStaticCascades()
 
 	if (globalInvalidate)
 	{
+		for (auto& cascade : m_DynamicCascadeds) cascade.cachedCull.reset();
 		m_LastEffectiveShadowRange = effectiveRange;
 		m_LastLightForward = lightForward;
 		m_LastEnable = m_Enable;
@@ -1198,7 +1244,7 @@ bool KCascadedShadowMap::Init(const KCamera* camera, uint32_t numCascaded, uint3
 		m_StaticShouldUpdate = true;
 
 		ASSERT_RESULT(KRenderGlobal::RenderDevice->CreateRenderPass(m_StaticReceiverPass));
-		ASSERT_RESULT(KRenderGlobal::RenderDevice->CreateRenderPass(m_StaticDirectReceiverPass));
+		ASSERT_RESULT(KRenderGlobal::RenderDevice->CreateRenderPass(m_DirectReceiverPass));
 		ASSERT_RESULT(KRenderGlobal::RenderDevice->CreateRenderPass(m_DynamicReceiverPass));
 		ASSERT_RESULT(KRenderGlobal::RenderDevice->CreateRenderPass(m_CombineReceiverPass));
 
@@ -1229,13 +1275,14 @@ bool KCascadedShadowMap::UnInit()
 		SAFE_UNINIT(cascaded.rendertarget);
 	}
 	m_DynamicCascadeds.clear();
+	m_StaticCasterLevels.clear();
 
 	SAFE_UNINIT(m_StaticReceiverTarget);
 	SAFE_UNINIT(m_DynamicReceiverTarget);
 	SAFE_UNINIT(m_CombineReceiverTarget);
 
 	SAFE_UNINIT(m_StaticReceiverPass);
-	SAFE_UNINIT(m_StaticDirectReceiverPass);
+	SAFE_UNINIT(m_DirectReceiverPass);
 	SAFE_UNINIT(m_DynamicReceiverPass);
 	SAFE_UNINIT(m_CombineReceiverPass);
 
@@ -1271,7 +1318,7 @@ bool KCascadedShadowMap::UnInit()
 bool KCascadedShadowMap::Resize(uint32_t width, uint32_t height)
 {
 	if (m_StaticReceiverPass) m_StaticReceiverPass->UnInit();
-	if (m_StaticDirectReceiverPass) m_StaticDirectReceiverPass->UnInit();
+	if (m_DirectReceiverPass) m_DirectReceiverPass->UnInit();
 	if (m_DynamicReceiverPass) m_DynamicReceiverPass->UnInit();
 	if (m_CombineReceiverPass) m_CombineReceiverPass->UnInit();
 
@@ -1624,7 +1671,7 @@ bool KCascadedShadowMap::CombineMask(KRHICommandList& commandList)
 
 bool KCascadedShadowMap::UpdateShadowMap(KRHICommandList& commandList, const KMeshLODView& lodView)
 {
-	m_HasDynamicCasters = DetectDynamicCasters();
+	DetectCasters(lodView);
 	if (m_HasDynamicCasters)
 	{
 		UpdateDynamicCascades();

@@ -1,4 +1,6 @@
 #include "public.h"
+#include "shading/shading_public.h"
+layout(binding = BINDING_TEXTURE5) uniform samplerCube diffuseIrradiance;
 #include "voxel/svo/voxel_common.h"
 
 #extension GL_ARB_shader_image_load_store : require
@@ -316,7 +318,11 @@ void main()
 		// obtain world-space position of the current voxel
 		vec3 wsPosition = VoxelToWorld(writePos);
 		// calculate direct lighting onto voxel
+		// SVO stores PI times outgoing radiance, including the diffuse environment bounce.
+		vec3 environment = textureLod(diffuseIrradiance, CUBEMAP_UVW(normal), 0.0).rgb;
+		vec3 diffuseIBL = (PI * IBL_FACTOR * 0.96) * albedo.rgb * environment;
 		albedo = CalculateDirectLighting(wsPosition, normal, albedo.rgb);
+		albedo.rgb += diffuseIBL;
 	}
 
 	// add emission

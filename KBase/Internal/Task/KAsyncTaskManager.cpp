@@ -15,8 +15,7 @@ KAsyncTaskManager::~KAsyncTaskManager()
 
 IKAsyncTaskRef KAsyncTaskManager::CreateAsyncTask(IKTaskWorkPtr work, const char* debugResource)
 {
-	IKAsyncTaskRef ref = IKAsyncTaskRef(new KAsyncTask(work, debugResource));
-	return ref;
+	return std::make_shared<KAsyncTask>(std::move(work), debugResource);
 }
 
 IKTaskThreadPool* KAsyncTaskManager::GetThreadPool()
@@ -133,8 +132,8 @@ void KAsyncTaskManager::ParallelFor(std::function<void(uint32_t)> body, uint32_t
 	workerTasks.reserve(numAsyncWorkers);
 	for (uint32_t workerIndex = 0; workerIndex < numAsyncWorkers; ++workerIndex)
 	{
-		IKAsyncTaskRef workerTask(new KAsyncTask(IKTaskWorkPtr(new KTaskWork<KParallelForTask>(body, state)),
-			nullptr, state->trace));
+		IKAsyncTaskRef workerTask = std::make_shared<KAsyncTask>(
+			std::make_shared<KTaskWork<KParallelForTask>>(body, state), nullptr, state->trace);
 		workerTask->StartAsync(workerTask);
 		workerTasks.push_back(std::move(workerTask));
 	}

@@ -66,7 +66,7 @@ void main()
 	}
 	vec4 effectiveParams = DofResolveParams(object.dofParams, object.dofParams2);
 	vec4 gbuffer0Data = texelFetch(gbuffer0, pixel, 0);
-	float distance = DofViewDepth(gbuffer0Data);
+	float distance = DofViewDepth(gbuffer0Data, object.dofParams2.z);
 	float signedCoC = DofSignedCoC(distance, effectiveParams, object.dofParams2);
 	float farWeight = max(signedCoC, 0.0);
 
@@ -132,7 +132,7 @@ void main()
 	{
 		ivec2 workPixel = pixel / int(round(1.0 / effectiveParams.w));
 		ivec2 tile = workPixel / DOF_TILE_SIZE;
-		result = object.dofParams2.z > 0.0 ? vec3(texelFetch(nearTileCoC, tile, 0).r) : vec3(0.0);
+		result = (uint(object.dofParams2.z) & 1u) != 0u ? vec3(texelFetch(nearTileCoC, tile, 0).r) : vec3(0.0);
 	}
 	finalImage = vec4(result, 1.0);
 }

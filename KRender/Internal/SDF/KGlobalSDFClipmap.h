@@ -107,6 +107,7 @@ public:
 	KGlobalSDFBuildMode GetBuildMode() const { return m_BuildMode; }
 	bool SetBuildMode(KGlobalSDFBuildMode mode);
 	KSDFloodConfig& GetFloodConfig() { return m_FloodConfig; }
+	const glm::vec3& GetFloodCenter() const { return m_FloodCenter; }
 	const KSDFloodConfig& GetFloodConfig() const { return m_FloodConfig; }
 	uint32_t GetActiveSDFSlot() const { return m_ReadSDFIndex; }
 	uint64_t GetSDFResourceRevision() const { return m_SDFResourceRevision; }
@@ -236,6 +237,7 @@ private:
 	bool m_LastFrameFullRebuild = false;
 
 	KGlobalSDFBuildMode m_BuildMode = KGlobalSDFBuildMode::MeshSDF;
+	glm::vec3 m_FloodCenter = glm::vec3(0.0f);
 	KSDFloodConfig m_FloodConfig;
 	KSDFloodSeedMode m_LastFloodSeedMode = KSDFloodSeedMode::Signed2Voxel;
 	bool m_LastFloodSignedPropagation = false;

@@ -142,6 +142,8 @@ void KMeshSDFManager::UnInit()
 	m_IndirectionBufferCapacity = 0;
 	m_UploadedIndirCount = 0;
 	m_NextAtlasSlot = 0;
+	m_MissingBricks = 0;
+	m_WarnedFull = false;
 	m_TotalGPUMemoryBytes = 0;
 	m_DescBufferDirty = false;
 	m_IndirectionBufferDirty = false;
@@ -272,10 +274,13 @@ uint32_t KMeshSDFManager::RegisterOrGet(const std::shared_ptr<KMeshSDFData>& sdf
 	}
 
 	const uint32_t brickCount = sdfData->GetBrickCount();
-	if (brickCount == 0u || m_NextAtlasSlot + brickCount > ATLAS_MAX_BRICKS)
+	if (brickCount == 0u || brickCount > ATLAS_MAX_BRICKS - m_NextAtlasSlot)
 	{
-		KG_LOGW(LM_RENDER, "MeshSDF GlobalBrickAtlas full (used=%u, needed=%u, cap=%u).",
-			m_NextAtlasSlot, brickCount, ATLAS_MAX_BRICKS);
+		// Wait for the complete set of tracked entities before choosing eviction candidates.
+		if (brickCount && (!m_MissingBricks || brickCount < m_MissingBricks))
+		{
+			m_MissingBricks = brickCount;
+		}
 		return INVALID_INDEX;
 	}
 
@@ -328,12 +333,75 @@ uint32_t KMeshSDFManager::RegisterOrGet(const std::shared_ptr<KMeshSDFData>& sdf
 	return entryIndex;
 }
 
+bool KMeshSDFManager::ReclaimUnused(const std::vector<bool>& referenced, KRHICommandList& commandList)
+{
+	if (!m_MissingBricks || referenced.size() != m_Entries.size())
+	{
+		return false;
+	}
+
+	// A cached CPU mesh can outlive its scene. Only current scene references pin GPU slots.
+	uint32_t required = 1;
+	std::vector<std::shared_ptr<KMeshSDFData>> pinned;
+	for (size_t i = 1; i < m_Entries.size(); ++i)
+	{
+		if (referenced[i])
+		{
+			if (auto owner = m_Entries[i].owner.lock())
+			{
+				required += m_Entries[i].brickCount;
+				pinned.push_back(std::move(owner));
+			}
+		}
+	}
+	if (m_MissingBricks > ATLAS_MAX_BRICKS - required)
+	{
+		return false;
+	}
+
+	// Preserve slot zero, including its staging data if this is the first frame.
+	for (auto& upload : m_PendingUploads)
+	{
+		if (upload.firstAtlasSlot != 0)
+		{
+			SAFE_UNINIT(upload.stagingBuffer);
+		}
+	}
+	m_PendingUploads.erase(std::remove_if(m_PendingUploads.begin(), m_PendingUploads.end(),
+		[](const PendingBrickUpload& upload) { return upload.firstAtlasSlot != 0; }), m_PendingUploads.end());
+
+	// Old frames may still read both SSBOs. Force Ensure*Capacity to rotate them
+	// through the normal deferred retirement path, and order atlas writes after reads.
+	m_DescBufferCapacity = 0;
+	m_IndirectionBufferCapacity = 0;
+	m_DescBufferDirty = m_IndirectionBufferDirty = true;
+	commandList.PipelineMemoryBarrier(PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_COMPUTE_SHADER);
+	m_DataToIndex.clear();
+	m_Entries.resize(1);
+	m_IndirectionCPU.resize(1);
+	m_NextAtlasSlot = 1;
+	m_MissingBricks = 0;
+	for (const auto& data : pinned)
+	{
+		RegisterOrGet(data);
+	}
+	return true;
+}
+
 void KMeshSDFManager::FlushPendingUploads(KRHICommandList& commandList)
 {
 	if (!m_Initialized)
 	{
 		return;
 	}
+
+	if (m_MissingBricks && !m_WarnedFull)
+	{
+		KG_LOGW(LM_RENDER, "MeshSDF GlobalBrickAtlas full (used=%u, needed=%u, cap=%u).",
+			GetAllocatedBrickCount(), m_MissingBricks, GetAtlasCapacityBricks());
+	}
+	m_WarnedFull = m_MissingBricks != 0;
+	m_MissingBricks = 0;
 
 	// Retire staging / resized buffers that are safely past all in-flight frames.
 	if (!m_InFlightRetired.empty())

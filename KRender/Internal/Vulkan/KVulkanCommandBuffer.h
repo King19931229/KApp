@@ -2,6 +2,7 @@
 #include "Internal/KCommandBufferBase.h"
 #include "KVulkanConfig.h"
 #include <vector>
+#include <memory>
 
 class KVulkanCommandPool : public IKCommandPool
 {
@@ -50,6 +51,7 @@ public:
 class KVulkanCommandBuffer : public KCommandBufferBase
 {
 	friend class KVulkanCommandPool;
+	std::unique_ptr<class KVulkanPassTimer> m_Timer;
 protected:
 	VkCommandBuffer m_CommandBuffer;
 	VkCommandPool m_ParentPool;

@@ -454,7 +454,10 @@ bool KGlobalSDFClipmap::EnsureFloodResources()
 	m_SeedValidatePipeline->SetDebugName("GlobalSDF_SeedValidate");
 
 	// Pass 2a & 2b: Seed Inject (specialized compile-time Reset vs Write variants, zero dynamic UBO)
+	KRenderDeviceProperties* props = nullptr;
+	const bool subgroup = KRenderGlobal::RenderDevice->QueryProperty(&props) && props && props->computeSubgroupReduction;
 	KShaderCompileEnvironment resetEnv = env;
+	resetEnv.macros.push_back({ "SDF_SEED_SUBGROUP", subgroup ? "1" : "0" });
 	resetEnv.macros.push_back({ "SDF_INJECT_RESET_ONLY", "1" });
 	m_SeedInjectResetPipeline->BindSampler(0, hiZMinFB, hiZSampler, true);
 	m_SeedInjectResetPipeline->BindSampler(1, gb0FB, gbClosest, true);
@@ -470,6 +473,7 @@ bool KGlobalSDFClipmap::EnsureFloodResources()
 	m_SeedInjectResetPipeline->SetDebugName("GlobalSDF_SeedInjectReset");
 
 	KShaderCompileEnvironment writeEnv = env;
+	writeEnv.macros.push_back({ "SDF_SEED_SUBGROUP", subgroup ? "1" : "0" });
 	writeEnv.macros.push_back({ "SDF_INJECT_RESET_ONLY", "0" });
 	m_SeedInjectWritePipeline->BindSampler(0, hiZMinFB, hiZSampler, true);
 	m_SeedInjectWritePipeline->BindSampler(1, gb0FB, gbClosest, true);
@@ -1011,13 +1015,65 @@ void KGlobalSDFClipmap::Update(KRHICommandList& commandList, const KCamera* came
 		RefreshTrackedEntity(kv.second, true);
 	}
 
+	auto& atlas = KRenderGlobal::MeshSDFManager;
+	if (atlas.HasAtlasPressure())
+	{
+		std::vector<bool> referenced(atlas.GetMeshDescCount(), false);
+		for (const auto& kv : m_TrackedEntities)
+		{
+			const uint32_t index = kv.second.meshSDFIndex;
+			if (index < referenced.size())
+			{
+				referenced[index] = true;
+			}
+		}
+		if (atlas.ReclaimUnused(referenced, commandList))
+		{
+			for (auto& kv : m_TrackedEntities)
+			{
+				RefreshTrackedEntity(kv.second, true);
+			}
+			m_NeedFullRebuild = true;
+		}
+	}
+
 	// Upload any newly registered Mesh SDFs and sync descriptor arrays before updating clipmap volumes.
-	KRenderGlobal::MeshSDFManager.FlushPendingUploads(commandList);
+	atlas.FlushPendingUploads(commandList);
 	BindMeshSDFResources(commandList);
+
+	// Pack all active SDF instances (1 instance per entity; sparse bricks are addressed inside GlobalBrickAtlas).
+	KAABBBox activeBounds;
+	std::vector<ActiveInstanceCPU> activeInstances;
+	activeInstances.reserve(m_TrackedEntities.size());
+	for (const auto& kv : m_TrackedEntities)
+	{
+		const TrackedEntity& tracked = kv.second;
+		if (!tracked.hasValidSDF || tracked.meshSDFIndex == KMeshSDFManager::INVALID_INDEX)
+		{
+			continue;
+		}
+		ActiveInstanceCPU item;
+		item.worldBound = tracked.lastWorldBound;
+		activeBounds = activeBounds.Merge(item.worldBound);
+		item.gpu.worldToLocal = glm::inverse(tracked.lastTransform);
+		item.gpu.worldBoundMinAndMinScale = glm::vec4(tracked.lastWorldBound.GetMin(), ComputeMinAxisScale(tracked.lastTransform));
+		float meshIdxBits = 0.0f;
+		std::memcpy(&meshIdxBits, &tracked.meshSDFIndex, sizeof(meshIdxBits));
+		item.gpu.worldBoundMaxAndMeshIdx = glm::vec4(tracked.lastWorldBound.GetMax(), meshIdxBits);
+		activeInstances.push_back(item);
+	}
+	m_ActiveInstanceCount = static_cast<uint32_t>(activeInstances.size());
+
+	// Keep the finest distance and radiance grids on visible geometry when
+	// dollying through empty space outside the scene. Use the same center
+	// on rebuild and scroll so the first movement cannot invalidate the grid.
+	const glm::vec3 eye = m_Camera->GetPosition();
+	const glm::vec3 gridCenter = activeBounds.IsDefault()
+		? glm::clamp(eye, activeBounds.GetMin(), activeBounds.GetMax()) : eye;
 
 	if (m_NeedFullRebuild)
 	{
-		m_Grid.Reset(m_Camera->GetPosition());
+		m_Grid.Reset(gridCenter);
 		m_NeedFullRebuild = false;
 		m_LastFrameFullRebuild = true;
 	}
@@ -1027,7 +1083,7 @@ void KGlobalSDFClipmap::Update(KRHICommandList& commandList, const KCamera* came
 		const uint64_t dim64 = static_cast<uint64_t>(m_Grid.GetDimension());
 		const uint64_t step64 = (m_Grid.GetLevelCount() > 0u) ? static_cast<uint64_t>(m_Grid.GetLevel(0).minUpdateChange) : 4u;
 		const uint64_t oneSlabVoxels = std::max<uint64_t>(1u, step64 * dim64 * dim64);
-		m_Grid.UpdateCameraBudgeted(m_Camera->GetPosition(), oneSlabVoxels);
+		m_Grid.UpdateCameraBudgeted(gridCenter, oneSlabVoxels);
 		bool allLevelsFullRebuild = (m_Grid.GetLevelCount() > 0u);
 		for (uint32_t levelIdx = 0; levelIdx < m_Grid.GetLevelCount(); ++levelIdx)
 		{
@@ -1042,27 +1098,6 @@ void KGlobalSDFClipmap::Update(KRHICommandList& commandList, const KCamera* came
 	m_LastFrameScrollDirtyBoxes.clear();
 	m_LastFrameEntityDirtyBoxes = m_PendingEntityDirtyBoxes;
 	++m_UpdateSequence;
-
-	// Pack all active SDF instances (1 instance per entity; sparse bricks are addressed inside GlobalBrickAtlas).
-	std::vector<ActiveInstanceCPU> activeInstances;
-	activeInstances.reserve(m_TrackedEntities.size());
-	for (const auto& kv : m_TrackedEntities)
-	{
-		const TrackedEntity& tracked = kv.second;
-		if (!tracked.hasValidSDF || tracked.meshSDFIndex == KMeshSDFManager::INVALID_INDEX)
-		{
-			continue;
-		}
-		ActiveInstanceCPU item;
-		item.worldBound = tracked.lastWorldBound;
-		item.gpu.worldToLocal = glm::inverse(tracked.lastTransform);
-		item.gpu.worldBoundMinAndMinScale = glm::vec4(tracked.lastWorldBound.GetMin(), ComputeMinAxisScale(tracked.lastTransform));
-		float meshIdxBits = 0.0f;
-		std::memcpy(&meshIdxBits, &tracked.meshSDFIndex, sizeof(meshIdxBits));
-		item.gpu.worldBoundMaxAndMeshIdx = glm::vec4(tracked.lastWorldBound.GetMax(), meshIdxBits);
-		activeInstances.push_back(item);
-	}
-	m_ActiveInstanceCount = static_cast<uint32_t>(activeInstances.size());
 
 	// Build dirty dispatch items and per-dirty-box affected instance index lists.
 	std::vector<DirtyDispatchItem> dispatches;
@@ -1275,10 +1310,33 @@ void KGlobalSDFClipmap::UpdateFlood(KRHICommandList& commandList, const KCamera*
 		}
 	}
 
-	// Keep lightweight entity dirty AABB tracking alive so KSDFGI radiance invalidation stays responsive.
+	// Outside the scene, following the eye scrolls empty space into the grid and
+	// replaces entire visible walls with coarser samples in a single frame.
+	// Include meshes without baked SDFs: Flood uses rasterized geometry.
+	KAABBBox sceneBounds;
 	for (auto& kv : m_TrackedEntities)
 	{
-		RefreshTrackedEntity(kv.second, true);
+		auto& tracked = kv.second;
+		RefreshTrackedEntity(tracked, true);
+		if (tracked.hasValidSDF)
+		{
+			sceneBounds = sceneBounds.Merge(tracked.lastWorldBound);
+		}
+		else
+		{
+			KAABBBox local;
+			KTransformComponent* transform = nullptr;
+			if (tracked.renderComponent && tracked.renderComponent->GetLocalBound(local) && local.IsDefault() &&
+				tracked.entity && tracked.entity->GetComponent(CT_TRANSFORM, &transform) && transform)
+			{
+				sceneBounds = sceneBounds.Merge(local.Transform(transform->GetFinal_RenderThread()));
+			}
+		}
+	}
+	m_FloodCenter = m_Camera->GetPosition();
+	if (sceneBounds.IsDefault())
+	{
+		m_FloodCenter = glm::clamp(m_FloodCenter, sceneBounds.GetMin(), sceneBounds.GetMax());
 	}
 
 	const uint32_t levelCount = m_Grid.GetLevelCount();
@@ -1299,7 +1357,7 @@ void KGlobalSDFClipmap::UpdateFlood(KRHICommandList& commandList, const KCamera*
 
 	if (m_NeedFullRebuild || !m_FloodHistoryReady)
 	{
-		m_Grid.Reset(m_Camera->GetPosition());
+		m_Grid.Reset(m_FloodCenter);
 		prevValid.fill(false);
 		m_ReadSDFIndex = 0u;
 		m_NeedFullRebuild = false;
@@ -1308,7 +1366,7 @@ void KGlobalSDFClipmap::UpdateFlood(KRHICommandList& commandList, const KCamera*
 	else
 	{
 		// Flood Validate already sweeps N^3 every frame, so unbudgeted immediate scrolling costs nothing extra.
-		m_Grid.UpdateCamera(m_Camera->GetPosition());
+		m_Grid.UpdateCamera(m_FloodCenter);
 		bool allLevelsFullRebuild = (levelCount > 0u);
 		for (uint32_t l = 0u; l < levelCount; ++l)
 		{

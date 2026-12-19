@@ -16,3 +16,11 @@
 *.exp
 *.pyd
 *.spv
+
+# Local IDE and build output
+.vs/
+.workbuddy/
+.codex-diagnostics/
+Debug/
+Release/
+x64/

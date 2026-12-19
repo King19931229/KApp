@@ -25,9 +25,14 @@ vec2 DofMultComplex(vec2 p, vec2 q)
 	return vec2(p.x * q.x - p.y * q.y, p.x * q.y + p.y * q.x);
 }
 
-float DofViewDepth(vec4 gbuffer0Data)
+bool DofUsesViewDepth(float flags)
 {
-	if (camera.temporalParameters.x > 0.5)
+	return (uint(flags) & 2u) != 0u;
+}
+
+float DofViewDepth(vec4 gbuffer0Data, float flags)
+{
+	if (DofUsesViewDepth(flags))
 	{
 		// TAA supplies stable-grid R32F view depth; a negative value denotes sky.
 		return gbuffer0Data.r > 0.0 ? gbuffer0Data.r : camera.parameters.y;

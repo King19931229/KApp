@@ -11,6 +11,108 @@
 #include "KVulkanHelper.h"
 #include "KVulkanDebug.h"
 #include "Internal/KConstantDefinition.h"
+#include "Internal/KFrameProfile.h"
+#include <array>
+
+// Owned by a primary command buffer. Its pool block is released only after the
+// submitting frame fence signals, so queries can be read without WAIT_BIT.
+class KVulkanPassTimer
+{
+	static constexpr uint32_t Capacity = 512;
+	struct Marker
+	{
+		std::string name;
+		uint32_t begin;
+		uint32_t end;
+		size_t depth;
+	};
+	VkQueryPool m_Pool = VK_NULL_HANDLE;
+	std::string m_Name;
+	uint32_t m_Frame = 0;
+	uint32_t m_Count = 0;
+	std::vector<Marker> m_Markers;
+	std::vector<size_t> m_Stack;
+	KFrameProfile::Clock::time_point m_Start;
+
+public:
+	explicit KVulkanPassTimer(const std::string& name) : m_Name(name)
+	{
+		VkQueryPoolCreateInfo info{};
+		info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+		info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+		info.queryCount = Capacity;
+		if (vkCreateQueryPool(KVulkanGlobal::device, &info, nullptr, &m_Pool) != VK_SUCCESS)
+			m_Pool = VK_NULL_HANDLE;
+	}
+
+	~KVulkanPassTimer()
+	{
+		if (m_Pool) vkDestroyQueryPool(KVulkanGlobal::device, m_Pool, nullptr);
+	}
+
+	void Collect()
+	{
+		if (!m_Count) return;
+		std::array<uint64_t, Capacity> ticks;
+		if (vkGetQueryPoolResults(KVulkanGlobal::device, m_Pool, 0, m_Count, sizeof(ticks),
+			ticks.data(), sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS)
+		{
+			const double msPerTick = KVulkanGlobal::deviceProperties.limits.timestampPeriod * 1e-6;
+			for (const auto& marker : m_Markers)
+			{
+				if (marker.end != Capacity)
+					KFrameProfile::Record(m_Frame, "GPU", marker.name, marker.depth,
+						(ticks[marker.end] - ticks[marker.begin]) * msPerTick);
+			}
+		}
+		m_Count = 0;
+		m_Markers.clear();
+		m_Stack.clear();
+	}
+
+	void Start(VkCommandBuffer cmd, uint32_t frame)
+	{
+		Collect();
+		m_Frame = frame;
+		m_Start = KFrameProfile::Clock::now();
+		if (m_Pool)
+		{
+			vkCmdResetQueryPool(cmd, m_Pool, 0, Capacity);
+			Begin(cmd, m_Name);
+		}
+	}
+
+	void Begin(VkCommandBuffer cmd, const std::string& name)
+	{
+		if (!m_Pool) return;
+		// Reserve an end timestamp for every open scope, even when truncated.
+		if (m_Count + m_Stack.size() + 2 > Capacity)
+		{
+			m_Stack.push_back(SIZE_MAX);
+			return;
+		}
+		m_Markers.push_back({ name, m_Count, Capacity, m_Stack.size() });
+		m_Stack.push_back(m_Markers.size() - 1);
+		vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_Pool, m_Count++);
+	}
+
+	void End(VkCommandBuffer cmd)
+	{
+		if (m_Stack.empty()) return;
+		const size_t index = m_Stack.back();
+		m_Stack.pop_back();
+		if (index == SIZE_MAX) return;
+		m_Markers[index].end = m_Count;
+		vkCmdWriteTimestamp(cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, m_Pool, m_Count++);
+	}
+
+	void Finish(VkCommandBuffer cmd)
+	{
+		End(cmd);
+		KFrameProfile::Record(m_Frame, "Record", m_Name, 0,
+			std::chrono::duration<double, std::milli>(KFrameProfile::Clock::now() - m_Start).count());
+	}
+};
 
 KVulkanCommandPool::KVulkanCommandPool()
 	: m_CurrentBlockIndex(SIZE_MAX)
@@ -147,6 +249,12 @@ IKCommandBufferPtr KVulkanCommandPool::Request(CommandBufferLevel level)
 	{
 		KVulkanCommandBuffer* vulkanCommandBuffer = KNEW KVulkanCommandBuffer();
 		vulkanCommandBuffer->Init(selected->pool, level);
+		if (level == CBL_PRIMARY && KFrameProfile::Enabled() &&
+			KVulkanGlobal::deviceProperties.limits.timestampComputeAndGraphics &&
+			(m_QueueCategory == QUEUE_GRAPHICS || m_QueueCategory == QUEUE_COMPUTE))
+		{
+			vulkanCommandBuffer->m_Timer = std::make_unique<KVulkanPassTimer>(m_Name);
+		}
 		if (!m_Name.empty())
 		{
 			vulkanCommandBuffer->SetDebugName((m_Name + "_CommandBuffer_" + std::to_string(usage.buffers.size())).c_str());
@@ -216,6 +324,14 @@ void KVulkanCommandPool::Release(uint32_t frameNum)
 		PoolBlock& block = m_Blocks[index];
 		if (block.occupied && block.frameNum == frameNum)
 		{
+			if (KFrameProfile::Enabled())
+			{
+				for (auto& buffer : block.primary.buffers)
+				{
+					auto& timer = static_cast<KVulkanCommandBuffer*>(buffer.get())->m_Timer;
+					if (timer) timer->Collect();
+				}
+			}
 			Reset(block);
 			if (m_CurrentBlockIndex == index) m_CurrentBlockIndex = SIZE_MAX;
 		}
@@ -265,6 +381,7 @@ bool KVulkanCommandBuffer::Init(VkCommandPool pool, CommandBufferLevel level)
 
 bool KVulkanCommandBuffer::UnInit()
 {
+	m_Timer.reset();
 	if (m_CommandBuffer != VK_NULL_HANDLE)
 	{
 		ASSERT_RESULT(KVulkanGlobal::deviceReady);
@@ -583,6 +700,7 @@ bool KVulkanCommandBuffer::BeginPrimary()
 		beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 		ResetDrawRecording();
 		VK_ASSERT_RESULT(vkBeginCommandBuffer(commandBuffer, &beginInfo));
+		if (m_Timer) m_Timer->Start(commandBuffer, m_FrameNum);
 		return true;
 	}
 
@@ -736,6 +854,7 @@ bool KVulkanCommandBuffer::EndRenderPass()
 bool KVulkanCommandBuffer::BeginDebugMarker(const std::string& marker, const glm::vec4& color)
 {
 	VkCommandBuffer commandBuffer = GetVkHandle();
+	if (m_Timer) m_Timer->Begin(commandBuffer, marker);
 #ifdef VK_USE_DEBUG_UTILS_AS_DEBUG_MARKER
 	KVulkanHelper::DebugUtilsBeginRegion(commandBuffer, marker.c_str(), color);
 #else
@@ -747,6 +866,7 @@ bool KVulkanCommandBuffer::BeginDebugMarker(const std::string& marker, const glm
 bool KVulkanCommandBuffer::EndDebugMarker()
 {
 	VkCommandBuffer commandBuffer = GetVkHandle();
+	if (m_Timer) m_Timer->End(commandBuffer);
 #ifdef VK_USE_DEBUG_UTILS_AS_DEBUG_MARKER
 	KVulkanHelper::DebugUtilsEndRegion(commandBuffer);
 #else
@@ -762,6 +882,7 @@ bool KVulkanCommandBuffer::End()
 	if(commandBuffer != VK_NULL_HANDLE)
 	{
 		assert(!HasOpenDrawStatsScopes());
+		if (m_Timer) m_Timer->Finish(commandBuffer);
 		VK_ASSERT_RESULT(vkEndCommandBuffer(commandBuffer));
 		return true;
 	}

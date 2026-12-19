@@ -1,13 +1,14 @@
 #include "KAsyncTask.h"
 #include "KAsyncTaskManager.h"
+#include <cassert>
 
 KAsyncTask::KAsyncTask(IKTaskWorkPtr task, const char* debugResource, const KWaitTrace::Task& batch)
-	: m_TaskWork(task)
-	, m_State(task == nullptr ? ATS_DONE : ATS_IDLE)
+	: m_TaskWork(std::move(task))
+	, m_State(m_TaskWork ? ATS_IDLE : ATS_DONE)
 {
-	if (task && KWaitTrace::IsEnabled())
+	if (m_TaskWork && KWaitTrace::IsEnabled())
 	{
-		m_Trace = KWaitTrace::Task(KWaitTrace::Kind::AsyncTask, task->GetDebugInfo(), debugResource);
+		m_Trace = KWaitTrace::Task(KWaitTrace::Kind::AsyncTask, m_TaskWork->GetDebugInfo(), debugResource);
 		batch.AddMember(m_Trace);
 	}
 }
@@ -42,8 +43,8 @@ void KAsyncTask::WaitForCompletion()
 
 void KAsyncTask::StartAsync(const IKAsyncTaskRef& task)
 {
-	assert(task.Get() == this);
-	if (task.Get() != this)
+	assert(task.get() == this);
+	if (task.get() != this)
 	{
 		return;
 	}

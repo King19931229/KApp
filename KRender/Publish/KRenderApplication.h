@@ -12,6 +12,8 @@ namespace KRenderApplication
 	EXPORT_DLL bool BakeStaticMeshLOD(const std::string& path, std::string& error);
 	EXPORT_DLL bool BakeStaticMeshSDF(const std::string& path, std::string& error);
 	EXPORT_DLL void SetStaticMeshOptions(int lodOverride, bool gpuScene);
+	// Set before engine initialization. Automatic raster batching leaves RT opt-in.
+	EXPORT_DLL void ConfigureSceneRendering(bool autoGPUDrivenRaster, bool useGBufferFlood);
 	EXPORT_DLL bool RunHeadless(IKRenderCore& core, uint32_t frames, const char* output,
 		const std::function<void()>& beforeTick = {});
 }

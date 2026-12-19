@@ -85,6 +85,30 @@ float SDF_SampleLevelWorld(vec3 posW, uint level)
 float SDF_SampleGlobal(vec3 posW, uint minLevel, out int outLevel)
 {
 	uint levelCount = min(sdfQuery.gridParams.y, uint(SDF_CLIPMAP_LEVEL_COUNT));
+#if defined(SDF_USE_TRACE_BOUNDS) && SDF_CLIPMAP_LEVEL_COUNT == 4
+	// Keep sampler and UBO indices constant in the hot traversal loop.
+	// Preserve finest-first selection, including the one-voxel seam margin.
+	if (minLevel == 0u && levelCount > 0u && SDF_ContainsLevel(posW, 0u, 1.0))
+	{
+		outLevel = 0;
+		return SDF_SampleLevelWorld(posW, 0u);
+	}
+	if (minLevel <= 1u && levelCount > 1u && SDF_ContainsLevel(posW, 1u, 1.0))
+	{
+		outLevel = 1;
+		return SDF_SampleLevelWorld(posW, 1u);
+	}
+	if (minLevel <= 2u && levelCount > 2u && SDF_ContainsLevel(posW, 2u, 1.0))
+	{
+		outLevel = 2;
+		return SDF_SampleLevelWorld(posW, 2u);
+	}
+	if (minLevel <= 3u && levelCount > 3u && SDF_ContainsLevel(posW, 3u, 1.0))
+	{
+		outLevel = 3;
+		return SDF_SampleLevelWorld(posW, 3u);
+	}
+#else
 	for (uint level = minLevel; level < levelCount; ++level)
 	{
 		if (SDF_ContainsLevel(posW, level, 1.0))
@@ -93,6 +117,7 @@ float SDF_SampleGlobal(vec3 posW, uint minLevel, out int outLevel)
 			return SDF_SampleLevelWorld(posW, level);
 		}
 	}
+#endif
 	outLevel = -1;
 	return 1e30;
 }
@@ -112,7 +137,11 @@ bool SDF_IntersectBox(vec3 ro, vec3 rd, vec3 bmin, vec3 bmax, out float tEnter, 
 	return tExit >= max(tEnter, 0.0);
 }
 
-SDFTraceResult SDF_TraceRay(vec3 ro, vec3 rd, float tMin, float tMax, uint maxSteps)
+SDFTraceResult SDF_TraceRay(vec3 ro, vec3 rd, float tMin, float tMax, uint maxSteps
+#ifdef SDF_USE_TRACE_BOUNDS
+	, bool useBounds, uint minLevel
+#endif
+)
 {
 	SDFTraceResult res;
 	res.status = SDF_TRACE_OUT_OF_COVERAGE;
@@ -146,6 +175,24 @@ SDFTraceResult SDF_TraceRay(vec3 ro, vec3 rd, float tMin, float tMax, uint maxSt
 		return res;
 	}
 
+#ifdef SDF_USE_TRACE_BOUNDS
+	// Keep the original end point for hit refinement. Only truncate a zero-sky ray
+	// after it has left every possible hit region, including the thin-surface test.
+	float lastCandidate = tEnd;
+	if (useBounds)
+	{
+		lastCandidate = -1.0;
+		for (uint l = 0u; l < levelCount; ++l)
+		{
+			if (bounds.lo[l].x == 0xffffffffu) continue;
+			vec4 grid = sdfQuery.levelMinAndVoxelSize[l];
+			vec3 lo = grid.xyz + (vec3(bounds.lo[l].xyz) - 1.0) * grid.w;
+			vec3 hi = grid.xyz + (vec3(bounds.hi[l].xyz) + 2.0) * grid.w;
+			float a, b;
+			if (SDF_IntersectBox(ro, rd, lo, hi, a, b)) lastCandidate = max(lastCandidate, b);
+		}
+	}
+#endif
 	float truncVoxels = sdfQuery.traceParams.x;
 	float hitEpsScale = sdfQuery.traceParams.y;
 	float stepScale = sdfQuery.traceParams.z;
@@ -173,9 +220,19 @@ SDFTraceResult SDF_TraceRay(vec3 ro, vec3 rd, float tMin, float tMax, uint maxSt
 			return res;
 		}
 
+#ifdef SDF_USE_TRACE_BOUNDS
+		if (t > lastCandidate && valleyD > 0.55 * valleyVoxel)
+		{
+			return res;
+		}
+#endif
 		vec3 p = ro + rd * t;
 		int level = -1;
+#ifdef SDF_USE_TRACE_BOUNDS
+		float d = SDF_SampleGlobal(p, minLevel, level);
+#else
 		float d = SDF_SampleGlobal(p, 0u, level);
+#endif
 		if (level < 0)
 		{
 			res.status = SDF_TRACE_MISS;

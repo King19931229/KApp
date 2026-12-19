@@ -19,7 +19,7 @@ KTextureBase::KTextureBase()
 
 KTextureBase::~KTextureBase()
 {
-	ASSERT_RESULT(!m_MemoryLoadTask.Get() || m_MemoryLoadTask->IsCompleted());
+	ASSERT_RESULT(!m_MemoryLoadTask || m_MemoryLoadTask->IsCompleted());
 	ASSERT_RESULT(m_ResourceState == RS_UNLOADED);
 }
 
@@ -78,7 +78,7 @@ void KTextureBase::WaitForMemory()
 	if (m_MemoryLoadTask)
 	{
 		m_MemoryLoadTask->WaitForCompletion();
-		m_MemoryLoadTask.Release();
+		m_MemoryLoadTask.reset();
 	}
 }
 
@@ -90,7 +90,7 @@ void KTextureBase::ReleaseMemory()
 		{
 			m_MemoryLoadTask->Abandon();
 		}
-		m_MemoryLoadTask.Release();
+		m_MemoryLoadTask.reset();
 	}
 	m_ImageData.pData = nullptr;
 	m_ResourceState = RS_UNLOADED;
@@ -122,7 +122,7 @@ bool KTextureBase::InitMemoryFromFile(const std::string& filePath, bool bGenerat
 	{
 		m_ResourceState = RS_MEMORY_PENDING;
 		m_MemoryLoadTask = GetTaskGraphManager()->CreateAndDispatch(
-			IKTaskWorkPtr(new KLambdaTaskWork(loadImpl, "Decode texture")), NamedThread::ANY_THREAD, {}, m_Path.c_str());
+			MakeLambdaTaskWork(std::move(loadImpl), "Decode texture"), NamedThread::ANY_THREAD, {}, m_Path.c_str());
 		return true;
 	}
 	else
@@ -191,7 +191,7 @@ bool KTextureBase::InitMemoryFromData(const void* pRawData, const std::string& n
 	{
 		m_ResourceState = RS_MEMORY_PENDING;
 		m_MemoryLoadTask = GetTaskGraphManager()->CreateAndDispatch(
-			IKTaskWorkPtr(new KLambdaTaskWork(loadImpl, "Prepare texture data")), NamedThread::ANY_THREAD, {}, m_Path.c_str());
+			MakeLambdaTaskWork(std::move(loadImpl), "Prepare texture data"), NamedThread::ANY_THREAD, {}, m_Path.c_str());
 		return true;
 	}
 	else
@@ -254,7 +254,7 @@ bool KTextureBase::InitMemoryFrom2DArray(const std::string& name, uint32_t width
 	{
 		m_ResourceState = RS_MEMORY_PENDING;
 		m_MemoryLoadTask = GetTaskGraphManager()->CreateAndDispatch(
-			IKTaskWorkPtr(new KLambdaTaskWork(loadImpl, "Prepare texture array")), NamedThread::ANY_THREAD, {}, m_Path.c_str());
+			MakeLambdaTaskWork(std::move(loadImpl), "Prepare texture array"), NamedThread::ANY_THREAD, {}, m_Path.c_str());
 		return true;
 	}
 	else

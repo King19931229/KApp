@@ -144,6 +144,7 @@ namespace KRenderGlobal
 	extern bool EnableAsyncLoad;
 	extern bool EnableAsyncShaderCompile;
 	extern bool EnableGPUScene;
+	extern bool AutoGPUDrivenRaster;
 	extern int StaticMeshLODOverride;
 	extern bool EnableAsyncCompute;
 	extern bool EnablePeeling;

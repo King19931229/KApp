@@ -5,7 +5,6 @@ bool TaaFinite(vec2 v) { return !any(isnan(v)) && !any(isinf(v)); }
 bool TaaFinite(vec3 v) { return !any(isnan(v)) && !any(isinf(v)); }
 bool TaaFinite(vec4 v) { return !any(isnan(v)) && !any(isinf(v)); }
 vec3 TaaSafeColor(vec3 v) { return TaaFinite(v) ? clamp(v, vec3(0.0), vec3(65504.0)) : vec3(0.0); }
-float TaaLuma(vec3 v) { return dot(v, vec3(0.2126, 0.7152, 0.0722)); }
 float TaaMax3(vec3 v) { return max(v.r, max(v.g, v.b)); }
 vec3 TaaTonemap(vec3 c)
 {
