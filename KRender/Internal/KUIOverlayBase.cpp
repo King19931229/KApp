@@ -69,24 +69,58 @@ void KUIOverlayBase::InitImgui()
 		ImGui::StyleColorsDark();
 		return;
 	}
-	// Color scheme
+	// Clean dark slate engine debug theme
+	io.ConfigFlags |= ImGuiConfigFlags_NavEnableKeyboard;
+	ImGui::StyleColorsDark();
 	ImGuiStyle& style = ImGui::GetStyle();
-	style.Colors[ImGuiCol_TitleBg] = ImVec4(1.0f, 0.0f, 0.0f, 1.0f);
-	style.Colors[ImGuiCol_TitleBgActive] = ImVec4(1.0f, 0.0f, 0.0f, 1.0f);
-	style.Colors[ImGuiCol_TitleBgCollapsed] = ImVec4(1.0f, 0.0f, 0.0f, 0.1f);
-	style.Colors[ImGuiCol_MenuBarBg] = ImVec4(1.0f, 0.0f, 0.0f, 0.4f);
-	style.Colors[ImGuiCol_Header] = ImVec4(0.8f, 0.0f, 0.0f, 0.4f);
-	style.Colors[ImGuiCol_HeaderActive] = ImVec4(1.0f, 0.0f, 0.0f, 0.4f);
-	style.Colors[ImGuiCol_HeaderHovered] = ImVec4(1.0f, 0.0f, 0.0f, 0.4f);
-	style.Colors[ImGuiCol_FrameBg] = ImVec4(0.0f, 0.0f, 0.0f, 0.8f);
-	style.Colors[ImGuiCol_CheckMark] = ImVec4(1.0f, 0.0f, 0.0f, 0.8f);
-	style.Colors[ImGuiCol_SliderGrab] = ImVec4(1.0f, 0.0f, 0.0f, 0.4f);
-	style.Colors[ImGuiCol_SliderGrabActive] = ImVec4(1.0f, 0.0f, 0.0f, 0.8f);
-	style.Colors[ImGuiCol_FrameBgHovered] = ImVec4(1.0f, 1.0f, 1.0f, 0.1f);
-	style.Colors[ImGuiCol_FrameBgActive] = ImVec4(1.0f, 1.0f, 1.0f, 0.2f);
-	style.Colors[ImGuiCol_Button] = ImVec4(1.0f, 0.0f, 0.0f, 0.4f);
-	style.Colors[ImGuiCol_ButtonHovered] = ImVec4(1.0f, 0.0f, 0.0f, 0.6f);
-	style.Colors[ImGuiCol_ButtonActive] = ImVec4(1.0f, 0.0f, 0.0f, 0.8f);
+	style.WindowPadding = ImVec2(10.0f, 8.0f);
+	style.FramePadding = ImVec2(6.0f, 4.0f);
+	style.ItemSpacing = ImVec2(8.0f, 5.0f);
+	style.ItemInnerSpacing = ImVec2(6.0f, 4.0f);
+	style.IndentSpacing = 14.0f;
+	style.ScrollbarSize = 11.0f;
+	style.GrabMinSize = 8.0f;
+	style.WindowRounding = 4.0f;
+	style.FrameRounding = 3.0f;
+	style.GrabRounding = 3.0f;
+	style.PopupRounding = 3.0f;
+	style.TabRounding = 3.0f;
+	style.ScrollbarRounding = 4.0f;
+	style.WindowBorderSize = 1.0f;
+	style.FrameBorderSize = 0.0f;
+	style.SeparatorTextBorderSize = 1.0f;
+
+	ImVec4* colors = style.Colors;
+	colors[ImGuiCol_Text]                 = ImVec4(0.90f, 0.92f, 0.96f, 1.00f);
+	colors[ImGuiCol_TextDisabled]         = ImVec4(0.55f, 0.59f, 0.66f, 1.00f);
+	colors[ImGuiCol_WindowBg]             = ImVec4(0.09f, 0.10f, 0.12f, 0.92f);
+	colors[ImGuiCol_ChildBg]              = ImVec4(0.00f, 0.00f, 0.00f, 0.00f);
+	colors[ImGuiCol_PopupBg]              = ImVec4(0.11f, 0.12f, 0.15f, 0.99f);
+	colors[ImGuiCol_Border]               = ImVec4(0.24f, 0.27f, 0.33f, 0.70f);
+	colors[ImGuiCol_FrameBg]              = ImVec4(0.16f, 0.18f, 0.22f, 0.90f);
+	colors[ImGuiCol_FrameBgHovered]       = ImVec4(0.22f, 0.26f, 0.32f, 0.95f);
+	colors[ImGuiCol_FrameBgActive]        = ImVec4(0.26f, 0.32f, 0.40f, 1.00f);
+	colors[ImGuiCol_TitleBg]              = ImVec4(0.10f, 0.12f, 0.15f, 0.96f);
+	colors[ImGuiCol_TitleBgActive]        = ImVec4(0.13f, 0.16f, 0.21f, 0.98f);
+	colors[ImGuiCol_TitleBgCollapsed]     = ImVec4(0.09f, 0.10f, 0.13f, 0.75f);
+	colors[ImGuiCol_MenuBarBg]            = ImVec4(0.08f, 0.09f, 0.11f, 0.94f);
+	colors[ImGuiCol_Header]               = ImVec4(0.18f, 0.22f, 0.28f, 0.85f);
+	colors[ImGuiCol_HeaderHovered]        = ImVec4(0.23f, 0.32f, 0.44f, 0.92f);
+	colors[ImGuiCol_HeaderActive]         = ImVec4(0.22f, 0.40f, 0.62f, 1.00f);
+	colors[ImGuiCol_Button]               = ImVec4(0.19f, 0.22f, 0.28f, 0.92f);
+	colors[ImGuiCol_ButtonHovered]        = ImVec4(0.26f, 0.34f, 0.45f, 1.00f);
+	colors[ImGuiCol_ButtonActive]         = ImVec4(0.20f, 0.42f, 0.68f, 1.00f);
+	colors[ImGuiCol_CheckMark]            = ImVec4(0.42f, 0.72f, 1.00f, 1.00f);
+	colors[ImGuiCol_SliderGrab]           = ImVec4(0.32f, 0.56f, 0.84f, 0.90f);
+	colors[ImGuiCol_SliderGrabActive]     = ImVec4(0.46f, 0.72f, 1.00f, 1.00f);
+	colors[ImGuiCol_Tab]                  = ImVec4(0.13f, 0.15f, 0.19f, 0.92f);
+	colors[ImGuiCol_TabHovered]           = ImVec4(0.24f, 0.38f, 0.56f, 0.95f);
+	colors[ImGuiCol_TabSelected]          = ImVec4(0.20f, 0.42f, 0.68f, 1.00f);
+	colors[ImGuiCol_TabDimmed]            = ImVec4(0.11f, 0.12f, 0.15f, 0.85f);
+	colors[ImGuiCol_TabDimmedSelected]    = ImVec4(0.16f, 0.30f, 0.48f, 0.95f);
+	colors[ImGuiCol_Separator]            = ImVec4(0.26f, 0.30f, 0.36f, 0.75f);
+	colors[ImGuiCol_SeparatorHovered]     = ImVec4(0.36f, 0.54f, 0.78f, 0.85f);
+	colors[ImGuiCol_SeparatorActive]      = ImVec4(0.42f, 0.64f, 0.90f, 1.00f);
 }
 
 void KUIOverlayBase::UnInitImgui()
@@ -168,7 +202,13 @@ void KUIOverlayBase::PrepareResources()
 		// https://github.com/ocornut/imgui/issues/1259
 		if(ttfDataStream->Read(ttfData, ttfDataSize))
 		{
-			io.Fonts->AddFontFromMemoryTTF(ttfData, (int)ttfDataSize, 16.0f);
+			const float fontSize = KRenderGlobal::InEditor ? 16.0f : 32.0f;
+			io.Fonts->AddFontFromMemoryTTF(ttfData, (int)ttfDataSize, fontSize);
+			if (!KRenderGlobal::InEditor)
+			{
+				// Ensure Frame 1 computes 16px logical metrics (e.g. menu bar height) before Run().
+				io.FontGlobalScale = 16.0f / fontSize;
+			}
 		}
 		else
 		{
@@ -261,7 +301,7 @@ bool KUIOverlayBase::SetMouseDown(InputMouseButton button, bool down)
 
 bool KUIOverlayBase::SetMouseScroll(float x, float y)
 {
-	QueueInput(InputEvent::MouseScroll, 0, x * 0.4f, y * 0.4f);
+	QueueInput(InputEvent::MouseScroll, 0, x, y);
 	return true;
 }
 
@@ -327,14 +367,20 @@ bool KUIOverlayBase::StartNewFrame()
 	io.DeltaTime = std::max(0.000001f, std::chrono::duration<float>(now - m_LastFrameTime).count());
 	m_LastFrameTime = now;
 	ImGui::NewFrame();
-	ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0);
+	if (KRenderGlobal::InEditor)
+	{
+		ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, 0);
+	}
 	return true;
 }
 
 bool KUIOverlayBase::EndNewFrame()
 {
 	ImGui::SetCurrentContext((ImGuiContext*)m_UIContext);
-	ImGui::PopStyleVar();
+	if (KRenderGlobal::InEditor)
+	{
+		ImGui::PopStyleVar();
+	}
 	ImGui::Render();
 	return true;
 }

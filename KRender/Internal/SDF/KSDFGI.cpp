@@ -217,6 +217,17 @@ bool KSDFGI::Init(KGlobalSDFClipmap* sdfClipmap, uint32_t width, uint32_t height
 	m_InjectPipeline->BindStorageBuffer(10, m_ResolveDispatchArgsBuffer, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, false);
 	m_InjectPipeline->BindSampler(11, KRenderGlobal::CubeMap.GetDiffuseIrradiance()->GetFrameBuffer(),
 		KRenderGlobal::CubeMap.GetDiffuseIrradianceSampler(), false);
+	if (KRenderGlobal::LightManager.IsInitialized() &&
+		KRenderGlobal::LightManager.GetShadowAtlasTarget() &&
+		KRenderGlobal::LightManager.GetShadowAtlasTarget()->GetFrameBuffer())
+	{
+		m_InjectPipeline->BindStorageBuffer(12, KRenderGlobal::LightManager.GetLightDataBuffer(), COMPUTE_RESOURCE_IN, true);
+		m_InjectPipeline->BindStorageBuffer(13, KRenderGlobal::LightManager.GetShadowAtlasDataBuffer(), COMPUTE_RESOURCE_IN, true);
+		m_InjectPipeline->BindSampler(14, KRenderGlobal::LightManager.GetShadowAtlasTarget()->GetFrameBuffer(),
+			KRenderGlobal::LightManager.GetShadowAtlasSampler(), false);
+		m_InjectPipeline->BindStorageBuffer(15, KRenderGlobal::LightManager.GetClusterLightGridBuffer(), COMPUTE_RESOURCE_IN, false);
+		m_InjectPipeline->BindStorageBuffer(16, KRenderGlobal::LightManager.GetClusterLightIndicesBuffer(), COMPUTE_RESOURCE_IN, false);
+	}
 
 	// 3. Resolve pipeline (indirect over active voxels only)
 	m_ResolvePipeline->BindStorageBuffer(0, m_AccumBuffer, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, false);
@@ -336,6 +347,7 @@ bool KSDFGI::Init(KGlobalSDFClipmap* sdfClipmap, uint32_t width, uint32_t height
 	m_HasLastSunDir = false;
 	m_LastSDFUpdateSequence = 0;
 	m_LastMaterialRevision = 0;
+	m_LastLightRevision = 0;
 	m_Initialized = true;
 	return true;
 }
@@ -475,6 +487,9 @@ void KSDFGI::UnInit()
 	m_FrameIndex = 0;
 	m_LastExecutedFrameNum = UINT32_MAX;
 	m_HasLastSunDir = false;
+	m_LastSDFUpdateSequence = 0;
+	m_LastMaterialRevision = 0;
+	m_LastLightRevision = 0;
 	m_Initialized = false;
 }
 
@@ -813,6 +828,12 @@ void KSDFGI::Execute(KRHICommandList& commandList, const KCamera* camera, uint64
 	{
 		m_NeedFullRadianceClear = true;
 		m_LastMaterialRevision = materialRevision;
+	}
+	const uint64_t lightRevision = KRenderGlobal::LightManager.GetLightRevision();
+	if (lightRevision != m_LastLightRevision)
+	{
+		m_NeedFullRadianceClear = true;
+		m_LastLightRevision = lightRevision;
 	}
 
 	const KClipmapGrid& grid = m_SDFClipmap->GetGrid();

@@ -5,8 +5,12 @@ layout(binding = BINDING_OBJECT)
 uniform Object_DYN_UNIFORM
 {
 	mat4 model;
+	vec4 baseColorFactor;
+	vec4 emissiveFactor;
 	uint level;
 	uint srgbToLinear;
+	uint emissiveSrgbToLinear;
+	uint pad0;
 } object;
 
 layout(location = 0) in Vertex

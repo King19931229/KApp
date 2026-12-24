@@ -1,4 +1,38 @@
 #include "KCameraMoveController.h"
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
+
+namespace
+{
+	int MapInputKeyToMoveIndex(InputKeyboard key)
+	{
+		switch (key)
+		{
+		case INPUT_KEY_W: return 0; // MOVE_KEY_W
+		case INPUT_KEY_S: return 1; // MOVE_KEY_S
+		case INPUT_KEY_A: return 2; // MOVE_KEY_A
+		case INPUT_KEY_D: return 3; // MOVE_KEY_D
+		case INPUT_KEY_E: return 4; // MOVE_KEY_E
+		case INPUT_KEY_Q: return 5; // MOVE_KEY_Q
+		default:          return -1;
+		}
+	}
+
+#ifdef _WIN32
+	bool IsPhysicalMoveKeyDown(int idx)
+	{
+		static constexpr int kVirtualKeys[6] = { 'W', 'S', 'A', 'D', 'E', 'Q' };
+		return (idx >= 0 && idx < 6) && ((GetAsyncKeyState(kVirtualKeys[idx]) & 0x8000) != 0);
+	}
+#endif
+}
 
 KCameraMoveController::KCameraMoveController()
 	: m_Camera(nullptr),
@@ -16,16 +50,21 @@ KCameraMoveController::~KCameraMoveController()
 	ASSERT_RESULT(!m_Window);
 }
 
+void KCameraMoveController::ClearMoveKeys()
+{
+	for (int i = 0; i < MOVE_KEY_COUNT; ++i)
+	{
+		m_KeyDown[i].store(false, std::memory_order_release);
+	}
+}
+
 void KCameraMoveController::ZeroData()
 {
-	ZERO_ARRAY_MEMORY(m_Move);
+	ClearMoveKeys();
 	ZERO_ARRAY_MEMORY(m_MouseDown);
 
-	for (int i = 0; i < ARRAY_SIZE(m_MousePos); ++i)
-	{
-		m_MousePos[0] = 0.0f;
-		m_MousePos[1] = 0.0f;
-	}
+	m_MousePos[0] = 0.0f;
+	m_MousePos[1] = 0.0f;
 
 	m_TouchAction = 0;
 	m_LastTouchCount = 0;
@@ -36,7 +75,17 @@ void KCameraMoveController::ZeroData()
 	for (int i = 0; i < ARRAY_SIZE(m_TouchPos); ++i)
 	{
 		m_TouchPos[i][0] = 0.0f;
-		m_TouchPos[1][1] = 0.0f;
+		m_TouchPos[i][1] = 0.0f;
+	}
+}
+
+void KCameraMoveController::SetEnable(bool enable)
+{
+	const bool prev = m_Enable.exchange(enable, std::memory_order_acq_rel);
+	if (prev && !enable)
+	{
+		ClearMoveKeys();
+		ZERO_ARRAY_MEMORY(m_MouseDown);
 	}
 }
 
@@ -54,40 +103,22 @@ bool KCameraMoveController::Init(KCamera* camera, IKRenderWindow* window, IKGizm
 
 		m_KeyCallback = [this](InputKeyboard key, InputAction action)
 		{
-			int sign = 0;
-			if (action == INPUT_ACTION_PRESS)
+			const int idx = MapInputKeyToMoveIndex(key);
+			if (idx < 0)
 			{
-				sign = 1;
-			}
-			else if (action == INPUT_ACTION_RELEASE)
-			{
-				sign = -1;
+				return;
 			}
 
-			// TODO 判断key up之前是否已经key down
-			switch (key)
+			// Always honor release regardless of IsEnable() so key state can never underflow or stick.
+			if (action == INPUT_ACTION_RELEASE)
 			{
-			case INPUT_KEY_W:
-				m_Move[2] += sign;
-				break;
-			case INPUT_KEY_S:
-				m_Move[2] += -sign;
-				break;
-			case INPUT_KEY_A:
-				m_Move[0] -= sign;
-				break;
-			case INPUT_KEY_D:
-				m_Move[0] += sign;
-				break;
-			case INPUT_KEY_E:
-				m_Move[1] += sign;
-				break;
-			case INPUT_KEY_Q:
-				m_Move[1] -= sign;
-				break;
+				m_KeyDown[idx].store(false, std::memory_order_release);
+				return;
+			}
 
-			default:
-				break;
+			if (action == INPUT_ACTION_PRESS && IsEnable())
+			{
+				m_KeyDown[idx].store(true, std::memory_order_release);
 			}
 		};
 
@@ -95,6 +126,10 @@ bool KCameraMoveController::Init(KCamera* camera, IKRenderWindow* window, IKGizm
 		{
 			if (action == INPUT_ACTION_PRESS)
 			{
+				if (!IsEnable())
+				{
+					return;
+				}
 				m_MousePos[0] = xPos;
 				m_MousePos[1] = yPos;
 				m_MouseDown[mouse] = true;
@@ -268,8 +303,12 @@ bool KCameraMoveController::Init(KCamera* camera, IKRenderWindow* window, IKGizm
 
 		m_GizmoTriggerCallback = [this](bool triggered)
 		{
-			if (triggered) m_MouseDown[INPUT_MOUSE_BUTTON_LEFT] = false;
-			m_GizmoTriggered = triggered;
+			if (triggered)
+			{
+				ClearMoveKeys();
+				m_MouseDown[INPUT_MOUSE_BUTTON_LEFT] = false;
+			}
+			m_GizmoTriggered.store(triggered, std::memory_order_release);
 		};
 
 #if defined(_WIN32)
@@ -319,14 +358,42 @@ bool KCameraMoveController::Update(float dt)
 {
 	if (m_Camera && m_Window)
 	{
-		const float moveSpeed = 300.0f * m_Speed;
+		if (IsEnable())
+		{
+#ifdef _WIN32
+			// Guard against any missed WM_KEYUP / IME / focus-transition release event on Windows
+			// (skip for headless windows where input is synthetically injected).
+			if (m_Window->GetType() != RENDER_WINDOW_HEADLESS)
+			{
+				for (int i = 0; i < MOVE_KEY_COUNT; ++i)
+				{
+					if (m_KeyDown[i].load(std::memory_order_acquire) && !IsPhysicalMoveKeyDown(i))
+					{
+						m_KeyDown[i].store(false, std::memory_order_release);
+					}
+				}
+			}
+#endif
+			const int moveX = (m_KeyDown[MOVE_KEY_D].load(std::memory_order_acquire) ? 1 : 0)
+			                - (m_KeyDown[MOVE_KEY_A].load(std::memory_order_acquire) ? 1 : 0);
+			const int moveY = (m_KeyDown[MOVE_KEY_E].load(std::memory_order_acquire) ? 1 : 0)
+			                - (m_KeyDown[MOVE_KEY_Q].load(std::memory_order_acquire) ? 1 : 0);
+			const int moveZ = (m_KeyDown[MOVE_KEY_W].load(std::memory_order_acquire) ? 1 : 0)
+			                - (m_KeyDown[MOVE_KEY_S].load(std::memory_order_acquire) ? 1 : 0);
 
-		if (m_Move[0])
-			m_Camera->MoveRight(dt * moveSpeed * m_Move[0]);
-		if (m_Move[1])
-			m_Camera->Move(dt * moveSpeed * m_Move[1] * glm::vec3(0, 1, 0));
-		if (m_Move[2])
-			m_Camera->MoveForward(dt * moveSpeed * m_Move[2]);
+			const float moveSpeed = 300.0f * m_Speed;
+
+			if (moveX)
+				m_Camera->MoveRight(dt * moveSpeed * moveX);
+			if (moveY)
+				m_Camera->Move(dt * moveSpeed * moveY * glm::vec3(0, 1, 0));
+			if (moveZ)
+				m_Camera->MoveForward(dt * moveSpeed * moveZ);
+		}
+		else
+		{
+			ClearMoveKeys();
+		}
 
 		uint32_t width = 0;
 		uint32_t height = 0;

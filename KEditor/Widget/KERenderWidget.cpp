@@ -104,6 +104,11 @@ bool KERenderWidget::QtKeyToInputKeyboard(Qt::Key button, InputKeyboard& keyboar
 
 void KERenderWidget::HandleKeyEvent(QKeyEvent *event, InputAction action)
 {
+	if (event->isAutoRepeat())
+	{
+		return;
+	}
+
 	Qt::Key key = (Qt::Key)event->key();
 	InputKeyboard keyboard;
 
@@ -120,7 +125,7 @@ void KERenderWidget::HandleKeyEvent(QKeyEvent *event, InputAction action)
 			}
 			m_KeyDown[keyboard] = false;
 		}
-		else if (INPUT_ACTION_PRESS)
+		else if (action == INPUT_ACTION_PRESS)
 		{
 			m_KeyDown[keyboard] = true;
 		}
@@ -226,6 +231,10 @@ void KERenderWidget::wheelEvent(QWheelEvent *event)
 void KERenderWidget::HandleFocusEvent(QFocusEvent *event)
 {
 	bool gainFocus = event->gotFocus();
+	if (!gainFocus)
+	{
+		ZERO_ARRAY_MEMORY(m_KeyDown);
+	}
 	if (!m_RenderWindow->m_FocusCallbacks.empty())
 	{
 		for (auto it = m_RenderWindow->m_FocusCallbacks.begin(),

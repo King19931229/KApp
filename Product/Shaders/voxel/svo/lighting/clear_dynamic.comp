@@ -7,7 +7,7 @@ layout(binding = VOXEL_BINDING_ALBEDO, rgba8) uniform image3D voxelAlbedo;
 layout(binding = VOXEL_BINDING_NORMAL, rgba8) uniform writeonly image3D voxelNormal;
 layout(binding = VOXEL_BINDING_EMISSION, rgba8) uniform writeonly image3D voxelEmissive;
 layout(binding = VOXEL_BINDING_STATIC_FLAG, r8) uniform image3D staticVoxelFlag;
-layout(binding = VOXEL_BINDING_RADIANCE, rgba8) uniform writeonly image3D voxelRadiance;
+layout(binding = VOXEL_BINDING_RADIANCE, rgba16f) uniform writeonly image3D voxelRadiance;
 
 void main()
 {

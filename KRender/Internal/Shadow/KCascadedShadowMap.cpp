@@ -542,7 +542,7 @@ KCascadedShadowMap::KCascadedShadowMap()
 	m_OnSceneChanged = [this](EntitySceneOp op, IKEntity* entity)
 	{
 		IKTransformComponent* transform = nullptr;
-		if (entity->GetComponent(CT_TRANSFORM, &transform) && transform->IsStatic())
+		if (entity && entity->HasComponent(CT_RENDER) && entity->GetComponent(CT_TRANSFORM, &transform) && transform->IsStatic())
 		{
 			m_StaticShouldUpdate = true;
 		}

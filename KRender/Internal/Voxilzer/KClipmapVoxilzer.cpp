@@ -221,6 +221,8 @@ KClipmapVoxilzer::KClipmapVoxilzer()
 	, m_VoxelBorderEnable(true)
 	, m_VoxelDebugUpdate(false)
 	, m_VoxelEmpty(true)
+	, m_LastLightRevision(0)
+	, m_LastMaterialRevision(0)
 	, m_VoxelDrawBias(0.0f)
 {
 	m_OnSceneChangedFunc = std::bind(&KClipmapVoxilzer::OnSceneChanged, this, std::placeholders::_1, std::placeholders::_2);
@@ -453,12 +455,12 @@ void KClipmapVoxilzer::UpdateVoxelBuffer(KRHICommandList& commandList)
 	glm::vec4 miscs3;
 	// traceShadowHit
 	miscs3[0] = 1.0f;
-	// maxTracingDistanceGlobal
-	miscs3[1] = 0.1f;
+	// maxTracingDistanceGlobal (0.25 reaches across rooms even with fine 0.06m base voxels)
+	miscs3[1] = 0.25f;
 	// occlusionDecay
 	miscs3[2] = 1.0f;
-	// downsampleTransitionRegionSize
-	miscs3[3] = 10.0f;
+	// downsampleTransitionRegionSize (wide smooth child->parent stitch eliminates cascade border seams)
+	miscs3[3] = 16.0f;
 
 	glm::vec4 miscs4(0);
 
@@ -693,16 +695,45 @@ void KClipmapVoxilzer::VoxelizeStaticScene(KRHICommandList& commandList)
 						struct ObjectData
 						{
 							glm::mat4 model;
+							glm::vec4 baseColorFactor;
+							glm::vec4 emissiveFactor;
 							uint32_t level;
 							uint32_t srgbToLinear;
-							uint32_t pad[2];
+							uint32_t emissiveSrgbToLinear;
+							uint32_t pad0;
 						} objectData;
 
 						objectData.model = finalTran;
+						objectData.baseColorFactor = glm::vec4(1.0f);
+						objectData.emissiveFactor = glm::vec4(0.0f);
 						objectData.level = level;
 						objectData.srgbToLinear = 0u;
-						objectData.pad[0] = 0u;
-						objectData.pad[1] = 0u;
+						objectData.emissiveSrgbToLinear = 0u;
+						objectData.pad0 = 0u;
+
+						auto readMaterialVec4 = [](const IKMaterialParameterPtr& parameter, const char* name, const glm::vec4& defaultValue) -> glm::vec4
+						{
+							if (!parameter) return defaultValue;
+							const IKMaterialValuePtr value = parameter->GetValue(name);
+							if (!value || value->GetType() != MaterialValueType::FLOAT || !value->GetData()) return defaultValue;
+							glm::vec4 result = defaultValue;
+							const uint8_t count = std::min<uint8_t>(value->GetVecSize(), 4);
+							memcpy(&result[0], value->GetData(), sizeof(float) * count);
+							return result;
+						};
+
+						if (const KMaterialRef material = materialSubMesh->GetMaterial())
+						{
+							if (const IKMaterialParameterPtr parameter = material->GetParameter())
+							{
+								if (parameter->HasValue("baseColorFactor"))
+									objectData.baseColorFactor = readMaterialVec4(parameter, "baseColorFactor", glm::vec4(1.0f));
+								else
+									objectData.baseColorFactor = readMaterialVec4(parameter, "diffuseFactor", glm::vec4(1.0f));
+								objectData.emissiveFactor = readMaterialVec4(parameter, "emissiveFactor", glm::vec4(0.0f));
+							}
+						}
+
 						if (const IKMaterialTextureBinding* texBinding = command.textureBinding)
 						{
 							IKTexturePtr diffuseTex;
@@ -710,6 +741,12 @@ void KClipmapVoxilzer::VoxelizeStaticScene(KRHICommandList& commandList)
 							if (texBinding->GetTextureForBinding(MTS_DIFFUSE, diffuseTex, diffuseSampler) && diffuseTex)
 							{
 								objectData.srgbToLinear = KPixelFormatHelper::IsSRGBFormat(diffuseTex->GetTextureFormat()) ? 0u : 1u;
+							}
+							IKTexturePtr emissiveTex;
+							IKSamplerPtr emissiveSampler;
+							if (texBinding->GetTextureForBinding(MTS_EMISSIVE, emissiveTex, emissiveSampler) && emissiveTex)
+							{
+								objectData.emissiveSrgbToLinear = KPixelFormatHelper::IsSRGBFormat(emissiveTex->GetTextureFormat()) ? 0u : 1u;
 							}
 						}
 
@@ -848,7 +885,13 @@ void KClipmapVoxilzer::InjectPropagation(KRHICommandList& commandList)
 
 bool KClipmapVoxilzer::PrepareVoxelUpdates()
 {
-	const bool fullUpdate = m_VoxelEmpty || m_VoxelDebugVoxelize;
+	const uint64_t currentMaterialRevision = KRenderGlobal::GetMaterialRevision();
+	const bool materialChanged = (currentMaterialRevision != m_LastMaterialRevision);
+	const bool fullUpdate = m_VoxelEmpty || m_VoxelDebugVoxelize || materialChanged;
+	if (materialChanged)
+	{
+		m_LastMaterialRevision = currentMaterialRevision;
+	}
 	if (fullUpdate && m_Scene)
 	{
 		KAABBBox sceneBox;
@@ -859,9 +902,9 @@ bool KClipmapVoxilzer::PrepareVoxelUpdates()
 			const float maxExt = std::max(ext.x, std::max(ext.y, ext.z));
 			if (std::isfinite(maxExt) && maxExt > 1e-3f)
 			{
-				// Adapt base voxel size to scene extent (matching SVO_GI's 128-voxel base scale)
-				// so small scenes (e.g. CS2 Inferno ext=250 -> h0=1.95) don't collapse into 1-2 giant voxels.
-				const float desiredBase = std::max(0.5f, std::min(32.0f, maxExt / 128.0f));
+				// Adapt base voxel size to scene extent so L0 directly covers meter-scale rooms (5m -> 0.08m, L0=5.12m)
+				// and large maps (ext=250 -> 3.9m) without wall punch-through or light leaking.
+				const float desiredBase = std::max(0.08f, std::min(32.0f, maxExt / 64.0f));
 				if (std::abs(desiredBase - m_BaseVoxelSize) > 1e-3f)
 				{
 					m_BaseVoxelSize = desiredBase;
@@ -901,6 +944,17 @@ bool KClipmapVoxilzer::PrepareVoxelUpdates()
 				m_ClipLevels[parent].MarkRadianceDirty();
 			}
 		}
+	}
+
+	const uint64_t currentLightRevision = KRenderGlobal::LightManager.GetLightRevision();
+	if (currentLightRevision != m_LastLightRevision)
+	{
+		for (uint32_t i = 0; i < m_ClipLevelCount; ++i)
+		{
+			m_ClipLevels[i].MarkRadianceDirty();
+			m_ClipLevels[i].SetForceUpdate(true);
+		}
+		m_LastLightRevision = currentLightRevision;
 	}
 
 	// Propagation samples this level and coarser direct-light levels only.
@@ -1170,6 +1224,17 @@ void KClipmapVoxilzer::SetupVoxelPipeline()
 
 	m_InjectRadiancePipeline->BindUniformBuffer(SHADER_BINDING_CAMERA, cameraBuffer);
 	m_InjectRadiancePipeline->BindUniformBuffer(SHADER_BINDING_STATIC_CASCADED_SHADOW, shadowBuffer);
+	if (KRenderGlobal::LightManager.IsInitialized() &&
+		KRenderGlobal::LightManager.GetShadowAtlasTarget() &&
+		KRenderGlobal::LightManager.GetShadowAtlasTarget()->GetFrameBuffer())
+	{
+		m_InjectRadiancePipeline->BindStorageBuffer(SHADER_BINDING_LIGHT_DATA, KRenderGlobal::LightManager.GetLightDataBuffer(), COMPUTE_RESOURCE_IN, true);
+		m_InjectRadiancePipeline->BindStorageBuffer(SHADER_BINDING_SHADOW_ATLAS_DATA, KRenderGlobal::LightManager.GetShadowAtlasDataBuffer(), COMPUTE_RESOURCE_IN, true);
+		m_InjectRadiancePipeline->BindSampler(VOXEL_CLIPMAP_BINDING_LOCAL_SHADOW_ATLAS,
+			KRenderGlobal::LightManager.GetShadowAtlasTarget()->GetFrameBuffer(),
+			KRenderGlobal::LightManager.GetShadowAtlasSampler(),
+			true);
+	}
 
 	m_InjectRadiancePipeline->Init("voxel/clipmap/lighting/inject_radiance.comp", KShaderCompileEnvironment(), KRenderGlobal::EnableAsyncShaderCompile);
 
@@ -1544,6 +1609,8 @@ bool KClipmapVoxilzer::UnInit()
 
 	m_ClipLevels.clear();
 	m_VoxelEmpty = true;
+	m_LastLightRevision = 0;
+	m_LastMaterialRevision = 0;
 
 	return true;
 }

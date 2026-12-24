@@ -226,6 +226,29 @@ namespace KRenderUtil
 				KRenderGlobal::CubeMap.GetIntegrateBRDFSampler(),
 				true);
 
+			if (KRenderGlobal::LightManager.IsInitialized())
+			{
+				pipeline->SetStorageBuffer(SBT_LIGHT_DATA, ST_FRAGMENT, KRenderGlobal::LightManager.GetLightDataBuffer());
+				pipeline->SetStorageBuffer(SBT_SHADOW_ATLAS_DATA, ST_FRAGMENT, KRenderGlobal::LightManager.GetShadowAtlasDataBuffer());
+				pipeline->SetStorageBuffer(SBT_CLUSTER_LIGHT_GRID, ST_FRAGMENT, KRenderGlobal::LightManager.GetClusterLightGridBuffer());
+				pipeline->SetStorageBuffer(SBT_CLUSTER_LIGHT_INDICES, ST_FRAGMENT, KRenderGlobal::LightManager.GetClusterLightIndicesBuffer());
+				pipeline->SetSampler(SHADER_BINDING_TEXTURE20,
+					KRenderGlobal::LightManager.GetShadowAtlasTarget()->GetFrameBuffer(),
+					KRenderGlobal::LightManager.GetShadowAtlasSampler(),
+					false);
+				if (KRenderGlobal::LightManager.GetLTC1Texture() && KRenderGlobal::LightManager.GetLTC2Texture())
+				{
+					pipeline->SetSampler(SHADER_BINDING_TEXTURE21,
+						KRenderGlobal::LightManager.GetLTC1Texture()->GetFrameBuffer(),
+						KRenderGlobal::LightManager.GetLTCSampler(),
+						true);
+					pipeline->SetSampler(SHADER_BINDING_TEXTURE22,
+						KRenderGlobal::LightManager.GetLTC2Texture()->GetFrameBuffer(),
+						KRenderGlobal::LightManager.GetLTCSampler(),
+						true);
+				}
+			}
+
 			if (renderStage == RENDER_STAGE_TRANSPRANT_DEPTH_PEELING || renderStage == RENDER_STAGE_TRANSPRANT_DEPTH_PEELING_INSTANCE)
 			{
 				pipeline->SetSampler(SHADER_BINDING_TEXTURE16,

@@ -27,6 +27,7 @@ protected:
 
 	IKComponentBase* GetRenderComponent() { return SafeGetComponent(CT_RENDER); }
 	IKComponentBase* GetDebugComponent() { return SafeGetComponent(CT_DEBUG); }
+	IKComponentBase* GetLightComponent() { return SafeGetComponent(CT_LIGHT); }
 	IKComponentBase* GetTransformComponent() { return SafeGetComponent(CT_TRANSFORM); }
 	IKComponentBase* GetUserComponent() { return SafeGetComponent(CT_USER); }
 

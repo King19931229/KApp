@@ -24,6 +24,7 @@
 #include "Internal/Object/KHiZOcclusion.h"
 #include "Internal/Shadow/KShadowMap.h"
 #include "Internal/Shadow/KCascadedShadowMap.h"
+#include "Internal/Light/KLightManager.h"
 #include "Internal/Object/KVolumetricFog.h"
 
 #include "Internal/VirtualGeometry/KVirtualGeometryManager.h"
@@ -111,6 +112,7 @@ namespace KRenderGlobal
 	extern KOcclusionBox OcclusionBox;
 	extern KShadowMap ShadowMap;
 	extern KCascadedShadowMap CascadedShadowMap;
+	extern KLightManager LightManager;
 	extern KRTAO RTAO;
 	extern KVoxilzer Voxilzer;
 	extern KClipmapVoxilzer ClipmapVoxilzer;

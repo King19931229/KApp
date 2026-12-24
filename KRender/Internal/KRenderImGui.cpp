@@ -3,10 +3,18 @@
 #include "KBase/Interface/IKJson.h"
 #include "Internal/Vulkan/KVulkanGlobal.h"
 #include "imgui.h"
+#include "imgui_internal.h"
 #include "Product/Shaders/taa/resolve_config.h"
+#include <algorithm>
 #include <array>
+#include <cctype>
+#include <cstdio>
+#include <cstring>
 #include <initializer_list>
+#include <string>
+#include <thread>
 #include <utility>
+#include <vector>
 
 namespace
 {
@@ -18,6 +26,18 @@ namespace
 		return result;
 	}
 
+	constexpr int kConfigVersion = 2;
+
+	constexpr const char* kCategoryNames[KRenderImGui::CATEGORY_COUNT] =
+	{
+		"View",
+		"Lighting",
+		"GI",
+		"Effects",
+		"Scene",
+		"System"
+	};
+
 	constexpr const char* kGIMethodNames[KRenderGlobal::GI_METHOD_COUNT] =
 	{
 		"None (Off)",
@@ -26,84 +46,485 @@ namespace
 		"SVO GI"
 	};
 
-	void DrawGIMethodCombo(const char* label = "GI Method")
+	constexpr const char* kGIMethodShortNames[KRenderGlobal::GI_METHOD_COUNT] =
+	{
+		"Off",
+		"SDF GI",
+		"Clipmap",
+		"SVO"
+	};
+
+	constexpr const char* kUIScaleLabels[] =
+	{
+		"Auto",
+		"1.0x",
+		"1.15x",
+		"1.3x",
+		"1.5x",
+		"1.75x"
+	};
+
+	constexpr float kUIScaleValues[] =
+	{
+		0.0f,
+		1.0f,
+		1.15f,
+		1.3f,
+		1.5f,
+		1.75f
+	};
+
+	struct PanelDescriptor
+	{
+		KRenderImGui::PanelId id;
+		const char* configKey;
+		const char* title;
+		KRenderImGui::Category category;
+		const char* keywords;
+	};
+
+	constexpr PanelDescriptor kPanels[KRenderImGui::PANEL_COUNT] =
+	{
+		{ KRenderImGui::PANEL_LIGHTS,           "Lights",            "Lights & Local Shadows",    KRenderImGui::CAT_LIGHTING, "light sun directional point spot area shadow tile tiled 2.5d heatmap clustered wireframe fallback" },
+		{ KRenderImGui::PANEL_CSM,              "CSM",               "Cascaded Shadow Map (CSM)", KRenderImGui::CAT_LIGHTING, "csm cascade shadow map depth bias slope fix scene texel minimize draw" },
+		{ KRenderImGui::PANEL_VOLUMETRIC_FOG,   "VolumetricFog",     "Volumetric Fog",            KRenderImGui::CAT_LIGHTING, "fog volumetric atmosphere start depth anisotropy density scattering" },
+		{ KRenderImGui::PANEL_GLOBAL_SDF,       "GlobalSDF",         "Global SDF",                KRenderImGui::CAT_GI,       "sdf global clipmap mesh flood seed iteration slice trace brick bake rebuild" },
+		{ KRenderImGui::PANEL_SDF_GI,           "SDFGI",             "SDF GI",                    KRenderImGui::CAT_GI,       "sdfgi radiance clipmap gi trace atrous inject stride ibl sky temporal bias" },
+		{ KRenderImGui::PANEL_CLIPMAP_GI,       "ClipmapGI",         "Clipmap VCT GI",            KRenderImGui::CAT_GI,       "clipmap vct voxel gi wireframe bias debug update voxelize light" },
+		{ KRenderImGui::PANEL_SVO_GI,           "SVOGI",             "SVO GI",                    KRenderImGui::CAT_GI,       "svo octree sparse voxel gi raytest wireframe light" },
+		{ KRenderImGui::PANEL_REFLECTION,       "Reflection",        "Reflection (SSR / RTR)",    KRenderImGui::CAT_EFFECTS,  "ssr rtr hybrid reflection mirror vndf atrous reuse quality sunvis hit" },
+		{ KRenderImGui::PANEL_RTAO,             "RTAO",              "RTAO",                      KRenderImGui::CAT_EFFECTS,  "rtao ambient occlusion ray length strength power samples distance attenuate" },
+		{ KRenderImGui::PANEL_TAA,              "TAA",               "TAA",                       KRenderImGui::CAT_EFFECTS,  "taa temporal antialiasing variance gamma weight history motion reactive" },
+		{ KRenderImGui::PANEL_DOF,              "DOF",               "Depth of Field (DOF)",      KRenderImGui::CAT_EFFECTS,  "dof depth of field bokeh coc fstop focal focus autofocus tilemax bracketed" },
+		{ KRenderImGui::PANEL_HDR,              "HDR",               "HDR & Tone Mapping",        KRenderImGui::CAT_EFFECTS,  "hdr tonemap aces agx reinhard pbr neutral exposure ev auto rcas sharpen srgb dither split" },
+		{ KRenderImGui::PANEL_VIRTUAL_GEOMETRY, "VirtualGeometry",   "Virtual Geometry",          KRenderImGui::CAT_SCENE,    "virtual geometry nanite mesh pipeline double occlusion persistent cone cull" },
+		{ KRenderImGui::PANEL_VIRTUAL_TEXTURE,  "VirtualTexture",    "Virtual Texture",           KRenderImGui::CAT_SCENE,    "virtual texture vt feedback physical draw gpu standalone pass" },
+		{ KRenderImGui::PANEL_HIZ_OC,           "HiZOcclusion",      "HiZ Occlusion",             KRenderImGui::CAT_SCENE,    "hiz occlusion culling debug draw" },
+		{ KRenderImGui::PANEL_HARDWARE_OC,      "HardwareOcclusion", "Hardware Occlusion",        KRenderImGui::CAT_SCENE,    "hardware occlusion box depth bias slope instance size" },
+		{ KRenderImGui::PANEL_LOD_GPU_SCENE,    "LODGPUScene",       "LOD & GPU Scene",           KRenderImGui::CAT_SCENE,    "lod gpu scene auto raster megabuffer rebuild static mesh triangles" },
+		{ KRenderImGui::PANEL_PIPELINE,         "Pipeline",          "Pipeline & Threading",      KRenderImGui::CAT_SYSTEM,   "pipeline async compute rhi immediate peeling multithread count thread" },
+		{ KRenderImGui::PANEL_VULKAN,           "Vulkan",            "Vulkan Backend",            KRenderImGui::CAT_SYSTEM,   "vulkan descriptor hash update" },
+		{ KRenderImGui::PANEL_UI_OPTIONS,       "UIOptions",         "UI Options",                KRenderImGui::CAT_SYSTEM,   "ui scale font hud stats layout reset popout" }
+	};
+
+	std::string ToLowerASCII(const char* text)
+	{
+		std::string out;
+		if (!text) return out;
+		out.reserve(std::strlen(text));
+		for (const char* p = text; *p; ++p)
+		{
+			out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(*p))));
+		}
+		return out;
+	}
+
+	bool MatchesSearch(const PanelDescriptor& panel, const char* query)
+	{
+		if (!query || !query[0]) return true;
+		const std::string needle = ToLowerASCII(query);
+		return ToLowerASCII(panel.title).find(needle) != std::string::npos ||
+			ToLowerASCII(kCategoryNames[panel.category]).find(needle) != std::string::npos ||
+			ToLowerASCII(panel.keywords).find(needle) != std::string::npos;
+	}
+
+	int GetClampedGIMethod()
 	{
 		int giMethod = static_cast<int>(KRenderGlobal::GIMethod);
 		if (giMethod < 0 || giMethod >= static_cast<int>(KRenderGlobal::GI_METHOD_COUNT))
 		{
 			giMethod = static_cast<int>(KRenderGlobal::SDF_GI);
 		}
+		return giMethod;
+	}
+
+	void HelpTooltip(const char* tip)
+	{
+		if (tip && tip[0] && ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort))
+		{
+			ImGui::SetTooltip("%s", tip);
+		}
+	}
+
+	void HelpTextWrapped(const char* fmt, ...)
+	{
+		va_list args;
+		va_start(args, fmt);
+		ImGui::PushStyleColor(ImGuiCol_Text, ImGui::GetStyleColorVec4(ImGuiCol_TextDisabled));
+		ImGui::TextWrappedV(fmt, args);
+		ImGui::PopStyleColor();
+		va_end(args);
+	}
+
+	bool BeginPropertyGrid(const char* id)
+	{
+		if (!ImGui::BeginTable(id, 2, ImGuiTableFlags_SizingStretchProp | ImGuiTableFlags_NoSavedSettings))
+		{
+			return false;
+		}
+		ImGui::TableSetupColumn("Label", ImGuiTableColumnFlags_WidthStretch, 0.44f);
+		ImGui::TableSetupColumn("Value", ImGuiTableColumnFlags_WidthStretch, 0.56f);
+		return true;
+	}
+
+	void EndPropertyGrid()
+	{
+		ImGui::EndTable();
+	}
+
+	void BeginPropertyRow(const char* label, const char* tooltip = nullptr)
+	{
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::AlignTextToFramePadding();
+		ImGui::TextUnformatted(label);
+		HelpTooltip(tooltip);
+		ImGui::TableNextColumn();
+		ImGui::SetNextItemWidth(-1.0f);
+	}
+
+	bool PropertyCheckbox(const char* label, bool* value, const char* tooltip = nullptr)
+	{
+		const bool changed = ImGui::Checkbox(label, value);
+		HelpTooltip(tooltip);
+		return changed;
+	}
+
+	void DrawGIMethodCombo(const char* label = "GI Method")
+	{
+		int giMethod = GetClampedGIMethod();
 		if (ImGui::Combo(label, &giMethod, kGIMethodNames, static_cast<int>(KRenderGlobal::GI_METHOD_COUNT)))
 		{
 			KRenderGlobal::GIMethod = static_cast<KRenderGlobal::EGIMethod>(giMethod);
+		}
+	}
+
+	void DrawDeferredDebugMenuItems()
+	{
+		const DeferredRenderDebug current = KRenderGlobal::DeferredRenderer.GetDebugOption();
+		if (ImGui::MenuItem("Final (Off)", nullptr, current == DRD_NONE))
+		{
+			KRenderGlobal::DeferredRenderer.SetDebugOption(DRD_NONE);
+		}
+		ImGui::Separator();
+
+		struct RangeGroup
+		{
+			const char* label;
+			int begin;
+			int end;
+		};
+		static const RangeGroup kGroups[] =
+		{
+			{ "GBuffer",              DRD_ALBEDO,              DRD_EMISSIVE },
+			{ "IBL",                  DRD_IBL_DIFFUSE,         DRD_IBL },
+			{ "Direct Lighting",      DRD_DIRECTLIGHT_DIFFUSE, DRD_DIRECTLIGHT },
+			{ "BRDF Terms",           DRD_NOV,                 DRD_KD },
+			{ "Composition & Motion", DRD_DIRECT,              DRD_MOTION }
+		};
+
+		for (const auto& group : kGroups)
+		{
+			if (ImGui::BeginMenu(group.label))
+			{
+				for (int i = group.begin; i <= group.end && i < DRD_COUNT; ++i)
+				{
+					const bool selected = static_cast<int>(current) == i;
+					if (ImGui::MenuItem(GDeferredRenderDebugDescription[i].name, nullptr, selected))
+					{
+						KRenderGlobal::DeferredRenderer.SetDebugOption(static_cast<DeferredRenderDebug>(i));
+					}
+				}
+				ImGui::EndMenu();
+			}
+		}
+	}
+
+	void DrawDeferredDebugCombo(const char* label = "##debug_buffer")
+	{
+		const DeferredRenderDebug current = KRenderGlobal::DeferredRenderer.GetDebugOption();
+		const char* currentText = (current == DRD_NONE) ? "Final" : GDeferredRenderDebugDescription[current].name;
+		if (ImGui::BeginCombo(label, currentText, ImGuiComboFlags_HeightLarge))
+		{
+			struct RangeGroup
+			{
+				const char* label;
+				int begin;
+				int end;
+			};
+			static const RangeGroup kGroups[] =
+			{
+				{ "GBuffer",              DRD_ALBEDO,              DRD_EMISSIVE },
+				{ "IBL",                  DRD_IBL_DIFFUSE,         DRD_IBL },
+				{ "Direct Lighting",      DRD_DIRECTLIGHT_DIFFUSE, DRD_DIRECTLIGHT },
+				{ "BRDF Terms",           DRD_NOV,                 DRD_KD },
+				{ "Composition & Motion", DRD_DIRECT,              DRD_MOTION }
+			};
+
+			if (ImGui::Selectable("Final (Off)", current == DRD_NONE))
+			{
+				KRenderGlobal::DeferredRenderer.SetDebugOption(DRD_NONE);
+			}
+			for (const auto& group : kGroups)
+			{
+				ImGui::SeparatorText(group.label);
+				for (int i = group.begin; i <= group.end && i < DRD_COUNT; ++i)
+				{
+					const bool selected = static_cast<int>(current) == i;
+					if (ImGui::Selectable(GDeferredRenderDebugDescription[i].name, selected))
+					{
+						KRenderGlobal::DeferredRenderer.SetDebugOption(static_cast<DeferredRenderDebug>(i));
+					}
+					if (selected)
+					{
+						ImGui::SetItemDefaultFocus();
+					}
+				}
+			}
+			ImGui::EndCombo();
+		}
+	}
+
+	std::vector<std::string> CollectActiveDiagnostics()
+	{
+		std::vector<std::string> active;
+		const DeferredRenderDebug drd = KRenderGlobal::DeferredRenderer.GetDebugOption();
+		if (drd != DRD_NONE)
+		{
+			active.push_back(std::string("Buffer: ") + GDeferredRenderDebugDescription[drd].name);
+		}
+		if (KRenderGlobal::GlobalSDFClipmap.GetDebugView() != 0)
+		{
+			static const char* names[] = { "Off", "Slice", "Normal", "Hit Level", "Steps", "Depth Err", "Seed Slice" };
+			const uint32_t dv = KRenderGlobal::GlobalSDFClipmap.GetDebugView();
+			active.push_back(std::string("SDF: ") + (dv < 7u ? names[dv] : "Debug"));
+		}
+		if (KRenderGlobal::SDFGI.GetDebugView() != 0)
+		{
+			static const char* names[] = { "Off", "Indirect", "Irradiance", "Raw Trace", "CacheMiss", "Rad Slice", "Valid Mask" };
+			const uint32_t dv = KRenderGlobal::SDFGI.GetDebugView();
+			active.push_back(std::string("SDF GI: ") + (dv < 7u ? names[dv] : "Debug"));
+		}
+		if (KRenderGlobal::ScreenSpaceReflection.GetDebugView() != REFLECTION_DEBUG_ID_NONE)
+		{
+			static const char* names[] = { "None", "Backend", "Confidence", "HitT", "RayPDF", "RawLi", "RTSunVis" };
+			const int dv = KRenderGlobal::ScreenSpaceReflection.GetDebugView();
+			active.push_back(std::string("Refl: ") + (dv >= 0 && dv < 7 ? names[dv] : "Debug"));
+		}
+		if (KRenderGlobal::ScreenSpaceReflection.GetForceMirror())
+		{
+			active.push_back("Override: All Mirror");
+		}
+		if (KRenderGlobal::ScreenSpaceReflection.GetForceSSRMiss())
+		{
+			active.push_back("Override: Force SSR Miss");
+		}
+		if (KRenderGlobal::ScreenSpaceReflection.GetRTUnshadowed())
+		{
+			active.push_back("Override: RT Unshadowed");
+		}
+		if (KRenderGlobal::StaticMeshLODOverride != -1)
+		{
+			char lodBuf[32];
+			std::snprintf(lodBuf, sizeof(lodBuf), "Override: LOD%d", KRenderGlobal::StaticMeshLODOverride);
+			active.push_back(lodBuf);
+		}
+		if (KRenderGlobal::TemporalAntiAliasing.GetDebugView() != TAA_DEBUG_FINAL)
+		{
+			static const char* names[] = { "Final", "Motion", "Hist UV", "Depth Err", "Rejection", "Reactive", "Weight", "Hist Len" };
+			const int dv = KRenderGlobal::TemporalAntiAliasing.GetDebugView();
+			active.push_back(std::string("TAA: ") + (dv >= 0 && dv < 8 ? names[dv] : "Debug"));
+		}
+		if (KRenderGlobal::DepthOfField.GetDebugView() != DOF_DEBUG_FINAL)
+		{
+			static const char* names[] = { "Final", "Optical CoC", "Full Radius", "Work Radius", "Signed CoC", "Near CoC", "Near Weight", "Near Alpha", "Near Result", "Base", "Tile CoC" };
+			const int dv = KRenderGlobal::DepthOfField.GetDebugView();
+			active.push_back(std::string("DOF: ") + (dv >= 0 && dv < 11 ? names[dv] : "Debug"));
+		}
+		if (KRenderGlobal::HDRPostProcess.GetDebugView() != 0)
+		{
+			static const char* names[] = { "Final", "Split A/B", "Clipped", "Exposure" };
+			const int dv = KRenderGlobal::HDRPostProcess.GetDebugView();
+			active.push_back(std::string("HDR: ") + (dv >= 0 && dv < 4 ? names[dv] : "Debug"));
+		}
+		return active;
+	}
+
+	void ResetAllDebugViewsAndOverrides()
+	{
+		KRenderGlobal::DeferredRenderer.SetDebugOption(DRD_NONE);
+		KRenderGlobal::GlobalSDFClipmap.GetDebugView() = 0;
+		KRenderGlobal::SDFGI.GetDebugView() = 0;
+		KRenderGlobal::ScreenSpaceReflection.GetDebugView() = REFLECTION_DEBUG_ID_NONE;
+		KRenderGlobal::ScreenSpaceReflection.GetForceMirror() = false;
+		KRenderGlobal::ScreenSpaceReflection.GetForceSSRMiss() = false;
+		KRenderGlobal::ScreenSpaceReflection.GetRTUnshadowed() = false;
+		KRenderGlobal::StaticMeshLODOverride = -1;
+		KRenderGlobal::TemporalAntiAliasing.GetDebugView() = TAA_DEBUG_FINAL;
+		KRenderGlobal::DepthOfField.GetDebugView() = DOF_DEBUG_FINAL;
+		KRenderGlobal::HDRPostProcess.GetDebugView() = 0;
+	}
+
+	void DrawToggleButton(const char* label, bool* active, const ImVec4& activeColor)
+	{
+		const bool wasActive = *active;
+		if (wasActive)
+		{
+			ImGui::PushStyleColor(ImGuiCol_Button, activeColor);
+			ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(activeColor.x * 1.15f, activeColor.y * 1.15f, activeColor.z * 1.15f, 1.0f));
+			ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(activeColor.x * 0.9f, activeColor.y * 0.9f, activeColor.z * 0.9f, 1.0f));
+		}
+		if (ImGui::Button(label))
+		{
+			*active = !*active;
+		}
+		if (wasActive)
+		{
+			ImGui::PopStyleColor(3);
+		}
+	}
+
+	void DrawMenuToggleButton(const char* label, bool* active, const ImVec4& activeColor)
+	{
+		const ImGuiStyle& style = ImGui::GetStyle();
+		const float padY = std::max(1.0f, style.FramePadding.y - 2.0f);
+		const float btnHeight = ImGui::GetTextLineHeight() + padY * 2.0f;
+		const float barHeight = ImGui::GetWindowHeight();
+		const float startY = ImGui::GetCursorPosY();
+		ImGui::SetCursorPosY(startY + std::max(0.0f, (barHeight - btnHeight) * 0.5f - startY));
+		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(style.FramePadding.x + 2.0f, padY));
+		DrawToggleButton(label, active, activeColor);
+		ImGui::PopStyleVar();
+		ImGui::SetCursorPosY(startY);
+	}
+
+	void DrawStatusPillText(const char* text, const ImVec4& color)
+	{
+		ImGui::TextColored(color, "[%s]", text);
+	}
+
+	void DrawDrawStatsContent(const KRenderStatistics& statistics, bool includeFrameLine, bool includeStageTree)
+	{
+		if (includeFrameLine)
+		{
+			ImGui::Text("FPS: %.1f  |  Frame: %.2f ms", statistics.frame.fps, statistics.frame.frametime);
+		}
+		if (statistics.draw.valid)
+		{
+			const auto& total = statistics.draw.total;
+			ImGui::Text("Draws: %llu  |  Prims: %llu  |  Tris: %llu",
+				static_cast<unsigned long long>(total.drawCalls),
+				static_cast<unsigned long long>(total.primitives),
+				static_cast<unsigned long long>(total.triangles));
+			if (includeStageTree && !statistics.draw.stages.empty() && ImGui::TreeNode("Direct Draws by Stage"))
+			{
+				for (const auto& stage : statistics.draw.stages)
+				{
+					const auto& counts = stage.counts;
+					ImGui::Text("%s: %llu draws, %llu prims, %llu tris",
+						stage.name.c_str(),
+						static_cast<unsigned long long>(counts.drawCalls),
+						static_cast<unsigned long long>(counts.primitives),
+						static_cast<unsigned long long>(counts.triangles));
+				}
+				ImGui::TreePop();
+			}
 		}
 	}
 }
 
 KRenderImGui GRenderImGui;
 
-const char* KRenderImGui::SettingMenuName[] =
-{
-	"CSM",
-	"Reflection",
-	"TAA",
-	"DOF",
-	"HDR",
-	"RTAO",
-	"SVOGI",
-	"ClipmapGI",
-	"GlobalSDF",
-	"HiZOcclusion",
-	"HardwareOcclusion",
-	"VolumetricFog",
-	"VirtualGeometry",
-	"VirtualTexture"
-};
-
-const char* KRenderImGui::DebugMenuName[] =
-{
-	"DeferredRenderer",
-	"AdvancedContorl",
-	"Vulkan"
-};
-
 KRenderImGui::KRenderImGui()
 {
-	memset(m_SettingMenuEnable, 0, sizeof(m_SettingMenuEnable));
-	memset(m_DebugMenuEnable, 0, sizeof(m_DebugMenuEnable));
+	LoadDefaults();
 }
 
 KRenderImGui::~KRenderImGui()
 {
 }
 
+void KRenderImGui::LoadDefaults()
+{
+	m_PanelOpen = !KRenderGlobal::InEditor;
+	m_PanelCollapsed = false;
+	m_ShowStatsHUD = false;
+	m_RequestResetLayout = false;
+	m_ActiveTab = CAT_VIEW;
+	m_RequestSwitchTab = -1;
+	m_UIScaleMode = 0;
+	m_PreviousDisplayWidth = 0;
+	m_PreviousDisplayHeight = 0;
+	m_HudPreviousDisplayWidth = 0;
+	m_HudPreviousDisplayHeight = 0;
+	m_PopoutPreviousDisplayWidth = 0;
+	m_PopoutPreviousDisplayHeight = 0;
+	m_LastInspectorLeft = 860.0f;
+	m_LastInspectorWidth = 410.0f;
+	memset(m_PopoutOpen, 0, sizeof(m_PopoutOpen));
+	memset(m_ForceExpand, 0, sizeof(m_ForceExpand));
+	memset(m_ForceCollapse, 0, sizeof(m_ForceCollapse));
+	memset(m_SearchBuffer, 0, sizeof(m_SearchBuffer));
+	m_LastSearchQuery.clear();
+}
+
 void KRenderImGui::Open()
 {
+	LoadDefaults();
+
 	IKJsonDocumentPtr jsonDoc = GetJsonDocument();
 	IKDataStreamPtr fileStream = GetDataStream(IT_FILEHANDLE);
 	if (fileStream->Open(ConfigFile, IM_READ))
 	{
 		if (jsonDoc->ParseFromDataStream(fileStream))
 		{
-			for (uint32_t i = 0; i < SETTING_MENU_ITEM_COUNT; ++i)
-			{
-				assert(SettingMenuName[i]);
-				if (jsonDoc->HasMember(SettingMenuName[i]))
-				{
-					m_SettingMenuEnable[i] = jsonDoc->GetMember(SettingMenuName[i])->GetBool();
-				}
-				else if (i == SSR && jsonDoc->HasMember("SSR"))
-				{
-					m_SettingMenuEnable[i] = jsonDoc->GetMember("SSR")->GetBool();
-				}
-			}
+			const bool isV2 = jsonDoc->HasMember("ConfigVersion") &&
+				jsonDoc->GetMember("ConfigVersion")->IsInt() &&
+				jsonDoc->GetMember("ConfigVersion")->GetInt() >= kConfigVersion;
 
-			for (uint32_t i = 0; i < DEBUG_MENU_ITEM_COUNT; ++i)
+			if (isV2)
 			{
-				assert(DebugMenuName[i]);
-				if (jsonDoc->HasMember(DebugMenuName[i]))
+				if (jsonDoc->HasMember("PanelOpen") && jsonDoc->GetMember("PanelOpen")->IsBool())
 				{
-					m_DebugMenuEnable[i] = jsonDoc->GetMember(DebugMenuName[i])->GetBool();
+					m_PanelOpen = jsonDoc->GetMember("PanelOpen")->GetBool();
+				}
+				if (jsonDoc->HasMember("ShowStatsHUD") && jsonDoc->GetMember("ShowStatsHUD")->IsBool())
+				{
+					m_ShowStatsHUD = jsonDoc->GetMember("ShowStatsHUD")->GetBool();
+				}
+				if (jsonDoc->HasMember("ActiveTab") && jsonDoc->GetMember("ActiveTab")->IsInt())
+				{
+					const int tab = jsonDoc->GetMember("ActiveTab")->GetInt();
+					m_ActiveTab = std::max(0, std::min(static_cast<int>(CATEGORY_COUNT) - 1, tab));
+					m_RequestSwitchTab = m_ActiveTab;
+				}
+				if (jsonDoc->HasMember("UIScaleMode") && jsonDoc->GetMember("UIScaleMode")->IsInt())
+				{
+					const int scale = jsonDoc->GetMember("UIScaleMode")->GetInt();
+					const int maxScale = static_cast<int>(sizeof(kUIScaleValues) / sizeof(kUIScaleValues[0])) - 1;
+					m_UIScaleMode = std::max(0, std::min(maxScale, scale));
+				}
+				if (jsonDoc->HasMember("DisplayWidth") && jsonDoc->GetMember("DisplayWidth")->IsInt())
+				{
+					m_PreviousDisplayWidth = jsonDoc->GetMember("DisplayWidth")->GetInt();
+					m_HudPreviousDisplayWidth = m_PreviousDisplayWidth;
+				}
+				if (jsonDoc->HasMember("DisplayHeight") && jsonDoc->GetMember("DisplayHeight")->IsInt())
+				{
+					m_PreviousDisplayHeight = jsonDoc->GetMember("DisplayHeight")->GetInt();
+					m_HudPreviousDisplayHeight = m_PreviousDisplayHeight;
+				}
+				if (jsonDoc->HasMember("Popouts") && jsonDoc->GetMember("Popouts")->IsObject())
+				{
+					IKJsonValuePtr popouts = jsonDoc->GetMember("Popouts");
+					for (int i = 0; i < PANEL_COUNT; ++i)
+					{
+						const char* key = kPanels[i].configKey;
+						if (popouts->HasMember(key) && popouts->GetMember(key)->IsBool())
+						{
+							m_PopoutOpen[i] = popouts->GetMember(key)->GetBool();
+						}
+					}
 				}
 			}
 		}
@@ -115,14 +536,20 @@ void KRenderImGui::Exit()
 {
 	IKJsonDocumentPtr jsonDoc = GetJsonDocument();
 	IKJsonValuePtr root = jsonDoc->GetRoot();
-	for (uint32_t i = 0; i < SETTING_MENU_ITEM_COUNT; ++i)
+	root->AddMember("ConfigVersion", jsonDoc->CreateInt(kConfigVersion));
+	root->AddMember("PanelOpen", jsonDoc->CreateBool(m_PanelOpen));
+	root->AddMember("ShowStatsHUD", jsonDoc->CreateBool(m_ShowStatsHUD));
+	root->AddMember("ActiveTab", jsonDoc->CreateInt(m_ActiveTab));
+	root->AddMember("UIScaleMode", jsonDoc->CreateInt(m_UIScaleMode));
+	root->AddMember("DisplayWidth", jsonDoc->CreateInt(m_PreviousDisplayWidth));
+	root->AddMember("DisplayHeight", jsonDoc->CreateInt(m_PreviousDisplayHeight));
+
+	IKJsonValuePtr popouts = jsonDoc->CreateObject();
+	for (int i = 0; i < PANEL_COUNT; ++i)
 	{
-		root->AddMember(SettingMenuName[i], jsonDoc->CreateBool(m_SettingMenuEnable[i]));
+		popouts->AddMember(kPanels[i].configKey, jsonDoc->CreateBool(m_PopoutOpen[i]));
 	}
-	for (uint32_t i = 0; i < DEBUG_MENU_ITEM_COUNT; ++i)
-	{
-		root->AddMember(DebugMenuName[i], jsonDoc->CreateBool(m_DebugMenuEnable[i]));
-	}
+	root->AddMember("Popouts", popouts);
 	jsonDoc->SaveAsFile(ConfigFile);
 }
 
@@ -132,189 +559,1480 @@ bool KRenderImGui::WantCaptureInput() const
 	return io.WantCaptureMouse || io.WantCaptureKeyboard || io.WantTextInput;
 }
 
-void KRenderImGui::Run()
+float KRenderImGui::GetLogicalUIScale() const
+{
+	const ImGuiIO& io = ImGui::GetIO();
+	if (m_UIScaleMode > 0 && m_UIScaleMode < static_cast<int>(sizeof(kUIScaleValues) / sizeof(kUIScaleValues[0])))
+	{
+		return kUIScaleValues[m_UIScaleMode];
+	}
+	const float autoScale = io.DisplaySize.y > 0.0f ? (io.DisplaySize.y / 1080.0f) : 1.0f;
+	return std::max(1.0f, std::min(1.75f, autoScale));
+}
+
+void KRenderImGui::ApplyFontScale()
 {
 	ImGuiIO& io = ImGui::GetIO();
-
-	io.FontGlobalScale = std::max(1.0f, 3.0f * (std::max(io.DisplaySize.x, io.DisplaySize.y) / 4096.0f));
-
-	ImGui::PushStyleColor(ImGuiCol_MenuBarBg, ImVec4(0.0f, 0.0f, 0.0f, 0.8f));
+	const float userScale = GetLogicalUIScale();
+	float bakedSize = 16.0f;
+	if (io.Fonts && !io.Fonts->Fonts.empty() && io.Fonts->Fonts[0]->FontSize > 0.0f)
 	{
-		KRenderStatistics statistics;
-		KRenderGlobal::Statistics.GetAllStatistics(statistics);
+		bakedSize = io.Fonts->Fonts[0]->FontSize;
+	}
+	io.FontGlobalScale = (16.0f * userScale) / bakedSize;
+}
 
-		// Stat
-		if (!KRenderGlobal::InEditor)
+void KRenderImGui::HandleHotkeys()
+{
+	const ImGuiIO& io = ImGui::GetIO();
+	if (io.WantTextInput) return;
+
+	if (ImGui::IsKeyPressed(ImGuiKey_F1, false))
+	{
+		m_PanelOpen = !m_PanelOpen;
+	}
+	if (!KRenderGlobal::InEditor && ImGui::IsKeyPressed(ImGuiKey_F2, false))
+	{
+		m_ShowStatsHUD = !m_ShowStatsHUD;
+	}
+}
+
+void KRenderImGui::SetCategoryExpanded(Category category, bool expanded)
+{
+	for (int i = 0; i < PANEL_COUNT; ++i)
+	{
+		if (kPanels[i].category != category) continue;
+		if (expanded)
 		{
-			ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, 60), 0, ImVec2(0.5f, 0.0f));
-			ImGui::Begin("Statistics", nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoCollapse);
-			ImGui::Text("FPS [%f] FrameTime [%f]", statistics.frame.fps, statistics.frame.frametime);
-			if (statistics.draw.valid)
-			{
-				const auto& total = statistics.draw.total;
-				ImGui::Text("Direct draws [%llu] Primitives [%llu] Triangles [%llu]",
-					static_cast<unsigned long long>(total.drawCalls), static_cast<unsigned long long>(total.primitives), static_cast<unsigned long long>(total.triangles));
-				if (ImGui::TreeNode("Direct draws by stage"))
-				{
-					for (const auto& stage : statistics.draw.stages)
-					{
-						const auto& counts = stage.counts;
-						ImGui::Text("%s: %llu draws, %llu primitives, %llu triangles", stage.name.c_str(),
-							static_cast<unsigned long long>(counts.drawCalls), static_cast<unsigned long long>(counts.primitives), static_cast<unsigned long long>(counts.triangles));
-					}
-					ImGui::TreePop();
-				}
-			}
-			ImGui::End();
+			m_ForceExpand[i] = true;
+			m_ForceCollapse[i] = false;
 		}
-
-		if (ImGui::BeginMainMenuBar())
+		else
 		{
-			if (ImGui::BeginMenu("Settings"))
+			m_ForceCollapse[i] = true;
+			m_ForceExpand[i] = false;
+		}
+	}
+}
+
+void KRenderImGui::CloseAllPopouts()
+{
+	memset(m_PopoutOpen, 0, sizeof(m_PopoutOpen));
+}
+
+void KRenderImGui::JumpToPanel(PanelId id)
+{
+	const int idx = static_cast<int>(id);
+	m_PanelOpen = true;
+	m_SearchBuffer[0] = '\0';
+	m_LastSearchQuery.clear();
+	m_RequestSwitchTab = static_cast<int>(kPanels[idx].category);
+	m_ForceExpand[idx] = true;
+	m_ForceCollapse[idx] = false;
+}
+
+bool KRenderImGui::GetPanelEnabled(PanelId id, bool& hasState) const
+{
+	hasState = true;
+	switch (id)
+	{
+	case PANEL_LIGHTS:         return KRenderGlobal::LightManager.IsInitialized();
+	case PANEL_CSM:            return KRenderGlobal::CascadedShadowMap.GetEnable();
+	case PANEL_VOLUMETRIC_FOG: return KRenderGlobal::VolumetricFog.GetEnable();
+	case PANEL_GLOBAL_SDF:     return KRenderGlobal::GlobalSDFClipmap.GetEnable();
+	case PANEL_SDF_GI:         return KRenderGlobal::GIMethod == KRenderGlobal::SDF_GI && KRenderGlobal::SDFGI.GetEnable();
+	case PANEL_CLIPMAP_GI:     return KRenderGlobal::GIMethod == KRenderGlobal::CLIPMAP_GI && KRenderGlobal::ClipmapVoxilzer.GetEnable();
+	case PANEL_SVO_GI:         return KRenderGlobal::GIMethod == KRenderGlobal::SVO_GI && KRenderGlobal::Voxilzer.GetEnable();
+	case PANEL_REFLECTION:     return KRenderGlobal::ScreenSpaceReflection.GetEnable();
+	case PANEL_RTAO:           return KRenderGlobal::RTAO.GetEnable();
+	case PANEL_TAA:            return KRenderGlobal::TemporalAntiAliasing.GetEnable();
+	case PANEL_DOF:            return KRenderGlobal::DepthOfField.GetEnable();
+	case PANEL_HDR:            return KRenderGlobal::HDRPostProcess.GetEnable();
+	case PANEL_HIZ_OC:         return KRenderGlobal::HiZOcclusion.GetEnable();
+	case PANEL_HARDWARE_OC:    return KRenderGlobal::OcclusionBox.GetEnable();
+	case PANEL_LOD_GPU_SCENE:  return KRenderGlobal::EnableGPUScene;
+	default:
+		hasState = false;
+		return false;
+	}
+}
+
+const char* KRenderImGui::GetPanelStatusBadge(PanelId id, bool& highlight) const
+{
+	highlight = false;
+	switch (id)
+	{
+	case PANEL_SDF_GI:
+		if (KRenderGlobal::GIMethod == KRenderGlobal::SDF_GI)
+		{
+			highlight = KRenderGlobal::SDFGI.GetEnable();
+			return highlight ? "ACTIVE" : "OFF";
+		}
+		return "IDLE";
+	case PANEL_CLIPMAP_GI:
+		if (KRenderGlobal::GIMethod == KRenderGlobal::CLIPMAP_GI)
+		{
+			highlight = KRenderGlobal::ClipmapVoxilzer.GetEnable();
+			return highlight ? "ACTIVE" : "OFF";
+		}
+		return "IDLE";
+	case PANEL_SVO_GI:
+		if (KRenderGlobal::GIMethod == KRenderGlobal::SVO_GI)
+		{
+			highlight = KRenderGlobal::Voxilzer.GetEnable();
+			return highlight ? "ACTIVE" : "OFF";
+		}
+		return "IDLE";
+	case PANEL_LOD_GPU_SCENE:
+		highlight = KRenderGlobal::EnableGPUScene;
+		return highlight ? "GPU" : "CPU";
+	default:
+		break;
+	}
+
+	bool hasState = false;
+	const bool enabled = GetPanelEnabled(id, hasState);
+	if (!hasState) return nullptr;
+	highlight = enabled;
+	return enabled ? "ON" : "OFF";
+}
+
+void KRenderImGui::DrawMainMenuBar(const KRenderStatistics& statistics)
+{
+	if (!ImGui::BeginMainMenuBar()) return;
+
+	const std::vector<std::string> diagnostics = CollectActiveDiagnostics();
+	const bool hasDiagnostics = !diagnostics.empty();
+
+	if (KRenderGlobal::InEditor)
+	{
+		if (ImGui::BeginMenu("Render Debug"))
+		{
+			ImGui::MenuItem("Inspector Panel", "F1", &m_PanelOpen);
+			ImGui::Separator();
+			if (ImGui::BeginMenu("Debug Buffer"))
 			{
-				if (ImGui::BeginMenu("GI Method"))
+				DrawDeferredDebugMenuItems();
+				ImGui::EndMenu();
+			}
+			if (ImGui::BeginMenu("GI Method"))
+			{
+				const int currentGI = GetClampedGIMethod();
+				for (int i = 0; i < static_cast<int>(KRenderGlobal::GI_METHOD_COUNT); ++i)
 				{
-					for (int i = 0; i < static_cast<int>(KRenderGlobal::GI_METHOD_COUNT); ++i)
+					if (ImGui::MenuItem(kGIMethodNames[i], nullptr, currentGI == i))
 					{
-						bool selected = (static_cast<int>(KRenderGlobal::GIMethod) == i);
-						if (ImGui::MenuItem(kGIMethodNames[i], nullptr, selected))
+						KRenderGlobal::GIMethod = static_cast<KRenderGlobal::EGIMethod>(i);
+					}
+				}
+				ImGui::EndMenu();
+			}
+			if (ImGui::BeginMenu("Panels"))
+			{
+				for (int cat = CAT_LIGHTING; cat < CATEGORY_COUNT; ++cat)
+				{
+					if (ImGui::BeginMenu(kCategoryNames[cat]))
+					{
+						for (int i = 0; i < PANEL_COUNT; ++i)
 						{
-							KRenderGlobal::GIMethod = static_cast<KRenderGlobal::EGIMethod>(i);
+							if (kPanels[i].category == cat)
+							{
+								ImGui::MenuItem(kPanels[i].title, nullptr, &m_PopoutOpen[i]);
+							}
+						}
+						ImGui::EndMenu();
+					}
+				}
+				ImGui::Separator();
+				if (ImGui::MenuItem("Close All Pop-outs")) CloseAllPopouts();
+				ImGui::EndMenu();
+			}
+			if (hasDiagnostics)
+			{
+				ImGui::Separator();
+				if (ImGui::MenuItem("Reset All Debug Views")) ResetAllDebugViewsAndOverrides();
+			}
+			ImGui::EndMenu();
+		}
+		ImGui::EndMainMenuBar();
+		return;
+	}
+
+	DrawMenuToggleButton("Inspector [F1]", &m_PanelOpen, ImVec4(0.20f, 0.45f, 0.72f, 0.95f));
+	ImGui::SameLine(0.0f, 6.0f);
+
+	if (ImGui::BeginMenu("Panels"))
+	{
+		for (int cat = CAT_LIGHTING; cat < CATEGORY_COUNT; ++cat)
+		{
+			if (ImGui::BeginMenu(kCategoryNames[cat]))
+			{
+				for (int i = 0; i < PANEL_COUNT; ++i)
+				{
+					if (kPanels[i].category != cat) continue;
+					const PanelId id = static_cast<PanelId>(i);
+					bool highlight = false;
+					const char* badge = GetPanelStatusBadge(id, highlight);
+					char shortcut[32] = {};
+					if (m_PopoutOpen[i])
+					{
+						std::snprintf(shortcut, sizeof(shortcut), "  popped");
+					}
+					else if (badge)
+					{
+						std::snprintf(shortcut, sizeof(shortcut), "  %s", badge);
+					}
+					if (ImGui::MenuItem(kPanels[i].title, shortcut[0] ? shortcut : nullptr))
+					{
+						JumpToPanel(id);
+					}
+				}
+				ImGui::EndMenu();
+			}
+		}
+		ImGui::Separator();
+		if (ImGui::BeginMenu("Pop out window..."))
+		{
+			for (int cat = CAT_LIGHTING; cat < CATEGORY_COUNT; ++cat)
+			{
+				if (ImGui::BeginMenu(kCategoryNames[cat]))
+				{
+					for (int i = 0; i < PANEL_COUNT; ++i)
+					{
+						if (kPanels[i].category == cat)
+						{
+							ImGui::MenuItem(kPanels[i].title, nullptr, &m_PopoutOpen[i]);
 						}
 					}
 					ImGui::EndMenu();
 				}
-				ImGui::Separator();
-				for (uint32_t i = 0; i < SETTING_MENU_ITEM_COUNT; ++i)
-				{
-					ImGui::MenuItem(SettingMenuName[i], nullptr, &m_SettingMenuEnable[i]);
-				}
-				ImGui::EndMenu();
 			}
-			if (ImGui::BeginMenu("Debug"))
+			ImGui::EndMenu();
+		}
+		if (ImGui::MenuItem("Close All Pop-outs")) CloseAllPopouts();
+		if (ImGui::MenuItem("Reset Panel Layout")) m_RequestResetLayout = true;
+		ImGui::EndMenu();
+	}
+
+	char viewLabel[96];
+	if (diagnostics.empty())
+	{
+		std::snprintf(viewLabel, sizeof(viewLabel), "View: Final");
+	}
+	else if (diagnostics.size() == 1)
+	{
+		std::snprintf(viewLabel, sizeof(viewLabel), "View: %s", diagnostics[0].c_str());
+	}
+	else
+	{
+		std::snprintf(viewLabel, sizeof(viewLabel), "View: %zu Active", diagnostics.size());
+	}
+
+	if (hasDiagnostics)
+	{
+		ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.78f, 0.28f, 1.0f));
+	}
+	if (ImGui::BeginMenu(viewLabel))
+	{
+		if (hasDiagnostics) ImGui::PopStyleColor();
+		if (hasDiagnostics)
+		{
+			ImGui::SeparatorText("Active Diagnostics / Overrides");
+			for (const std::string& item : diagnostics)
 			{
-				for (uint32_t i = 0; i < DEBUG_MENU_ITEM_COUNT; ++i)
-				{
-					ImGui::MenuItem(DebugMenuName[i], nullptr, &m_DebugMenuEnable[i]);
-				}
-				ImGui::EndMenu();
+				ImGui::TextColored(ImVec4(1.0f, 0.80f, 0.30f, 1.0f), "  %s", item.c_str());
 			}
-			ImGui::EndMainMenuBar();
+			if (ImGui::MenuItem("Reset All Views & Overrides"))
+			{
+				ResetAllDebugViewsAndOverrides();
+			}
+			ImGui::SeparatorText("Buffer View");
+		}
+		DrawDeferredDebugMenuItems();
+		ImGui::EndMenu();
+	}
+	else if (hasDiagnostics)
+	{
+		ImGui::PopStyleColor();
+	}
+
+	const int giIdx = GetClampedGIMethod();
+	char giLabel[64];
+	std::snprintf(giLabel, sizeof(giLabel), "GI: %s", kGIMethodShortNames[giIdx]);
+	if (ImGui::BeginMenu(giLabel))
+	{
+		for (int i = 0; i < static_cast<int>(KRenderGlobal::GI_METHOD_COUNT); ++i)
+		{
+			if (ImGui::MenuItem(kGIMethodNames[i], nullptr, giIdx == i))
+			{
+				KRenderGlobal::GIMethod = static_cast<KRenderGlobal::EGIMethod>(i);
+			}
+		}
+		ImGui::Separator();
+		if (ImGui::MenuItem("Open GI Settings"))
+		{
+			m_PanelOpen = true;
+			m_SearchBuffer[0] = '\0';
+			m_LastSearchQuery.clear();
+			m_RequestSwitchTab = CAT_GI;
+		}
+		ImGui::EndMenu();
+	}
+
+	ImGui::SameLine(0.0f, 6.0f);
+	DrawMenuToggleButton("HUD [F2]", &m_ShowStatsHUD, ImVec4(0.20f, 0.45f, 0.72f, 0.95f));
+
+	if (hasDiagnostics)
+	{
+		ImGui::SameLine(0.0f, 6.0f);
+		const ImGuiStyle& style = ImGui::GetStyle();
+		const float padY = std::max(1.0f, style.FramePadding.y - 2.0f);
+		const float btnHeight = ImGui::GetTextLineHeight() + padY * 2.0f;
+		const float barHeight = ImGui::GetWindowHeight();
+		const float startY = ImGui::GetCursorPosY();
+		ImGui::SetCursorPosY(startY + std::max(0.0f, (barHeight - btnHeight) * 0.5f - startY));
+		ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(style.FramePadding.x + 2.0f, padY));
+		ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.42f, 0.10f, 0.92f));
+		ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.88f, 0.52f, 0.14f, 1.0f));
+		ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.65f, 0.35f, 0.08f, 1.0f));
+		if (ImGui::Button("Reset All"))
+		{
+			ResetAllDebugViewsAndOverrides();
+		}
+		ImGui::PopStyleColor(3);
+		ImGui::PopStyleVar();
+		ImGui::SetCursorPosY(startY);
+	}
+
+	char statsText[128];
+	if (statistics.draw.valid)
+	{
+		std::snprintf(statsText, sizeof(statsText), "%.1f fps | %.2f ms | %llu draws",
+			statistics.frame.fps,
+			statistics.frame.frametime,
+			static_cast<unsigned long long>(statistics.draw.total.drawCalls));
+	}
+	else
+	{
+		std::snprintf(statsText, sizeof(statsText), "%.1f fps | %.2f ms",
+			statistics.frame.fps,
+			statistics.frame.frametime);
+	}
+
+	const float textWidth = ImGui::CalcTextSize(statsText).x;
+	const float targetX = ImGui::GetWindowWidth() - textWidth - 14.0f;
+	if (targetX > ImGui::GetCursorPosX() + 12.0f)
+	{
+		ImGui::SetCursorPosX(targetX);
+		ImGui::TextColored(ImVec4(0.76f, 0.84f, 0.94f, 0.95f), "%s", statsText);
+	}
+
+	ImGui::EndMainMenuBar();
+}
+
+void KRenderImGui::DrawStatsHUD(const KRenderStatistics& statistics)
+{
+	if (KRenderGlobal::InEditor || !m_ShowStatsHUD) return;
+
+	const ImGuiIO& io = ImGui::GetIO();
+	const int displayW = static_cast<int>(io.DisplaySize.x);
+	const int displayH = static_cast<int>(io.DisplaySize.y);
+	const bool displayResized = (displayW > 0 && displayH > 0) &&
+		(m_HudPreviousDisplayWidth != displayW || m_HudPreviousDisplayHeight != displayH);
+	m_HudPreviousDisplayWidth = displayW;
+	m_HudPreviousDisplayHeight = displayH;
+
+	// Bottom-left anchor stays clear of Sample Scenes [F3] (top-left), Render Inspector (right), and pop-outs.
+	const ImGuiCond cond = displayResized ? ImGuiCond_Always : ImGuiCond_FirstUseEver;
+	ImGui::SetNextWindowPos(ImVec2(10.0f, io.DisplaySize.y - 10.0f), cond, ImVec2(0.0f, 1.0f));
+	ImGui::SetNextWindowBgAlpha(0.84f);
+	if (ImGui::Begin("Stats HUD", &m_ShowStatsHUD, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing))
+	{
+		DrawDrawStatsContent(statistics, true, true);
+	}
+	ImGui::End();
+}
+
+void KRenderImGui::DrawDiagnosticBanner()
+{
+	const std::vector<std::string> diagnostics = CollectActiveDiagnostics();
+	if (diagnostics.empty()) return;
+
+	std::string summary;
+	for (size_t i = 0; i < diagnostics.size(); ++i)
+	{
+		if (i > 0) summary += ", ";
+		summary += diagnostics[i];
+	}
+
+	ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(0.32f, 0.20f, 0.05f, 0.80f));
+	ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(0.85f, 0.58f, 0.16f, 0.90f));
+	if (ImGui::BeginChild("ActiveDebugBanner", ImVec2(0.0f, 0.0f), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY, ImGuiWindowFlags_NoScrollbar))
+	{
+		ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(1.0f, 0.82f, 0.34f, 1.0f));
+		ImGui::TextWrapped("%s", summary.c_str());
+		ImGui::PopStyleColor();
+		if (ImGui::SmallButton("Reset All Views & Overrides"))
+		{
+			ResetAllDebugViewsAndOverrides();
+		}
+	}
+	ImGui::EndChild();
+	ImGui::PopStyleColor(2);
+	ImGui::Spacing();
+}
+
+void KRenderImGui::DrawInspector(const KRenderStatistics& statistics)
+{
+	if (!m_PanelOpen) return;
+
+	const ImGuiIO& io = ImGui::GetIO();
+	const float menuHeight = ImGui::GetFrameHeight();
+	const float uiScale = GetLogicalUIScale();
+	const float defaultWidth = std::max(360.0f, std::min(410.0f * std::min(uiScale, 1.35f), io.DisplaySize.x * 0.38f));
+	const float maxAutoHeight = std::min(io.DisplaySize.y - menuHeight - 16.0f, 820.0f * std::min(uiScale, 1.25f));
+	const float defaultHeight = std::max(260.0f, maxAutoHeight);
+
+	const int displayW = static_cast<int>(io.DisplaySize.x);
+	const int displayH = static_cast<int>(io.DisplaySize.y);
+	const bool displayResized = (displayW > 0 && displayH > 0) &&
+		(m_PreviousDisplayWidth != displayW || m_PreviousDisplayHeight != displayH);
+	m_PreviousDisplayWidth = displayW;
+	m_PreviousDisplayHeight = displayH;
+
+	if (!KRenderGlobal::InEditor && (m_RequestResetLayout || displayResized))
+	{
+		ImGui::SetNextWindowPos(ImVec2(std::max(8.0f, io.DisplaySize.x - defaultWidth - 10.0f), menuHeight + 8.0f), ImGuiCond_Always);
+		ImGui::SetNextWindowSize(ImVec2(defaultWidth, defaultHeight), ImGuiCond_Always);
+		m_RequestResetLayout = false;
+	}
+	else if (m_RequestResetLayout)
+	{
+		ImGui::SetNextWindowPos(ImVec2(std::max(8.0f, io.DisplaySize.x - defaultWidth - 10.0f), menuHeight + 8.0f), ImGuiCond_Always);
+		ImGui::SetNextWindowSize(ImVec2(defaultWidth, std::min(defaultHeight, 760.0f)), ImGuiCond_Always);
+		m_RequestResetLayout = false;
+	}
+	else
+	{
+		ImGui::SetNextWindowPos(ImVec2(std::max(8.0f, io.DisplaySize.x - defaultWidth - 10.0f), menuHeight + 8.0f), ImGuiCond_FirstUseEver);
+		ImGui::SetNextWindowSize(ImVec2(defaultWidth, defaultHeight), ImGuiCond_FirstUseEver);
+	}
+
+	const float maxWinH = std::max(160.0f, io.DisplaySize.y - menuHeight - 8.0f);
+	const float minWinH = std::min(220.0f, maxWinH);
+	ImGui::SetNextWindowSizeConstraints(
+		ImVec2(320.0f, minWinH),
+		ImVec2(std::max(420.0f, io.DisplaySize.x * 0.72f), maxWinH));
+	ImGui::SetNextWindowBgAlpha(0.92f);
+
+	const bool expanded = ImGui::Begin("Render Inspector", &m_PanelOpen);
+	m_PanelCollapsed = ImGui::IsWindowCollapsed();
+	if (expanded)
+	{
+		m_LastInspectorLeft = ImGui::GetWindowPos().x;
+		m_LastInspectorWidth = ImGui::GetWindowSize().x;
+
+		// Search bar
+		const float clearWidth = ImGui::CalcTextSize("X").x + ImGui::GetStyle().FramePadding.x * 2.0f + 6.0f;
+		const bool hasSearch = m_SearchBuffer[0] != '\0';
+		ImGui::SetNextItemWidth(hasSearch ? -(clearWidth + ImGui::GetStyle().ItemSpacing.x) : -1.0f);
+		ImGui::InputTextWithHint("##inspector_search", "Filter settings (e.g. sdf, bias, mirror, taa)...", m_SearchBuffer, sizeof(m_SearchBuffer));
+		if (hasSearch)
+		{
+			ImGui::SameLine();
+			if (ImGui::Button("X##clear_search", ImVec2(clearWidth, 0.0f)))
+			{
+				m_SearchBuffer[0] = '\0';
+			}
 		}
 
-		if (m_DebugMenuEnable[DEFERRED])
-		{
-			ImGui::Begin(DebugMenuName[DEFERRED], nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+		ImGui::Spacing();
 
-			// https://github.com/ocornut/imgui/issues/1658
-			const char* currentOptionText = GDeferredRenderDebugDescription[KRenderGlobal::DeferredRenderer.GetDebugOption()].name;
-			if (ImGui::BeginCombo("Debug", currentOptionText))
+	// Reserve footer space for active diagnostic banner so tabs/controls never jump vertically.
+		const std::vector<std::string> diagnostics = CollectActiveDiagnostics();
+		const bool showFooter = !diagnostics.empty();
+		float footerReserve = 0.0f;
+		if (showFooter)
+		{
+			std::string summary;
+			for (size_t i = 0; i < diagnostics.size(); ++i)
 			{
-				for (int i = 0; i < DRD_COUNT; ++i)
+				if (i > 0) summary += ", ";
+				summary += diagnostics[i];
+			}
+			const float wrapW = std::max(120.0f, ImGui::GetContentRegionAvail().x - ImGui::GetStyle().WindowPadding.x * 2.0f - 4.0f);
+			const float textH = ImGui::CalcTextSize(summary.c_str(), nullptr, false, wrapW).y;
+			footerReserve = textH + ImGui::GetFrameHeightWithSpacing() + ImGui::GetStyle().WindowPadding.y * 2.0f + 8.0f;
+		}
+
+		if (m_SearchBuffer[0] != '\0')
+		{
+			if (ImGui::BeginChild("BodyArea", ImVec2(0.0f, -footerReserve), ImGuiChildFlags_None))
+			{
+				DrawSearchResults();
+			}
+			ImGui::EndChild();
+		}
+		else
+		{
+			m_LastSearchQuery.clear();
+			if (ImGui::BeginTabBar("InspectorTabs", ImGuiTabBarFlags_FittingPolicyResizeDown))
+			{
+				for (int cat = 0; cat < CATEGORY_COUNT; ++cat)
 				{
-					bool isSelected = currentOptionText == GDeferredRenderDebugDescription[i].name;
-					if (ImGui::Selectable(GDeferredRenderDebugDescription[i].name, isSelected))
+					ImGuiTabItemFlags flags = ImGuiTabItemFlags_None;
+					if (m_RequestSwitchTab == cat)
 					{
-						currentOptionText = GDeferredRenderDebugDescription[i].name;
-						KRenderGlobal::DeferredRenderer.SetDebugOption((DeferredRenderDebug)i);
+						flags |= ImGuiTabItemFlags_SetSelected;
 					}
-					if (isSelected)
+					if (ImGui::BeginTabItem(kCategoryNames[cat], nullptr, flags))
 					{
-						ImGui::SetItemDefaultFocus();
+						m_ActiveTab = cat;
+						ImGui::Spacing();
+						ImGui::BeginChild("TabContent", ImVec2(0.0f, -footerReserve), ImGuiChildFlags_None);
+						if (cat == CAT_VIEW)
+						{
+							DrawOverviewTab(statistics);
+						}
+						else
+						{
+							DrawCategoryTab(static_cast<Category>(cat));
+						}
+						ImGui::EndChild();
+						ImGui::EndTabItem();
 					}
 				}
-				ImGui::EndCombo();
+				m_RequestSwitchTab = -1;
+				ImGui::EndTabBar();
 			}
-
-			DrawGIMethodCombo();
-			ImGui::End();
 		}
 
-		if (m_DebugMenuEnable[ADVANCED_CONTROL])
+		if (showFooter)
 		{
-			ImGui::Begin(DebugMenuName[ADVANCED_CONTROL], nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-			ImGui::Checkbox("AsyncCompute", &KRenderGlobal::EnableAsyncCompute);
-			ImGui::Checkbox("RHIImmediate", &KRenderGlobal::EnableRHIImmediate);
-			ImGui::Checkbox("UseGPUScene", &KRenderGlobal::EnableGPUScene);
-			if (!KRenderGlobal::EnableGPUScene)
+			ImGui::Spacing();
+			DrawDiagnosticBanner();
+		}
+	}
+	ImGui::End();
+}
+
+void KRenderImGui::DrawOverviewTab(const KRenderStatistics& statistics)
+{
+	ImGui::SeparatorText("Output & GI");
+	if (BeginPropertyGrid("OverviewOutput"))
+	{
+		BeginPropertyRow("Debug Buffer", "Inspect GBuffer, lighting, BRDF terms, or motion vectors.");
+		DrawDeferredDebugCombo("##overview_debug_buffer");
+
+		BeginPropertyRow("GI Method", "Choose the active global illumination backend.");
+		DrawGIMethodCombo("##overview_gi_method");
+		EndPropertyGrid();
+	}
+
+	ImGui::Spacing();
+
+	// Uniform 3x3 grid of common debug buffer pills
+	struct QuickView { const char* label; DeferredRenderDebug mode; };
+	static const QuickView kQuickViews[] =
+	{
+		{ "Final",    DRD_NONE },
+		{ "Albedo",   DRD_ALBEDO },
+		{ "Normal",   DRD_NORMAL },
+		{ "Rough",    DRD_ROUGHNESS },
+		{ "Metal",    DRD_METAL },
+		{ "AO",       DRD_AO },
+		{ "Direct",   DRD_DIRECT },
+		{ "Indirect", DRD_INDIRECT },
+		{ "Motion",   DRD_MOTION }
+	};
+	const DeferredRenderDebug currentView = KRenderGlobal::DeferredRenderer.GetDebugOption();
+	if (ImGui::BeginTable("QuickViewPills", 3, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoSavedSettings))
+	{
+		for (size_t i = 0; i < sizeof(kQuickViews) / sizeof(kQuickViews[0]); ++i)
+		{
+			if (i % 3 == 0) ImGui::TableNextRow();
+			ImGui::TableNextColumn();
+			const bool selected = (currentView == kQuickViews[i].mode);
+			if (selected)
 			{
-				ImGui::Checkbox("Auto GPU raster for large scenes", &KRenderGlobal::AutoGPUDrivenRaster);
+				ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.20f, 0.48f, 0.78f, 1.0f));
+				ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.26f, 0.56f, 0.88f, 1.0f));
+				ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.16f, 0.40f, 0.68f, 1.0f));
 			}
-			int lodMode = KRenderGlobal::StaticMeshLODOverride + 1;
-			if (ImGui::Combo("Static mesh LOD", &lodMode, "Auto\0LOD0\0LOD1\0LOD2\0"))
+			if (ImGui::Button(kQuickViews[i].label, ImVec2(-1.0f, 0.0f)))
 			{
-				KRenderGlobal::StaticMeshLODOverride = lodMode - 1;
+				KRenderGlobal::DeferredRenderer.SetDebugOption(kQuickViews[i].mode);
 			}
-			const auto& lodStats = KRenderGlobal::Renderer.GetLODStats();
-			for (uint32_t level = 0; level < KSubMesh::LOD_COUNT; ++level)
+			if (selected) ImGui::PopStyleColor(3);
+		}
+		ImGui::EndTable();
+	}
+
+	ImGui::Spacing();
+	ImGui::SeparatorText("Quick Toggles");
+	if (ImGui::BeginTable("QuickToggles", 2, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_NoSavedSettings))
+	{
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::Checkbox("CSM", &KRenderGlobal::CascadedShadowMap.GetEnable());
+		ImGui::TableNextColumn();
+		{
+			bool localShadows = KRenderGlobal::LightManager.GetEnableLocalShadows();
+			if (ImGui::Checkbox("Local Shadows", &localShadows))
 			{
-				ImGui::Text("LOD%u  %llu submeshes  %llu triangles", level,
-					static_cast<unsigned long long>(lodStats.subMeshes[level]),
-					static_cast<unsigned long long>(lodStats.triangles[level]));
+				KRenderGlobal::LightManager.SetEnableLocalShadows(localShadows);
 			}
-			ImGui::Text("MegaBuffer rebuilds  %llu", static_cast<unsigned long long>(KRenderGlobal::GPUScene.GetMegaBufferRebuilds()));
-			ImGui::Checkbox("EnablePeeling", &KRenderGlobal::EnablePeeling);
-			ImGui::Checkbox("MultithreadRender", &KRenderGlobal::EnableMultithreadRender);
-			ImGui::SliderInt("MultithreadCount", &KRenderGlobal::Renderer.GetMultithreadCount(), 1, 128);
-			ImGui::End();
 		}
 
-		if (m_DebugMenuEnable[VULKAN])
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		bool& reflEnable = KRenderGlobal::ScreenSpaceReflection.GetEnable();
+		if (ImGui::Checkbox("Reflection", &reflEnable) && reflEnable &&
+			KRenderGlobal::ScreenSpaceReflection.GetReflectionMode() == KScreenSpaceReflection::REFLECTION_MODE_DISABLED)
 		{
-			ImGui::Begin(DebugMenuName[VULKAN], nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-			ImGui::Checkbox("HashDescriptorUpdate", &KVulkanGlobal::hashDescriptorUpdate);
-			ImGui::End();
+			KRenderGlobal::ScreenSpaceReflection.GetReflectionMode() = KScreenSpaceReflection::REFLECTION_MODE_HYBRID;
 		}
+		ImGui::TableNextColumn();
+		ImGui::Checkbox("RTAO", &KRenderGlobal::RTAO.GetEnable());
 
-		if (m_SettingMenuEnable[CSM])
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::Checkbox("Volumetric Fog", &KRenderGlobal::VolumetricFog.GetEnable());
+		ImGui::TableNextColumn();
+		ImGui::Checkbox("TAA", &KRenderGlobal::TemporalAntiAliasing.GetEnable());
+
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::Checkbox("DOF", &KRenderGlobal::DepthOfField.GetEnable());
+		ImGui::TableNextColumn();
+		ImGui::Checkbox("HDR", &KRenderGlobal::HDRPostProcess.GetEnable());
+
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::Checkbox("HiZ OC", &KRenderGlobal::HiZOcclusion.GetEnable());
+		ImGui::TableNextColumn();
+		ImGui::Checkbox("Hardware OC", &KRenderGlobal::OcclusionBox.GetEnable());
+
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::Checkbox("GPU Scene", &KRenderGlobal::EnableGPUScene);
+		ImGui::TableNextColumn();
+		ImGui::Checkbox("Async Compute", &KRenderGlobal::EnableAsyncCompute);
+
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		ImGui::Checkbox("Global SDF", &KRenderGlobal::GlobalSDFClipmap.GetEnable());
+		ImGui::TableNextColumn();
 		{
-			ImGui::Begin(SettingMenuName[CSM], nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-
-			ImGui::Checkbox("Enable", &KRenderGlobal::CascadedShadowMap.GetEnable());
-
-			ImGui::SliderFloat("DepthBias Slope[0]", &KRenderGlobal::CascadedShadowMap.GetDepthBiasSlope(0), 0.0f, 5.0f);
-			ImGui::SliderFloat("DepthBias Slope[1]", &KRenderGlobal::CascadedShadowMap.GetDepthBiasSlope(1), 0.0f, 5.0f);
-			ImGui::SliderFloat("DepthBias Slope[2]", &KRenderGlobal::CascadedShadowMap.GetDepthBiasSlope(2), 0.0f, 5.0f);
-			ImGui::SliderFloat("DepthBias Slope[3]", &KRenderGlobal::CascadedShadowMap.GetDepthBiasSlope(3), 0.0f, 5.0f);
-
-			// ImGui::SliderFloat("ShadowRange", &KRenderGlobal::CascadedShadowMap.GetShadowRange(), 0.1f, 5000.0f);
-			// ImGui::SliderFloat("SplitLambda", &KRenderGlobal::CascadedShadowMap.GetSplitLambda(), 0.001f, 1.0f);
-			// ImGui::SliderFloat("LightSize", &KRenderGlobal::CascadedShadowMap.GetLightSize(), 0.0f, 0.1f);
-
-			ImGui::Checkbox("FixToScene", &KRenderGlobal::CascadedShadowMap.GetFixToScene());
-			ImGui::Checkbox("FixTexel", &KRenderGlobal::CascadedShadowMap.GetFixTexel());
-			ImGui::Checkbox("Minimize Draw", &KRenderGlobal::CascadedShadowMap.GetMinimizeShadowDraw());
-
-			ImGui::End();
-		}
-
-		if (m_SettingMenuEnable[SSR])
-		{
-			ImGui::Begin(SettingMenuName[SSR], nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-
-			auto& refl = KRenderGlobal::ScreenSpaceReflection;
-			bool& enable = refl.GetEnable();
-			if (ImGui::Checkbox("Enable Reflection", &enable) && enable &&
-				refl.GetReflectionMode() == KScreenSpaceReflection::REFLECTION_MODE_DISABLED)
+			bool useTiled = KRenderGlobal::DeferredRenderer.GetUseTiledDeferred();
+			if (ImGui::Checkbox("Tiled 2.5D", &useTiled))
 			{
-				refl.GetReflectionMode() = KScreenSpaceReflection::REFLECTION_MODE_HYBRID;
+				KRenderGlobal::DeferredRenderer.SetUseTiledDeferred(useTiled);
+			}
+		}
+
+		ImGui::TableNextRow();
+		ImGui::TableNextColumn();
+		{
+			bool clustered = KRenderGlobal::LightManager.GetEnableClusteredCulling();
+			if (ImGui::Checkbox("Clustered Light", &clustered))
+			{
+				KRenderGlobal::LightManager.SetEnableClusteredCulling(clustered);
+			}
+		}
+		ImGui::TableNextColumn();
+		{
+			bool heatmapOn = (KRenderGlobal::DeferredRenderer.GetDebugOption() == DRD_LIGHT_HEATMAP);
+			if (ImGui::Checkbox("Light Heatmap", &heatmapOn))
+			{
+				KRenderGlobal::DeferredRenderer.SetDebugOption(heatmapOn ? DRD_LIGHT_HEATMAP : DRD_NONE);
+			}
+		}
+
+		ImGui::EndTable();
+	}
+
+	ImGui::Spacing();
+	ImGui::SeparatorText("Frame Statistics");
+	if (m_ShowStatsHUD && !KRenderGlobal::InEditor)
+	{
+		HelpTextWrapped("Detailed draw breakdown open in Stats HUD [F2].");
+		DrawDrawStatsContent(statistics, false, false);
+	}
+	else
+	{
+		DrawDrawStatsContent(statistics, false, true);
+	}
+}
+
+void KRenderImGui::DrawCategoryTab(Category category)
+{
+	if (category == CAT_GI)
+	{
+		ImGui::SeparatorText("Active GI Backend");
+		ImGui::SetNextItemWidth(-1.0f);
+		DrawGIMethodCombo("##gi_tab_method");
+		ImGui::Spacing();
+	}
+
+	int sectionCount = 0;
+	for (int i = 0; i < PANEL_COUNT; ++i)
+	{
+		if (kPanels[i].category == category) ++sectionCount;
+	}
+	if (sectionCount > 2)
+	{
+		if (ImGui::SmallButton("Expand All")) SetCategoryExpanded(category, true);
+		ImGui::SameLine();
+		if (ImGui::SmallButton("Collapse All")) SetCategoryExpanded(category, false);
+		ImGui::Spacing();
+	}
+
+	for (int i = 0; i < PANEL_COUNT; ++i)
+	{
+		if (kPanels[i].category != category) continue;
+		const PanelId id = static_cast<PanelId>(i);
+		bool defaultOpen = false;
+		if (category == CAT_LIGHTING && id == PANEL_LIGHTS) defaultOpen = true;
+		if (category == CAT_GI)
+		{
+			if (id == PANEL_GLOBAL_SDF) defaultOpen = true;
+			if (id == PANEL_SDF_GI && KRenderGlobal::GIMethod == KRenderGlobal::SDF_GI) defaultOpen = true;
+			if (id == PANEL_CLIPMAP_GI && KRenderGlobal::GIMethod == KRenderGlobal::CLIPMAP_GI) defaultOpen = true;
+			if (id == PANEL_SVO_GI && KRenderGlobal::GIMethod == KRenderGlobal::SVO_GI) defaultOpen = true;
+		}
+		if (category == CAT_EFFECTS && id == PANEL_REFLECTION) defaultOpen = true;
+		if (category == CAT_SCENE && id == PANEL_LOD_GPU_SCENE) defaultOpen = true;
+		if (category == CAT_SYSTEM) defaultOpen = true;
+
+		DrawPanelSection(id, defaultOpen, false);
+	}
+}
+
+void KRenderImGui::DrawSearchResults()
+{
+	const std::string query(m_SearchBuffer);
+	const bool queryChanged = (query != m_LastSearchQuery);
+	m_LastSearchQuery = query;
+
+	std::vector<int> matched;
+	for (int i = 0; i < PANEL_COUNT; ++i)
+	{
+		if (MatchesSearch(kPanels[i], m_SearchBuffer))
+		{
+			matched.push_back(i);
+		}
+	}
+
+	if (queryChanged)
+	{
+		for (int idx : matched)
+		{
+			if (matched.size() <= 2)
+			{
+				m_ForceExpand[idx] = true;
+				m_ForceCollapse[idx] = false;
+			}
+			else
+			{
+				m_ForceCollapse[idx] = true;
+				m_ForceExpand[idx] = false;
+			}
+		}
+	}
+
+	ImGui::BeginChild("SearchResults", ImVec2(0.0f, 0.0f), ImGuiChildFlags_None);
+	if (matched.empty())
+	{
+		HelpTextWrapped("No settings match '%s'.", m_SearchBuffer);
+		ImGui::EndChild();
+		return;
+	}
+
+	ImGui::TextDisabled("%zu matching panel%s", matched.size(), matched.size() == 1 ? "" : "s");
+	if (matched.size() > 1)
+	{
+		ImGui::SameLine();
+		if (ImGui::SmallButton("Expand"))
+		{
+			for (int idx : matched) { m_ForceExpand[idx] = true; m_ForceCollapse[idx] = false; }
+		}
+		ImGui::SameLine();
+		if (ImGui::SmallButton("Collapse"))
+		{
+			for (int idx : matched) { m_ForceCollapse[idx] = true; m_ForceExpand[idx] = false; }
+		}
+	}
+	ImGui::Spacing();
+
+	for (int idx : matched)
+	{
+		DrawPanelSection(static_cast<PanelId>(idx), matched.size() <= 2, true);
+	}
+	ImGui::EndChild();
+}
+
+void KRenderImGui::DrawPopoutButton(PanelId id)
+{
+	const int idx = static_cast<int>(id);
+	const char* label = m_PopoutOpen[idx] ? "Dock##hdr_dock" : "Pop out##hdr_pop";
+	if (ImGui::Button(label))
+	{
+		m_PopoutOpen[idx] = !m_PopoutOpen[idx];
+	}
+	HelpTooltip(m_PopoutOpen[idx] ? "Return panel to inspector" : "Pop out into floating window");
+}
+
+void KRenderImGui::DrawPanelSection(PanelId id, bool defaultOpen, bool showCategoryBadge)
+{
+	const int idx = static_cast<int>(id);
+	const PanelDescriptor& desc = kPanels[idx];
+
+	ImGui::PushID(idx);
+	if (m_ForceExpand[idx])
+	{
+		ImGui::SetNextItemOpen(true, ImGuiCond_Always);
+		m_ForceExpand[idx] = false;
+	}
+	else if (m_ForceCollapse[idx])
+	{
+		ImGui::SetNextItemOpen(false, ImGuiCond_Always);
+		m_ForceCollapse[idx] = false;
+	}
+
+	ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_AllowOverlap;
+	if (defaultOpen) flags |= ImGuiTreeNodeFlags_DefaultOpen;
+
+	char headerLabel[128];
+	if (showCategoryBadge)
+	{
+		// Keep compact title in search results so the right-side status badge always fits.
+		const char* shortTitle = (id == PANEL_CSM) ? "CSM" : ((id == PANEL_DOF) ? "DOF" : desc.title);
+		std::snprintf(headerLabel, sizeof(headerLabel), "%s  [%s]", shortTitle, kCategoryNames[desc.category]);
+	}
+	else
+	{
+		std::snprintf(headerLabel, sizeof(headerLabel), "%s", desc.title);
+	}
+
+	const bool open = ImGui::CollapsingHeader(headerLabel, flags);
+
+	const ImVec2 headerMin = ImGui::GetItemRectMin();
+	const ImVec2 headerMax = ImGui::GetItemRectMax();
+	const float headerHeight = headerMax.y - headerMin.y;
+	const float headerWidth = headerMax.x - headerMin.x;
+	const ImVec2 afterHeaderPos = ImGui::GetCursorScreenPos();
+
+	bool highlight = false;
+	const char* badge = GetPanelStatusBadge(id, highlight);
+	const char* popLabel = m_PopoutOpen[idx] ? "Dock" : "Pop out";
+	const float textHeight = ImGui::GetTextLineHeight();
+	const float popPadX = ImGui::GetStyle().FramePadding.x;
+	const float popPadY = std::max(0.0f, (headerHeight - textHeight) * 0.5f - 3.0f);
+	const float popWidth = ImGui::CalcTextSize(popLabel).x + popPadX * 2.0f;
+	const float popHeight = textHeight + popPadY * 2.0f;
+	const float titleWidth = ImGui::CalcTextSize(headerLabel).x + ImGui::GetFontSize() + 18.0f;
+	const float badgeWidth = badge ? (ImGui::CalcTextSize(badge).x + ImGui::CalcTextSize("[]").x + 8.0f) : 0.0f;
+	const float rightEdge = headerMax.x - 6.0f;
+
+	if (badge && headerWidth > titleWidth + badgeWidth + popWidth + 12.0f)
+	{
+		ImGui::SetCursorScreenPos(ImVec2(rightEdge - popWidth - badgeWidth - 6.0f, headerMin.y + (headerHeight - textHeight) * 0.5f));
+		DrawStatusPillText(badge, highlight ? ImVec4(0.38f, 0.90f, 0.52f, 1.0f) : ImVec4(0.58f, 0.62f, 0.68f, 0.90f));
+	}
+	ImGui::SetCursorScreenPos(ImVec2(rightEdge - popWidth, headerMin.y + std::max(0.0f, (headerHeight - popHeight) * 0.5f)));
+	ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(popPadX, popPadY));
+	DrawPopoutButton(id);
+	ImGui::PopStyleVar();
+	ImGui::SetCursorScreenPos(afterHeaderPos);
+
+	if (open)
+	{
+		ImGui::Indent(6.0f);
+		if (m_PopoutOpen[idx])
+		{
+			ImGui::TextDisabled("Open in floating window.");
+			ImGui::SameLine();
+			if (ImGui::SmallButton("Dock##body_dock"))
+			{
+				m_PopoutOpen[idx] = false;
+			}
+		}
+		else
+		{
+			DrawPanelContents(id);
+		}
+		ImGui::Unindent(6.0f);
+		ImGui::Spacing();
+	}
+
+	ImGui::PopID();
+}
+
+void KRenderImGui::DrawPopoutWindows()
+{
+	const ImGuiIO& io = ImGui::GetIO();
+	const float menuHeight = ImGui::GetFrameHeight();
+	const float uiScale = GetLogicalUIScale();
+	const float popWidth = std::max(340.0f, std::min(400.0f * std::min(uiScale, 1.30f), io.DisplaySize.x * 0.36f));
+	const float maxPopHeight = std::max(200.0f, io.DisplaySize.y - menuHeight - 32.0f);
+
+	const int displayW = static_cast<int>(io.DisplaySize.x);
+	const int displayH = static_cast<int>(io.DisplaySize.y);
+	const bool displayResized = (displayW > 0 && displayH > 0) &&
+		(m_PopoutPreviousDisplayWidth != 0 && m_PopoutPreviousDisplayHeight != 0) &&
+		(m_PopoutPreviousDisplayWidth != displayW || m_PopoutPreviousDisplayHeight != displayH);
+	m_PopoutPreviousDisplayWidth = displayW;
+	m_PopoutPreviousDisplayHeight = displayH;
+
+	int openIndex = 0;
+	for (int i = 0; i < PANEL_COUNT; ++i)
+	{
+		if (!m_PopoutOpen[i]) continue;
+
+		const PanelDescriptor& desc = kPanels[i];
+		const float stagger = static_cast<float>(openIndex % 5) * 26.0f;
+		// Tile pop-outs immediately left of Render Inspector (clear of top-left F3 and bottom-left F2).
+		const float rightAnchor = m_PanelOpen ? (m_LastInspectorLeft - 12.0f) : (io.DisplaySize.x - 12.0f);
+		const float defaultX = std::max(12.0f, rightAnchor - popWidth - stagger);
+		const float defaultY = std::min(io.DisplaySize.y - 120.0f, menuHeight + 8.0f + stagger);
+
+		const ImGuiCond posCond = displayResized ? ImGuiCond_Always : ImGuiCond_FirstUseEver;
+		ImGui::SetNextWindowPos(ImVec2(defaultX, defaultY), posCond);
+		ImGui::SetNextWindowSize(ImVec2(popWidth, 0.0f), ImGuiCond_FirstUseEver);
+		ImGui::SetNextWindowSizeConstraints(ImVec2(300.0f, 120.0f), ImVec2(std::max(520.0f, io.DisplaySize.x * 0.65f), maxPopHeight));
+		ImGui::SetNextWindowBgAlpha(0.94f);
+
+		char winTitle[128];
+		std::snprintf(winTitle, sizeof(winTitle), "%s###Popout_%s", desc.title, desc.configKey);
+		if (ImGui::Begin(winTitle, &m_PopoutOpen[i], ImGuiWindowFlags_None))
+		{
+			ImGui::PushID(1000 + i);
+			DrawPanelContents(static_cast<PanelId>(i));
+			ImGui::PopID();
+		}
+		ImGui::End();
+		++openIndex;
+	}
+}
+
+void KRenderImGui::DrawPanelContents(PanelId id)
+{
+	switch (id)
+	{
+	case PANEL_LIGHTS:
+	{
+		const KLightStats& stats = KRenderGlobal::LightManager.GetStats();
+		const bool hasSceneSun = KRenderGlobal::LightManager.HasSceneDirectionalLight();
+		if (hasSceneSun)
+		{
+			ImGui::Text("Total: %u (Dir:%u Point:%u Spot:%u Area:%u)",
+				stats.totalLights, stats.directionalCount, stats.pointCount, stats.spotCount, stats.areaCount);
+		}
+		else
+		{
+			ImGui::Text("Total: %u (Fallback Sun | Point:%u Spot:%u Area:%u)",
+				stats.totalLights, stats.pointCount, stats.spotCount, stats.areaCount);
+		}
+		const uint32_t localLightCount = stats.pointCount + stats.spotCount + stats.areaCount;
+		const bool tiledActive = KRenderGlobal::DeferredRenderer.WillUseTiledDeferred(true);
+		char opaquePathBuf[64];
+		if (tiledActive)
+		{
+			std::snprintf(opaquePathBuf, sizeof(opaquePathBuf), "Tiled 2.5D Compute (%ux%u)",
+				KDeferredRenderer::TILED_TILE_SIZE_X, KDeferredRenderer::TILED_TILE_SIZE_Y);
+		}
+		else if (stats.clusteredActive)
+		{
+			std::snprintf(opaquePathBuf, sizeof(opaquePathBuf), "Clustered Fragment (%ux%ux%u)",
+				KLightManager::CLUSTER_GRID_X, KLightManager::CLUSTER_GRID_Y, KLightManager::CLUSTER_GRID_Z);
+		}
+		else
+		{
+			std::snprintf(opaquePathBuf, sizeof(opaquePathBuf), "Linear Fragment");
+		}
+		const char* clusteredStatus = (localLightCount == 0u) ? "Idle (0 local)" : (stats.clusteredActive ? "ON" : "OFF");
+		ImGui::Text("Opaque Path: %s", opaquePathBuf);
+		ImGui::Text("Shadow Tiles: %u active / %u rendered | 3D Clustered: %s",
+			stats.activeShadowTiles, stats.renderedShadowTiles, clusteredStatus);
+		ImGui::Separator();
+
+		char tiledLabel[64];
+		std::snprintf(tiledLabel, sizeof(tiledLabel), "Tiled 2.5D Deferred (%ux%u)",
+			KDeferredRenderer::TILED_TILE_SIZE_X, KDeferredRenderer::TILED_TILE_SIZE_Y);
+		bool useTiled = KRenderGlobal::DeferredRenderer.GetUseTiledDeferred();
+		if (PropertyCheckbox(tiledLabel, &useTiled, "Single-pass compute deferred shading with 32-bit 2.5D depth mask & type-bucketed LDS light lists."))
+		{
+			KRenderGlobal::DeferredRenderer.SetUseTiledDeferred(useTiled);
+		}
+		bool localShadows = KRenderGlobal::LightManager.GetEnableLocalShadows();
+		if (PropertyCheckbox("Enable Local Shadows", &localShadows, "Render cached shadow maps for point and spot lights."))
+		{
+			KRenderGlobal::LightManager.SetEnableLocalShadows(localShadows);
+		}
+		bool clusteredCull = KRenderGlobal::LightManager.GetEnableClusteredCulling();
+		if (PropertyCheckbox("3D Clustered (Translucent/GI)", &clusteredCull, "3D frustum clusters for transparent forward shading, SDFGI injection, and fragment fallback."))
+		{
+			KRenderGlobal::LightManager.SetEnableClusteredCulling(clusteredCull);
+		}
+		bool debugWire = KRenderGlobal::LightManager.GetEnableDebugDraw();
+		if (PropertyCheckbox("Debug Wireframes", &debugWire, "Draw light volumes and frustums in the viewport."))
+		{
+			KRenderGlobal::LightManager.SetEnableDebugDraw(debugWire);
+		}
+
+		bool heatmapOn = (KRenderGlobal::DeferredRenderer.GetDebugOption() == DRD_LIGHT_HEATMAP);
+		if (PropertyCheckbox("Light Count Heatmap", &heatmapOn, "Visualize active local lights per screen tile (or 3D cluster)."))
+		{
+			KRenderGlobal::DeferredRenderer.SetDebugOption(heatmapOn ? DRD_LIGHT_HEATMAP : DRD_NONE);
+		}
+
+		if (ImGui::Button("Invalidate Local Shadows"))
+		{
+			KRenderGlobal::LightManager.InvalidateLocalShadows();
+		}
+
+		if (!hasSceneSun)
+		{
+			ImGui::SeparatorText("Fallback Default Sun");
+			glm::vec3 sunColor = KRenderGlobal::LightManager.GetDefaultSunColor();
+			float sunIntensity = KRenderGlobal::LightManager.GetDefaultSunIntensity();
+			bool colorChanged = false;
+			bool intensityChanged = false;
+			if (BeginPropertyGrid("FallbackSunGrid"))
+			{
+				BeginPropertyRow("Sun Color");
+				colorChanged = ImGui::ColorEdit3("##sun_color", &sunColor.x);
+				BeginPropertyRow("Sun Intensity");
+				intensityChanged = ImGui::SliderFloat("##sun_intensity", &sunIntensity, 0.0f, 10.0f, "%.2f");
+				EndPropertyGrid();
+			}
+			if (colorChanged)
+			{
+				KRenderGlobal::LightManager.SetDefaultSunColor(sunColor);
+			}
+			if (intensityChanged)
+			{
+				KRenderGlobal::LightManager.SetDefaultSunIntensity(sunIntensity);
+			}
+		}
+		break;
+	}
+
+	case PANEL_CSM:
+	{
+		bool& enabled = KRenderGlobal::CascadedShadowMap.GetEnable();
+		PropertyCheckbox("Enable", &enabled, "Toggle directional cascaded shadow maps.");
+		ImGui::BeginDisabled(!enabled);
+		if (BeginPropertyGrid("CSMGrid"))
+		{
+			for (int i = 0; i < 4; ++i)
+			{
+				char label[32];
+				char id[32];
+				std::snprintf(label, sizeof(label), "Depth Bias [%d]", i);
+				std::snprintf(id, sizeof(id), "##csm_bias_%d", i);
+				BeginPropertyRow(label, "Slope-scaled shadow depth bias for this cascade.");
+				ImGui::SliderFloat(id, &KRenderGlobal::CascadedShadowMap.GetDepthBiasSlope(i), 0.0f, 8.0f, "%.2f");
+			}
+			EndPropertyGrid();
+		}
+		PropertyCheckbox("Fix to Scene", &KRenderGlobal::CascadedShadowMap.GetFixToScene(), "Align shadow bounds to the static scene box to reduce swimming.");
+		PropertyCheckbox("Fix Texel", &KRenderGlobal::CascadedShadowMap.GetFixTexel(), "Snap shadow projection to texel increments to stabilize edges.");
+		PropertyCheckbox("Minimize Draw", &KRenderGlobal::CascadedShadowMap.GetMinimizeShadowDraw(), "Skip casters that do not contribute to each cascade.");
+		ImGui::EndDisabled();
+		break;
+	}
+
+	case PANEL_VOLUMETRIC_FOG:
+	{
+		bool& enabled = KRenderGlobal::VolumetricFog.GetEnable();
+		PropertyCheckbox("Enable", &enabled);
+		ImGui::BeginDisabled(!enabled);
+		if (BeginPropertyGrid("FogGrid"))
+		{
+			BeginPropertyRow("Start Distance");
+			ImGui::SliderFloat("##fog_start", &KRenderGlobal::VolumetricFog.GetStart(), 1.0f, 5000.0f, "%.1f m", ImGuiSliderFlags_Logarithmic);
+			BeginPropertyRow("Depth Range");
+			ImGui::SliderFloat("##fog_depth", &KRenderGlobal::VolumetricFog.GetDepth(), 1.0f, 5000.0f, "%.1f m", ImGuiSliderFlags_Logarithmic);
+			BeginPropertyRow("Anisotropy", "Forward vs isotropic Henyey-Greenstein scattering phase.");
+			ImGui::SliderFloat("##fog_aniso", &KRenderGlobal::VolumetricFog.GetAnisotropy(), 0.0f, 1.0f, "%.2f");
+			BeginPropertyRow("Density");
+			ImGui::SliderFloat("##fog_density", &KRenderGlobal::VolumetricFog.GetDensity(), 0.0f, 1.0f, "%.3f");
+			EndPropertyGrid();
+		}
+		ImGui::EndDisabled();
+		break;
+	}
+
+	case PANEL_GLOBAL_SDF:
+	{
+		auto& sdf = KRenderGlobal::GlobalSDFClipmap;
+		bool& enabled = sdf.GetEnable();
+		PropertyCheckbox("Enable", &enabled);
+		if (!sdf.IsReady())
+		{
+			HelpTextWrapped("Global SDF not ready.");
+			break;
+		}
+
+		ImGui::BeginDisabled(!enabled);
+		const bool isFlood = (sdf.GetBuildMode() == KGlobalSDFBuildMode::GBufferFlood);
+		if (BeginPropertyGrid("SDFBackendGrid"))
+		{
+			const char* buildModeNames[] = {
+				"MeshSDF (Sparse Brick)",
+				"GBuffer Flood (Dynamic)"
+			};
+			BeginPropertyRow("Build Backend");
+			int buildMode = static_cast<int>(sdf.GetBuildMode());
+			if (ImGui::Combo("##sdf_backend", &buildMode, buildModeNames, 2))
+			{
+				sdf.SetBuildMode(static_cast<KGlobalSDFBuildMode>(buildMode));
+			}
+			EndPropertyGrid();
+		}
+
+		if (isFlood)
+		{
+			ImGui::SeparatorText("GBuffer Flood");
+			auto& cfg = sdf.GetFloodConfig();
+			if (BeginPropertyGrid("SDFFloodGrid"))
+			{
+				const char* seedModeNames[] = {
+					"Unsigned Occupancy (0.0)",
+					"Unsigned Dist (Euclidean)",
+					"Signed 2-Voxel (GeoN)"
+				};
+				BeginPropertyRow("Seed Mode");
+				int seedMode = static_cast<int>(cfg.seedMode);
+				if (ImGui::Combo("##flood_seed", &seedMode, seedModeNames, 3))
+				{
+					cfg.seedMode = static_cast<KSDFloodSeedMode>(seedMode);
+				}
+
+				BeginPropertyRow("Iterations (K)", "Jump-flooding propagation passes per update.");
+				int iterations = static_cast<int>(cfg.iterations);
+				if (ImGui::SliderInt("##flood_iter", &iterations, 1, 8))
+				{
+					cfg.iterations = static_cast<uint32_t>(iterations);
+				}
+
+				BeginPropertyRow("Depth Tol (vox)", "GBuffer depth validation tolerance in voxels.");
+				ImGui::SliderFloat("##flood_tol", &cfg.depthToleranceVoxels, 0.0f, 4.0f, "%.2f");
+				EndPropertyGrid();
+			}
+			PropertyCheckbox("26 Neighbors (off = 6 Face)", &cfg.use26Neighbors);
+			PropertyCheckbox("Signed Propagation (off = 1-voxel Shell)", &cfg.signedPropagation);
+			PropertyCheckbox("Coarse-to-Fine Boundary", &cfg.enableCoarseToFine);
+			PropertyCheckbox("Allow Sky Empty Clear", &cfg.allowSkyEmpty);
+			if (ImGui::Button("Invalidate Flood History"))
+			{
+				sdf.InvalidateFloodHistory();
+			}
+			ImGui::Text("Active Slot: %s | Flood Supported: %s",
+				sdf.GetActiveSDFSlot() == 0u ? "A (0)" : "B (1)",
+				sdf.IsFloodSupported() ? "Yes" : "No");
+		}
+		else
+		{
+			if (ImGui::Button("Force Full Rebuild"))
+			{
+				sdf.RequestFullRebuild();
+			}
+		}
+
+		ImGui::SeparatorText("Debug View");
+		if (BeginPropertyGrid("SDFDebugGrid"))
+		{
+			const char* debugViewNames[] = {
+				"Off",
+				"3D Slice (Corner)",
+				"Sphere Trace Normal",
+				"Sphere Trace Hit Level",
+				"Sphere Trace Step Count",
+				"GBuffer Depth Error",
+				"3D Seed Slice (Flood)"
+			};
+			BeginPropertyRow("View");
+			int debugView = static_cast<int>(sdf.GetDebugView());
+			if (ImGui::Combo("##sdf_dbg", &debugView, debugViewNames, static_cast<int>(KGlobalSDFClipmap::DV_COUNT)))
+			{
+				sdf.GetDebugView() = static_cast<uint32_t>(debugView);
 			}
 
+			if (sdf.GetDebugView() == KGlobalSDFClipmap::DV_SLICE ||
+				sdf.GetDebugView() == KGlobalSDFClipmap::DV_SEED_SLICE)
+			{
+				BeginPropertyRow("Slice Level");
+				int level = static_cast<int>(sdf.GetSliceLevel());
+				const int maxLevel = static_cast<int>(sdf.GetGrid().GetLevelCount()) - 1;
+				if (ImGui::SliderInt("##sdf_slice_lvl", &level, 0, maxLevel))
+				{
+					sdf.GetSliceLevel() = static_cast<uint32_t>(level);
+				}
+				BeginPropertyRow("Slice Axis");
+				const char* axisNames[] = { "X (YZ plane)", "Y (XZ plane)", "Z (XY plane)" };
+				int axis = static_cast<int>(sdf.GetSliceAxis());
+				if (ImGui::Combo("##sdf_slice_axis", &axis, axisNames, 3))
+				{
+					sdf.GetSliceAxis() = static_cast<uint32_t>(axis);
+				}
+				BeginPropertyRow("Slice Position");
+				ImGui::SliderFloat("##sdf_slice_pos", &sdf.GetSlicePosition(), 0.0f, 1.0f, "%.2f");
+			}
+			else if (sdf.GetDebugView() >= KGlobalSDFClipmap::DV_NORMAL &&
+				sdf.GetDebugView() <= KGlobalSDFClipmap::DV_GBUFFER_DIFF)
+			{
+				BeginPropertyRow("Max Steps");
+				int maxSteps = static_cast<int>(sdf.GetTraceMaxSteps());
+				if (ImGui::SliderInt("##sdf_max_steps", &maxSteps, 8, 256))
+				{
+					sdf.GetTraceMaxSteps() = static_cast<uint32_t>(maxSteps);
+				}
+				BeginPropertyRow("Hit Eps (vox)");
+				ImGui::SliderFloat("##sdf_hit_eps", &sdf.GetTraceHitEpsScale(), 0.05f, 1.0f, "%.2f");
+				BeginPropertyRow("Step Scale");
+				ImGui::SliderFloat("##sdf_step_scale", &sdf.GetTraceStepScale(), 0.5f, 1.0f, "%.2f");
+				BeginPropertyRow("Min Step (vox)");
+				ImGui::SliderFloat("##sdf_min_step", &sdf.GetTraceMinStepScale(), 0.05f, 1.0f, "%.2f");
+			}
+			EndPropertyGrid();
+		}
+		if (sdf.GetDebugView() == KGlobalSDFClipmap::DV_SEED_SLICE)
+		{
+			HelpTextWrapped("Green: ~0 seed | Cyan/Blue: +seed | Red: -seed | Black: INVALID");
+		}
+		else if (sdf.GetDebugView() == KGlobalSDFClipmap::DV_GBUFFER_DIFF)
+		{
+			HelpTextWrapped("Green <=0.5v | Blue: SDF closer | Red: SDF farther | Magenta: miss | Yellow: ghost");
+		}
+
+		ImGui::SeparatorText("Stats");
+		if (!isFlood)
+		{
+			ImGui::Text("Mesh SDFs: %u | Bricks: %u / %u (%.2f MiB)",
+				KRenderGlobal::MeshSDFManager.GetResidentCount(),
+				KRenderGlobal::MeshSDFManager.GetAllocatedBrickCount(),
+				KRenderGlobal::MeshSDFManager.GetAtlasCapacityBricks(),
+				static_cast<double>(KRenderGlobal::MeshSDFManager.GetTotalGPUMemoryBytes()) / (1024.0 * 1024.0));
+			const uint32_t pendingBakes = KRenderGlobal::MeshSDFManager.GetPendingBakeCount();
+			if (pendingBakes > 0u)
+			{
+				const std::string activeName = KRenderGlobal::MeshSDFManager.GetActiveBakeName();
+				const float prog = KRenderGlobal::MeshSDFManager.GetActiveBakeProgress();
+				ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.25f, 1.0f),
+					"Async SDF Bake (%u pending): %s", pendingBakes, activeName.c_str());
+				ImGui::ProgressBar(prog, ImVec2(-1.0f, 0.0f));
+			}
+			ImGui::Text("Active Instances: %u", sdf.GetActiveInstanceCount());
+		}
+		ImGui::Text("Clipmap: %u^3 x %u (%.2f MiB)",
+			sdf.GetGrid().GetDimension(),
+			sdf.GetGrid().GetLevelCount(),
+			static_cast<double>(sdf.GetTotalGPUMemoryBytes()) / (1024.0 * 1024.0));
+		ImGui::Text("Last Dirty: %u boxes, %llu voxels",
+			sdf.GetLastFrameDirtyRegions(),
+			static_cast<unsigned long long>(sdf.GetLastFrameDirtyVoxels()));
+		ImGui::EndDisabled();
+		break;
+	}
+
+	case PANEL_SDF_GI:
+	{
+		auto& sdf = KRenderGlobal::GlobalSDFClipmap;
+		auto& sdfgi = KRenderGlobal::SDFGI;
+		if (!sdfgi.IsReady())
+		{
+			HelpTextWrapped("SDF GI not ready.");
+			break;
+		}
+		bool& enabled = sdfgi.GetEnable();
+		PropertyCheckbox("Enable", &enabled);
+		if (KRenderGlobal::GIMethod != KRenderGlobal::SDF_GI)
+		{
+			HelpTextWrapped("Inactive (current GI: %s)", kGIMethodNames[GetClampedGIMethod()]);
+			if (ImGui::SmallButton("Activate SDF GI"))
+			{
+				KRenderGlobal::GIMethod = KRenderGlobal::SDF_GI;
+			}
+		}
+
+		ImGui::BeginDisabled(!enabled);
+		if (BeginPropertyGrid("SDFGIDebugGrid"))
+		{
+			const char* giDebugNames[] = {
+				"Off",
+				"Indirect Diffuse (giMask)",
+				"Denoised Irradiance",
+				"Raw Trace",
+				"CacheMiss Mask",
+				"Radiance Slice",
+				"Radiance Valid Mask"
+			};
+			BeginPropertyRow("Debug View");
+			int giDbg = static_cast<int>(sdfgi.GetDebugView());
+			if (ImGui::Combo("##sdfgi_dbg", &giDbg, giDebugNames, static_cast<int>(KSDFGI::DV_COUNT)))
+			{
+				sdfgi.GetDebugView() = static_cast<uint32_t>(giDbg);
+			}
+
+			if (sdfgi.GetDebugView() == KSDFGI::DV_RADIANCE_SLICE ||
+				sdfgi.GetDebugView() == KSDFGI::DV_VALID_SLICE)
+			{
+				BeginPropertyRow("Slice Level");
+				int level = static_cast<int>(sdfgi.GetSliceLevel());
+				const int maxLevel = static_cast<int>(sdf.GetGrid().GetLevelCount()) - 1;
+				if (ImGui::SliderInt("##sdfgi_slice_lvl", &level, 0, maxLevel))
+				{
+					sdfgi.GetSliceLevel() = static_cast<uint32_t>(level);
+				}
+				BeginPropertyRow("Slice Axis");
+				const char* axisNames[] = { "X (YZ plane)", "Y (XZ plane)", "Z (XY plane)" };
+				int axis = static_cast<int>(sdfgi.GetSliceAxis());
+				if (ImGui::Combo("##sdfgi_slice_axis", &axis, axisNames, 3))
+				{
+					sdfgi.GetSliceAxis() = static_cast<uint32_t>(axis);
+				}
+				BeginPropertyRow("Slice Position");
+				ImGui::SliderFloat("##sdfgi_slice_pos", &sdfgi.GetSlicePosition(), 0.0f, 1.0f, "%.2f");
+			}
+			EndPropertyGrid();
+		}
+
+		ImGui::SeparatorText("Quality & Blending");
+		if (BeginPropertyGrid("SDFGIQualityGrid"))
+		{
+			BeginPropertyRow("Rays / Pixel");
+			int rays = static_cast<int>(sdfgi.GetRaysPerPixel());
+			if (ImGui::SliderInt("##sdfgi_rays", &rays, 1, 8))
+			{
+				sdfgi.GetRaysPerPixel() = static_cast<uint32_t>(rays);
+			}
+
+			BeginPropertyRow("Max Steps");
+			int giSteps = static_cast<int>(sdfgi.GetMaxTraceSteps());
+			if (ImGui::SliderInt("##sdfgi_steps", &giSteps, 16, 128))
+			{
+				sdfgi.GetMaxTraceSteps() = static_cast<uint32_t>(giSteps);
+			}
+
+			BeginPropertyRow("A-Trous Passes", "Edge-avoiding spatial denoise iterations.");
+			int atrous = static_cast<int>(sdfgi.GetAtrousPasses());
+			if (ImGui::SliderInt("##sdfgi_atrous", &atrous, 0, 4))
+			{
+				sdfgi.GetAtrousPasses() = static_cast<uint32_t>(atrous);
+			}
+
+			BeginPropertyRow("Inject Stride", "Screen-space radiance injection resolution (1x full vs 2x half).");
+			static const char* kStrideNames[] = { "1x (Full)", "2x (Half)" };
+			int strideIdx = (sdfgi.GetInjectStride() >= 2u) ? 1 : 0;
+			if (ImGui::Combo("##sdfgi_stride", &strideIdx, kStrideNames, 2))
+			{
+				sdfgi.GetInjectStride() = strideIdx == 0 ? 1u : 2u;
+			}
+
+			BeginPropertyRow("GI Intensity");
+			ImGui::SliderFloat("##sdfgi_gi_int", &sdfgi.GetGIIntensity(), 0.0f, 4.0f, "%.2f");
+			BeginPropertyRow("Sky Intensity");
+			ImGui::SliderFloat("##sdfgi_sky_int", &sdfgi.GetSkyIntensity(), 0.0f, 2.0f, "%.2f");
+			BeginPropertyRow("Normal Bias (vox)");
+			ImGui::SliderFloat("##sdfgi_nbias", &sdfgi.GetNormalBiasVoxels(), 0.5f, 3.0f, "%.2f");
+			BeginPropertyRow("Temporal Alpha", "History blend factor for denoised screen-space GI irradiance.");
+			ImGui::SliderFloat("##sdfgi_talpha", &sdfgi.GetTemporalAlpha(), 0.02f, 1.0f, "%.2f");
+			BeginPropertyRow("Radiance Blend", "Temporal blend factor for cached radiance clipmap updates.");
+			ImGui::SliderFloat("##sdfgi_rblend", &sdfgi.GetRadianceTemporalAlpha(), 0.1f, 1.0f, "%.2f");
+			EndPropertyGrid();
+		}
+
+		bool bounceIBL = sdfgi.GetBounceDiffuseIBL();
+		if (PropertyCheckbox("Bounce Diffuse IBL", &bounceIBL, "Include sky/IBL diffuse irradiance in secondary bounce."))
+		{
+			sdfgi.SetBounceDiffuseIBL(bounceIBL);
+		}
+		if (ImGui::Button("Clear Radiance Cache"))
+		{
+			sdfgi.RequestFullRadianceClear();
+		}
+		ImGui::Text("Radiance: %.2f MiB | Scratch: %.2f MiB | InvBoxes: %u",
+			static_cast<double>(sdfgi.GetRadianceGPUMemoryBytes()) / (1024.0 * 1024.0),
+			static_cast<double>(sdfgi.GetScratchGPUMemoryBytes()) / (1024.0 * 1024.0),
+			sdfgi.GetLastFrameInvalidatedBoxes());
+		ImGui::EndDisabled();
+		break;
+	}
+
+	case PANEL_CLIPMAP_GI:
+	{
+		if (KRenderGlobal::GIMethod != KRenderGlobal::CLIPMAP_GI)
+		{
+			HelpTextWrapped("Inactive (current GI: %s)", kGIMethodNames[GetClampedGIMethod()]);
+			if (ImGui::SmallButton("Activate Clipmap GI"))
+			{
+				KRenderGlobal::GIMethod = KRenderGlobal::CLIPMAP_GI;
+			}
+		}
+		bool& enabled = KRenderGlobal::ClipmapVoxilzer.GetEnable();
+		PropertyCheckbox("Enable", &enabled);
+		ImGui::BeginDisabled(!enabled);
+		PropertyCheckbox("Light Debug Draw", &KRenderGlobal::ClipmapVoxilzer.GetLightDebugDrawEnable());
+		PropertyCheckbox("Debug Update", &KRenderGlobal::ClipmapVoxilzer.GetVoxelDebugUpdate());
+		PropertyCheckbox("Debug Voxelize", &KRenderGlobal::ClipmapVoxilzer.GetVoxelDebugVoxelize());
+		PropertyCheckbox("Draw Voxels", &KRenderGlobal::ClipmapVoxilzer.GetVoxelDrawEnable());
+		PropertyCheckbox("Wireframe Voxels", &KRenderGlobal::ClipmapVoxilzer.GetVoxelDrawWireFrame());
+		if (BeginPropertyGrid("ClipmapGrid"))
+		{
+			BeginPropertyRow("Voxel Bias");
+			ImGui::SliderFloat("##clipmap_bias", &KRenderGlobal::ClipmapVoxilzer.GetVoxelDrawBias(), 0.0f, 16.0f, "%.2f");
+			EndPropertyGrid();
+		}
+		ImGui::EndDisabled();
+		break;
+	}
+
+	case PANEL_SVO_GI:
+	{
+		if (KRenderGlobal::GIMethod != KRenderGlobal::SVO_GI)
+		{
+			HelpTextWrapped("Inactive (current GI: %s)", kGIMethodNames[GetClampedGIMethod()]);
+			if (ImGui::SmallButton("Activate SVO GI"))
+			{
+				KRenderGlobal::GIMethod = KRenderGlobal::SVO_GI;
+			}
+		}
+		bool& enabled = KRenderGlobal::Voxilzer.GetEnable();
+		PropertyCheckbox("Enable", &enabled);
+		ImGui::BeginDisabled(!enabled);
+		PropertyCheckbox("Use Octree", &KRenderGlobal::Voxilzer.GetVoxelUseOctree());
+		PropertyCheckbox("Draw Voxels", &KRenderGlobal::Voxilzer.GetVoxelDrawEnable());
+		PropertyCheckbox("Wireframe Voxels", &KRenderGlobal::Voxilzer.GetVoxelDrawWireFrame());
+		PropertyCheckbox("Light Debug Draw", &KRenderGlobal::Voxilzer.GetLightDebugDrawEnable());
+		PropertyCheckbox("Octree Ray Test Draw", &KRenderGlobal::Voxilzer.GetOctreeRayTestDrawEnable());
+		ImGui::EndDisabled();
+		break;
+	}
+
+	case PANEL_REFLECTION:
+	{
+		auto& refl = KRenderGlobal::ScreenSpaceReflection;
+		bool& enable = refl.GetEnable();
+		if (PropertyCheckbox("Enable", &enable) && enable &&
+			refl.GetReflectionMode() == KScreenSpaceReflection::REFLECTION_MODE_DISABLED)
+		{
+			refl.GetReflectionMode() = KScreenSpaceReflection::REFLECTION_MODE_HYBRID;
+		}
+
+		ImGui::BeginDisabled(!enable);
+		if (BeginPropertyGrid("ReflModeGrid"))
+		{
+			BeginPropertyRow("Mode");
 			int32_t modeIdx = std::max(0, std::min(2, refl.GetReflectionMode() - 1));
-			if (ImGui::Combo("Mode", &modeIdx, "SSR\0RTR\0Hybrid\0"))
+			if (ImGui::Combo("##refl_mode", &modeIdx, "SSR\0RTR\0Hybrid\0"))
 			{
 				refl.GetReflectionMode() = modeIdx + 1;
 			}
-			ImGui::Text("Ray Grid: %u x %u", refl.GetRayWidth(), refl.GetRayHeight());
-			if (!KRenderGlobal::WorldDiffuseGICache.GetVolume().IsValid())
-			{
-				ImGui::TextDisabled("World GI unavailable (RTR can use screen-space GI)");
-			}
-			if (!KRenderGlobal::EnableRayTrace || !KRenderGlobal::EnableGPUScene)
-			{
-				ImGui::TextDisabled("RT unavailable (EnableRayTrace/GPUScene off -> SSR fallback)");
-			}
 
+			BeginPropertyRow("Debug View");
 			static const auto reflectionViews = MakeComboLabels<REFLECTION_DEBUG_ID_COUNT>({
 				{ REFLECTION_DEBUG_ID_NONE, "None" },
 				{ REFLECTION_DEBUG_ID_BACKEND, "Backend" },
@@ -324,54 +2042,105 @@ void KRenderImGui::Run()
 				{ REFLECTION_DEBUG_ID_RAW_LI, "RawLi" },
 				{ REFLECTION_DEBUG_ID_RT_SUN_VIS, "RTSunVis" }
 			});
-			ImGui::Combo("DebugView", &refl.GetDebugView(), reflectionViews.data(), int(reflectionViews.size()));
+			ImGui::Combo("##refl_dbg", &refl.GetDebugView(), reflectionViews.data(), int(reflectionViews.size()));
+
+			BeginPropertyRow("RT Quality");
 			static const auto rtQualityItems = MakeComboLabels<RT_SHADE_QUALITY_ID_COUNT>({
 				{ RT_SHADE_QUALITY_ID_1BOUNCE_NO_GI, "1-Bounce (No GI)" },
 				{ RT_SHADE_QUALITY_ID_1BOUNCE_GI, "1-Bounce + GI" },
 				{ RT_SHADE_QUALITY_ID_2BOUNCE_1GI, "2-Bounce + 1-GI" }
 			});
-			ImGui::Combo("RTQuality", &refl.GetRTShadeQuality(), rtQualityItems.data(), int(rtQualityItems.size()));
-			ImGui::Checkbox("DebugDraw", &refl.GetDebugDrawEnable());
-			ImGui::SliderInt("RayReuse", &refl.GetRayReuseCount(), 1, 9);
-			ImGui::SliderInt("Atrous", &refl.GetAtrousLevel(), 0, 5);
-			ImGui::Checkbox("UseVNDF", &refl.GetUseVNDF());
-			ImGui::Checkbox("ForceSSRMiss", &refl.GetForceSSRMiss());
-			ImGui::Checkbox("RTUnshadowed", &refl.GetRTUnshadowed());
+			ImGui::Combo("##refl_rtq", &refl.GetRTShadeQuality(), rtQualityItems.data(), int(rtQualityItems.size()));
 
-			bool& forceMirror = refl.GetForceMirror();
-			if (forceMirror)
-			{
-				ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.8f, 0.15f, 0.15f, 1.0f));
-				ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.9f, 0.25f, 0.25f, 1.0f));
-				ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.7f, 0.1f, 0.1f, 1.0f));
-			}
-			if (ImGui::Button(forceMirror ? "All Mirror: ON" : "All Mirror: OFF"))
-			{
-				forceMirror = !forceMirror;
-				if (forceMirror)
-				{
-					refl.GetEnable() = true;
-					if (refl.GetReflectionMode() == KScreenSpaceReflection::REFLECTION_MODE_DISABLED)
-					{
-						refl.GetReflectionMode() = KScreenSpaceReflection::REFLECTION_MODE_HYBRID;
-					}
-				}
-			}
-			if (forceMirror)
-			{
-				ImGui::PopStyleColor(3);
-			}
+			BeginPropertyRow("Ray Reuse", "Spatial neighbor reuse kernel size (1..9).");
+			ImGui::SliderInt("##refl_reuse", &refl.GetRayReuseCount(), 1, 9);
 
-			ImGui::End();
+			BeginPropertyRow("A-Trous Levels", "Edge-preserving reflection denoise passes.");
+			ImGui::SliderInt("##refl_atrous", &refl.GetAtrousLevel(), 0, 5);
+			EndPropertyGrid();
 		}
 
-		if (m_SettingMenuEnable[TAA])
+		ImGui::Text("Ray Grid: %u x %u", refl.GetRayWidth(), refl.GetRayHeight());
+		if (!KRenderGlobal::WorldDiffuseGICache.GetVolume().IsValid())
 		{
-			ImGui::Begin(SettingMenuName[TAA], nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-			auto& taa = KRenderGlobal::TemporalAntiAliasing;
-			ImGui::Checkbox("Enable (main view)", &taa.GetEnable());
-			ImGui::SliderFloat("Variance gamma", &taa.GetVarianceGamma(), 0.5f, 2.5f);
-			ImGui::SliderFloat("Minimum current weight", &taa.GetMinCurrentWeight(), 0.02f, 0.5f);
+			HelpTextWrapped("World GI unavailable (RTR can use screen-space GI).");
+		}
+		if (!KRenderGlobal::EnableRayTrace || !KRenderGlobal::EnableGPUScene)
+		{
+			HelpTextWrapped("RT unavailable (EnableRayTrace / GPU Scene off -> SSR fallback).");
+		}
+
+		PropertyCheckbox("Debug Draw", &refl.GetDebugDrawEnable());
+		PropertyCheckbox("Use VNDF", &refl.GetUseVNDF(), "Visible Normal Distribution Function importance sampling.");
+		PropertyCheckbox("Force SSR Miss", &refl.GetForceSSRMiss(), "Skip SSR hits to isolate RTR / fallback path.");
+		PropertyCheckbox("RT Unshadowed", &refl.GetRTUnshadowed(), "Skip sun shadow rays during RT reflection shading.");
+		ImGui::EndDisabled();
+
+		bool& forceMirror = refl.GetForceMirror();
+		if (forceMirror)
+		{
+			ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.8f, 0.15f, 0.15f, 1.0f));
+			ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(0.9f, 0.25f, 0.25f, 1.0f));
+			ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.7f, 0.1f, 0.1f, 1.0f));
+		}
+		if (ImGui::Button(forceMirror ? "All Mirror Override: ON" : "All Mirror Override: OFF"))
+		{
+			forceMirror = !forceMirror;
+			if (forceMirror)
+			{
+				refl.GetEnable() = true;
+				if (refl.GetReflectionMode() == KScreenSpaceReflection::REFLECTION_MODE_DISABLED)
+				{
+					refl.GetReflectionMode() = KScreenSpaceReflection::REFLECTION_MODE_HYBRID;
+				}
+			}
+		}
+		HelpTooltip("Temporarily force every surface to roughness 0 to inspect reflections.");
+		if (forceMirror)
+		{
+			ImGui::PopStyleColor(3);
+		}
+		break;
+	}
+
+	case PANEL_RTAO:
+	{
+		bool& enabled = KRenderGlobal::RTAO.GetEnable();
+		PropertyCheckbox("Enable", &enabled);
+		ImGui::BeginDisabled(!enabled);
+		PropertyCheckbox("Debug Draw", &KRenderGlobal::RTAO.GetDebugDrawEnable());
+		bool distanceBased = KRenderGlobal::RTAO.GetAoParameters().rtao_distance_based != 0;
+		if (PropertyCheckbox("Attenuate by Distance", &distanceBased, "Weight occlusion falloff by ray hit distance."))
+		{
+			KRenderGlobal::RTAO.GetAoParameters().rtao_distance_based = distanceBased ? 1 : 0;
+		}
+		if (BeginPropertyGrid("RTAOGrid"))
+		{
+			BeginPropertyRow("Ray Length");
+			ImGui::SliderFloat("##rtao_len", &KRenderGlobal::RTAO.GetAoParameters().rtao_radius, 0.0f, 50.0f, "%.2f m");
+			BeginPropertyRow("Strength");
+			ImGui::SliderFloat("##rtao_str", &KRenderGlobal::RTAO.GetAoParameters().rtao_power, 0.0001f, 10.0f, "%.3f", ImGuiSliderFlags_Logarithmic);
+			BeginPropertyRow("Samples / Iter");
+			ImGui::SliderInt("##rtao_samples", &KRenderGlobal::RTAO.GetAoParameters().rtao_samples, 1, 256, "%d", ImGuiSliderFlags_Logarithmic);
+			EndPropertyGrid();
+		}
+		ImGui::EndDisabled();
+		break;
+	}
+
+	case PANEL_TAA:
+	{
+		auto& taa = KRenderGlobal::TemporalAntiAliasing;
+		bool& enabled = taa.GetEnable();
+		PropertyCheckbox("Enable (Main View)", &enabled);
+		ImGui::BeginDisabled(!enabled);
+		if (BeginPropertyGrid("TAAGrid"))
+		{
+			BeginPropertyRow("Variance Gamma", "Neighborhood clamp box width in standard deviations.");
+			ImGui::SliderFloat("##taa_gamma", &taa.GetVarianceGamma(), 0.5f, 2.5f, "%.2f");
+			BeginPropertyRow("Min Weight", "Minimum current-frame blend weight.");
+			ImGui::SliderFloat("##taa_minw", &taa.GetMinCurrentWeight(), 0.02f, 0.5f, "%.3f");
+			BeginPropertyRow("Diagnostic");
 			static const auto taaViews = MakeComboLabels<TAA_DEBUG_COUNT>({
 				{ TAA_DEBUG_FINAL, "Final" },
 				{ TAA_DEBUG_MOTION, "Unjittered motion" },
@@ -382,93 +2151,147 @@ void KRenderImGui::Run()
 				{ TAA_DEBUG_CURRENT_WEIGHT, "Current weight" },
 				{ TAA_DEBUG_HISTORY_LENGTH, "History length" }
 			});
-			ImGui::Combo("Diagnostic", &taa.GetDebugView(), taaViews.data(), int(taaViews.size()));
+			ImGui::Combo("##taa_dbg", &taa.GetDebugView(), taaViews.data(), int(taaViews.size()));
+			EndPropertyGrid();
+		}
+		if (enabled)
+		{
 			ImGui::Text("History: %s", taa.IsHistoryValid() ? "valid" : "reset");
-			if (taa.GetDebugView() == TAA_DEBUG_HISTORY_REJECTION) ImGui::TextDisabled("Green: valid; gray: reset; blue: motion; yellow: UV; red: depth; magenta: reactive; cyan: numeric");
-			ImGui::TextDisabled("%s", taa.GetStatus().c_str());
-			if (ImGui::Button("Reset history")) KRenderGlobal::Renderer.InvalidateTemporalHistory();
-			ImGui::End();
+			if (taa.GetDebugView() == TAA_DEBUG_HISTORY_REJECTION)
+			{
+				HelpTextWrapped("Green: valid; gray: reset; blue: motion; yellow: UV; red: depth; magenta: reactive; cyan: numeric");
+			}
+			HelpTextWrapped("%s", taa.GetStatus().c_str());
+		}
+		else
+		{
+			HelpTextWrapped("Disabled.");
+		}
+		if (ImGui::Button("Reset History")) KRenderGlobal::Renderer.InvalidateTemporalHistory();
+		ImGui::EndDisabled();
+		break;
+	}
+
+	case PANEL_DOF:
+	{
+		auto& dof = KRenderGlobal::DepthOfField;
+		bool& enabled = dof.GetEnable();
+		PropertyCheckbox("Enable", &enabled);
+		ImGui::BeginDisabled(!enabled);
+		if (BeginPropertyGrid("DOFResGrid"))
+		{
+			BeginPropertyRow("Work Res");
+			ImGui::Combo("##dof_res", &dof.GetWorkingResolution(), "1/2\0" "1/4\0");
+			EndPropertyGrid();
+		}
+		ImGui::Text("Work Size: %u x %u", dof.GetWorkingWidth(), dof.GetWorkingHeight());
+
+		ImGui::SeparatorText("Pipeline Options");
+		if (dof.GetNearTileSupported())
+		{
+			PropertyCheckbox("Near TileMAX", &dof.GetNearTileEnable(), "8x8 workgroup, 64 threads, shared-memory MAX reduction.\nHorizontal 1x3 and Vertical 3x3 conservative culling.");
+		}
+		else
+		{
+			HelpTextWrapped("Near TileMAX unavailable (R16F storage)");
+		}
+		if (dof.GetNearTileEnable() && !dof.GetNearTileActive() && !dof.GetNearTileFallbackReason().empty())
+		{
+			HelpTextWrapped("Tile fallback: %s", dof.GetNearTileFallbackReason().c_str());
 		}
 
-		if (m_SettingMenuEnable[DOF])
+		if (dof.GetComputePreprocessSupported())
 		{
-			ImGui::Begin(SettingMenuName[DOF], nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+			PropertyCheckbox("Compute Preprocess", &dof.GetUseComputePreprocess(), "Single-pass compute preprocess; fuses Near TileMAX reduction in the same dispatch when TileMAX is enabled.");
+		}
+		else
+		{
+			HelpTextWrapped("Compute Preprocess unavailable (RGBA16F storage)");
+		}
+		if (dof.GetUseComputePreprocess() && !dof.GetComputePreprocessActive() && !dof.GetComputePreprocessFallbackReason().empty())
+		{
+			HelpTextWrapped("CS fallback: %s", dof.GetComputePreprocessFallbackReason().c_str());
+		}
 
-			ImGui::Checkbox("Enable", &KRenderGlobal::DepthOfField.GetEnable());
-			ImGui::Combo("Working resolution", &KRenderGlobal::DepthOfField.GetWorkingResolution(), "1/2\0" "1/4\0");
-			ImGui::Text("Work size: %u x %u", KRenderGlobal::DepthOfField.GetWorkingWidth(), KRenderGlobal::DepthOfField.GetWorkingHeight());
-			if (KRenderGlobal::DepthOfField.GetNearTileSupported())
+		if (dof.GetBracketedSupported())
+		{
+			PropertyCheckbox("Bracketing (HDR RGBA8)", &dof.GetBracketedEnable(), "Non-negative HDR compression: RGBA8_UNORM intermediates + RGBA16F ColorMean (5 MRT).\nRequires non-negative linear SceneColor; signed debug views automatically fall back to FP16.");
+		}
+		else
+		{
+			HelpTextWrapped("Bracketing unavailable (5 MRT / RGBA8_UNORM)");
+		}
+		if (dof.GetBracketedEnable() && !dof.GetBracketedActive() && !dof.GetBracketedFallbackReason().empty())
+		{
+			HelpTextWrapped("Bracketing fallback: %s", dof.GetBracketedFallbackReason().c_str());
+		}
+
+		ImGui::TextWrapped("Active: %s | Tile %s | %s | %s",
+			dof.GetComputePreprocessActive() ? "CS Preprocess" : "PS Preprocess",
+			dof.GetNearTileActive() ? "ON" : "OFF",
+			dof.GetBracketedActive() ? "Bracketed HDR RGBA8" : "Baseline FP16",
+			dof.GetAutoFocusActive() ? "AutoFocus GPU" : "Manual Focus");
+
+		ImGui::SeparatorText("Focus & Optics");
+		const bool autoFocus = (dof.GetFocusMode() == KDOFFocusMode::AutoFocusGPU);
+		if (BeginPropertyGrid("DOFOpticsGrid"))
+		{
+			BeginPropertyRow("Focus Mode");
+			int focusMode = static_cast<int>(dof.GetFocusMode());
+			if (ImGui::Combo("##dof_focus_mode", &focusMode, "Manual\0AutoFocus GPU\0"))
 			{
-				ImGui::Checkbox("Near TileMAX", &KRenderGlobal::DepthOfField.GetNearTileEnable());
-				if (ImGui::IsItemHovered()) ImGui::SetTooltip("8x8 workgroup, 64 threads, shared-memory MAX reduction.\nHorizontal 1x3 and Vertical 3x3 conservative culling.");
+				dof.SetFocusMode(static_cast<KDOFFocusMode>(focusMode));
 			}
-			else
-				ImGui::TextDisabled("Near TileMAX unavailable (R16F storage)");
-			if (KRenderGlobal::DepthOfField.GetNearTileEnable() && !KRenderGlobal::DepthOfField.GetNearTileActive() && !KRenderGlobal::DepthOfField.GetNearTileFallbackReason().empty())
+
+			if (autoFocus)
 			{
-				ImGui::TextDisabled("Tile fallback: %s", KRenderGlobal::DepthOfField.GetNearTileFallbackReason().c_str());
-			}
-			if (KRenderGlobal::DepthOfField.GetComputePreprocessSupported())
-			{
-				ImGui::Checkbox("Compute Preprocess", &KRenderGlobal::DepthOfField.GetUseComputePreprocess());
-				if (ImGui::IsItemHovered()) ImGui::SetTooltip("Single-pass compute preprocess; fuses Near TileMAX reduction in the same dispatch when TileMAX is enabled.");
-			}
-			else
-			{
-				ImGui::TextDisabled("Compute Preprocess unavailable (RGBA16F storage)");
-			}
-			if (KRenderGlobal::DepthOfField.GetUseComputePreprocess() && !KRenderGlobal::DepthOfField.GetComputePreprocessActive() && !KRenderGlobal::DepthOfField.GetComputePreprocessFallbackReason().empty())
-			{
-				ImGui::TextDisabled("CS fallback: %s", KRenderGlobal::DepthOfField.GetComputePreprocessFallbackReason().c_str());
-			}
-			if (KRenderGlobal::DepthOfField.GetBracketedSupported())
-			{
-				ImGui::Checkbox("Bracketing (HDR RGBA8 UNORM)", &KRenderGlobal::DepthOfField.GetBracketedEnable());
-				if (ImGui::IsItemHovered()) ImGui::SetTooltip("Non-negative HDR compression: RGBA8_UNORM intermediates + RGBA16F ColorMean (5 MRT).\nRequires non-negative linear SceneColor; signed debug views automatically fall back to FP16.");
-			}
-			else
-			{
-				ImGui::TextDisabled("Bracketing unavailable (5 MRT / RGBA8_UNORM)");
-			}
-			if (KRenderGlobal::DepthOfField.GetBracketedEnable() && !KRenderGlobal::DepthOfField.GetBracketedActive() && !KRenderGlobal::DepthOfField.GetBracketedFallbackReason().empty())
-			{
-				ImGui::TextDisabled("Bracketing fallback: %s", KRenderGlobal::DepthOfField.GetBracketedFallbackReason().c_str());
-			}
-			ImGui::Text("Active: %s | Tile %s | %s | %s",
-				KRenderGlobal::DepthOfField.GetComputePreprocessActive() ? "CS Preprocess" : "PS Preprocess",
-				KRenderGlobal::DepthOfField.GetNearTileActive() ? "ON" : "OFF",
-				KRenderGlobal::DepthOfField.GetBracketedActive() ? "Bracketed HDR RGBA8" : "Baseline FP16",
-				KRenderGlobal::DepthOfField.GetAutoFocusActive() ? "AutoFocus GPU" : "Manual Focus");
-			int focusMode = static_cast<int>(KRenderGlobal::DepthOfField.GetFocusMode());
-			if (ImGui::Combo("Focus Mode", &focusMode, "Manual\0AutoFocus GPU\0"))
-			{
-				KRenderGlobal::DepthOfField.SetFocusMode(static_cast<KDOFFocusMode>(focusMode));
-			}
-			if (KRenderGlobal::DepthOfField.GetFocusMode() == KDOFFocusMode::AutoFocusGPU)
-			{
-				KDOFAutoFocusSettings& af = KRenderGlobal::DepthOfField.GetAutoFocusSettings();
-				ImGui::SliderFloat2("Focus UV", &af.focusUV.x, 0.0f, 1.0f);
-				ImGui::SliderFloat("Sample Stride @1080p", &af.sampleStride1080P, 1.0f, 32.0f);
-				ImGui::SliderFloat("Smooth Time (s)", &af.smoothTime, 0.0f, 2.0f);
-				ImGui::InputFloat("Start Threshold (1/dist)", &af.startThreshold, 0.0001f, 0.001f, "%.6f");
-				ImGui::InputFloat("Snap Threshold (1/dist)", &af.snapThreshold, 0.00005f, 0.0005f, "%.6f");
-				ImGui::SliderFloat("Min Focus Distance", &af.minFocusDistance, 0.0f, 1000.0f);
-				ImGui::SliderFloat("Max Focus Distance", &af.maxFocusDistance, 1.0f, 10000.0f);
-				if (ImGui::Button("Reset From Manual"))
+				KDOFAutoFocusSettings& af = dof.GetAutoFocusSettings();
+				BeginPropertyRow("Focus UV", "Normalized screen UV (U=horizontal, V=vertical) sampled for GPU auto-focus.");
+				ImGui::SliderFloat2("##dof_af_uv", &af.focusUV.x, 0.0f, 1.0f, "%.2f");
+				BeginPropertyRow("Stride @1080p");
+				ImGui::SliderFloat("##dof_af_stride", &af.sampleStride1080P, 1.0f, 32.0f, "%.1f px");
+				BeginPropertyRow("Smooth Time");
+				ImGui::SliderFloat("##dof_af_smooth", &af.smoothTime, 0.0f, 2.0f, "%.2f s");
+				BeginPropertyRow("Start Thr (1/d)", "Minimum inverse-distance delta before refocusing begins.");
+				ImGui::InputFloat("##dof_af_start", &af.startThreshold, 0.0001f, 0.001f, "%.6f");
+				BeginPropertyRow("Snap Thr (1/d)", "Inverse-distance delta threshold for immediate focus snap.");
+				ImGui::InputFloat("##dof_af_snap", &af.snapThreshold, 0.00005f, 0.0005f, "%.6f");
+				BeginPropertyRow("Min Focus Dist");
+				if (ImGui::SliderFloat("##dof_af_min", &af.minFocusDistance, 0.0f, 1000.0f, "%.1f m", ImGuiSliderFlags_Logarithmic))
 				{
-					KRenderGlobal::DepthOfField.ResetAutoFocus(false);
+					af.maxFocusDistance = std::max(af.maxFocusDistance, af.minFocusDistance + 0.1f);
 				}
-				ImGui::SameLine();
-				if (ImGui::Button("Camera Cut (Snap)"))
+				BeginPropertyRow("Max Focus Dist");
+				if (ImGui::SliderFloat("##dof_af_max", &af.maxFocusDistance, 1.0f, 10000.0f, "%.1f m", ImGuiSliderFlags_Logarithmic))
 				{
-					KRenderGlobal::DepthOfField.NotifyCameraCut();
-				}
-				if (!KRenderGlobal::DepthOfField.GetAutoFocusFallbackReason().empty())
-				{
-					ImGui::TextDisabled("AutoFocus: %s", KRenderGlobal::DepthOfField.GetAutoFocusFallbackReason().c_str());
+					af.minFocusDistance = std::min(af.minFocusDistance, af.maxFocusDistance);
 				}
 			}
-			ImGui::Checkbox("DebugDraw", &KRenderGlobal::DepthOfField.GetDebugDrawEnable());
+
+			BeginPropertyRow("F-Stop");
+			ImGui::SliderFloat("##dof_fstop", &dof.GetFStop(), 0.50f, 128.0f, "f/%.1f", ImGuiSliderFlags_Logarithmic);
+			BeginPropertyRow("Focal Length");
+			ImGui::SliderFloat("##dof_focal", &dof.GetFocalLength(), 1.0f, 50.0f, "%.0f mm");
+			BeginPropertyRow(autoFocus ? "Focus Seed" : "Focus Distance", autoFocus ? "Manual fallback/seed distance while AutoFocus GPU is active." : "Distance from camera to focal plane.");
+			ImGui::SliderFloat("##dof_focus_dist", &dof.GetFocusDistance(), 1.0f, 5000.0f, "%.1f m", ImGuiSliderFlags_Logarithmic);
+			EndPropertyGrid();
+		}
+		if (autoFocus)
+		{
+			if (ImGui::Button("Reset From Manual")) dof.ResetAutoFocus(false);
+			ImGui::SameLine();
+			if (ImGui::Button("Camera Cut (Snap)")) dof.NotifyCameraCut();
+			if (!dof.GetAutoFocusFallbackReason().empty())
+			{
+				HelpTextWrapped("AutoFocus: %s", dof.GetAutoFocusFallbackReason().c_str());
+			}
+		}
+
+		ImGui::SeparatorText("Debug View");
+		PropertyCheckbox("Debug Draw", &dof.GetDebugDrawEnable());
+		if (BeginPropertyGrid("DOFDebugGrid"))
+		{
+			BeginPropertyRow("View");
 			static const auto dofViews = MakeComboLabels<DOF_DEBUG_COUNT>({
 				{ DOF_DEBUG_FINAL, "Final" },
 				{ DOF_DEBUG_OPTICAL_COC, "Optical CoC" },
@@ -482,402 +2305,246 @@ void KRenderImGui::Run()
 				{ DOF_DEBUG_BASE, "Base" },
 				{ DOF_DEBUG_NEAR_TILE_COC, "Near TileCoC" }
 			});
-			ImGui::Combo("View", &KRenderGlobal::DepthOfField.GetDebugView(), dofViews.data(), int(dofViews.size()));
-			if (KRenderGlobal::DepthOfField.GetDebugView() == KDepthOfField::DV_NEAR_TILE_COC && !KRenderGlobal::DepthOfField.GetNearTileActive())
-				ImGui::TextUnformatted("Enable Near TileMAX to inspect TileCoC.");
-			const int dofView = KRenderGlobal::DepthOfField.GetDebugView();
-			if (dofView >= KDepthOfField::DV_OPTICAL_COC && dofView <= KDepthOfField::DV_SIGNED_COC)
-			{
-				ImGui::TextUnformatted("Signed views: near/negative blue, far/positive red.");
-			}
-			if ((dofView >= KDepthOfField::DV_OPTICAL_COC && dofView <= KDepthOfField::DV_RADIUS_WORK) || dofView == KDepthOfField::DV_NEAR_WEIGHT)
-			{
-				ImGui::TextUnformatted("Radius/optical/weight magnitude: abs(v)/(1+abs(v)).");
-			}
-			if (dofView == KDepthOfField::DV_NEAR_TILE_COC)
-				ImGui::TextUnformatted("Conservative source near CoC MAX per tile (0..1, FP16).");
-			ImGui::SliderFloat("FStop", &KRenderGlobal::DepthOfField.GetFStop(), 0.50f, 128.0f);
-			ImGui::SliderFloat("FocalLength", &KRenderGlobal::DepthOfField.GetFocalLength(), 1.0f, 50.0f);
-			ImGui::SliderFloat("FocusDistance", &KRenderGlobal::DepthOfField.GetFocusDistance(), 1.0f, 5000.0f);
+			ImGui::Combo("##dof_dbg", &dof.GetDebugView(), dofViews.data(), int(dofViews.size()));
+			EndPropertyGrid();
+		}
+		if (dof.GetDebugView() == KDepthOfField::DV_NEAR_TILE_COC && !dof.GetNearTileActive())
+		{
+			HelpTextWrapped("Enable Near TileMAX to inspect TileCoC.");
+		}
+		const int dofView = dof.GetDebugView();
+		if (dofView >= KDepthOfField::DV_OPTICAL_COC && dofView <= KDepthOfField::DV_SIGNED_COC)
+		{
+			HelpTextWrapped("Signed views: near/negative blue, far/positive red.");
+		}
+		if ((dofView >= KDepthOfField::DV_OPTICAL_COC && dofView <= KDepthOfField::DV_RADIUS_WORK) || dofView == KDepthOfField::DV_NEAR_WEIGHT)
+		{
+			HelpTextWrapped("Radius/optical/weight magnitude: abs(v)/(1+abs(v)).");
+		}
+		if (dofView == KDepthOfField::DV_NEAR_TILE_COC)
+		{
+			HelpTextWrapped("Conservative source near CoC MAX per tile (0..1, FP16).");
+		}
+		ImGui::EndDisabled();
+		break;
+	}
 
-			ImGui::End();
+	case PANEL_HDR:
+	{
+		auto& hdr = KRenderGlobal::HDRPostProcess;
+		bool& enabled = hdr.GetEnable();
+		PropertyCheckbox("Enable", &enabled);
+		ImGui::BeginDisabled(!enabled);
+		if (BeginPropertyGrid("HDRGrid"))
+		{
+			BeginPropertyRow("Tone Map");
+			ImGui::Combo("##hdr_tm", &hdr.GetToneMapOperator(), "Linear Bypass\0ACES Fitted\0AgX\0PBR Neutral\0Reinhard\0");
+			BeginPropertyRow("Exposure Bias (EV)");
+			ImGui::SliderFloat("##hdr_ev", &hdr.GetExposureBiasEV(), -6.0f, 6.0f, "%.2f EV");
+			EndPropertyGrid();
+		}
+		PropertyCheckbox("sRGB Encode", &hdr.GetEncodeSRGB());
+		ImGui::SameLine();
+		PropertyCheckbox("8-bit Dither", &hdr.GetDitherEnable());
+
+		ImGui::SeparatorText("Auto Exposure (Log-Average)");
+		PropertyCheckbox("Enable Auto Exposure", &hdr.GetAutoExposureEnable());
+		if (hdr.GetAutoExposureEnable())
+		{
+			if (BeginPropertyGrid("HDRAEGrid"))
+			{
+				BeginPropertyRow("Key Value");
+				ImGui::SliderFloat("##hdr_key", &hdr.GetKeyValue(), 0.04f, 0.50f, "%.3f");
+				BeginPropertyRow("Min Log2 Lum");
+				ImGui::SliderFloat("##hdr_minlum", &hdr.GetMinLogLum(), -12.0f, 0.0f, "%.2f");
+				BeginPropertyRow("Max Log2 Lum");
+				ImGui::SliderFloat("##hdr_maxlum", &hdr.GetMaxLogLum(), 0.0f, 14.0f, "%.2f");
+				BeginPropertyRow("Min EV");
+				ImGui::SliderFloat("##hdr_minev", &hdr.GetMinEV(), -8.0f, 0.0f, "%.2f EV");
+				BeginPropertyRow("Max EV");
+				ImGui::SliderFloat("##hdr_maxev", &hdr.GetMaxEV(), 0.0f, 8.0f, "%.2f EV");
+				BeginPropertyRow("Center Weight");
+				ImGui::SliderFloat("##hdr_cw", &hdr.GetCenterWeight(), 0.0f, 1.0f, "%.2f");
+				BeginPropertyRow("Speed Up");
+				ImGui::SliderFloat("##hdr_up", &hdr.GetSpeedUp(), 0.1f, 12.0f, "%.2f /s");
+				BeginPropertyRow("Speed Down");
+				ImGui::SliderFloat("##hdr_down", &hdr.GetSpeedDown(), 0.1f, 12.0f, "%.2f /s");
+				EndPropertyGrid();
+			}
+			if (ImGui::Button("Snap Exposure"))
+			{
+				hdr.InvalidateExposureHistory();
+			}
 		}
 
-		if (m_SettingMenuEnable[HDR])
+		ImGui::SeparatorText("RCAS Sharpen");
+		PropertyCheckbox("Enable RCAS", &hdr.GetRcasEnable(), "Robust Contrast Adaptive Sharpening after tone mapping.");
+		if (hdr.GetRcasEnable() && BeginPropertyGrid("HDRRCASGrid"))
 		{
-			ImGui::Begin(SettingMenuName[HDR], nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-			auto& hdr = KRenderGlobal::HDRPostProcess;
-			ImGui::Checkbox("Enable", &hdr.GetEnable());
-			ImGui::Combo("ToneMap", &hdr.GetToneMapOperator(), "Linear Bypass\0ACES Fitted\0AgX\0PBR Neutral\0Reinhard\0");
-			ImGui::SliderFloat("Exposure Bias (EV)", &hdr.GetExposureBiasEV(), -6.0f, 6.0f);
-			ImGui::Checkbox("sRGB Encode", &hdr.GetEncodeSRGB());
-			ImGui::SameLine();
-			ImGui::Checkbox("8-bit Dither", &hdr.GetDitherEnable());
+			BeginPropertyRow("Sharpness");
+			ImGui::SliderFloat("##hdr_rcas", &hdr.GetRcasSharpness(), 0.0f, 1.0f, "%.2f");
+			EndPropertyGrid();
+		}
 
-			ImGui::Separator();
-			ImGui::Checkbox("Auto Exposure (Log-Average)", &hdr.GetAutoExposureEnable());
-			if (hdr.GetAutoExposureEnable())
-			{
-				ImGui::SliderFloat("Key Value", &hdr.GetKeyValue(), 0.04f, 0.50f);
-				ImGui::SliderFloat("Min Log2 Lum", &hdr.GetMinLogLum(), -12.0f, 0.0f);
-				ImGui::SliderFloat("Max Log2 Lum", &hdr.GetMaxLogLum(), 0.0f, 14.0f);
-				ImGui::SliderFloat("Min EV", &hdr.GetMinEV(), -8.0f, 0.0f);
-				ImGui::SliderFloat("Max EV", &hdr.GetMaxEV(), 0.0f, 8.0f);
-				ImGui::SliderFloat("Center Weight", &hdr.GetCenterWeight(), 0.0f, 1.0f);
-				ImGui::SliderFloat("Speed Up", &hdr.GetSpeedUp(), 0.1f, 12.0f);
-				ImGui::SliderFloat("Speed Down", &hdr.GetSpeedDown(), 0.1f, 12.0f);
-				if (ImGui::Button("Snap Exposure"))
-				{
-					hdr.InvalidateExposureHistory();
-				}
-			}
-
-			ImGui::Separator();
-			ImGui::Checkbox("RCAS Sharpen", &hdr.GetRcasEnable());
-			if (hdr.GetRcasEnable())
-			{
-				ImGui::SliderFloat("RCAS Sharpness", &hdr.GetRcasSharpness(), 0.0f, 1.0f);
-			}
-
-			ImGui::Separator();
-			ImGui::Combo("Diagnostic", &hdr.GetDebugView(), "Final\0Split A/B (Legacy | HDR)\0Clipped Heatmap (>1.0)\0Exposure Meter\0");
+		ImGui::SeparatorText("Debug View");
+		if (BeginPropertyGrid("HDRDiagGrid"))
+		{
+			BeginPropertyRow("View");
+			ImGui::Combo("##hdr_diag", &hdr.GetDebugView(), "Final\0Split A/B (Legacy | HDR)\0Clipped Heatmap (>1.0)\0Exposure Meter\0");
 			if (hdr.GetDebugView() == KHDRPostProcess::DV_SPLIT_AB)
 			{
-				ImGui::SliderFloat("Split X", &hdr.GetSplitPosition(), 0.0f, 1.0f);
+				BeginPropertyRow("Split X");
+				ImGui::SliderFloat("##hdr_split", &hdr.GetSplitPosition(), 0.0f, 1.0f, "%.2f");
 			}
-			ImGui::TextDisabled("%s", hdr.GetStatus().c_str());
-			ImGui::End();
+			EndPropertyGrid();
 		}
-
-		if (m_SettingMenuEnable[RTAO])
-		{
-			ImGui::Begin(SettingMenuName[RTAO], nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-
-			ImGui::Checkbox("Enable", &KRenderGlobal::RTAO.GetEnable());
-			ImGui::Checkbox("DebugDraw", &KRenderGlobal::RTAO.GetDebugDrawEnable());
-			ImGui::SliderFloat("Length of the ray", &KRenderGlobal::RTAO.GetAoParameters().rtao_radius, 0.0f, 20.0f);
-			ImGui::SliderFloat("Strenth of darkness", &KRenderGlobal::RTAO.GetAoParameters().rtao_power, 0.0001f, 10.0f);
-			ImGui::SliderInt("Number of samples at each iteration", &KRenderGlobal::RTAO.GetAoParameters().rtao_samples, 1, 256);
-			ImGui::SliderInt("Attenuate based on distance", &KRenderGlobal::RTAO.GetAoParameters().rtao_distance_based, 0, 1);
-
-			ImGui::End();
-		}
-
-		if (m_SettingMenuEnable[SVO_GI])
-		{
-			ImGui::Begin(SettingMenuName[SVO_GI], nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-			DrawGIMethodCombo();
-			if (KRenderGlobal::GIMethod != KRenderGlobal::SVO_GI)
-			{
-				ImGui::TextDisabled("Select 'SVO GI' above to activate");
-			}
-			ImGui::Separator();
-
-			ImGui::Checkbox("Enable", &KRenderGlobal::Voxilzer.GetEnable());
-			ImGui::Checkbox("Octree", &KRenderGlobal::Voxilzer.GetVoxelUseOctree());
-			ImGui::Checkbox("VoxelDraw", &KRenderGlobal::Voxilzer.GetVoxelDrawEnable());
-			ImGui::Checkbox("VoxelDrawWireFrame", &KRenderGlobal::Voxilzer.GetVoxelDrawWireFrame());
-			ImGui::Checkbox("LightDraw", &KRenderGlobal::Voxilzer.GetLightDebugDrawEnable());
-			ImGui::Checkbox("OctreeRayTestDraw", &KRenderGlobal::Voxilzer.GetOctreeRayTestDrawEnable());
-
-			ImGui::End();
-		}
-		
-		if (m_SettingMenuEnable[CLIPMAP_GI])
-		{
-			ImGui::Begin(SettingMenuName[CLIPMAP_GI], nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-			DrawGIMethodCombo();
-			if (KRenderGlobal::GIMethod != KRenderGlobal::CLIPMAP_GI)
-			{
-				ImGui::TextDisabled("Select 'Clipmap VCT GI' above to activate");
-			}
-			ImGui::Separator();
-
-			ImGui::Checkbox("Enable", &KRenderGlobal::ClipmapVoxilzer.GetEnable());
-			ImGui::Checkbox("LightDraw", &KRenderGlobal::ClipmapVoxilzer.GetLightDebugDrawEnable());
-			ImGui::Checkbox("VoxelDebugUpdate", &KRenderGlobal::ClipmapVoxilzer.GetVoxelDebugUpdate());
-			ImGui::Checkbox("VoxelDebugVoxelize", &KRenderGlobal::ClipmapVoxilzer.GetVoxelDebugVoxelize());
-			ImGui::Checkbox("VoxelDraw", &KRenderGlobal::ClipmapVoxilzer.GetVoxelDrawEnable());
-			ImGui::Checkbox("VoxelDrawWireFrame", &KRenderGlobal::ClipmapVoxilzer.GetVoxelDrawWireFrame());
-			ImGui::SliderFloat("VoxelBias", &KRenderGlobal::ClipmapVoxilzer.GetVoxelDrawBias(), 0, 16);
-			ImGui::End();
-		}
-
-		if (m_SettingMenuEnable[GLOBAL_SDF])
-		{
-			auto& sdf = KRenderGlobal::GlobalSDFClipmap;
-			ImGui::Begin(SettingMenuName[GLOBAL_SDF], nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-			ImGui::Checkbox("Enable", &sdf.GetEnable());
-			if (sdf.IsReady())
-			{
-				const char* buildModeNames[] = {
-					"MeshSDF (Sparse Brick)",
-					"GBuffer Flood (Dynamic)"
-				};
-				int buildMode = static_cast<int>(sdf.GetBuildMode());
-				if (ImGui::Combo("Build Backend", &buildMode, buildModeNames, 2))
-				{
-					sdf.SetBuildMode(static_cast<KGlobalSDFBuildMode>(buildMode));
-				}
-
-				if (sdf.GetBuildMode() == KGlobalSDFBuildMode::GBufferFlood)
-				{
-					auto& cfg = sdf.GetFloodConfig();
-					const char* seedModeNames[] = {
-						"Unsigned Occupancy (0.0)",
-						"Unsigned Dist (Euclidean)",
-						"Signed 2-Voxel (GeoN)"
-					};
-					int seedMode = static_cast<int>(cfg.seedMode);
-					if (ImGui::Combo("Flood Seed Mode", &seedMode, seedModeNames, 3))
-					{
-						cfg.seedMode = static_cast<KSDFloodSeedMode>(seedMode);
-					}
-					int iterations = static_cast<int>(cfg.iterations);
-					if (ImGui::SliderInt("Flood Iterations (K)", &iterations, 1, 8))
-					{
-						cfg.iterations = static_cast<uint32_t>(iterations);
-					}
-					ImGui::Checkbox("26 Neighbors (off = 6 Face)", &cfg.use26Neighbors);
-					ImGui::Checkbox("Signed Propagation (off = 1-voxel Shell)", &cfg.signedPropagation);
-					ImGui::Checkbox("Coarse-to-Fine Boundary", &cfg.enableCoarseToFine);
-					ImGui::Checkbox("Allow Sky Empty Clear", &cfg.allowSkyEmpty);
-					ImGui::SliderFloat("Validate Depth Tol (voxels)", &cfg.depthToleranceVoxels, 0.0f, 4.0f);
-					if (ImGui::Button("Invalidate Flood History"))
-					{
-						sdf.InvalidateFloodHistory();
-					}
-					ImGui::Text("Active Ping-Pong Slot: %s | Flood Supported: %s",
-						sdf.GetActiveSDFSlot() == 0u ? "A (0)" : "B (1)",
-						sdf.IsFloodSupported() ? "Yes" : "No");
-					ImGui::Separator();
-				}
-
-				const char* debugViewNames[] = {
-					"Off",
-					"3D Slice (Corner)",
-					"Sphere Trace Normal",
-					"Sphere Trace Hit Level",
-					"Sphere Trace Step Count",
-					"GBuffer Depth Error",
-					"3D Seed Slice (Flood)"
-				};
-				int debugView = static_cast<int>(sdf.GetDebugView());
-				if (ImGui::Combo("Debug View", &debugView, debugViewNames, static_cast<int>(KGlobalSDFClipmap::DV_COUNT)))
-				{
-					sdf.GetDebugView() = static_cast<uint32_t>(debugView);
-				}
-
-				if (sdf.GetDebugView() == KGlobalSDFClipmap::DV_SLICE ||
-					sdf.GetDebugView() == KGlobalSDFClipmap::DV_SEED_SLICE)
-				{
-					int level = static_cast<int>(sdf.GetSliceLevel());
-					const int maxLevel = static_cast<int>(sdf.GetGrid().GetLevelCount()) - 1;
-					if (ImGui::SliderInt("Slice Level", &level, 0, maxLevel))
-					{
-						sdf.GetSliceLevel() = static_cast<uint32_t>(level);
-					}
-					const char* axisNames[] = { "X (YZ plane)", "Y (XZ plane)", "Z (XY plane)" };
-					int axis = static_cast<int>(sdf.GetSliceAxis());
-					if (ImGui::Combo("Slice Axis", &axis, axisNames, 3))
-					{
-						sdf.GetSliceAxis() = static_cast<uint32_t>(axis);
-					}
-					ImGui::SliderFloat("Slice Position", &sdf.GetSlicePosition(), 0.0f, 1.0f);
-					if (sdf.GetDebugView() == KGlobalSDFClipmap::DV_SEED_SLICE)
-					{
-						ImGui::TextUnformatted("Green: ~0 seed | Cyan/Blue: +seed | Red: -seed | Black: INVALID");
-					}
-				}
-				else if (sdf.GetDebugView() >= KGlobalSDFClipmap::DV_NORMAL &&
-					sdf.GetDebugView() <= KGlobalSDFClipmap::DV_GBUFFER_DIFF)
-				{
-					int maxSteps = static_cast<int>(sdf.GetTraceMaxSteps());
-					if (ImGui::SliderInt("Max Steps", &maxSteps, 8, 256))
-					{
-						sdf.GetTraceMaxSteps() = static_cast<uint32_t>(maxSteps);
-					}
-					ImGui::SliderFloat("Hit Eps (voxels)", &sdf.GetTraceHitEpsScale(), 0.05f, 1.0f);
-					ImGui::SliderFloat("Step Scale", &sdf.GetTraceStepScale(), 0.5f, 1.0f);
-					ImGui::SliderFloat("Min Step (voxels)", &sdf.GetTraceMinStepScale(), 0.05f, 1.0f);
-					if (sdf.GetDebugView() == KGlobalSDFClipmap::DV_GBUFFER_DIFF)
-					{
-						ImGui::TextUnformatted("Green <=0.5v | Blue: SDF closer | Red: SDF farther | Magenta: miss | Yellow: ghost");
-					}
-				}
-
-				if (ImGui::Button("Force Full Rebuild"))
-				{
-					sdf.RequestFullRebuild();
-				}
-				ImGui::Separator();
-				ImGui::Text("Resident Mesh SDFs: %u | Sparse Bricks: %u / %u (%.2f MiB Atlas)",
-					KRenderGlobal::MeshSDFManager.GetResidentCount(),
-					KRenderGlobal::MeshSDFManager.GetAllocatedBrickCount(),
-					KRenderGlobal::MeshSDFManager.GetAtlasCapacityBricks(),
-					static_cast<double>(KRenderGlobal::MeshSDFManager.GetTotalGPUMemoryBytes()) / (1024.0 * 1024.0));
-				const uint32_t pendingBakes = KRenderGlobal::MeshSDFManager.GetPendingBakeCount();
-				if (pendingBakes > 0u)
-				{
-					const std::string activeName = KRenderGlobal::MeshSDFManager.GetActiveBakeName();
-					const float prog = KRenderGlobal::MeshSDFManager.GetActiveBakeProgress();
-					ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.25f, 1.0f),
-						"Async SDF Bake (%u pending): %s", pendingBakes, activeName.c_str());
-					ImGui::ProgressBar(prog, ImVec2(-1.0f, 0.0f));
-				}
-				ImGui::Text("Clipmap Volume: %u^3 x %u (%.2f MiB)",
-					sdf.GetGrid().GetDimension(),
-					sdf.GetGrid().GetLevelCount(),
-					static_cast<double>(sdf.GetTotalGPUMemoryBytes()) / (1024.0 * 1024.0));
-				ImGui::Text("Active SDF Instances: %u", sdf.GetActiveInstanceCount());
-				ImGui::Text("Last Frame Dirty: %u boxes, %llu voxels",
-					sdf.GetLastFrameDirtyRegions(),
-					static_cast<unsigned long long>(sdf.GetLastFrameDirtyVoxels()));
-
-				auto& sdfgi = KRenderGlobal::SDFGI;
-				if (sdfgi.IsReady())
-				{
-					ImGui::Separator();
-					ImGui::TextUnformatted("GI Switcher & SDFGI (Screen Radiance Clipmap)");
-					DrawGIMethodCombo();
-					ImGui::Checkbox("Enable SDFGI", &sdfgi.GetEnable());
-					if (KRenderGlobal::GIMethod != KRenderGlobal::SDF_GI)
-					{
-						const int giIdx = std::max(0, std::min(static_cast<int>(KRenderGlobal::GIMethod),
-							static_cast<int>(sizeof(kGIMethodNames) / sizeof(kGIMethodNames[0])) - 1));
-						ImGui::TextDisabled("Active GI: %s (switch to 'SDF GI' above to use)",
-							kGIMethodNames[giIdx]);
-					}
-					if (KRenderGlobal::GIMethod == KRenderGlobal::SDF_GI && sdfgi.GetEnable())
-					{
-						const char* giDebugNames[] = {
-							"Off",
-							"Indirect Diffuse (giMask)",
-							"Denoised Irradiance",
-							"Raw Trace",
-							"CacheMiss Mask",
-							"Radiance Slice",
-							"Radiance Valid Mask"
-						};
-						int giDbg = static_cast<int>(sdfgi.GetDebugView());
-						if (ImGui::Combo("GI Debug View", &giDbg, giDebugNames, static_cast<int>(KSDFGI::DV_COUNT)))
-						{
-							sdfgi.GetDebugView() = static_cast<uint32_t>(giDbg);
-						}
-
-						if (sdfgi.GetDebugView() == KSDFGI::DV_RADIANCE_SLICE ||
-							sdfgi.GetDebugView() == KSDFGI::DV_VALID_SLICE)
-						{
-							int level = static_cast<int>(sdfgi.GetSliceLevel());
-							const int maxLevel = static_cast<int>(sdf.GetGrid().GetLevelCount()) - 1;
-							if (ImGui::SliderInt("GI Slice Level", &level, 0, maxLevel))
-							{
-								sdfgi.GetSliceLevel() = static_cast<uint32_t>(level);
-							}
-							const char* axisNames[] = { "X (YZ plane)", "Y (XZ plane)", "Z (XY plane)" };
-							int axis = static_cast<int>(sdfgi.GetSliceAxis());
-							if (ImGui::Combo("GI Slice Axis", &axis, axisNames, 3))
-							{
-								sdfgi.GetSliceAxis() = static_cast<uint32_t>(axis);
-							}
-							ImGui::SliderFloat("GI Slice Position", &sdfgi.GetSlicePosition(), 0.0f, 1.0f);
-						}
-
-						int rays = static_cast<int>(sdfgi.GetRaysPerPixel());
-						if (ImGui::SliderInt("GI Rays/Pixel", &rays, 1, 8))
-						{
-							sdfgi.GetRaysPerPixel() = static_cast<uint32_t>(rays);
-						}
-						int giSteps = static_cast<int>(sdfgi.GetMaxTraceSteps());
-						if (ImGui::SliderInt("GI Max Steps", &giSteps, 16, 128))
-						{
-							sdfgi.GetMaxTraceSteps() = static_cast<uint32_t>(giSteps);
-						}
-						int atrous = static_cast<int>(sdfgi.GetAtrousPasses());
-						if (ImGui::SliderInt("A-Trous Passes", &atrous, 0, 4))
-						{
-							sdfgi.GetAtrousPasses() = static_cast<uint32_t>(atrous);
-						}
-						int stride = static_cast<int>(sdfgi.GetInjectStride());
-						if (ImGui::SliderInt("Inject Stride", &stride, 1, 2))
-						{
-							sdfgi.GetInjectStride() = static_cast<uint32_t>(stride);
-						}
-						bool bounceIBL = sdfgi.GetBounceDiffuseIBL();
-						if (ImGui::Checkbox("Bounce Diffuse IBL", &bounceIBL))
-						{
-							sdfgi.SetBounceDiffuseIBL(bounceIBL);
-						}
-						ImGui::SliderFloat("GI Intensity", &sdfgi.GetGIIntensity(), 0.0f, 4.0f);
-						ImGui::SliderFloat("Sky Intensity", &sdfgi.GetSkyIntensity(), 0.0f, 2.0f);
-						ImGui::SliderFloat("Normal Bias (voxels)", &sdfgi.GetNormalBiasVoxels(), 0.5f, 3.0f);
-						ImGui::SliderFloat("Temporal Alpha", &sdfgi.GetTemporalAlpha(), 0.02f, 1.0f);
-						ImGui::SliderFloat("Radiance Blend", &sdfgi.GetRadianceTemporalAlpha(), 0.1f, 1.0f);
-
-						if (ImGui::Button("Clear Radiance Cache"))
-						{
-							sdfgi.RequestFullRadianceClear();
-						}
-						ImGui::Text("Radiance Clipmap: %.2f MiB | Scratch: %.2f MiB | InvBoxes: %u",
-							static_cast<double>(sdfgi.GetRadianceGPUMemoryBytes()) / (1024.0 * 1024.0),
-							static_cast<double>(sdfgi.GetScratchGPUMemoryBytes()) / (1024.0 * 1024.0),
-							sdfgi.GetLastFrameInvalidatedBoxes());
-					}
-				}
-			}
-			ImGui::End();
-		}
-
-		if (m_SettingMenuEnable[HIZ_OC])
-		{
-			ImGui::Begin(SettingMenuName[HIZ_OC], nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-
-			ImGui::Checkbox("Enable", &KRenderGlobal::HiZOcclusion.GetEnable());
-			ImGui::Checkbox("DebugDraw", &KRenderGlobal::HiZOcclusion.GetDebugDrawEnable());
-
-			ImGui::End();
-		}
-
-		if (m_SettingMenuEnable[HARDWARE_OC])
-		{
-			ImGui::Begin(SettingMenuName[HARDWARE_OC], nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-
-			ImGui::Checkbox("Enable", &KRenderGlobal::OcclusionBox.GetEnable());
-			ImGui::SliderFloat("DepthBiasConstant", &KRenderGlobal::OcclusionBox.GetDepthBiasConstant(), -5.0f, 5.0f);
-			ImGui::SliderFloat("DepthBiasSlope", &KRenderGlobal::OcclusionBox.GetDepthBiasSlope(), -5.0f, 5.0f);
-			ImGui::SliderFloat("Instance Size", &KRenderGlobal::OcclusionBox.GetInstanceGroupSize(), 10.0f, 100000.0f);
-		
-			ImGui::End();
-		}
-
-		if (m_SettingMenuEnable[VOLUMETIRIC_FOG])
-		{
-			ImGui::Begin(SettingMenuName[VOLUMETIRIC_FOG], nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-
-			ImGui::Checkbox("Enable", &KRenderGlobal::VolumetricFog.GetEnable());
-			ImGui::SliderFloat("Start", &KRenderGlobal::VolumetricFog.GetStart(), 1.0f, 5000.0f);
-			ImGui::SliderFloat("Depth", &KRenderGlobal::VolumetricFog.GetDepth(), 1.0f, 5000.0f);
-			ImGui::SliderFloat("Anisotropy", &KRenderGlobal::VolumetricFog.GetAnisotropy(), 0.0f, 1.0f);
-			ImGui::SliderFloat("Density", &KRenderGlobal::VolumetricFog.GetDensity(), 0.0f, 1.0f);
-
-			ImGui::End();
-		}
-
-		if (m_SettingMenuEnable[VIRTUAL_GEOMETRY])
-		{
-			ImGui::Checkbox("UseMeshPipeline", &KRenderGlobal::VirtualGeometryManager.GetUseMeshPipeline());
-			ImGui::Checkbox("UseDoubleOcclusion", &KRenderGlobal::VirtualGeometryManager.GetUseDoubleOcclusion());
-			ImGui::Checkbox("UsePersistentCull", &KRenderGlobal::VirtualGeometryManager.GetUsePersistentCull());
-			ImGui::Checkbox("UseConeCull", &KRenderGlobal::VirtualGeometryManager.GetUseConeCull());
-		}
-
-		if (m_SettingMenuEnable[VIRTUAL_TEXTURE])
-		{
-			ImGui::Checkbox("FeedbackDebug", &KRenderGlobal::VirtualTextureManager.GetFeedbackDebugDrawEnable());
-			ImGui::Checkbox("PhysicalDraw", &KRenderGlobal::VirtualTextureManager.GetPhysicalDrawEnable());
-			ImGui::Checkbox("GPUProcessFeedback", &KRenderGlobal::VirtualTextureManager.GetGPUProcessFeedback());
-			ImGui::Checkbox("EnableStandaloneFeedbackPass", &KRenderGlobal::VirtualTextureManager.GetEnableStandaloneFeedbackPass());
-		}
+		HelpTextWrapped("%s", hdr.GetStatus().c_str());
+		ImGui::EndDisabled();
+		break;
 	}
-	ImGui::PopStyleColor(1);
+
+	case PANEL_VIRTUAL_GEOMETRY:
+	{
+		PropertyCheckbox("Use Mesh Pipeline", &KRenderGlobal::VirtualGeometryManager.GetUseMeshPipeline(), "Prefer mesh/task shader path over software/vertex fallback.");
+		PropertyCheckbox("Double Occlusion", &KRenderGlobal::VirtualGeometryManager.GetUseDoubleOcclusion(), "Two-pass HiZ culling for tight cluster rejection.");
+		PropertyCheckbox("Persistent Cull", &KRenderGlobal::VirtualGeometryManager.GetUsePersistentCull(), "Persistent workgroup queue traversal across BVH levels.");
+		PropertyCheckbox("Cone Cull", &KRenderGlobal::VirtualGeometryManager.GetUseConeCull(), "Back-face normal-cone cluster culling.");
+		break;
+	}
+
+	case PANEL_VIRTUAL_TEXTURE:
+	{
+		PropertyCheckbox("Feedback Debug", &KRenderGlobal::VirtualTextureManager.GetFeedbackDebugDrawEnable());
+		PropertyCheckbox("Physical Draw", &KRenderGlobal::VirtualTextureManager.GetPhysicalDrawEnable());
+		PropertyCheckbox("GPU Process Feedback", &KRenderGlobal::VirtualTextureManager.GetGPUProcessFeedback());
+		PropertyCheckbox("Standalone Feedback Pass", &KRenderGlobal::VirtualTextureManager.GetEnableStandaloneFeedbackPass());
+		break;
+	}
+
+	case PANEL_HIZ_OC:
+	{
+		bool& enabled = KRenderGlobal::HiZOcclusion.GetEnable();
+		PropertyCheckbox("Enable", &enabled);
+		ImGui::BeginDisabled(!enabled);
+		PropertyCheckbox("Debug Draw", &KRenderGlobal::HiZOcclusion.GetDebugDrawEnable());
+		ImGui::EndDisabled();
+		break;
+	}
+
+	case PANEL_HARDWARE_OC:
+	{
+		bool& enabled = KRenderGlobal::OcclusionBox.GetEnable();
+		PropertyCheckbox("Enable", &enabled);
+		ImGui::BeginDisabled(!enabled);
+		if (BeginPropertyGrid("HWOCGrid"))
+		{
+			BeginPropertyRow("Depth Bias Const");
+			ImGui::SliderFloat("##hwoc_const", &KRenderGlobal::OcclusionBox.GetDepthBiasConstant(), -5.0f, 5.0f, "%.2f");
+			BeginPropertyRow("Depth Bias Slope");
+			ImGui::SliderFloat("##hwoc_slope", &KRenderGlobal::OcclusionBox.GetDepthBiasSlope(), -5.0f, 5.0f, "%.2f");
+			BeginPropertyRow("Group Size", "Instance group bounding size for hardware occlusion queries.");
+			ImGui::SliderFloat("##hwoc_size", &KRenderGlobal::OcclusionBox.GetInstanceGroupSize(), 10.0f, 100000.0f, "%.0f", ImGuiSliderFlags_Logarithmic);
+			EndPropertyGrid();
+		}
+		ImGui::EndDisabled();
+		break;
+	}
+
+	case PANEL_LOD_GPU_SCENE:
+	{
+		PropertyCheckbox("Use GPU Scene", &KRenderGlobal::EnableGPUScene, "GPU-driven culling and indirect draw submission.");
+		if (!KRenderGlobal::EnableGPUScene)
+		{
+			PropertyCheckbox("Auto GPU Raster", &KRenderGlobal::AutoGPUDrivenRaster, "Automatically batch large scenes through GPU-driven raster.");
+		}
+		if (BeginPropertyGrid("LODGrid"))
+		{
+			BeginPropertyRow("Static Mesh LOD");
+			int lodMode = KRenderGlobal::StaticMeshLODOverride + 1;
+			if (ImGui::Combo("##lod_override", &lodMode, "Auto\0LOD0\0LOD1\0LOD2\0"))
+			{
+				KRenderGlobal::StaticMeshLODOverride = lodMode - 1;
+			}
+			EndPropertyGrid();
+		}
+		const auto& lodStats = KRenderGlobal::Renderer.GetLODStats();
+		for (uint32_t level = 0; level < KSubMesh::LOD_COUNT; ++level)
+		{
+			ImGui::Text("LOD%u  %llu submeshes  %llu triangles", level,
+				static_cast<unsigned long long>(lodStats.subMeshes[level]),
+				static_cast<unsigned long long>(lodStats.triangles[level]));
+		}
+		ImGui::Text("MegaBuffer Rebuilds: %llu", static_cast<unsigned long long>(KRenderGlobal::GPUScene.GetMegaBufferRebuilds()));
+		break;
+	}
+
+	case PANEL_PIPELINE:
+	{
+		PropertyCheckbox("Async Compute", &KRenderGlobal::EnableAsyncCompute, "Dispatch compatible compute passes on the async compute queue.");
+		PropertyCheckbox("RHI Immediate", &KRenderGlobal::EnableRHIImmediate, "Execute RHI commands directly without deferred command thread.");
+		PropertyCheckbox("Depth Peeling", &KRenderGlobal::EnablePeeling, "Enable order-independent transparency depth peeling.");
+		PropertyCheckbox("Multithread Render", &KRenderGlobal::EnableMultithreadRender);
+		ImGui::BeginDisabled(!KRenderGlobal::EnableMultithreadRender);
+		if (BeginPropertyGrid("PipelineGrid"))
+		{
+			const unsigned int hwThreads = std::max(1u, std::thread::hardware_concurrency());
+			char tip[64];
+			std::snprintf(tip, sizeof(tip), "Worker thread count (detected HW threads: %u).", hwThreads);
+			BeginPropertyRow("Thread Count", tip);
+			ImGui::SliderInt("##mt_count", &KRenderGlobal::Renderer.GetMultithreadCount(), 1, 128, "%d", ImGuiSliderFlags_Logarithmic);
+			EndPropertyGrid();
+		}
+		ImGui::EndDisabled();
+		break;
+	}
+
+	case PANEL_VULKAN:
+	{
+		PropertyCheckbox("Hash Descriptor Update", &KVulkanGlobal::hashDescriptorUpdate, "Skip redundant vkUpdateDescriptorSets calls via content hashing.");
+		break;
+	}
+
+	case PANEL_UI_OPTIONS:
+	{
+		if (BeginPropertyGrid("UIOptGrid"))
+		{
+			BeginPropertyRow("Font Scale");
+			ImGui::Combo("##ui_scale", &m_UIScaleMode, kUIScaleLabels, static_cast<int>(sizeof(kUIScaleLabels) / sizeof(kUIScaleLabels[0])));
+			EndPropertyGrid();
+		}
+		if (!KRenderGlobal::InEditor)
+		{
+			PropertyCheckbox("Show Stats HUD [F2]", &m_ShowStatsHUD);
+		}
+		if (ImGui::Button("Reset Layout"))
+		{
+			m_RequestResetLayout = true;
+			m_PanelOpen = true;
+		}
+		ImGui::SameLine();
+		if (ImGui::Button("Close Pop-outs"))
+		{
+			CloseAllPopouts();
+		}
+		HelpTextWrapped("Hotkeys: F1 Inspector | F2 Stats HUD | F3 Scenes");
+		break;
+	}
+
+	default:
+		break;
+	}
+}
+
+void KRenderImGui::Run()
+{
+	ApplyFontScale();
+	HandleHotkeys();
+
+	KRenderStatistics statistics;
+	KRenderGlobal::Statistics.GetAllStatistics(statistics);
+
+	DrawMainMenuBar(statistics);
+	DrawInspector(statistics);
+	DrawStatsHUD(statistics);
+	DrawPopoutWindows();
 }

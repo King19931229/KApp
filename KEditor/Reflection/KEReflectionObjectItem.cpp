@@ -52,10 +52,12 @@ KEReflectionObjectItem::KEReflectionObjectItem(KEReflectionObjectItem* parent, K
 			switch (metaDataType)
 			{
 			case MDT_INT:
+			case MDT_BOOL:
 			case MDT_FLOAT:
 			case MDT_STDSTRING:
 			case MDT_FLOAT2:
 			case MDT_FLOAT3:
+			case MDT_COLOR3:
 			case MDT_FLOAT4:
 			{
 				m_Children[idx++] = KNEW KEReflectionObjectItem(this, prop_name.to_string());
@@ -287,6 +289,34 @@ KEPropertyBaseView::BasePtr KEReflectionObjectItem::CreatePropertyView()
 			break;
 		}
 
+		case MDT_BOOL:
+		{
+			bool value = prop_value.get_value<bool>();
+
+			auto boolView = KEditor::MakeCheckBoxView(value);
+			boolView->Cast<bool>()->AddListener([this, prop_name](bool value)
+			{
+				for (KReflectionObjectBase* object : m_ParentObjects)
+				{
+					auto type = KRTTR_GET_TYPE(object);
+					auto prop_write_value = type.get_property(prop_name);
+					if (!prop_write_value.is_readonly())
+					{
+						prop_write_value.set_value(*object, value);
+
+						auto notifyData = prop_write_value.get_metadata(META_DATA_NOTIFY);
+						if (notifyData.is_valid() && notifyData.get_value<MetaDataNotify>() == MDN_EDITOR)
+						{
+							KEditorGlobal::ReflectionManager.NotifyToEditor(object);
+						}
+					}
+				}
+			});
+
+			ret = boolView;
+			break;
+		}
+
 		case MDT_FLOAT:
 		{
 			float value = prop_value.get_value<float>();
@@ -372,6 +402,7 @@ KEPropertyBaseView::BasePtr KEReflectionObjectItem::CreatePropertyView()
 		}
 
 		case MDT_FLOAT3:
+		case MDT_COLOR3:
 		{
 			glm::vec3 value = prop_value.get_value<glm::vec3>();
 
@@ -466,6 +497,14 @@ void KEReflectionObjectItem::RefreshPropertyView()
 			break;
 		}
 
+		case MDT_BOOL:
+		{
+			bool value = prop_value.get_value<bool>();
+			auto guard = m_PropertyView->CreateListenerMuteGuard();
+			m_PropertyView->Cast<bool>()->SetValue(value);
+			break;
+		}
+
 		case MDT_FLOAT:
 		{
 			float value = prop_value.get_value<float>();
@@ -491,6 +530,7 @@ void KEReflectionObjectItem::RefreshPropertyView()
 		}
 
 		case MDT_FLOAT3:
+		case MDT_COLOR3:
 		{
 			glm::vec3 value = prop_value.get_value<glm::vec3>();
 			auto guard = m_PropertyView->CreateListenerMuteGuard();

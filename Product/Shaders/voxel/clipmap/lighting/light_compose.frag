@@ -22,11 +22,12 @@ bool Finite(vec3 value)
 	return !any(isnan(value)) && !any(isinf(value));
 }
 
-vec3 ReadNormal(ivec2 coord, ivec2 texSize)
+vec4 ReadNormalDepth(ivec2 coord, ivec2 texSize)
 {
 	ivec2 size = textureSize(gbuffer0, 0);
 	ivec2 pos = clamp(ivec2((vec2(coord) + 0.5) * vec2(size) / vec2(texSize)), ivec2(0), size - 1);
-	return DecodeNormal(texelFetch(gbuffer0, pos, 0));
+	vec4 gb0 = texelFetch(gbuffer0, pos, 0);
+	return vec4(DecodeNormal(gb0), DecodeDepth(gb0));
 }
 
 vec4 ReadLighting(ivec2 coord, ivec2 texSize)
@@ -47,8 +48,10 @@ void main()
 		outImage = vec4(Finite(value) ? max(value, vec3(0.0)) : vec3(0.0), 1.0);
 		return;
 	}
-	vec3 centerNormal = ReadNormal(center, texSize);
-	if (!Finite(centerNormal) || dot(centerNormal, centerNormal) < 1e-8)
+	vec4 centerND = ReadNormalDepth(center, texSize);
+	vec3 centerNormal = centerND.xyz;
+	float centerDepth = centerND.w;
+	if (!Finite(centerNormal) || dot(centerNormal, centerNormal) < 1e-8 || centerDepth >= 0.9999)
 	{
 		outImage = vec4(0.0, 0.0, 0.0, 1.0);
 		return;
@@ -75,13 +78,18 @@ void main()
 				ivec2 coord = (base + ivec2(x, y)) * blockSize + phase;
 				if (any(lessThan(coord, ivec2(0))) || any(greaterThanEqual(coord, texSize))) continue;
 				vec4 lighting = ReadLighting(coord, texSize);
-				vec3 normal = ReadNormal(coord, texSize);
-				if (lighting.a <= 0.0 || !Finite(lighting.rgb) || !Finite(normal) || dot(normal, normal) < 1e-8) continue;
+				vec4 nd = ReadNormalDepth(coord, texSize);
+				vec3 normal = nd.xyz;
+				float depth = nd.w;
+				if (lighting.a <= 0.0 || !Finite(lighting.rgb) || !Finite(normal) || dot(normal, normal) < 1e-8 || depth >= 0.9999) continue;
 				float spatial = (x == 0 ? 1.0 - f.x : f.x) * (y == 0 ? 1.0 - f.y : f.y);
-				float normalWeight = pow(max(0.0, 1.1 * dot(normalize(normal), centerNormal)), 32.0);
+				float normalWeight = pow(max(0.0, dot(normalize(normal), centerNormal)), 32.0);
+				// Depth-aware bilateral weight stops GI bleeding across foreground/background silhouettes.
+				float relDepth = abs(depth - centerDepth) / max(centerDepth * 0.025, 1e-4);
+				float depthWeight = exp(-relDepth);
 				float colorDifference = referenceLighting.a > 0.0 && Finite(referenceLighting.rgb)
 					? dot(abs(lighting.rgb - referenceLighting.rgb), vec3(1.0)) / 3.0 : 0.0;
-				float weight = spatial * normalWeight * exp(-colorDifference * colorDifference * 0.5);
+				float weight = max(spatial, 1e-3) * normalWeight * depthWeight * exp(-colorDifference * colorDifference * 0.25);
 				value += lighting.rgb * weight;
 				weightSum += weight;
 			}

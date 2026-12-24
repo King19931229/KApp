@@ -1,6 +1,7 @@
 #include "KEntity.h"
 
 #include "Interface/Component/IKDebugComponent.h"
+#include "Interface/Component/IKLightComponent.h"
 #include "Interface/Component/IKRenderComponent.h"
 #include "Interface/Component/IKTransformComponent.h"
 
@@ -15,6 +16,7 @@ RTTR_REGISTRATION
 	KRTTR_REG_PROPERTY_CUSTOM_NAME(name, m_Name, MDT_STDSTRING)
 	KRTTR_REG_PROPERTY_READ_ONLY(render, GetRenderComponent, MDT_OBJECT)
 	KRTTR_REG_PROPERTY_READ_ONLY(debug, GetDebugComponent, MDT_OBJECT)
+	KRTTR_REG_PROPERTY_READ_ONLY(light, GetLightComponent, MDT_OBJECT)
 	KRTTR_REG_PROPERTY_READ_ONLY(transform, GetTransformComponent, MDT_OBJECT)
 	KRTTR_REG_CLASS_END()
 
@@ -224,6 +226,17 @@ bool KEntity::GetBound(KAABBBox& bound)
 		}
 	}
 
+	if (bound.IsNull() && HasComponent(CT_LIGHT))
+	{
+		glm::vec3 center(0.0f);
+		if (transformComponent)
+		{
+			center = glm::vec3(transformComponent->GetFinal()[3]);
+		}
+		constexpr float LIGHT_PICK_HALF_EXTENT = 0.5f;
+		bound.InitFromMinMax(center - glm::vec3(LIGHT_PICK_HALF_EXTENT), center + glm::vec3(LIGHT_PICK_HALF_EXTENT));
+	}
+
 	return true;
 }
 
@@ -279,6 +292,11 @@ bool KEntity::Intersect(const glm::vec3& origin, const glm::vec3& dir, glm::vec3
 				}
 
 			}
+		}
+		else if (HasComponent(CT_LIGHT))
+		{
+			result = boxResult;
+			return true;
 		}
 	}
 	return false;

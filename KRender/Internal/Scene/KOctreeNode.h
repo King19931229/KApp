@@ -399,7 +399,10 @@ public:
 		for (auto it = objects.cbegin(), itEnd = objects.cend(); it != itEnd; ++it)
 		{
 			const auto& curObject = *it;
-			result = result.Merge(curObject.bounds);
+			if (curObject.obj && curObject.obj->HasComponent(CT_RENDER))
+			{
+				result = result.Merge(curObject.bounds);
+			}
 		}
 
 		if (children)

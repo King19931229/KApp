@@ -92,6 +92,7 @@ bool KRenderScene::UnInitRenderResource()
 	SAFE_UNINIT(m_VGScene);
 
 	KRenderGlobal::GPUScene.UnInit();
+	KRenderGlobal::LightManager.ClearRegisteredLights();
 
 	return true;
 }
@@ -125,6 +126,10 @@ bool KRenderScene::Add(IKEntity* entity)
 
 		ENQUEUE_RENDER_COMMAND(KRenderScene_Add)([this, entity]()
 		{
+			if (entity && entity->HasComponent(CT_LIGHT))
+			{
+				KRenderGlobal::LightManager.RegisterLight(entity);
+			}
 			if (m_SceneMgr->Add(entity))
 			{
 				OnEntityChange(ESO_ADD, entity);
@@ -150,6 +155,10 @@ bool KRenderScene::Remove(IKEntity* entity)
 
 		ENQUEUE_RENDER_COMMAND(KRenderScene_Remove)([this, entity]()
 		{
+			if (entity && entity->HasComponent(CT_LIGHT))
+			{
+				KRenderGlobal::LightManager.UnregisterLight(entity);
+			}
 			if (m_SceneMgr->Remove(entity))
 			{
 				OnEntityChange(ESO_REMOVE, entity);

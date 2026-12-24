@@ -42,6 +42,76 @@ namespace KRenderApplication
 			KGlobalSDFBuildMode::GBufferFlood : KGlobalSDFBuildMode::MeshSDF);
 	}
 
+	void SetSceneLightingPreset(bool disableDefaultSunAndSkyIBL)
+	{
+		struct SavedState
+		{
+			bool overridden = false;
+			float defaultSunIntensity = 1.0f;
+			glm::vec3 defaultSunColor = glm::vec3(1.0f);
+			bool enableLocalShadows = true;
+			bool enableClusteredCulling = true;
+			bool bounceDiffuseIBL = true;
+			float skyIntensity = 0.0f;
+		};
+		static SavedState s_Saved;
+
+		ENQUEUE_RENDER_COMMAND(SetSceneLightingPreset)([disableDefaultSunAndSkyIBL]()
+		{
+			if (disableDefaultSunAndSkyIBL)
+			{
+				if (!s_Saved.overridden)
+				{
+					s_Saved.overridden = true;
+					s_Saved.defaultSunIntensity = KRenderGlobal::LightManager.GetDefaultSunIntensity();
+					s_Saved.defaultSunColor = KRenderGlobal::LightManager.GetDefaultSunColor();
+					s_Saved.enableLocalShadows = KRenderGlobal::LightManager.GetEnableLocalShadows();
+					s_Saved.enableClusteredCulling = KRenderGlobal::LightManager.GetEnableClusteredCulling();
+					s_Saved.bounceDiffuseIBL = KRenderGlobal::SDFGI.GetBounceDiffuseIBL();
+					s_Saved.skyIntensity = KRenderGlobal::SDFGI.GetSkyIntensity();
+				}
+				KRenderGlobal::LightManager.SetDefaultSunIntensity(0.0f);
+				KRenderGlobal::LightManager.SetEnableLocalShadows(true);
+				KRenderGlobal::LightManager.SetEnableClusteredCulling(true);
+				KRenderGlobal::SDFGI.GetSkyIntensity() = 0.0f;
+				KRenderGlobal::SDFGI.SetBounceDiffuseIBL(false);
+			}
+			else if (s_Saved.overridden)
+			{
+				KRenderGlobal::LightManager.SetDefaultSunColor(s_Saved.defaultSunColor);
+				KRenderGlobal::LightManager.SetDefaultSunIntensity(s_Saved.defaultSunIntensity);
+				KRenderGlobal::LightManager.SetEnableLocalShadows(s_Saved.enableLocalShadows);
+				KRenderGlobal::LightManager.SetEnableClusteredCulling(s_Saved.enableClusteredCulling);
+				KRenderGlobal::SDFGI.SetBounceDiffuseIBL(s_Saved.bounceDiffuseIBL);
+				KRenderGlobal::SDFGI.GetSkyIntensity() = s_Saved.skyIntensity;
+				s_Saved.overridden = false;
+			}
+		});
+		FLUSH_RENDER_COMMAND();
+	}
+
+	void RefreshSceneGIAndLights()
+	{
+		ENQUEUE_RENDER_COMMAND(RefreshSceneGIAndLights)([]()
+		{
+			KRenderGlobal::GlobalSDFClipmap.AdaptBaseVoxelSizeToScene();
+			KRenderGlobal::GlobalSDFClipmap.RequestFullRebuild();
+			KRenderGlobal::SDFGI.RequestFullRadianceClear();
+			KRenderGlobal::SDFGI.InvalidateTemporalHistory();
+			if (KRenderGlobal::ClipmapVoxilzer.IsInit())
+			{
+				KRenderGlobal::ClipmapVoxilzer.MarkDirty();
+			}
+			if (KRenderGlobal::Voxilzer.IsInit())
+			{
+				KRenderGlobal::Voxilzer.MarkDirty();
+			}
+			KRenderGlobal::LightManager.InvalidateLocalShadows();
+			KRenderGlobal::LightManager.MarkDirty(true);
+		});
+		FLUSH_RENDER_COMMAND();
+	}
+
 	bool PreparePaths(std::string& scene, std::string& output, std::string& error)
 	{
 		error.clear();

@@ -2,6 +2,7 @@
 #include "KBase/Publish/KConfig.h"
 #include "KBase/Interface/Entity/IKEntity.h"
 #include "KBase/Interface/Entity/IKEntityManager.h"
+#include "KBase/Interface/Component/IKLightComponent.h"
 #include "KEngine/Interface/IKEngine.h"
 
 struct KEEntityCreateInfo
@@ -11,11 +12,14 @@ struct KEEntityCreateInfo
 	std::string allocatedName;
 	glm::mat4 transform;
 	bool isStatic;
+	bool hasLight;
+	KLightDesc lightDesc;
 
 	KEEntityCreateInfo()
 	{
 		transform = glm::mat4(1.0f);
 		isStatic = false;
+		hasLight = false;
 	}
 };
 

@@ -1,5 +1,8 @@
 #include "KEImGuiEditor.h"
 #include "KEditorGlobal.h"
+#include "KBase/Interface/Component/IKLightComponent.h"
+#include "KBase/Interface/Component/IKRenderComponent.h"
+#include "KBase/Interface/Component/IKTransformComponent.h"
 #include "KBase/Interface/Task/IKTaskGraph.h"
 #include "KBase/Publish/KFileTool.h"
 #include "KBase/Interface/IKLog.h"
@@ -190,10 +193,12 @@ void KEImGuiEditor::CollectProperties(KReflectionObjectBase* object, std::vector
 			switch (type)
 			{
 			case MDT_INT: property.integer = value.get_value<int>(); break;
+			case MDT_BOOL: property.boolean = value.get_value<bool>(); break;
 			case MDT_FLOAT: property.value[0] = value.get_value<float>(); break;
 			case MDT_STDSTRING: property.text = value.get_value<std::string>(); break;
 			case MDT_FLOAT2: { auto v = value.get_value<glm::vec2>(); for (int i = 0; i < 2; ++i) property.value[i] = v[i]; break; }
-			case MDT_FLOAT3: { auto v = value.get_value<glm::vec3>(); for (int i = 0; i < 3; ++i) property.value[i] = v[i]; break; }
+			case MDT_FLOAT3:
+			case MDT_COLOR3: { auto v = value.get_value<glm::vec3>(); for (int i = 0; i < 3; ++i) property.value[i] = v[i]; break; }
 			case MDT_FLOAT4: { auto v = value.get_value<glm::vec4>(); for (int i = 0; i < 4; ++i) property.value[i] = v[i]; break; }
 			default: path.pop_back(); continue;
 			}
@@ -236,6 +241,57 @@ void KEImGuiEditor::RefreshSnapshot()
 			}
 			if (!common) it = snapshot->properties.erase(it); else ++it;
 		}
+		if (selected.size() == 1)
+		{
+			IKRenderComponent* render = nullptr;
+			if (selected.begin()->second->soul->GetComponent(CT_RENDER, &render) && render)
+			{
+				std::vector<IKMaterialPtr> mats;
+				if (render->GetAllMaterials(mats))
+				{
+					for (uint32_t mi = 0; mi < static_cast<uint32_t>(mats.size()); ++mi)
+					{
+						IKMaterialParameterPtr param = mats[mi] ? mats[mi]->GetParameter() : nullptr;
+						if (!param) continue;
+						MaterialSummary ms;
+						ms.index = mi;
+						auto readBaseColor = param->GetValue("baseColorFactor");
+						if (!readBaseColor) readBaseColor = param->GetValue("diffuseFactor");
+						if (readBaseColor && readBaseColor->GetType() == MaterialValueType::FLOAT && readBaseColor->GetVecSize() >= 4 && readBaseColor->GetData())
+						{
+							std::memcpy(&ms.baseColor, readBaseColor->GetData(), sizeof(glm::vec4));
+						}
+						ms.emissiveColor = glm::vec3(1.0f);
+						ms.emissiveIntensity = 0.0f;
+						if (auto v = param->GetValue("emissiveFactor"))
+						{
+							if (v->GetType() == MaterialValueType::FLOAT && v->GetVecSize() >= 3 && v->GetData())
+							{
+								glm::vec3 ef(0.0f);
+								std::memcpy(&ef, v->GetData(), sizeof(glm::vec3));
+								float maxC = (std::max)(ef.x, (std::max)(ef.y, ef.z));
+								if (maxC > 1e-5f)
+								{
+									ms.emissiveIntensity = maxC;
+									ms.emissiveColor = ef / maxC;
+								}
+							}
+						}
+						if (auto v = param->GetValue("metallicFactor"))
+						{
+							if (v->GetType() == MaterialValueType::FLOAT && v->GetVecSize() >= 1 && v->GetData())
+								std::memcpy(&ms.metallic, v->GetData(), sizeof(float));
+						}
+						if (auto v = param->GetValue("roughnessFactor"))
+						{
+							if (v->GetType() == MaterialValueType::FLOAT && v->GetVecSize() >= 1 && v->GetData())
+								std::memcpy(&ms.roughness, v->GetData(), sizeof(float));
+						}
+						snapshot->materials.push_back(ms);
+					}
+				}
+			}
+		}
 	}
 	for (const auto& system : m_ResourceSystems)
 	{
@@ -265,15 +321,66 @@ void KEImGuiEditor::ApplyProperty(const std::vector<IKEntity::IDType>& ids, cons
 		switch (property.type)
 		{
 		case MDT_INT: prop.set_value(*object, property.integer); break;
+		case MDT_BOOL: prop.set_value(*object, property.boolean); break;
 		case MDT_FLOAT: prop.set_value(*object, property.value[0]); break;
 		case MDT_STDSTRING: prop.set_value(*object, property.text); break;
 		case MDT_FLOAT2: prop.set_value(*object, glm::vec2(property.value[0], property.value[1])); break;
-		case MDT_FLOAT3: prop.set_value(*object, glm::vec3(property.value[0], property.value[1], property.value[2])); break;
+		case MDT_FLOAT3:
+		case MDT_COLOR3: prop.set_value(*object, glm::vec3(property.value[0], property.value[1], property.value[2])); break;
 		case MDT_FLOAT4: prop.set_value(*object, glm::vec4(property.value[0], property.value[1], property.value[2], property.value[3])); break;
 		default: break;
 		}
 		auto notify = prop.get_metadata(META_DATA_NOTIFY);
 		if (notify.is_valid() && notify.get_value<MetaDataNotify>() == MDN_EDITOR) KEditorGlobal::EntityManipulator.UpdateGizmoTransform();
+	}
+}
+
+void KEImGuiEditor::CreateLightEntity(int lightType)
+{
+	if (!m_Engine || !KECS::EntityManager) return;
+	IKEntityPtr entity = KECS::EntityManager->CreateEntity();
+	if (!entity) return;
+
+	static const char* kLightPrefixes[] = { "DirectionalLight", "PointLight", "SpotLight", "RectAreaLight" };
+	static_assert(ARRAY_SIZE(kLightPrefixes) == LT_COUNT, "kLightPrefixes must match LightType");
+	int idx = lightType < 0 ? 0 : (lightType >= static_cast<int>(LT_COUNT) ? static_cast<int>(LT_COUNT) - 1 : lightType);
+	entity->SetName(KEditorGlobal::EntityNamePool.AllocName(kLightPrefixes[idx]));
+
+	IKTransformComponent* transform = nullptr;
+	if (entity->RegisterComponent(CT_TRANSFORM, &transform) && transform)
+	{
+		KCamera* cam = m_Engine->GetRenderCore() ? m_Engine->GetRenderCore()->GetCamera() : nullptr;
+		if (cam)
+		{
+			transform->SetPosition(cam->GetPosition() + cam->GetForward() * 100.0f);
+		}
+		if (idx == LT_DIRECTIONAL || idx == LT_SPOT)
+		{
+			transform->SetRotateEularAngles(glm::vec3(-45.0f, 30.0f, 0.0f));
+		}
+	}
+
+	IKLightComponent* light = nullptr;
+	if (entity->RegisterComponent(CT_LIGHT, &light) && light)
+	{
+		KLightDesc desc;
+		desc.type = static_cast<LightType>(idx);
+		desc.enabled = true;
+		desc.color = glm::vec3(1.0f, 0.96f, 0.9f);
+		desc.intensity = (idx == LT_DIRECTIONAL) ? 1.5f : ((idx == LT_RECT_AREA) ? 8.0f : 5000.0f);
+		desc.range = 400.0f;
+		desc.castShadow = (idx == LT_DIRECTIONAL || idx == LT_SPOT);
+		desc.isPrimarySun = (idx == LT_DIRECTIONAL);
+		light->SetDesc(desc);
+	}
+
+	if (KEditorGlobal::EntityManipulator.Join(entity, ""))
+	{
+		KEditorGlobal::EntitySelector.Clear();
+		if (auto ed = KEditorGlobal::EntityManipulator.GetEntity(entity->GetID()))
+		{
+			KEditorGlobal::EntitySelector.Add(ed);
+		}
 	}
 }
 
@@ -348,6 +455,14 @@ void KEImGuiEditor::Draw()
 			if (ImGui::MenuItem("Redo", "Ctrl+Y")) PostGame([]() { KEditorGlobal::CommandInvoker.Redo(); });
 			ImGui::EndMenu();
 		}
+		if (ImGui::BeginMenu("Create"))
+		{
+			if (ImGui::MenuItem("Directional Light")) PostGame([this]() { CreateLightEntity(LT_DIRECTIONAL); });
+			if (ImGui::MenuItem("Point Light")) PostGame([this]() { CreateLightEntity(LT_POINT); });
+			if (ImGui::MenuItem("Spot Light")) PostGame([this]() { CreateLightEntity(LT_SPOT); });
+			if (ImGui::MenuItem("Rect Area Light")) PostGame([this]() { CreateLightEntity(LT_RECT_AREA); });
+			ImGui::EndMenu();
+		}
 		if (ImGui::BeginMenu("View"))
 		{
 			ImGui::MenuItem("Post-process graph", nullptr, &m_ShowGraph);
@@ -417,6 +532,7 @@ void KEImGuiEditor::DrawProperties(const Snapshot& snapshot)
 		PropertyEdit& edit = m_PropertyEdits[key];
 		if (!edit.active)
 		{
+			edit.boolean = property.boolean;
 			edit.integer = property.integer;
 			std::copy(property.value, property.value + 4, edit.value);
 			strncpy_s(edit.text, property.text.c_str(), _TRUNCATE);
@@ -428,11 +544,24 @@ void KEImGuiEditor::DrawProperties(const Snapshot& snapshot)
 		bool changed = false;
 		switch (property.type)
 		{
-		case MDT_INT: changed = ImGui::InputInt(label.c_str(), &edit.integer); break;
+		case MDT_INT:
+			if (label == "light.type")
+			{
+				static const char* kLightTypeNames[] = { "Directional", "Point", "Spot", "Rect Area" };
+				static_assert(ARRAY_SIZE(kLightTypeNames) == LT_COUNT, "kLightTypeNames must match LightType");
+				changed = ImGui::Combo(label.c_str(), &edit.integer, kLightTypeNames, ARRAY_SIZE(kLightTypeNames));
+			}
+			else
+			{
+				changed = ImGui::InputInt(label.c_str(), &edit.integer);
+			}
+			break;
+		case MDT_BOOL: changed = ImGui::Checkbox(label.c_str(), &edit.boolean); break;
 		case MDT_FLOAT: changed = ImGui::DragFloat(label.c_str(), edit.value, 0.1f); break;
 		case MDT_STDSTRING: changed = ImGui::InputText(label.c_str(), edit.text, ARRAY_SIZE(edit.text), ImGuiInputTextFlags_EnterReturnsTrue); break;
 		case MDT_FLOAT2: changed = ImGui::DragFloat2(label.c_str(), edit.value, 0.1f); break;
 		case MDT_FLOAT3: changed = ImGui::DragFloat3(label.c_str(), edit.value, 0.1f); break;
+		case MDT_COLOR3: changed = ImGui::ColorEdit3(label.c_str(), edit.value); break;
 		case MDT_FLOAT4: changed = ImGui::DragFloat4(label.c_str(), edit.value, 0.1f); break;
 		default: break;
 		}
@@ -442,6 +571,7 @@ void KEImGuiEditor::DrawProperties(const Snapshot& snapshot)
 		if (changed)
 		{
 			Property updated = property;
+			updated.boolean = edit.boolean;
 			updated.integer = edit.integer;
 			std::copy(edit.value, edit.value + 4, updated.value);
 			updated.text = edit.text;
@@ -449,6 +579,58 @@ void KEImGuiEditor::DrawProperties(const Snapshot& snapshot)
 			PostGame([this, ids, updated]() { ApplyProperty(ids, updated); });
 		}
 		ImGui::PopID();
+	}
+	if (snapshot.selection.size() == 1 && !snapshot.materials.empty())
+	{
+		ImGui::Separator();
+		if (ImGui::CollapsingHeader("Materials (HDR Emissive)", ImGuiTreeNodeFlags_DefaultOpen))
+		{
+			const IKEntity::IDType entityId = snapshot.selection[0];
+			for (const MaterialSummary& ms : snapshot.materials)
+			{
+				ImGui::PushID(static_cast<int>(ms.index));
+				char header[64];
+				snprintf(header, sizeof(header), "Material #%u", ms.index);
+				if (ImGui::TreeNodeEx(header, ImGuiTreeNodeFlags_DefaultOpen))
+				{
+					MaterialSummary edited = ms;
+					bool matChanged = false;
+					matChanged |= ImGui::ColorEdit3("Base Color", &edited.baseColor.x);
+					matChanged |= ImGui::SliderFloat("Metallic", &edited.metallic, 0.0f, 1.0f);
+					matChanged |= ImGui::SliderFloat("Roughness", &edited.roughness, 0.02f, 1.0f);
+					const bool emissiveColorChanged = ImGui::ColorEdit3("Emissive Color", &edited.emissiveColor.x);
+					const bool emissiveIntensityChanged = ImGui::DragFloat("Emissive Intensity (HDR)", &edited.emissiveIntensity, 0.1f, 0.0f, 100.0f);
+					if (emissiveColorChanged && edited.emissiveIntensity <= 0.0f)
+					{
+						edited.emissiveIntensity = 1.0f;
+					}
+					matChanged |= emissiveColorChanged || emissiveIntensityChanged;
+					if (matChanged)
+					{
+						PostGame([entityId, edited]()
+						{
+							KEEntityPtr entity = KEditorGlobal::EntityManipulator.GetEntity(entityId);
+							if (!entity) return;
+							IKRenderComponent* render = nullptr;
+							if (!entity->soul->GetComponent(CT_RENDER, &render) || !render) return;
+							std::vector<IKMaterialPtr> mats;
+							if (!render->GetAllMaterials(mats) || edited.index >= mats.size() || !mats[edited.index]) return;
+							IKMaterialParameterPtr param = mats[edited.index]->GetParameter();
+							if (!param) return;
+							const char* baseColorKey = param->GetValue("baseColorFactor") ? "baseColorFactor"
+								: (param->GetValue("diffuseFactor") ? "diffuseFactor" : "baseColorFactor");
+							param->SetValue(baseColorKey, MaterialValueType::FLOAT, 4, &edited.baseColor);
+							glm::vec4 ef(edited.emissiveColor * (std::max)(edited.emissiveIntensity, 0.0f), 1.0f);
+							param->SetValue("emissiveFactor", MaterialValueType::FLOAT, 4, &ef);
+							param->SetValue("metallicFactor", MaterialValueType::FLOAT, 1, &edited.metallic);
+							param->SetValue("roughnessFactor", MaterialValueType::FLOAT, 1, &edited.roughness);
+						});
+					}
+					ImGui::TreePop();
+				}
+				ImGui::PopID();
+			}
+		}
 	}
 	ImGui::End();
 }

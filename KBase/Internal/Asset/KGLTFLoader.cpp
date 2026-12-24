@@ -344,6 +344,20 @@ void KGLTFLoader::LoadMaterials(tinygltf::Model& gltfModel)
 		{
 			material.emissiveFactor = glm::vec4(glm::make_vec3(mat.additionalValues["emissiveFactor"].ColorFactor().data()), 1.0);
 		}
+		if (mat.extensions.find("KHR_materials_emissive_strength") != mat.extensions.end())
+		{
+			auto ext = mat.extensions.find("KHR_materials_emissive_strength");
+			if (ext->second.Has("emissiveStrength"))
+			{
+				float strength = static_cast<float>(ext->second.Get("emissiveStrength").GetNumberAsDouble());
+				if (strength >= 0.0f)
+				{
+					material.emissiveFactor.x *= strength;
+					material.emissiveFactor.y *= strength;
+					material.emissiveFactor.z *= strength;
+				}
+			}
+		}
 
 		// Extensions
 		// @TODO: Find out if there is a nicer way of reading these properties with recent tinygltf headers
@@ -627,6 +641,45 @@ void KGLTFLoader::LoadNode(Node* parent, const tinygltf::Node& node, uint32_t no
 		for (size_t i = 0; i < node.children.size(); i++)
 		{
 			LoadNode(newNode.get(), model.nodes[node.children[i]], node.children[i], model, loaderInfo, globalscale);
+		}
+	}
+
+	// Node contains KHR_lights_punctual light extension
+	auto lightExtIt = node.extensions.find("KHR_lights_punctual");
+	if (lightExtIt != node.extensions.end() && lightExtIt->second.Has("light"))
+	{
+		const tinygltf::Value& lightIdxVal = lightExtIt->second.Get("light");
+		if (lightIdxVal.IsInt())
+		{
+			int lightIdx = lightIdxVal.Get<int>();
+			if (lightIdx >= 0 && static_cast<size_t>(lightIdx) < model.lights.size())
+			{
+				const tinygltf::Light& gltfLight = model.lights[lightIdx];
+				KMeshRawData::Light imported;
+				imported.name = !gltfLight.name.empty() ? gltfLight.name : (!node.name.empty() ? node.name : ("Light_" + std::to_string(lightIdx)));
+				if (gltfLight.type == "directional") imported.type = 0;
+				else if (gltfLight.type == "spot") imported.type = 2;
+				else imported.type = 1; // point
+				if (gltfLight.color.size() >= 3)
+				{
+					imported.color = glm::vec3(
+						static_cast<float>(gltfLight.color[0]),
+						static_cast<float>(gltfLight.color[1]),
+						static_cast<float>(gltfLight.color[2]));
+				}
+				imported.intensity = (gltfLight.intensity > 0.0) ? static_cast<float>(gltfLight.intensity) : 1.0f;
+				imported.range = (gltfLight.range > 0.0) ? static_cast<float>(gltfLight.range) : 200.0f;
+				if (imported.type == 2)
+				{
+					constexpr float kRadToDeg = 57.2957795f;
+					float outerDeg = (gltfLight.spot.outerConeAngle > 0.0) ? static_cast<float>(gltfLight.spot.outerConeAngle) * kRadToDeg : 45.0f;
+					float innerDeg = (gltfLight.spot.innerConeAngle >= 0.0) ? static_cast<float>(gltfLight.spot.innerConeAngle) * kRadToDeg : 0.0f;
+					imported.outerConeAngle = glm::clamp(outerDeg, 1.0f, 89.0f);
+					imported.innerConeAngle = glm::clamp(innerDeg, 0.0f, imported.outerConeAngle);
+				}
+				imported.worldMatrix = newNode->GetMatrix();
+				m_ImportedLights.push_back(std::move(imported));
+			}
 		}
 	}
 
@@ -1425,6 +1478,8 @@ bool KGLTFLoader::ConvertIntoResult(const KAssetImportOption& importOption, KMes
 		AppendMeshIntoResult(node, result);
 	}
 
+	result.lights = m_ImportedLights;
+
 	return true;
 }
 
@@ -1508,6 +1563,7 @@ void KGLTFLoader::TransformMeshVertices()
 bool KGLTFLoader::Import(const char* pszFile, const KAssetImportOption& importOption, KMeshRawData& result)
 {
 	loaderInfo.vertexRanges.clear();
+	m_ImportedLights.clear();
 	if (!KFileTool::ParentFolder(pszFile, m_AssetFolder))
 	{
 		assert(false && "no asset folder");
@@ -1575,4 +1631,110 @@ bool KGLTFLoader::Import(const char* pszFile, const KAssetImportOption& importOp
 		KLog::Logger->Log(LL_ERROR, "Could not load gltf file [%s] ", pszFile);
 		return false;
 	}
+}
+
+bool KGLTFLoader::LoadLights(const char* pszFile, std::vector<KMeshRawData::Light>& outLights)
+{
+	outLights.clear();
+	if (!pszFile) return false;
+
+	IKFileSystemPtr system = KFileSystem::Manager->GetFileSystem(FSD_RESOURCE);
+	if (!system) return false;
+
+	IKDataStreamPtr stream = nullptr;
+	if (!system->Open(pszFile, IT_MEMORY, stream) || !stream)
+	{
+		return false;
+	}
+
+	std::string parentFolder;
+	KFileTool::ParentFolder(pszFile, parentFolder);
+
+	tinygltf::Model gltfModel;
+	tinygltf::TinyGLTF loader;
+	loader.SetImageLoader([](tinygltf::Image*, const int, std::string*, std::string*, int, int, const unsigned char*, int, void*) { return true; }, nullptr);
+	tinygltf::FsCallbacks fsCallbacks = {};
+	fsCallbacks.FileExists = [](const std::string& absFilename, void*) -> bool {
+		IKFileSystemPtr fs = KFileSystem::Manager->GetFileSystem(FSD_RESOURCE);
+		return fs && fs->IsFileExist(absFilename);
+	};
+	fsCallbacks.ExpandFilePath = [](const std::string& path, void*) -> std::string { return path; };
+	fsCallbacks.ReadWholeFile = [](std::vector<unsigned char>* out, std::string* err, const std::string& filepath, void*) -> bool {
+		IKFileSystemPtr fs = KFileSystem::Manager->GetFileSystem(FSD_RESOURCE);
+		IKDataStreamPtr s = nullptr;
+		if (!fs || !fs->Open(filepath, IT_MEMORY, s) || !s) { if (err) *err = "failed to open"; return false; }
+		out->resize(s->GetSize());
+		if (!out->empty()) s->Read(out->data(), out->size());
+		return true;
+	};
+	fsCallbacks.WriteWholeFile = [](std::string*, const std::string&, const std::vector<unsigned char>&, void*) -> bool { return false; };
+	loader.SetFsCallbacks(fsCallbacks);
+
+	std::string err, warn;
+	const bool binary = IsBinary(pszFile);
+	std::vector<unsigned char> raw(stream->GetSize());
+	if (!raw.empty()) stream->Read(raw.data(), raw.size());
+	bool loaded = binary
+		? loader.LoadBinaryFromMemory(&gltfModel, &err, &warn, raw.data(), static_cast<unsigned int>(raw.size()), parentFolder)
+		: loader.LoadASCIIFromString(&gltfModel, &err, &warn, reinterpret_cast<const char*>(raw.data()), static_cast<unsigned int>(raw.size()), parentFolder);
+	if (!loaded || gltfModel.lights.empty() || gltfModel.scenes.empty())
+	{
+		return false;
+	}
+
+	std::function<void(int, const glm::mat4&)> visitNode = [&](int nodeIdx, const glm::mat4& parentMat)
+	{
+		if (nodeIdx < 0 || static_cast<size_t>(nodeIdx) >= gltfModel.nodes.size()) return;
+		const tinygltf::Node& node = gltfModel.nodes[nodeIdx];
+		Node temp;
+		LoadNodeTransform(temp, node);
+		glm::mat4 worldMat = parentMat * temp.LocalMatrix();
+
+		auto extIt = node.extensions.find("KHR_lights_punctual");
+		if (extIt != node.extensions.end() && extIt->second.Has("light"))
+		{
+			const tinygltf::Value& idxVal = extIt->second.Get("light");
+			if (idxVal.IsInt())
+			{
+				int lIdx = idxVal.Get<int>();
+				if (lIdx >= 0 && static_cast<size_t>(lIdx) < gltfModel.lights.size())
+				{
+					const tinygltf::Light& gl = gltfModel.lights[lIdx];
+					KMeshRawData::Light imported;
+					imported.name = !gl.name.empty() ? gl.name : (!node.name.empty() ? node.name : ("Light_" + std::to_string(lIdx)));
+					if (gl.type == "directional") imported.type = 0;
+					else if (gl.type == "spot") imported.type = 2;
+					else imported.type = 1;
+					if (gl.color.size() >= 3)
+					{
+						imported.color = glm::vec3(static_cast<float>(gl.color[0]), static_cast<float>(gl.color[1]), static_cast<float>(gl.color[2]));
+					}
+					imported.intensity = (gl.intensity > 0.0) ? static_cast<float>(gl.intensity) : 1.0f;
+					imported.range = (gl.range > 0.0) ? static_cast<float>(gl.range) : 200.0f;
+					if (imported.type == 2)
+					{
+						constexpr float kRadToDeg = 57.2957795f;
+						float outerDeg = (gl.spot.outerConeAngle > 0.0) ? static_cast<float>(gl.spot.outerConeAngle) * kRadToDeg : 45.0f;
+						float innerDeg = (gl.spot.innerConeAngle >= 0.0) ? static_cast<float>(gl.spot.innerConeAngle) * kRadToDeg : 0.0f;
+						imported.outerConeAngle = glm::clamp(outerDeg, 1.0f, 89.0f);
+						imported.innerConeAngle = glm::clamp(innerDeg, 0.0f, imported.outerConeAngle);
+					}
+					imported.worldMatrix = worldMat;
+					outLights.push_back(std::move(imported));
+				}
+			}
+		}
+
+		for (int childIdx : node.children)
+		{
+			visitNode(childIdx, worldMat);
+		}
+	};
+
+	const tinygltf::Scene& scene = gltfModel.scenes[gltfModel.defaultScene > -1 ? gltfModel.defaultScene : 0];
+	for (int rootNode : scene.nodes)
+	{
+		visitNode(rootNode, glm::mat4(1.0f));
+	}
+	return !outLights.empty();
 }

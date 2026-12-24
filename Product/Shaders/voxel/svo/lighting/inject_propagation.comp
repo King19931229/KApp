@@ -17,7 +17,7 @@ layout(binding = VOXEL_BINDING_OCTREE_MIPMAP_DATA) buffer uuOctreeMipmapData { u
 #else
 layout(binding = VOXEL_BINDING_ALBEDO) uniform sampler3D voxelAlbedo;
 layout(binding = VOXEL_BINDING_NORMAL) uniform sampler3D voxelNormal;
-layout(binding = VOXEL_BINDING_RADIANCE, rgba8) uniform image3D voxelComposite;
+layout(binding = VOXEL_BINDING_RADIANCE, rgba16f) uniform image3D voxelComposite;
 #endif
 
 layout(binding = VOXEL_BINDING_TEXMIPMAP_IN) uniform sampler3D voxelTexMipmap[6];
@@ -71,7 +71,8 @@ vec4 TraceCone(vec3 position, vec3 direction, float aperture)
 		return coneSample; 
 	}
 
-	while (coneSample.a < 1.0f && dst <= maxTracingDistanceGlobal)
+	float curSegmentLength = dst;
+	while (coneSample.a < 0.99f && dst <= maxTracingDistanceGlobal)
 	{
 		// outisde bounds
 		if (checkBoundaries > 0 && (samplePos.x < 0.0f || samplePos.y < 0.0f || samplePos.z < 0.0f
@@ -80,17 +81,24 @@ vec4 TraceCone(vec3 position, vec3 direction, float aperture)
 			break; 
 		}
 
-		mipLevel = log2(diameter * anisoDimension);
-		mipLevel = max(mipLevel - 1.0f, 0.0f);
+		mipLevel = max(log2(max(diameter * anisoDimension, 1.0f)), 0.0f);
+		float voxelAtMip = voxelSize * exp2(mipLevel);
+		float correctionQuotient = curSegmentLength / max(voxelAtMip, 1e-4f);
 		// aniso sampling
 		anisoSample = weight.x * textureLod(voxelTexMipmap[visibleFace.x], samplePos, mipLevel)
 					+ weight.y * textureLod(voxelTexMipmap[visibleFace.y], samplePos, mipLevel)
 					+ weight.z * textureLod(voxelTexMipmap[visibleFace.z], samplePos, mipLevel);
+		anisoSample.rgb = max(anisoSample.rgb, vec3(0.0f));
+		anisoSample.a = clamp(anisoSample.a, 0.0f, 1.0f);
+		float opacity = clamp(1.0f - pow(max(1.0f - anisoSample.a, 0.0f), correctionQuotient), 0.0f, 1.0f);
+		anisoSample.rgb *= (anisoSample.a > 1e-5f) ? (opacity / anisoSample.a) : 0.0f;
+		anisoSample.a = opacity;
 		// accumulate sampling
 		coneSample += (1.0f - coneSample.a) * anisoSample;
 		// move further into volume
-		dst += max(diameter, voxelSize);
-		// TODO
+		float dstLast = dst;
+		dst += max(diameter, voxelAtMip) * 0.5f;
+		curSegmentLength = dst - dstLast;
 		diameter = 2.0 * dst * aperture;
 		samplePos = direction * dst + position;
 	}
@@ -127,7 +135,7 @@ vec4 CalculateIndirectLighting(vec3 position, vec3 normal)
 		diffuseTrace += TraceCone(position, coneDirection, aperture) * diffuseConeWeights[i];
 	}
 
-	return clamp(diffuseTrace, 0.0f, 1.0f);
+	return vec4(max(diffuseTrace.rgb, vec3(0.0f)), clamp(diffuseTrace.a, 0.0f, 1.0f));
 }
 
 void main()

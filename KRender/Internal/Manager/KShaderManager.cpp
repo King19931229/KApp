@@ -175,7 +175,7 @@ bool KShaderManager::Init()
 	#include "Interface/KShaderBinding.inl"
 
 	#undef TEXTURE_BINDING
-	#undef STORAGE_BINDING
+	#undef STORAGE_BUFFER_BINDING
 	#undef CONSTANT_BUFFER_BINDING
 	#undef VERTEX_SEMANTIC
 

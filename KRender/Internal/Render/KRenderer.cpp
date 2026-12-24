@@ -241,6 +241,7 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 	{
 		{
 			KFrameProfile::Scope profile("Scene", KRenderGlobal::CurrentFrameNum);
+			KRenderGlobal::LightManager.Update(m_RHICommandList, m_Camera);
 			KRenderGlobal::VirtualTextureManager.Update(m_RHICommandList, cullRes, view.selection);
 			gpuScene = KRenderGlobal::GPUScene.Execute(m_RHICommandList, m_Scene, m_CullCamera, view.selection, mainView);
 			if (mainView)
@@ -257,6 +258,7 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 			m_RHICommandList.SetMultiThreadPool(&m_RenderJobExecuteThreadPool);
 
 			KRenderGlobal::CascadedShadowMap.UpdateCasters(m_RHICommandList, view.selection, gpuScene);
+			KRenderGlobal::LightManager.UpdateLocalShadows(m_RHICommandList, m_Scene);
 		}
 
 		KFrameProfile::Scope baseProfile("BuildBase", KRenderGlobal::CurrentFrameNum);
@@ -325,6 +327,17 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 	m_RHICommandList.QueueSubmit(m_Compute.queue, { { m_PreGraphics.finish, PIPELINE_STAGE_ALL_COMMANDS } }, { m_Compute.finish }, nullptr);
 	m_RHICommandList.Flush(RHICommandFlush::DispatchToRHIThread);
 
+	bool hasTransparent = false;
+	for (IKEntity* entity : cullRes)
+	{
+		KRenderComponent* renderComp = nullptr;
+		if (entity && entity->GetComponent(CT_RENDER, &renderComp) && renderComp->HasTransparentSubMesh())
+		{
+			hasTransparent = true;
+			break;
+		}
+	}
+
 	m_RHICommandList.SetCommandBuffer(m_ParallelGraphics.pool->Request(CBL_PRIMARY));
 	m_RHICommandList.BeginRecord();
 	{
@@ -341,6 +354,15 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 		}
 		// Update CSM shadow mask before GI so SDFGI Screen Radiance Injection can read current-frame shadows.
 		KRenderGlobal::CascadedShadowMap.UpdateMask(m_RHICommandList);
+
+		const bool tiledOpaqueActive = KRenderGlobal::DeferredRenderer.WillUseTiledDeferred(mainView);
+		const bool sdfgiActive = (KRenderGlobal::GIMethod == KRenderGlobal::SDF_GI) &&
+			mainView && KRenderGlobal::SDFGI.IsActive();
+		const bool needTranslucentClusters = hasTransparent || KRenderGlobal::DeferredRenderer.HasForwardTransparentCallbacks();
+		if (!tiledOpaqueActive || needTranslucentClusters || sdfgiActive)
+		{
+			KRenderGlobal::LightManager.ExecuteClusterCull(m_RHICommandList, m_Camera);
+		}
 		if (KRenderGlobal::GIMethod == KRenderGlobal::SDF_GI)
 		{
 			if (mainView && KRenderGlobal::SDFGI.IsActive())
@@ -381,7 +403,7 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 	m_RHICommandList.BeginRecord();
 	{
 		KFrameProfile::Scope profile("BuildPost", KRenderGlobal::CurrentFrameNum);
-		m_RHICommandList.Transition(KRenderGlobal::GBuffer.GetAOTarget()->GetFrameBuffer(), PIPELINE_STAGE_ALL_COMMANDS, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_GENERAL, IMAGE_LAYOUT_SHADER_READ_ONLY);
+		m_RHICommandList.Transition(KRenderGlobal::GBuffer.GetAOTarget()->GetFrameBuffer(), PIPELINE_STAGE_ALL_COMMANDS, PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER, IMAGE_LAYOUT_GENERAL, IMAGE_LAYOUT_SHADER_READ_ONLY);
 
 		KRenderGlobal::DeferredRenderer.DeferredLighting(m_RHICommandList, mainView);
 		if (mainView)
@@ -399,16 +421,6 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 		KFrameProfile::Scope forwardProfile("BuildForward", KRenderGlobal::CurrentFrameNum);
 		KRenderGlobal::DeferredRenderer.SkyPass(m_RHICommandList);
 		KRenderGlobal::DeferredRenderer.ForwardOpaque(m_RHICommandList, cullRes);
-		bool hasTransparent = false;
-		for (IKEntity* entity : cullRes)
-		{
-			KRenderComponent* renderComp = nullptr;
-			if (entity && entity->GetComponent(CT_RENDER, &renderComp) && renderComp->HasTransparentSubMesh())
-			{
-				hasTransparent = true;
-				break;
-			}
-		}
 		// Sorted alpha blends into SceneColor directly. Only normal depth
 		// peeling samples a copy. Preserve the snapshot for custom callbacks.
 		const bool needsPeelingCopy = hasTransparent && GetActiveDepthPeelingMethod() == KRenderGlobal::NORMAL_DEPTH_PEELING;
@@ -513,6 +525,7 @@ bool KRenderer::Init(const KRendererInitContext& initContext)
 	KRenderGlobal::WhiteFurnace.Init();
 
 	KRenderGlobal::OcclusionBox.Init(device);
+	KRenderGlobal::LightManager.Init(width, height);
 	KRenderGlobal::ShadowMap.Init(device, 2048);
 	KRenderGlobal::CascadedShadowMap.Init(camera, 3, 2048, width, height);
 
@@ -700,6 +713,7 @@ bool KRenderer::UnInit()
 	KRenderGlobal::GlobalSDFClipmap.UnInit();
 	KRenderGlobal::MeshSDFManager.UnInit();
 	KRenderGlobal::VolumetricFog.UnInit();
+	KRenderGlobal::LightManager.UnInit();
 	KRenderGlobal::HDRPostProcess.UnInit();
 	KRenderGlobal::DepthOfField.UnInit();
 	KRenderGlobal::TemporalAntiAliasing.UnInit();
@@ -912,6 +926,7 @@ void KRenderer::OnSwapChainRecreate(uint32_t width, uint32_t height)
 	KRenderGlobal::FrameGraph.Resize(width, height);
 	KRenderGlobal::PostProcessManager.Resize(width, height);
 	KRenderGlobal::CascadedShadowMap.Resize(width, height);
+	KRenderGlobal::LightManager.Resize(width, height);
 	KRenderGlobal::GBuffer.Resize(width, height);
 	ResizePeelingResources(width, height);
 	KRenderGlobal::HiZBuffer.Resize(width, height);
@@ -921,8 +936,6 @@ void KRenderer::OnSwapChainRecreate(uint32_t width, uint32_t height)
 	KRenderGlobal::HDRPostProcess.Resize(width, height);
 	KRenderGlobal::GlobalSDFClipmap.Resize(width, height);
 	KRenderGlobal::SDFGI.Resize(width, height);
-	KRenderGlobal::DeferredRenderer.Resize(width, height);
-	KRenderGlobal::DeferredRenderer.BindOverlayDepth(KRenderGlobal::TemporalAntiAliasing.GetOverlayDepth());
 	if (KRenderGlobal::Voxilzer.IsInit())
 	{
 		KRenderGlobal::Voxilzer.Resize(width, height);
@@ -933,6 +946,9 @@ void KRenderer::OnSwapChainRecreate(uint32_t width, uint32_t height)
 	}
 	KRenderGlobal::VolumetricFog.Resize(width, height);
 	KRenderGlobal::ScreenSpaceReflection.Resize(width, height);
+	// Resize DeferredRenderer AFTER all GI / VolumetricFog / SSR targets it binds are recreated (matches Init order).
+	KRenderGlobal::DeferredRenderer.Resize(width, height);
+	KRenderGlobal::DeferredRenderer.BindOverlayDepth(KRenderGlobal::TemporalAntiAliasing.GetOverlayDepth());
 	KRenderGlobal::RTAO.Resize(width, height);
 	KRenderGlobal::RayTraceManager.Resize(width, height);
 	KRenderGlobal::VirtualTextureManager.Resize(width, height);

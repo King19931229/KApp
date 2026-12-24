@@ -26,6 +26,7 @@
 #define VOXEL_CLIPMAP_BINDING_GBUFFER_RT1 BINDING_TEXTURE19
 #define VOXEL_CLIPMAP_BINDING_GBUFFER_RT2 BINDING_TEXTURE20
 #define VOXEL_CLIPMAP_BINDING_GBUFFER_RT3 BINDING_TEXTURE21
+#define VOXEL_CLIPMAP_BINDING_LOCAL_SHADOW_ATLAS BINDING_TEXTURE22
 
 uint volumeDimension = voxel_clipmap.miscs[0];
 uint halfVolumeDimension = voxel_clipmap.miscs[0] / 2;
@@ -99,6 +100,8 @@ vec3 DecodeNormal(vec3 normal)
 {
 	return normal * 2.0f - vec3(1.0f);
 }
+
+#include "voxel/voxel_hdr.h"
 
 bool AABBIntersectsAABB(vec3 minA, vec3 maxA, vec3 minB, vec3 maxB)
 {
@@ -282,10 +285,15 @@ float GetAvailableClipmapLevel(vec3 posW, float desiredLevel, bool blendRegion)
 			return float(level);
 		if (!blendRegion)
 			return level == lower ? desiredLevel : float(level);
-		vec3 center = (voxel_clipmap.region_min_and_voxelsize[level].xyz + voxel_clipmap.region_max_and_extent[level].xyz) * 0.5;
-		float extent = voxel_clipmap.region_max_and_extent[level].w;
+		vec3 rMin = voxel_clipmap.region_min_and_voxelsize[level].xyz;
+		vec3 rMax = voxel_clipmap.region_max_and_extent[level].xyz;
 		float voxelSize = voxel_clipmap.region_min_and_voxelsize[level].w;
-		float transition = clamp((distance(posW, center) - extent * 0.25) / max(extent * 0.25 - voxelSize, voxelSize), 0.0, 1.0);
+		vec3 center = (rMin + rMax) * 0.5;
+		vec3 halfExt = max((rMax - rMin) * 0.5 - vec3(1.5 * voxelSize), vec3(voxelSize));
+		vec3 normDist = abs(posW - center) / halfExt;
+		float boxFrac = max(normDist.x, max(normDist.y, normDist.z));
+		// C1 smooth Chebyshev box transition reaching 1.0 strictly inside the 4-voxel scroll margin.
+		float transition = smoothstep(0.55, 0.88, boxFrac);
 		float result = max(level == lower ? desiredLevel : float(level), float(level) + transition);
 		if (result < float(level + 1))
 			return result;

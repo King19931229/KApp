@@ -165,6 +165,7 @@ private:
 	uint64_t m_LastSDFUpdateSequence = 0;
 	uint64_t m_BoundSDFResourceRevision = 0;
 	uint64_t m_LastMaterialRevision = 0;
+	uint64_t m_LastLightRevision = 0;
 	uint32_t m_LastExecutedFrameNum = UINT32_MAX;
 	glm::vec3 m_LastSunDirToLight = glm::vec3(0.0f, 1.0f, 0.0f);
 	bool m_HasLastSunDir = false;
@@ -184,11 +185,11 @@ private:
 	uint32_t m_SliceAxis = 1;
 	float m_SlicePosition = 0.5f;
 
-	uint32_t m_RaysPerPixel = 2u;
-	uint32_t m_MaxTraceSteps = 48u;
+	uint32_t m_RaysPerPixel = 4u;
+	uint32_t m_MaxTraceSteps = 64u;
 	uint32_t m_InjectStride = 1u;
-	uint32_t m_AtrousPasses = 3u;
-	float m_NormalBiasVoxels = 1.25f;
+	uint32_t m_AtrousPasses = 4u;
+	float m_NormalBiasVoxels = 1.15f;
 	float m_GIIntensity = 1.0f;
 	bool m_BounceDiffuseIBL = true;
 	// Deferred lighting already applies Sky IBL (IBL_FACTOR * kD * diffuseIrradiance * albedo);
@@ -199,5 +200,5 @@ private:
 	float m_HistoryMaxFrames = 16.0f;
 	float m_AtrousNormalSigma = 64.0f;
 	float m_AtrousDepthSigma = 0.02f;
-	float m_AtrousLumaSigma = 0.50f;
+	float m_AtrousLumaSigma = 2.50f;
 };

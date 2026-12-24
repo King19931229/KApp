@@ -260,9 +260,11 @@ void KWorldDiffuseGICache::Update(KRHICommandList& commandList, const IKRenderSc
 		KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET3)->GetFrameBuffer(),
 		screen.image
 	};
+	const uint64_t lightRevision = KRenderGlobal::LightManager.GetLightRevision();
 	const bool reset = !m_HistoryValid || m_Scene != scene || m_Camera != &camera || m_Reinhard != screen.reinhard ||
-		m_MaterialRevision != materialRevision || images[3] != m_BoundInjectImages[3] ||
+		m_MaterialRevision != materialRevision || m_LightRevision != lightRevision || images[3] != m_BoundInjectImages[3] ||
 		glm::dot(delta, delta) > (4 * CELL_SIZE) * (4 * CELL_SIZE);
+	m_LightRevision = lightRevision;
 	const auto origin = glm::ivec3(glm::floor(position / CELL_SIZE)) - glm::ivec3(GRID_X / 2, GRID_Y / 2, GRID_Z / 2);
 
 	if (images != m_BoundInjectImages)

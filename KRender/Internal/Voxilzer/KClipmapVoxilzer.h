@@ -34,9 +34,11 @@ enum VoxelClipmapBinding
 	VOXEL_CLIPMAP_BINDING_GBUFFER_RT0,
 	VOXEL_CLIPMAP_BINDING_GBUFFER_RT1,
 	VOXEL_CLIPMAP_BINDING_GBUFFER_RT2,
-	VOXEL_CLIPMAP_BINDING_GBUFFER_RT3
+	VOXEL_CLIPMAP_BINDING_GBUFFER_RT3,
+	VOXEL_CLIPMAP_BINDING_LOCAL_SHADOW_ATLAS
 };
 static_assert(VOXEL_CLIPMAP_BINDING_GBUFFER_RT3 == SHADER_BINDING_TEXTURE21, "must match");
+static_assert(VOXEL_CLIPMAP_BINDING_LOCAL_SHADOW_ATLAS == SHADER_BINDING_TEXTURE22, "must match");
 
 class KClipmapVoxilzer;
 
@@ -219,6 +221,9 @@ protected:
 	bool m_VoxelDebugUpdate;
 	bool m_VoxelEmpty;
 	bool m_VoxelDebugVoxelize;
+
+	uint64_t m_LastLightRevision;
+	uint64_t m_LastMaterialRevision;
 
 	float m_VoxelDrawBias;
 

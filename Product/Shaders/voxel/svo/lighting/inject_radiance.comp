@@ -3,6 +3,10 @@
 layout(binding = BINDING_TEXTURE5) uniform samplerCube diffuseIrradiance;
 #include "voxel/svo/voxel_common.h"
 
+#define LIGHT_ENABLE_SHADOW_ATLAS 1
+#define BINDING_SHADOW_ATLAS_TEX VOXEL_BINDING_LOCAL_SHADOW_ATLAS
+#include "shading/light_buffer.h"
+
 #extension GL_ARB_shader_image_load_store : require
 layout (local_size_x = VOXEL_GROUP_SIZE, local_size_y = VOXEL_GROUP_SIZE, local_size_z = VOXEL_GROUP_SIZE) in;
 
@@ -20,7 +24,7 @@ layout(binding = VOXEL_BINDING_OCTREE_MIPMAP_DATA) buffer uuOctreeMipmapData { u
 layout(binding = VOXEL_BINDING_ALBEDO) uniform sampler3D voxelAlbedo;
 layout(binding = VOXEL_BINDING_NORMAL, rgba8) uniform image3D voxelNormal;
 layout(binding = VOXEL_BINDING_EMISSION_MAP, rgba8) uniform readonly image3D voxelEmissive;
-layout(binding = VOXEL_BINDING_RADIANCE, rgba8) uniform writeonly image3D voxelRadiance;
+layout(binding = VOXEL_BINDING_RADIANCE, rgba16f) uniform writeonly image3D voxelRadiance;
 #endif
 
 vec3 VoxelToWorld(ivec3 pos)
@@ -77,198 +81,64 @@ float TraceShadow(vec3 position, vec3 direction, float maxTracingDistance)
 	return max(0.0f, 1.0f - visibility);
 }
 
-vec3 BRDF(Light light, vec3 normal, vec3 albedo)
+vec4 CalculateDirectLighting(vec3 position, vec3 nUnit, vec3 albedo)
 {
-	float nDotL = 0.0f;
-
-	if(normalWeightedLambert == 1)
-	{
-		vec3 weight = normal * normal;
-		// calculate directional normal attenuation
-		float rDotL = dot(vec3(1.0, 0.0, 0.0), light.direction);
-		float uDotL = dot(vec3(0.0, 1.0, 0.0), light.direction);
-		float fDotL = dot(vec3(0.0, 0.0, 1.0), light.direction);
-
-		rDotL = normal.x > 0.0 ? max(rDotL, 0.0) : max(-rDotL, 0.0);
-		uDotL = normal.y > 0.0 ? max(uDotL, 0.0) : max(-uDotL, 0.0);
-		fDotL = normal.z > 0.0 ? max(fDotL, 0.0) : max(-fDotL, 0.0);
-		// voxel shading average from all front sides
-		nDotL = rDotL * weight.x + uDotL * weight.y + fDotL * weight.z;
-	}
-	else
-	{
-		nDotL = max(dot(normal, light.direction), 0.0f);
-	}
-
-	// SVO stores (PI * L) in unorm4x8 for 8-bit dynamic range; (1 - F0) * albedo * NdotL matches PBR dielectric diffuse * PI.
-	return light.diffuse * albedo * 0.96f * nDotL;
-}
-
-float Visibility(vec3 position)
-{
-	/*
-	vec4 lsPos = lightViewProjection * vec4(position, 1.0f);
-	// avoid arithmetic error
-	if(lsPos.w == 0.0f) return 1.0f;
-	// transform to ndc-space
-	lsPos /= lsPos.w;
-	// querry visibility
-	vec4 moments = texture(shadowMap, lsPos.xy);
-	// move to avoid acne
-	vec2 wDepth = WarpDepth(lsPos.z - 0.0001f);
-	// derivative of warping at depth
-	vec2 depthScale = 0.0001f * exponents * wDepth;
-	vec2 minVariance = depthScale * depthScale;
-	// evsm mode 4 compares negative and positive
-	float positive = Chebyshev(moments.xz, wDepth.x, minVariance.x);
-	float negative = Chebyshev(moments.yw, wDepth.y, minVariance.y);
-	// shadowing value
-	return min(positive, negative);
-	*/
-	return 0.0;
-}
-
-vec4 CalculateDirectional(Light light, vec3 normal, vec3 position, vec3 albedo)
-{
-	float visibility = 1.0f;
-
-	if(light.shadowingMethod == 1)
-	{
-		visibility = Visibility(position);
-	}
-	else if(light.shadowingMethod == 2)
-	{
-		vec3 voxelPos = WorldToVoxel(position);
-		visibility = TraceShadow(voxelPos, light.direction, 1.0f);
-	}
-
-	if(visibility <= 0.0f) return vec4(0.0f); 
-
-	return vec4(BRDF(light, normal, albedo) * visibility, visibility);
-}
-
-vec4 CalculatePoint(Light light, vec3 normal, vec3 position, vec3 albedo)
-{
-	light.direction = light.position - position;
-	float d = length(light.direction);
-	light.direction = normalize(light.direction);
-	float falloff = 1.0f / (light.attenuation.constant + light.attenuation.linear * d
-					+ light.attenuation.quadratic * d * d + 1.0f);
-
-	if(falloff <= 0.0f) return vec4(0.0f);
-
-	float visibility = 1.0f;
-
-	if(light.shadowingMethod == 2)
-	{
-		vec3 voxelPos = WorldToVoxel(position);
-		vec3 lightPosT = WorldToVoxel(light.position);
-
-		vec3 lightDirT = lightPosT.xyz - voxelPos.xyz;
-		float dT = length(lightDirT);
-		lightDirT = normalize(lightDirT);
-
-		visibility = TraceShadow(voxelPos, lightDirT, dT);
-	}
-
-	if(visibility <= 0.0f) return vec4(0.0f); 
-
-	return vec4(BRDF(light, normal, albedo) * falloff * visibility, visibility);
-}
-
-vec4 CalculateSpot(Light light, vec3 normal, vec3 position, vec3 albedo)
-{
-	vec3 spotDirection = light.direction;
-	light.direction = normalize(light.position - position);
-	float cosAngle = dot(-light.direction, spotDirection);
-
-	// outside the cone
-	if(cosAngle < light.angleOuterCone) { return vec4(0.0f); }
-
-	// assuming they are passed as cos(angle)
-	float innerMinusOuter = light.angleInnerCone - light.angleOuterCone;
-	// spot light factor for smooth transition
-	float spotMark = (cosAngle - light.angleOuterCone) / innerMinusOuter;
-	float spotFalloff = smoothstep(0.0f, 1.0f, spotMark);
-
-	if(spotFalloff <= 0.0f) return vec4(0.0f);   
-
-	float dst = distance(light.position, position);
-	float falloff = 1.0f / (light.attenuation.constant + light.attenuation.linear * dst
-					+ light.attenuation.quadratic * dst * dst + 1.0f);   
-
-	if(falloff <= 0.0f) return vec4(0.0f);
-
-	float visibility = 1.0f;
-
-	if(light.shadowingMethod == 2)
-	{
-		vec3 voxelPos = WorldToVoxel(position);
-		vec3 lightPosT = WorldToVoxel(light.position);
-
-		vec3 lightDirT = lightPosT.xyz - voxelPos.xyz;
-		float dT = length(lightDirT);
-		lightDirT = normalize(lightDirT);
-
-		visibility = TraceShadow(voxelPos, lightDirT, dT);
-	}
-
-	if(visibility <= 0.0f) return vec4(0.0f);
-
-	return vec4(BRDF(light, normal, albedo) * falloff * spotFalloff * visibility, visibility);
-}
-
-vec4 CalculateDirectLighting(vec3 position, vec3 normal, vec3 albedo)
-{
-	normal = normalize(normal);
 	// world space grid voxel size
 	float voxelWorldSize = 1.0 / (voxel.minpoint_scale.w * volumeDimension);
-	// calculate directional lighting
-	vec4 directLighting = vec4(0.0f, 0.0f, 0.0f, 0.0f);
-	vec4 current =  vec4(0.0f);
+	vec4 directLighting = vec4(0.0f);
 	int count = 0;
 	// move position forward to avoid shadowing errors
-	position = position + normal * voxelWorldSize * 0.5f;
+	vec3 biasedPos = position + nUnit * voxelWorldSize * 0.5f;
 
-	// calculate lighting for sun light
+	uint dirCount = lightHeader.counts.x;
+	uint localCount = lightHeader.counts.y;
+
+	for (uint i = 0u; i < dirCount; ++i)
 	{
-		Light sunLight;
-		sunLight.diffuse = vec3(1.0f);
-		sunLight.ambient = vec3(0.001f);
-		sunLight.specular = vec3(0.0f);
-		sunLight.direction = -global.sunLightDirAndMaxPBRLod.xyz;
-		sunLight.shadowingMethod = 2;
-		directLighting = CalculateDirectional(sunLight, normal, position, albedo);
+		GPULight dl = gpuLights[i];
+		uint flags = GetLightFlags(dl);
+		float vis = 1.0f;
+		if ((flags & LIGHT_FLAG_CAST_SHADOW) != 0u)
+		{
+			vec3 lightDir = normalize(-dl.directionAndType.xyz);
+			vis = TraceShadow(WorldToVoxel(biasedPos), lightDir, 1.0f);
+		}
+		// SVO stores (PI * L); gi_query.h divides SVO by PI.
+		directLighting.rgb += EvaluateGPULightDiffuse(albedo, 0.0f, biasedPos, nUnit, dl, vis) * PI;
+		directLighting.a += vis;
 		++count;
 	}
 
-#if 0
-	// calculate lighting for directional lights
-	for(int i = 0; i < lightTypeCount[0]; ++i)
+	for (uint i = 0u; i < localCount; ++i)
 	{
-		current = CalculateDirectional(directionalLight[i], normal, position, albedo);
-		directLighting.rgb += current.rgb;
-		directLighting.a += current.a; count++;
+		GPULight ll = gpuLights[dirCount + i];
+		uint flags = GetLightFlags(ll);
+		float vis = 1.0f;
+		if ((flags & LIGHT_FLAG_CAST_SHADOW) != 0u)
+		{
+			if (GetLightShadowBaseIndex(ll) >= 0)
+			{
+				vis = EvaluateLocalLightShadow(ll, biasedPos, nUnit);
+			}
+			else
+			{
+				vec3 voxelPos = WorldToVoxel(biasedPos);
+				vec3 lightPosV = WorldToVoxel(ll.positionAndRange.xyz);
+				vec3 toLightV = lightPosV - voxelPos;
+				float distV = length(toLightV);
+				if (distV > 1e-5f)
+				{
+					vis = TraceShadow(voxelPos, toLightV / distV, distV);
+				}
+			}
+		}
+		// SVO stores (PI * L); gi_query.h divides SVO by PI.
+		directLighting.rgb += EvaluateGPULightDiffuse(albedo, 0.0f, biasedPos, nUnit, ll, vis) * PI;
+		directLighting.a += vis;
+		++count;
 	}
 
-	// calculate lighting for point lights
-	for(int i = 0; i < lightTypeCount[1]; ++i)
-	{
-		current = CalculatePoint(pointLight[i], normal, position, albedo);
-		directLighting.rgb += current.rgb;
-		directLighting.a += current.a; count++;
-	}
-
-	// calculate lighting for spot lights
-	for(int i = 0; i < lightTypeCount[2]; ++i) 
-	{
-		current = CalculateSpot(spotLight[i], normal, position, albedo);
-		directLighting.rgb += current.rgb;
-		directLighting.a += current.a; count++;
-	}
-#endif
-
-	if(count > 0) { directLighting.a /= count; }
+	if (count > 0) { directLighting.a /= float(count); }
 
 	return directLighting;
 }
@@ -285,16 +155,11 @@ void main()
 #if USE_OCTREE
 	vec3 octreePos = (vec3(writePos) + vec3(0.5)) / volumeDimension;
 	vec4 albedo = SampleOctreeColor(volumeDimension, octreePos);
-	// uint idx;
-	// GetOctreeDataIndex(uvec3(writePos), uint(volumeDimension), idx);
-	// vec4 unpacked = unpackUnorm4x8(uOctreeData[idx][OCTREE_COLOR_INDEX]);
-	// albedo = unpacked;
 #else
 	vec4 albedo = texelFetch(voxelAlbedo, writePos, 0);
 #endif
 
 	if(albedo.a < EPSILON) { return; }
-	albedo.a = 0.0f;
 
 	// voxel normal in 0-1 range
 #if USE_OCTREE
@@ -302,16 +167,19 @@ void main()
 #else
 	vec3 baseNormal = imageLoad(voxelNormal, writePos).xyz;
 #endif
-	// normal is stored in 0-1 range, restore to -1-1
+	// normal is stored in 0-1 range, restore to -1-1; guard cancelled opposite-face normals against NaN
 	vec3 normal = DecodeNormal(baseNormal);
+	float nLen = length(normal);
+	vec3 nUnit = (nLen > 1e-4) ? (normal / nLen) : vec3(0.0, 1.0, 0.0);
 
-	// emission from voxel
+	// HDR emission from voxel
 #if USE_OCTREE
-	vec3 emissive = SampleOctreeEmssive(volumeDimension, octreePos).rgb;
+	vec3 emissive = DecodeVoxelEmissiveHDR(SampleOctreeEmssive(volumeDimension, octreePos).rgb);
 #else
-	vec3 emissive = imageLoad(voxelEmissive, writePos).rgb;
+	vec3 emissive = DecodeVoxelEmissiveHDR(imageLoad(voxelEmissive, writePos).rgb);
 #endif
 
+	vec4 outRadiance = vec4(0.0f);
 	// black voxel has no irradiance diffuse
 	if(any(greaterThan(albedo.rgb, vec3(0.0f))))
 	{
@@ -319,21 +187,21 @@ void main()
 		vec3 wsPosition = VoxelToWorld(writePos);
 		// calculate direct lighting onto voxel
 		// SVO stores PI times outgoing radiance, including the diffuse environment bounce.
-		vec3 environment = textureLod(diffuseIrradiance, CUBEMAP_UVW(normal), 0.0).rgb;
+		vec3 environment = textureLod(diffuseIrradiance, CUBEMAP_UVW(nUnit), 0.0).rgb;
 		vec3 diffuseIBL = (PI * IBL_FACTOR * 0.96) * albedo.rgb * environment;
-		albedo = CalculateDirectLighting(wsPosition, normal, albedo.rgb);
-		albedo.rgb += diffuseIBL;
+		outRadiance = CalculateDirectLighting(wsPosition, nUnit, albedo.rgb);
+		outRadiance.rgb += diffuseIBL;
 	}
 
-	// add emission
-	albedo.rgb += emissive;
+	// add emission (scaled by PI to match SVO's PI * L radiance unit)
+	outRadiance.rgb += emissive * PI;
 
 #if USE_OCTREE
-	StoreOctreeRadiance(volumeDimension, writePos, albedo);
+	StoreOctreeRadiance(volumeDimension, writePos, outRadiance);
 #else
 	// store visibility in normal alpha
-	imageStore(voxelNormal, writePos, vec4(baseNormal, albedo.a));
-	albedo.a = 1.0f;
-	imageStore(voxelRadiance, writePos, albedo);
+	imageStore(voxelNormal, writePos, vec4(baseNormal, outRadiance.a));
+	outRadiance.a = 1.0f;
+	imageStore(voxelRadiance, writePos, outRadiance);
 #endif
 }

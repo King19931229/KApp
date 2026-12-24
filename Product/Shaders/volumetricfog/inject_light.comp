@@ -22,12 +22,16 @@ layout(local_size_x = GROUP_SIZE, local_size_y = GROUP_SIZE, local_size_z = GROU
 layout(binding = VOLUMETRIC_FOG_BINDING_VOXEL_PREV) uniform sampler3D prevVoxel;
 layout(binding = VOLUMETRIC_FOG_BINDING_VOXEL_CURR, VOXEL_FORMAT) uniform writeonly image3D currVoxel;
 
+#define LIGHT_ENABLE_SHADOW_ATLAS 1
+#define BINDING_SHADOW_ATLAS_TEX  BINDING_TEXTURE12
+#include "shading/light_buffer.h"
+
 // Henyey-Greenstein
 float PhaseFunction(vec3 Wo, vec3 Wi, float g)
 {
 	float cos_theta = dot(Wo, Wi);
-	float denom = 1.0f + g * g + 2.0f * g * cos_theta;
-	return (1.0f / (4.0f * PI)) * (1.0f - g * g) / max(pow(denom, 1.5f), EPSILON);
+	float denom = max(1.0f + g * g + 2.0f * g * cos_theta, EPSILON);
+	return (1.0f / (4.0f * PI)) * (1.0f - g * g) / (denom * sqrt(denom));
 }
 
 #define ENABLE_JITTER 1
@@ -37,9 +41,8 @@ void main()
 {
 	ivec3 coord = ivec3(gl_GlobalInvocationID.xyz);
 	ivec3 size = imageSize(currVoxel).xyz;
+	if (any(greaterThanEqual(coord, size))) return;
 	vec3 grid_size = vec3(size);
-	vec3 grid = vec3(coord);
-	if (coord.x >= size.x || coord.y >= size.y || coord.z > size.z) return;
 
 	vec3 jitter = vec3(0);
 #if ENABLE_JITTER
@@ -59,9 +62,72 @@ void main()
 	float visibility = min(CalcDynamicCSM(worldPos).r, CalcStaticCSM(worldPos).r);
 
 	vec3 lighting = vec3(0);
-	vec4 lightColor = vec4(25.0);
-	if (visibility > EPSILON)
-		lighting += visibility * lightColor.xyz * PhaseFunction(Wo, Wi, aniso);
+	uint dirCount = lightHeader.counts.x;
+	if (dirCount == 0u)
+	{
+		vec4 lightColor = vec4(25.0);
+		if (visibility > EPSILON)
+			lighting += visibility * lightColor.xyz * PhaseFunction(Wo, Wi, aniso);
+	}
+	else
+	{
+		for (uint di = 0u; di < dirCount; ++di)
+		{
+			GPULight dl = gpuLights[di];
+			float volScale = dl.colorAndVolumetric.w;
+			if (volScale <= EPSILON) continue;
+			bool isSun = (GetLightFlags(dl) & LIGHT_FLAG_PRIMARY_SUN) != 0u;
+			float vis = (isSun && (GetLightFlags(dl) & LIGHT_FLAG_CAST_SHADOW) != 0u) ? visibility : 1.0;
+			if (vis > EPSILON)
+			{
+				vec3 lDir = normalize(-dl.directionAndType.xyz);
+				lighting += vis * dl.colorAndVolumetric.rgb * (25.0 * volScale) * PhaseFunction(Wo, lDir, aniso);
+			}
+		}
+	}
+
+	uint localCount = lightHeader.counts.y;
+	for (uint li = 0u; li < localCount; ++li)
+	{
+		GPULight ll = gpuLights[dirCount + li];
+		float volScale = ll.colorAndVolumetric.w;
+		if (volScale <= EPSILON) continue;
+
+		vec3 toLight = ll.positionAndRange.xyz - worldPos;
+		float distSq = dot(toLight, toLight);
+		float range = ll.positionAndRange.w;
+		if (distSq >= range * range || distSq < 1e-6) continue;
+
+		vec3 lDir = toLight * inversesqrt(distSq);
+		uint lType = GetLightType(ll);
+		float atten = 0.0;
+		if (lType == LIGHT_TYPE_POINT)
+		{
+			atten = ComputeSmoothDistanceAttenuation(distSq, ll.shapeParams.y);
+		}
+		else if (lType == LIGHT_TYPE_SPOT)
+		{
+			float spotAtten = ComputeSpotAttenuation(lDir, normalize(ll.directionAndType.xyz), ll.shapeParams.x, ll.shapeParams.y);
+			if (spotAtten <= EPSILON) continue;
+			atten = ComputeSmoothDistanceAttenuation(distSq, ll.shapeParams.z) * spotAtten;
+		}
+		else if (lType == LIGHT_TYPE_RECT_AREA)
+		{
+			bool twoSided = (GetLightFlags(ll) & LIGHT_FLAG_TWO_SIDED) != 0u;
+			float facing = dot(-lDir, normalize(ll.directionAndType.xyz));
+			if (!twoSided && facing <= 0.0) continue;
+			atten = ComputeSmoothDistanceAttenuation(distSq, ll.shapeParams.z) * abs(facing);
+		}
+
+		if (atten > EPSILON)
+		{
+			float localVis = EvaluateLocalLightShadow(ll, worldPos, vec3(0.0));
+			if (localVis > EPSILON)
+			{
+				lighting += localVis * ll.colorAndVolumetric.rgb * (atten * volScale) * PhaseFunction(Wo, lDir, aniso);
+			}
+		}
+	}
 
 	vec4 colorAndDensity = vec4(lighting * density, density);
 

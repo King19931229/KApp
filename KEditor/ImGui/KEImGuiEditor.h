@@ -15,6 +15,7 @@ class KEImGuiEditor
 		std::vector<std::string> path;
 		MetaDataType type = MDT_UNKNOWN;
 		bool readOnly = false;
+		bool boolean = false;
 		int integer = 0;
 		float value[4] = {};
 		std::string text;
@@ -30,11 +31,21 @@ class KEImGuiEditor
 		std::string name, path;
 		bool directory;
 	};
+	struct MaterialSummary
+	{
+		uint32_t index = 0;
+		glm::vec4 baseColor = glm::vec4(1.0f);
+		glm::vec3 emissiveColor = glm::vec3(0.0f);
+		float emissiveIntensity = 0.0f;
+		float metallic = 0.0f;
+		float roughness = 1.0f;
+	};
 	struct Snapshot
 	{
 		std::vector<Entity> entities;
 		std::vector<IKEntity::IDType> selection;
 		std::vector<Property> properties;
+		std::vector<MaterialSummary> materials;
 		std::vector<std::string> roots;
 		std::vector<Resource> resources;
 		std::string folder;
@@ -43,6 +54,7 @@ class KEImGuiEditor
 	struct PropertyEdit
 	{
 		bool active = false;
+		bool boolean = false;
 		int integer = 0;
 		float value[4] = {};
 		char text[1024] = {};
@@ -85,6 +97,7 @@ class KEImGuiEditor
 	void DrawViewport();
 	void DrawGraph();
 	void OpenScene(bool save);
+	void CreateLightEntity(int lightType);
 public:
 	bool Init(RenderWindowType windowType = RENDER_WINDOW_GLFW, uint32_t width = 1600, uint32_t height = 900, const char* scene = nullptr);
 	bool Run(uint32_t frames = 120, const char* output = nullptr);

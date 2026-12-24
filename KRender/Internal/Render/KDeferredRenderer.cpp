@@ -46,6 +46,38 @@ static_assert(GDeferredRenderStageDescription[DRS_STATE_FOREGROUND].stage == DRS
 
 static_assert(ARRAY_SIZE(GDeferredRenderDebugDescription) == DRD_COUNT, "check");
 
+namespace
+{
+	// Must match Product/Shaders/shading/tiled_deferred.comp bindings
+	enum TiledDeferredBinding : uint32_t
+	{
+		TILED_BIND_CAMERA              = 0u,
+		TILED_BIND_GLOBAL              = 1u,
+		TILED_BIND_PARAMS              = 2u,
+		TILED_BIND_GBUFFER0            = 3u,
+		// slot 4 reserved (gbuffer1 not read by tiled deferred)
+		TILED_BIND_GBUFFER2            = 5u,
+		TILED_BIND_GBUFFER3            = 6u,
+		TILED_BIND_GBUFFER4            = 7u,
+		TILED_BIND_SHADOW_MASK         = 8u,
+		TILED_BIND_GI_MASK             = 9u,
+		TILED_BIND_AO_MASK             = 10u,
+		TILED_BIND_SCATTERING_MASK     = 11u,
+		TILED_BIND_SSR_MASK            = 12u,
+		TILED_BIND_DIFFUSE_IRRADIANCE  = 13u,
+		TILED_BIND_SPECULAR_IRRADIANCE = 14u,
+		TILED_BIND_INTEGRATE_BRDF      = 15u,
+		TILED_BIND_SHADOW_ATLAS_TEX    = 16u,
+		TILED_BIND_LTC1_TEX            = 17u,
+		TILED_BIND_LTC2_TEX            = 18u,
+		TILED_BIND_LIGHT_DATA          = 19u,
+		TILED_BIND_SHADOW_ATLAS_DATA   = 20u,
+		TILED_BIND_OUT_SCENE_COLOR     = 21u,
+		TILED_BIND_OUT_SURFACE_COLOR   = 22u,
+		TILED_BIND_LIGHT_CULL_DATA     = 23u,
+	};
+}
+
 KDeferredRenderer::KDeferredRenderer()
 	: m_Camera(nullptr)
 	, m_DebugOption(DRD_NONE)
@@ -104,12 +136,15 @@ void KDeferredRenderer::UnInit()
 	SAFE_UNINIT(m_EmptyGIMask);
 	SAFE_UNINIT(m_LightingPipeline);
 	SAFE_UNINIT(m_LightingHistoryPipeline);
+	SAFE_UNINIT(m_TiledLightingPipeline);
+	SAFE_UNINIT(m_TiledLightingHistoryPipeline);
 	SAFE_UNINIT(m_LightingHistoryPass);
 	SAFE_UNINIT(m_DrawSceneColorPipeline);
 	SAFE_UNINIT(m_DrawProcessResultPipeline);
 	SAFE_UNINIT(m_DrawFinalPipeline);
 	m_BoundProcessResultTarget.reset();
 	m_BoundGIMask.reset();
+	m_TiledBoundGIMask.reset();
 
 	SAFE_UNINIT(m_EmptyAORenderPass);
 	SAFE_UNINIT(m_ClearTemporalReactivePass);
@@ -144,6 +179,9 @@ void KDeferredRenderer::RemoveCallFunc(DeferredRenderStage stage, RenderPassCall
 
 void KDeferredRenderer::RecreateRenderPass(uint32_t width, uint32_t height)
 {
+	m_Width = std::max<uint32_t>(width, 1u);
+	m_Height = std::max<uint32_t>(height, 1u);
+
 	m_FinalTarget->UnInit();
 	m_FinalTarget->InitFromColor(width, height, 1, 1, PF_R16G16B16A16_FLOAT);
 	m_FinalTarget->GetFrameBuffer()->SetDebugName("FinalTarget");
@@ -387,11 +425,117 @@ void KDeferredRenderer::RecreatePipeline()
 			KRenderGlobal::CubeMap.GetIntegrateBRDFSampler(),
 			true);
 
+		if (KRenderGlobal::LightManager.IsInitialized())
+		{
+			pipeline->SetStorageBuffer(SBT_LIGHT_DATA, ST_FRAGMENT, KRenderGlobal::LightManager.GetLightDataBuffer());
+			pipeline->SetStorageBuffer(SBT_SHADOW_ATLAS_DATA, ST_FRAGMENT, KRenderGlobal::LightManager.GetShadowAtlasDataBuffer());
+			pipeline->SetStorageBuffer(SBT_CLUSTER_LIGHT_GRID, ST_FRAGMENT, KRenderGlobal::LightManager.GetClusterLightGridBuffer());
+			pipeline->SetStorageBuffer(SBT_CLUSTER_LIGHT_INDICES, ST_FRAGMENT, KRenderGlobal::LightManager.GetClusterLightIndicesBuffer());
+			pipeline->SetSampler(SHADER_BINDING_TEXTURE13,
+				KRenderGlobal::LightManager.GetShadowAtlasTarget()->GetFrameBuffer(),
+				KRenderGlobal::LightManager.GetShadowAtlasSampler(),
+				false);
+			if (KRenderGlobal::LightManager.GetLTC1Texture() && KRenderGlobal::LightManager.GetLTC2Texture())
+			{
+				pipeline->SetSampler(SHADER_BINDING_TEXTURE14,
+					KRenderGlobal::LightManager.GetLTC1Texture()->GetFrameBuffer(),
+					KRenderGlobal::LightManager.GetLTCSampler(),
+					true);
+				pipeline->SetSampler(SHADER_BINDING_TEXTURE15,
+					KRenderGlobal::LightManager.GetLTC2Texture()->GetFrameBuffer(),
+					KRenderGlobal::LightManager.GetLTCSampler(),
+					true);
+			}
+		}
+
 		pipeline->SetDebugName(name);
 		pipeline->Init();
 	};
 	SetupLightingPipeline(m_LightingPipeline, m_DeferredLightingFS, "LightingPipeline");
 	SetupLightingPipeline(m_LightingHistoryPipeline, m_DeferredLightingHistoryFS, "LightingHistoryPipeline");
+
+	auto SetupTiledLightingPipeline = [&](IKComputePipelinePtr& pipeline, bool writeHistory, const char* name)
+	{
+		SAFE_UNINIT(pipeline);
+		IKFrameBufferPtr giMaskFB = ResolveActiveGIMask(true);
+		if (!KRenderGlobal::LightManager.IsInitialized() ||
+			!KRenderGlobal::LightManager.GetShadowAtlasTarget() ||
+			!KRenderGlobal::LightManager.GetShadowAtlasTarget()->GetFrameBuffer() ||
+			!KRenderGlobal::LightManager.GetLTC1Texture() ||
+			!KRenderGlobal::LightManager.GetLTC1Texture()->GetFrameBuffer() ||
+			!KRenderGlobal::LightManager.GetLTC2Texture() ||
+			!KRenderGlobal::LightManager.GetLTC2Texture()->GetFrameBuffer() ||
+			!KRenderGlobal::LightManager.GetLightDataBuffer() ||
+			!KRenderGlobal::LightManager.GetShadowAtlasDataBuffer() ||
+			!KRenderGlobal::LightManager.GetLightCullDataBuffer() ||
+			!giMaskFB)
+		{
+			return;
+		}
+		if (!KRenderGlobal::RenderDevice->CreateComputePipeline(pipeline))
+		{
+			return;
+		}
+
+		pipeline->BindUniformBuffer(TILED_BIND_CAMERA, KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_CAMERA));
+		pipeline->BindUniformBuffer(TILED_BIND_GLOBAL, KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_GLOBAL));
+		pipeline->BindDynamicUniformBuffer(TILED_BIND_PARAMS);
+
+		IKSamplerPtr gbufSampler = KRenderGlobal::GBuffer.GetSampler();
+		pipeline->BindSampler(TILED_BIND_GBUFFER0, KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0)->GetFrameBuffer(), gbufSampler, false);
+		pipeline->BindSampler(TILED_BIND_GBUFFER2, KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET2)->GetFrameBuffer(), gbufSampler, false);
+		pipeline->BindSampler(TILED_BIND_GBUFFER3, KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET3)->GetFrameBuffer(), gbufSampler, false);
+		pipeline->BindSampler(TILED_BIND_GBUFFER4, KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET4)->GetFrameBuffer(), gbufSampler, false);
+		pipeline->BindSampler(TILED_BIND_SHADOW_MASK, KRenderGlobal::CascadedShadowMap.GetFinalMask()->GetFrameBuffer(), gbufSampler, false);
+
+		// GI mask, VolumetricFog scattering, and SSR targets can resize/recreate independently of DeferredRenderer -> dynamicWrite = true.
+		m_TiledBoundGIMask = giMaskFB;
+		pipeline->BindSampler(TILED_BIND_GI_MASK, giMaskFB, gbufSampler, true);
+		pipeline->BindSampler(TILED_BIND_AO_MASK, KRenderGlobal::GBuffer.GetAOTarget()->GetFrameBuffer(), gbufSampler, false);
+		pipeline->BindSampler(TILED_BIND_SCATTERING_MASK, KRenderGlobal::VolumetricFog.GetScatteringTarget()->GetFrameBuffer(), gbufSampler, true);
+		pipeline->BindSampler(TILED_BIND_SSR_MASK, KRenderGlobal::ScreenSpaceReflection.GetAOTarget()->GetFrameBuffer(), gbufSampler, true);
+
+		pipeline->BindSampler(TILED_BIND_DIFFUSE_IRRADIANCE, KRenderGlobal::CubeMap.GetDiffuseIrradiance()->GetFrameBuffer(), KRenderGlobal::CubeMap.GetDiffuseIrradianceSampler(), false);
+		pipeline->BindSampler(TILED_BIND_SPECULAR_IRRADIANCE, KRenderGlobal::CubeMap.GetSpecularIrradiance()->GetFrameBuffer(), KRenderGlobal::CubeMap.GetSpecularIrradianceSampler(), false);
+		pipeline->BindSampler(TILED_BIND_INTEGRATE_BRDF, KRenderGlobal::CubeMap.GetIntegrateBRDF()->GetFrameBuffer(), KRenderGlobal::CubeMap.GetIntegrateBRDFSampler(), false);
+
+		pipeline->BindSampler(TILED_BIND_SHADOW_ATLAS_TEX, KRenderGlobal::LightManager.GetShadowAtlasTarget()->GetFrameBuffer(), KRenderGlobal::LightManager.GetShadowAtlasSampler(), false);
+		pipeline->BindSampler(TILED_BIND_LTC1_TEX, KRenderGlobal::LightManager.GetLTC1Texture()->GetFrameBuffer(), KRenderGlobal::LightManager.GetLTCSampler(), false);
+		pipeline->BindSampler(TILED_BIND_LTC2_TEX, KRenderGlobal::LightManager.GetLTC2Texture()->GetFrameBuffer(), KRenderGlobal::LightManager.GetLTCSampler(), false);
+
+		// LightDataBuffer, LightCullDataBuffer, and ShadowAtlasDataBuffer use persistent = false (RecordUpload), so dynamicWrite = true is required.
+		pipeline->BindStorageBuffer(TILED_BIND_LIGHT_DATA, KRenderGlobal::LightManager.GetLightDataBuffer(), COMPUTE_RESOURCE_IN, true);
+		pipeline->BindStorageBuffer(TILED_BIND_SHADOW_ATLAS_DATA, KRenderGlobal::LightManager.GetShadowAtlasDataBuffer(), COMPUTE_RESOURCE_IN, true);
+		pipeline->BindStorageBuffer(TILED_BIND_LIGHT_CULL_DATA, KRenderGlobal::LightManager.GetLightCullDataBuffer(), COMPUTE_RESOURCE_IN, true);
+
+		pipeline->BindStorageImage(TILED_BIND_OUT_SCENE_COLOR, KRenderGlobal::GBuffer.GetSceneColor()->GetFrameBuffer(), PF_R16G16B16A16_FLOAT, COMPUTE_RESOURCE_OUT, 0, false);
+		if (writeHistory)
+		{
+			pipeline->BindStorageImage(TILED_BIND_OUT_SURFACE_COLOR, KRenderGlobal::GBuffer.GetReflectionHistoryColor()->GetFrameBuffer(), PF_R16G16B16A16_FLOAT, COMPUTE_RESOURCE_OUT, 0, false);
+		}
+
+		KShaderCompileEnvironment env;
+		env.macros.push_back({ "TILED_GROUP_X", std::to_string(TILED_TILE_SIZE_X) });
+		env.macros.push_back({ "TILED_GROUP_Y", std::to_string(TILED_TILE_SIZE_Y) });
+		if (writeHistory)
+		{
+			env.macros.push_back({ "DEFERRED_WRITE_REFLECTION_HISTORY", "1" });
+		}
+		KRenderDeviceProperties* devProps = nullptr;
+		if (KRenderGlobal::RenderDevice->QueryProperty(&devProps) && devProps && devProps->computeSubgroupReduction)
+		{
+			env.macros.push_back({ "TILED_ENABLE_SUBGROUPS", "1" });
+		}
+		pipeline->SetDebugName(name);
+		// Compile synchronously so IsTiledDeferredReady() guarantees a valid compiled pipeline with clean fragment fallback on error.
+		if (!pipeline->Init("shading/tiled_deferred.comp", env, false))
+		{
+			KG_LOGW(LM_RENDER, "Failed to initialize %s; falling back to fragment deferred lighting.", name);
+			SAFE_UNINIT(pipeline);
+		}
+	};
+	SetupTiledLightingPipeline(m_TiledLightingPipeline, false, "TiledLightingPipeline");
+	SetupTiledLightingPipeline(m_TiledLightingHistoryPipeline, true, "TiledLightingHistoryPipeline");
 
 	{
 		EnsurePipeline(m_DrawFinalPipeline);
@@ -1035,6 +1179,74 @@ IKFrameBufferPtr KDeferredRenderer::ResolveActiveGIMask(bool mainView) const
 void KDeferredRenderer::DeferredLighting(KRHICommandList& commandList, bool writeReflectionHistory)
 {
 	IKFrameBufferPtr activeGIMask = ResolveActiveGIMask(writeReflectionHistory);
+	if (WillUseTiledDeferred(writeReflectionHistory))
+	{
+		IKComputePipelinePtr tiledPipeline = writeReflectionHistory ? m_TiledLightingHistoryPipeline : m_TiledLightingPipeline;
+		if (activeGIMask && activeGIMask != m_TiledBoundGIMask)
+		{
+			m_TiledBoundGIMask = activeGIMask;
+			commandList.AddLowLevelRenderJob([p0 = m_TiledLightingPipeline, p1 = m_TiledLightingHistoryPipeline,
+				target = activeGIMask,
+				sampler = KRenderGlobal::GBuffer.GetSampler()](IKCommandBufferPtr)
+			{
+				if (p0) p0->BindSampler(TILED_BIND_GI_MASK, target, sampler, true);
+				if (p1) p1->BindSampler(TILED_BIND_GI_MASK, target, sampler, true);
+			});
+		}
+
+		KScopedDrawStatsStage statsStage(commandList, m_DrawStatsStages[DRS_STAGE_DEFERRED_LIGHTING]);
+		commandList.BeginDebugMarker("TiledDeferredLighting25D", glm::vec4(0.25f, 0.85f, 1.0f, 1.0f));
+		IKFrameBufferPtr sceneColor = KRenderGlobal::GBuffer.GetSceneColor()->GetFrameBuffer();
+		IKFrameBufferPtr historyColor = writeReflectionHistory
+			? KRenderGlobal::GBuffer.GetReflectionHistoryColor()->GetFrameBuffer()
+			: nullptr;
+
+		commandList.Transition(sceneColor,
+			PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT | PIPELINE_STAGE_FRAGMENT_SHADER,
+			PIPELINE_STAGE_COMPUTE_SHADER,
+			IMAGE_LAYOUT_COLOR_ATTACHMENT,
+			IMAGE_LAYOUT_GENERAL);
+		if (historyColor)
+		{
+			commandList.Transition(historyColor,
+				PIPELINE_STAGE_COMPUTE_SHADER,
+				PIPELINE_STAGE_COMPUTE_SHADER,
+				IMAGE_LAYOUT_SHADER_READ_ONLY,
+				IMAGE_LAYOUT_GENERAL);
+		}
+
+		struct TiledParams
+		{
+			glm::uvec4 params;
+		} tiledParams;
+		tiledParams.params = glm::uvec4(static_cast<uint32_t>(m_DebugOption), m_Width, m_Height, 0u);
+
+		KDynamicConstantBufferUsage paramsUsage;
+		paramsUsage.binding = TILED_BIND_PARAMS;
+		paramsUsage.range = sizeof(tiledParams);
+		KRenderGlobal::DynamicConstantBufferManager.Alloc(&tiledParams, paramsUsage);
+
+		const uint32_t groupX = (m_Width + TILED_TILE_SIZE_X - 1u) / TILED_TILE_SIZE_X;
+		const uint32_t groupY = (m_Height + TILED_TILE_SIZE_Y - 1u) / TILED_TILE_SIZE_Y;
+		commandList.Execute(tiledPipeline, groupX, groupY, 1u, &paramsUsage);
+
+		commandList.Transition(sceneColor,
+			PIPELINE_STAGE_COMPUTE_SHADER,
+			PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT | PIPELINE_STAGE_FRAGMENT_SHADER,
+			IMAGE_LAYOUT_GENERAL,
+			IMAGE_LAYOUT_COLOR_ATTACHMENT);
+		if (historyColor)
+		{
+			commandList.Transition(historyColor,
+				PIPELINE_STAGE_COMPUTE_SHADER,
+				PIPELINE_STAGE_COMPUTE_SHADER,
+				IMAGE_LAYOUT_GENERAL,
+				IMAGE_LAYOUT_SHADER_READ_ONLY);
+		}
+		commandList.EndDebugMarker();
+		return;
+	}
+
 	if (activeGIMask && activeGIMask != m_BoundGIMask)
 	{
 		m_BoundGIMask = activeGIMask;
@@ -1125,6 +1337,10 @@ void KDeferredRenderer::Reload()
 		m_LightingPipeline->Reload(false);
 	if (m_LightingHistoryPipeline)
 		m_LightingHistoryPipeline->Reload(false);
+	if (m_TiledLightingPipeline)
+		m_TiledLightingPipeline->Reload(true);
+	if (m_TiledLightingHistoryPipeline)
+		m_TiledLightingHistoryPipeline->Reload(true);
 	if (m_DrawSceneColorPipeline)
 		m_DrawSceneColorPipeline->Reload(false);
 	if (m_DrawProcessResultPipeline)

@@ -121,6 +121,16 @@ void KEEntityManipulator::RemoveEditorEntity(IKEntity::IDType id)
 		editorEntity->soul->GetTransform(editorEntity->createInfo.transform);
 		IKTransformComponent* transform = nullptr;
 		if (editorEntity->soul->GetComponent(CT_TRANSFORM, &transform)) editorEntity->createInfo.isStatic = transform->IsStatic();
+		IKLightComponent* lightComp = nullptr;
+		if (editorEntity->soul->GetComponent(CT_LIGHT, &lightComp) && lightComp)
+		{
+			editorEntity->createInfo.hasLight = true;
+			editorEntity->createInfo.lightDesc = lightComp->GetDesc_GameThread();
+		}
+		else
+		{
+			editorEntity->createInfo.hasLight = false;
+		}
 		m_Scene->Remove(editorEntity->soul);
 		KEditorGlobal::ResourcePorter.UnInitEntity(editorEntity->soul, editorEntity->createInfo.allocatedName);
 		editorEntity->createInfo.allocatedName.clear();
@@ -140,6 +150,12 @@ bool KEEntityManipulator::Join(IKEntityPtr entity, const std::string& path)
 		editorEntity->createInfo.allocatedName = entity->GetName();
 		IKTransformComponent* transformComponent = nullptr;
 		if (entity->GetComponent(CT_TRANSFORM, &transformComponent)) editorEntity->createInfo.isStatic = transformComponent->IsStatic();
+		IKLightComponent* lightComponent = nullptr;
+		if (entity->GetComponent(CT_LIGHT, &lightComponent) && lightComponent)
+		{
+			editorEntity->createInfo.hasLight = true;
+			editorEntity->createInfo.lightDesc = lightComponent->GetDesc_GameThread();
+		}
 
 		glm::mat4 transform = glm::mat4(1.0f);
 		ASSERT_RESULT(entity->GetTransform(transform));
@@ -203,29 +219,35 @@ bool KEEntityManipulator::Load(const char* filename)
 		auto entities = m_Scene->GetEntities();
 		for (IKEntityPtr entity : entities)
 		{
+			std::string path;
 			IKRenderComponent* renderComponent = nullptr;
-			if (entity->GetComponent(CT_RENDER, &renderComponent))
+			if (entity->GetComponent(CT_RENDER, &renderComponent) && renderComponent)
 			{
-				std::string path;
-				if (renderComponent->GetPath(path))
-				{
-					KEEntityPtr editorEntity = KEEntityPtr(KNEW KEEntity());
-					editorEntity->soul = entity;
-
-					editorEntity->createInfo.path = path;
-					editorEntity->createInfo.name = entity->GetName();
-					IKTransformComponent* transformComponent = nullptr;
-					if (entity->GetComponent(CT_TRANSFORM, &transformComponent)) editorEntity->createInfo.isStatic = transformComponent->IsStatic();
-
-					glm::mat4 transform = glm::mat4(1.0f);
-					ASSERT_RESULT(entity->GetTransform(transform));
-					editorEntity->createInfo.transform = transform;
-
-					WatchEntity(editorEntity);
-
-					command->Cast<KEEntitySceneJoinCommand>()->Append(editorEntity);
-				}
+				renderComponent->GetPath(path);
 			}
+
+			KEEntityPtr editorEntity = KEEntityPtr(KNEW KEEntity());
+			editorEntity->soul = entity;
+
+			editorEntity->createInfo.path = path;
+			editorEntity->createInfo.name = entity->GetName();
+			editorEntity->createInfo.allocatedName = entity->GetName();
+			IKTransformComponent* transformComponent = nullptr;
+			if (entity->GetComponent(CT_TRANSFORM, &transformComponent)) editorEntity->createInfo.isStatic = transformComponent->IsStatic();
+			IKLightComponent* lightComponent = nullptr;
+			if (entity->GetComponent(CT_LIGHT, &lightComponent) && lightComponent)
+			{
+				editorEntity->createInfo.hasLight = true;
+				editorEntity->createInfo.lightDesc = lightComponent->GetDesc_GameThread();
+			}
+
+			glm::mat4 transform = glm::mat4(1.0f);
+			ASSERT_RESULT(entity->GetTransform(transform));
+			editorEntity->createInfo.transform = transform;
+
+			WatchEntity(editorEntity);
+
+			command->Cast<KEEntitySceneJoinCommand>()->Append(editorEntity);
 		}
 		KEditorGlobal::CommandInvoker.Push(command);
 		return true;

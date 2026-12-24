@@ -8,6 +8,7 @@ enum ComponentType
 	CT_TRANSFORM,
 	CT_RENDER,
 	CT_DEBUG,
+	CT_LIGHT,
 
 	CT_USER,
 

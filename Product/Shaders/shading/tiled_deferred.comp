@@ -1,0 +1,688 @@
+#ifdef TILED_ENABLE_SUBGROUPS
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+#extension GL_KHR_shader_subgroup_ballot : enable
+#endif
+
+#ifndef TILED_GROUP_X
+#define TILED_GROUP_X 16
+#endif
+#ifndef TILED_GROUP_Y
+#define TILED_GROUP_Y 8
+#endif
+#define TILED_GROUP_THREADS (TILED_GROUP_X * TILED_GROUP_Y)
+
+layout(local_size_x = TILED_GROUP_X, local_size_y = TILED_GROUP_Y, local_size_z = 1) in;
+
+#include "shading/shading_public.h"
+
+layout(std140, binding = 0) uniform CameraInfo
+{
+#include "camera_fields.h"
+} camera;
+
+layout(std140, binding = 1) uniform GlobalInfo
+{
+	vec4 sunLightDirAndMaxPBRLod;
+	uvec4 miscs;
+} global;
+
+layout(std140, binding = 2) uniform TiledDeferredParams
+{
+	uvec4 params; // x = debugOption (DRD_NONE or DRD_LIGHT_HEATMAP), y = screenWidth, z = screenHeight, w = flags
+} tiledParams;
+
+layout(binding = 3) uniform sampler2D gbuffer0;
+// binding 4 reserved (gbuffer1 motion vectors not read by tiled deferred)
+layout(binding = 5) uniform sampler2D gbuffer2;
+layout(binding = 6) uniform sampler2D gbuffer3;
+layout(binding = 7) uniform sampler2D gbuffer4;
+
+layout(binding = 8) uniform sampler2D shadowMask;
+layout(binding = 9) uniform sampler2D giMask;
+layout(binding = 10) uniform sampler2D aoMask;
+layout(binding = 11) uniform sampler2D scatteringMask;
+layout(binding = 12) uniform sampler2D ssrMask;
+
+layout(binding = 13) uniform samplerCube diffuseIrradiance;
+layout(binding = 14) uniform samplerCube specularIrradiance;
+layout(binding = 15) uniform sampler2D integrateBRDF;
+
+layout(binding = 21, rgba16f) uniform writeonly image2D outSceneColor;
+#ifdef DEFERRED_WRITE_REFLECTION_HISTORY
+layout(binding = 22, rgba16f) uniform writeonly image2D outSurfaceColor;
+#endif
+
+#include "shading/gbuffer.h"
+#include "shading/lighting_evaluate.h"
+
+#define BINDING_LIGHT_DATA_SLOT        19
+#define LIGHT_ENABLE_SHADOW_ATLAS      1
+#define BINDING_SHADOW_ATLAS_DATA_SLOT 20
+#define BINDING_SHADOW_ATLAS_TEX       16
+#define LIGHT_ENABLE_LTC               1
+#define BINDING_LTC1_TEX               17
+#define BINDING_LTC2_TEX               18
+#include "shading/light_buffer.h"
+
+layout(std430, binding = 23) readonly buffer LightCullDataBuffer
+{
+	GPULightCullData lightCullData[];
+};
+
+// Compact LDS buckets (~3.0 KB -> full 12-WG/SM = 1536-thread occupancy at 16x8 on RTX 4070)
+const uint MAX_TILE_POINTS_NOSHADOW = 384u;
+const uint MAX_TILE_SPOTS_NOSHADOW  = 256u;
+const uint MAX_TILE_SHADOWED        = 32u;
+const uint MAX_TILE_AREAS           = 96u;
+
+shared uint s_MinZUint;
+shared uint s_MaxZUint;
+shared uint s_HasAnySurface;
+shared uint s_DepthMask;
+
+shared vec3 s_PlaneLeft;
+shared vec3 s_PlaneRight;
+shared vec3 s_PlaneTop;
+shared vec3 s_PlaneBottom;
+shared vec3 s_TileSphereCenter;
+shared float s_TileSphereRadius;
+
+shared uint s_PointNoShadowCount;
+shared uint s_SpotNoShadowCount;
+shared uint s_ShadowedCount;
+shared uint s_AreaCount;
+
+shared uint s_PointNoShadowIdx[MAX_TILE_POINTS_NOSHADOW];
+shared uint s_SpotNoShadowIdx[MAX_TILE_SPOTS_NOSHADOW];
+shared uint s_ShadowedIdx[MAX_TILE_SHADOWED];
+shared uint s_AreaIdx[MAX_TILE_AREAS];
+
+vec3 ScreenUVToViewRay(vec2 uv)
+{
+	vec4 clip = vec4(uv * 2.0 - 1.0, 0.5, 1.0);
+	vec4 view = camera.projInv * clip;
+	return view.xyz / view.w;
+}
+
+vec3 IntersectRayWithZPlane(vec3 dir, float zDist)
+{
+	float t = (-zDist) / min(dir.z, -1e-6);
+	return dir * t;
+}
+
+vec3 MakeInwardPlane(vec3 a, vec3 b, vec3 insideRef)
+{
+	vec3 n = normalize(cross(a, b));
+	return (dot(n, insideRef) < 0.0) ? -n : n;
+}
+
+void main()
+{
+	const uint localTid = gl_LocalInvocationIndex;
+	const uint width = tiledParams.params.y;
+	const uint height = tiledParams.params.z;
+	const uint debugOption = tiledParams.params.x;
+	const ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	const bool inBounds = (pixel.x < int(width)) && (pixel.y < int(height));
+	const vec2 invSize = vec2(1.0 / max(float(width), 1.0), 1.0 / max(float(height), 1.0));
+	const vec2 screenUV = (vec2(pixel) + vec2(0.5)) * invSize;
+
+	const uint dirCount = lightHeader.counts.x;
+	const uint localCount = lightHeader.counts.y;
+
+	// =========================================================================
+	// Phase 1: GBuffer depth load (+ 2.5D minZ/maxZ/mask/frustum only if localCount > 0)
+	// =========================================================================
+	vec3 worldPos = vec3(0.0);
+	vec3 worldNormal = vec3(0.0);
+	float viewZ = 1.0;
+	bool hasSurface = false;
+
+	if (inBounds)
+	{
+		vec4 gb0 = texelFetch(gbuffer0, pixel, 0);
+		float linearDepth = DecodeDepth(gb0);
+		worldNormal = DecodeNormal(gb0);
+		hasSurface = (linearDepth < 0.9999) && (dot(worldNormal, worldNormal) > 1e-6);
+		if (hasSurface)
+		{
+			worldPos = DecodePosition(gb0, screenUV);
+			if (localCount > 0u)
+			{
+				viewZ = max(-(camera.view * vec4(worldPos, 1.0)).z, 1e-4);
+			}
+		}
+	}
+
+	uint numPtNoSh = 0u;
+	uint numSpNoSh = 0u;
+	uint numSh     = 0u;
+	uint numAreas  = 0u;
+
+	if (localCount > 0u)
+	{
+		if (localTid == 0u)
+		{
+			s_MinZUint = 0x7F7FFFFFu;
+			s_MaxZUint = 0u;
+			s_HasAnySurface = 0u;
+			s_DepthMask = 0u;
+			s_PointNoShadowCount = 0u;
+			s_SpotNoShadowCount = 0u;
+			s_ShadowedCount = 0u;
+			s_AreaCount = 0u;
+		}
+		memoryBarrierShared();
+		barrier();
+
+		uint laneMinZ = hasSurface ? floatBitsToUint(viewZ) : 0x7F7FFFFFu;
+		uint laneMaxZ = hasSurface ? floatBitsToUint(viewZ) : 0u;
+		uint laneSurf = hasSurface ? 1u : 0u;
+
+#ifdef TILED_ENABLE_SUBGROUPS
+		uint sgMinZ = subgroupMin(laneMinZ);
+		uint sgMaxZ = subgroupMax(laneMaxZ);
+		uint sgSurf = subgroupOr(laneSurf);
+		if (subgroupElect() && sgSurf != 0u)
+		{
+			atomicMin(s_MinZUint, sgMinZ);
+			atomicMax(s_MaxZUint, sgMaxZ);
+			atomicOr(s_HasAnySurface, 1u);
+		}
+#else
+		if (laneSurf != 0u)
+		{
+			atomicMin(s_MinZUint, laneMinZ);
+			atomicMax(s_MaxZUint, laneMaxZ);
+			atomicOr(s_HasAnySurface, 1u);
+		}
+#endif
+		memoryBarrierShared();
+		barrier();
+
+		if (s_HasAnySurface == 0u)
+		{
+			if (inBounds)
+			{
+				vec4 outColor;
+				if (debugOption == DRD_LIGHT_HEATMAP)
+				{
+					bool isBorder = (gl_LocalInvocationID.x == 0u || gl_LocalInvocationID.y == 0u);
+					outColor = vec4(isBorder ? vec3(0.05, 0.05, 0.09) : vec3(0.015, 0.015, 0.03), 1.0);
+				}
+				else
+				{
+					outColor = vec4(textureLod(scatteringMask, screenUV, 0.0).rgb, 1.0);
+				}
+				imageStore(outSceneColor, pixel, outColor);
+#ifdef DEFERRED_WRITE_REFLECTION_HISTORY
+				imageStore(outSurfaceColor, pixel, vec4(0.0));
+#endif
+			}
+			return;
+		}
+
+		const float minZ = uintBitsToFloat(s_MinZUint);
+		const float maxZ = uintBitsToFloat(s_MaxZUint);
+		const float zSpan = maxZ - minZ;
+		const float invZSpan = (zSpan > 1e-4) ? (32.0 / zSpan) : 0.0;
+
+		uint laneDepthBit = 0u;
+		if (hasSurface)
+		{
+			uint slice = (zSpan > 1e-4) ? uint(clamp((viewZ - minZ) * invZSpan, 0.0, 31.0)) : 0u;
+			laneDepthBit = 1u << slice;
+		}
+#ifdef TILED_ENABLE_SUBGROUPS
+		uint sgDepthMask = subgroupOr(laneDepthBit);
+		if (subgroupElect() && sgDepthMask != 0u)
+		{
+			atomicOr(s_DepthMask, sgDepthMask);
+		}
+#else
+		if (laneDepthBit != 0u)
+		{
+			atomicOr(s_DepthMask, laneDepthBit);
+		}
+#endif
+
+		if (localTid == 0u)
+		{
+			vec2 uvMin = vec2(gl_WorkGroupID.xy * uvec2(TILED_GROUP_X, TILED_GROUP_Y)) * invSize;
+			vec2 uvMax = min(vec2((gl_WorkGroupID.xy + uvec2(1u)) * uvec2(TILED_GROUP_X, TILED_GROUP_Y)) * invSize, vec2(1.0));
+			vec2 uvMid = 0.5 * (uvMin + uvMax);
+
+			vec3 ray00 = ScreenUVToViewRay(vec2(uvMin.x, uvMin.y));
+			vec3 ray10 = ScreenUVToViewRay(vec2(uvMax.x, uvMin.y));
+			vec3 ray01 = ScreenUVToViewRay(vec2(uvMin.x, uvMax.y));
+			vec3 ray11 = ScreenUVToViewRay(vec2(uvMax.x, uvMax.y));
+			vec3 rayMid = ScreenUVToViewRay(uvMid);
+
+			s_PlaneLeft   = MakeInwardPlane(ray00, ray01, rayMid);
+			s_PlaneRight  = MakeInwardPlane(ray11, ray10, rayMid);
+			s_PlaneTop    = MakeInwardPlane(ray10, ray00, rayMid);
+			s_PlaneBottom = MakeInwardPlane(ray01, ray11, rayMid);
+
+			vec3 p0 = IntersectRayWithZPlane(ray00, minZ);
+			vec3 p1 = IntersectRayWithZPlane(ray10, minZ);
+			vec3 p2 = IntersectRayWithZPlane(ray01, minZ);
+			vec3 p3 = IntersectRayWithZPlane(ray11, minZ);
+			vec3 p4 = IntersectRayWithZPlane(ray00, maxZ);
+			vec3 p5 = IntersectRayWithZPlane(ray10, maxZ);
+			vec3 p6 = IntersectRayWithZPlane(ray01, maxZ);
+			vec3 p7 = IntersectRayWithZPlane(ray11, maxZ);
+
+			vec3 tileCenter = IntersectRayWithZPlane(rayMid, 0.5 * (minZ + maxZ));
+			float rSq = 0.0;
+			rSq = max(rSq, dot(p0 - tileCenter, p0 - tileCenter));
+			rSq = max(rSq, dot(p1 - tileCenter, p1 - tileCenter));
+			rSq = max(rSq, dot(p2 - tileCenter, p2 - tileCenter));
+			rSq = max(rSq, dot(p3 - tileCenter, p3 - tileCenter));
+			rSq = max(rSq, dot(p4 - tileCenter, p4 - tileCenter));
+			rSq = max(rSq, dot(p5 - tileCenter, p5 - tileCenter));
+			rSq = max(rSq, dot(p6 - tileCenter, p6 - tileCenter));
+			rSq = max(rSq, dot(p7 - tileCenter, p7 - tileCenter));
+
+			s_TileSphereCenter = tileCenter;
+			s_TileSphereRadius = sqrt(rSq) + 0.02;
+		}
+		memoryBarrierShared();
+		barrier();
+
+		// =====================================================================
+		// Phase 2: Cooperative 2.5D culling on compact 32B view-space LightCullData
+		// =====================================================================
+		const uint tileDepthMask = s_DepthMask;
+		const vec3 pLeft = s_PlaneLeft;
+		const vec3 pRight = s_PlaneRight;
+		const vec3 pTop = s_PlaneTop;
+		const vec3 pBottom = s_PlaneBottom;
+		const vec3 tileSphereC = s_TileSphereCenter;
+		const float tileSphereR = s_TileSphereRadius;
+
+		// Subgroup-uniform loop trip count ensures all lanes in each subgroup remain converged for ballot/elect/broadcast.
+		const uint groupStride = uint(TILED_GROUP_THREADS);
+		const uint alignedCount = ((localCount + groupStride - 1u) / groupStride) * groupStride;
+
+		for (uint base = 0u; base < alignedCount; base += groupStride)
+		{
+			uint i = base + localTid;
+			bool visible = false;
+			uint lightType = 0u;
+			bool hasShadow = false;
+
+			if (i < localCount)
+			{
+				GPULightCullData cd = lightCullData[i];
+				vec3 viewCenter = cd.viewSphere.xyz;
+				float boundRadius = cd.viewSphere.w;
+				uint meta = floatBitsToUint(cd.viewDirAndMeta.w);
+				lightType = meta & 0xFFu;
+				hasShadow = ((meta >> 8u) & 1u) != 0u;
+				bool twoSided = ((meta >> 9u) & 1u) != 0u;
+
+				if (boundRadius > 0.0)
+				{
+					float negCenterZ = -viewCenter.z;
+					float lightMinZ = negCenterZ - boundRadius;
+					float lightMaxZ = negCenterZ + boundRadius;
+
+					if (lightMaxZ >= minZ && lightMinZ <= maxZ)
+					{
+						bool depthMaskHit = true;
+						if (zSpan > 1e-4)
+						{
+							uint bMax = uint(clamp((lightMaxZ - minZ) * invZSpan, 0.0, 31.0));
+							uint bMin = min(uint(max((lightMinZ - minZ) * invZSpan, 0.0)), bMax);
+							uint lightMask = (~0u >> (31u - (bMax - bMin))) << bMin;
+							depthMaskHit = (lightMask & tileDepthMask) != 0u;
+						}
+
+						if (depthMaskHit &&
+							dot(pLeft, viewCenter)   >= -boundRadius &&
+							dot(pRight, viewCenter)  >= -boundRadius &&
+							dot(pTop, viewCenter)    >= -boundRadius &&
+							dot(pBottom, viewCenter) >= -boundRadius)
+						{
+							visible = true;
+
+							if (lightType == LIGHT_TYPE_SPOT)
+							{
+								float cosOuterExact = float(meta >> 16u) * (1.0 / 65535.0);
+								vec3 fwd = cd.viewDirAndMeta.xyz;
+								float apexOffset = boundRadius;
+								if (cosOuterExact < 0.70710678)
+								{
+									float sinOuterExact = sqrt(max(1.0 - cosOuterExact * cosOuterExact, 0.0));
+									apexOffset = boundRadius * cosOuterExact / max(sinOuterExact, 1e-4);
+								}
+								vec3 apex = viewCenter - fwd * apexOffset;
+
+								float cosTest = max(cosOuterExact - 0.002, 0.0);
+								float sinTest = sqrt(max(1.0 - cosTest * cosTest, 0.0));
+								vec3 v = tileSphereC - apex;
+								float vLenSq = dot(v, v);
+								float v1Len = dot(v, fwd);
+								float distClosest = cosTest * sqrt(max(vLenSq - v1Len * v1Len, 0.0)) - v1Len * sinTest;
+								if (distClosest > tileSphereR || v1Len < -tileSphereR)
+								{
+									visible = false;
+								}
+							}
+							else if (lightType == LIGHT_TYPE_RECT_AREA && !twoSided)
+							{
+								if (dot(tileSphereC - viewCenter, cd.viewDirAndMeta.xyz) < -tileSphereR)
+								{
+									visible = false;
+								}
+							}
+						}
+					}
+				}
+			}
+
+#ifdef TILED_ENABLE_SUBGROUPS
+			// Fast subgroup-level early skip when all lanes in the subgroup culled their lights
+			if (any(notEqual(subgroupBallot(visible), uvec4(0u))))
+			{
+				bool isPtNoSh = visible && (lightType == LIGHT_TYPE_POINT) && !hasShadow;
+				bool isSpNoSh = visible && (lightType == LIGHT_TYPE_SPOT)  && !hasShadow;
+				bool isSh     = visible && hasShadow && (lightType == LIGHT_TYPE_POINT || lightType == LIGHT_TYPE_SPOT);
+				bool isArea   = visible && (lightType == LIGHT_TYPE_RECT_AREA);
+				uint lightIdx = dirCount + i;
+
+#define TILED_COMPACT_BUCKET(condExpr, countVar, arrayVar, maxCap)             \
+				{                                                              \
+					uvec4 _b = subgroupBallot(condExpr);                       \
+					uint _c = subgroupBallotBitCount(_b);                      \
+					if (_c > 0u)                                               \
+					{                                                          \
+						uint _base = 0u;                                       \
+						if (subgroupElect()) _base = atomicAdd(countVar, _c);  \
+						_base = subgroupBroadcastFirst(_base);                 \
+						if (condExpr)                                          \
+						{                                                      \
+							uint _slot = _base + subgroupBallotExclusiveBitCount(_b); \
+							if (_slot < (maxCap)) arrayVar[_slot] = lightIdx;  \
+						}                                                      \
+					}                                                          \
+				}
+
+				TILED_COMPACT_BUCKET(isPtNoSh, s_PointNoShadowCount, s_PointNoShadowIdx, MAX_TILE_POINTS_NOSHADOW)
+				TILED_COMPACT_BUCKET(isSpNoSh, s_SpotNoShadowCount,  s_SpotNoShadowIdx,  MAX_TILE_SPOTS_NOSHADOW)
+				TILED_COMPACT_BUCKET(isSh,     s_ShadowedCount,      s_ShadowedIdx,      MAX_TILE_SHADOWED)
+				TILED_COMPACT_BUCKET(isArea,   s_AreaCount,          s_AreaIdx,          MAX_TILE_AREAS)
+#undef TILED_COMPACT_BUCKET
+			}
+#else
+			if (visible)
+			{
+				uint lightIdx = dirCount + i;
+				if (lightType == LIGHT_TYPE_RECT_AREA)
+				{
+					uint slot = atomicAdd(s_AreaCount, 1u);
+					if (slot < MAX_TILE_AREAS) s_AreaIdx[slot] = lightIdx;
+				}
+				else if (hasShadow && (lightType == LIGHT_TYPE_POINT || lightType == LIGHT_TYPE_SPOT))
+				{
+					uint slot = atomicAdd(s_ShadowedCount, 1u);
+					if (slot < MAX_TILE_SHADOWED) s_ShadowedIdx[slot] = lightIdx;
+				}
+				else if (lightType == LIGHT_TYPE_POINT)
+				{
+					uint slot = atomicAdd(s_PointNoShadowCount, 1u);
+					if (slot < MAX_TILE_POINTS_NOSHADOW) s_PointNoShadowIdx[slot] = lightIdx;
+				}
+				else if (lightType == LIGHT_TYPE_SPOT)
+				{
+					uint slot = atomicAdd(s_SpotNoShadowCount, 1u);
+					if (slot < MAX_TILE_SPOTS_NOSHADOW) s_SpotNoShadowIdx[slot] = lightIdx;
+				}
+			}
+#endif
+		}
+		memoryBarrierShared();
+		barrier();
+
+		numPtNoSh = min(s_PointNoShadowCount, MAX_TILE_POINTS_NOSHADOW);
+		numSpNoSh = min(s_SpotNoShadowCount,  MAX_TILE_SPOTS_NOSHADOW);
+		numSh     = min(s_ShadowedCount,      MAX_TILE_SHADOWED);
+		numAreas  = min(s_AreaCount,          MAX_TILE_AREAS);
+	}
+
+	if (!inBounds)
+	{
+		return;
+	}
+
+	if (debugOption == DRD_LIGHT_HEATMAP)
+	{
+		bool isBorder = (gl_LocalInvocationID.x == 0u || gl_LocalInvocationID.y == 0u);
+		uint totalLights = numPtNoSh + numSpNoSh + numSh + numAreas;
+		vec3 heat = hasSurface
+			? (EvaluateLightHeatmapColor(totalLights) * (isBorder ? 0.65 : 1.0))
+			: (isBorder ? vec3(0.05, 0.05, 0.09) : vec3(0.015, 0.015, 0.03));
+		imageStore(outSceneColor, pixel, vec4(heat, 1.0));
+#ifdef DEFERRED_WRITE_REFLECTION_HISTORY
+		imageStore(outSurfaceColor, pixel, vec4(0.0));
+#endif
+		return;
+	}
+
+	if (!hasSurface)
+	{
+		imageStore(outSceneColor, pixel, vec4(textureLod(scatteringMask, screenUV, 0.0).rgb, 1.0));
+#ifdef DEFERRED_WRITE_REFLECTION_HISTORY
+		imageStore(outSurfaceColor, pixel, vec4(0.0));
+#endif
+		return;
+	}
+
+	// =========================================================================
+	// Phase 3: Ultra-slim 1-div GGX + 0-div Atten + Z-only Hoisted LTC Shading
+	// =========================================================================
+	vec4 gb2 = texelFetch(gbuffer2, pixel, 0);
+	vec4 gb3 = texelFetch(gbuffer3, pixel, 0);
+	vec4 gb4 = texelFetch(gbuffer4, pixel, 0);
+
+	vec3 albedo = DecodeBaseColor(gb2);
+	float ao = DecodeAO(gb2) * textureLod(aoMask, screenUV, 0.0).r;
+	float metallic = DecodeMetal(gb3);
+	float roughness = DecodeRoughness(gb3);
+	vec3 emissive = DecodeEmissive(gb4);
+
+	vec3 cameraPos = (camera.viewInv * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+	vec3 N = normalize(worldNormal);
+	vec3 V = normalize(cameraPos - worldPos);
+	vec3 R = reflect(-V, N);
+	float NdotV = max(dot(N, V), 0.0);
+
+	SurfacePBRPrecomp pre = BuildSurfacePBRPrecomp(albedo, metallic, roughness, NdotV);
+
+	// IBL + GI + Emissive
+	float MAX_REFLECTION_LOD = global.sunLightDirAndMaxPBRLod.w;
+	vec3 irradiance = TextureCubeFixedLod(diffuseIrradiance, CUBEMAP_UVW(N), 0.0).rgb;
+	vec3 prefilteredColor = textureLod(specularIrradiance, CUBEMAP_UVW(R), roughness * MAX_REFLECTION_LOD).rgb;
+	vec4 ssr = textureLod(ssrMask, screenUV, 0.0);
+	prefilteredColor = mix(prefilteredColor, ssr.rgb, ssr.a);
+	vec2 envBRDF = textureLod(integrateBRDF, vec2(NdotV, roughness), 0.0).rg;
+
+	vec3 F_ibl = FresnelSchlickRoughness(NdotV, pre.F0, roughness);
+	vec3 kD_ibl = (vec3(1.0) - F_ibl) * (1.0 - metallic);
+	vec3 ambientAO = (IBL_FACTOR * kD_ibl * (irradiance * albedo) + prefilteredColor * (F_ibl * envBRDF.x + envBRDF.y)) * ao;
+	vec3 indirectAO = textureLod(giMask, screenUV, 0.0).rgb * (1.0 - metallic) * ao;
+
+	vec3 directLo = vec3(0.0);
+
+	// Directional lights
+	if (dirCount > 0u)
+	{
+		float shadow = textureLod(shadowMask, screenUV, 0.0).r;
+		for (uint di = 0u; di < dirCount; ++di)
+		{
+			vec4 dirType = gpuLights[di].directionAndType;
+			vec3 Ldir = -dirType.xyz;
+			float NdotL = dot(N, Ldir);
+			if (NdotL > 0.0)
+			{
+				uint fl = (floatBitsToUint(dirType.w) >> 8u) & 0xFFu;
+				float vis = ((fl & LIGHT_FLAG_PRIMARY_SUN) != 0u && (fl & LIGHT_FLAG_CAST_SHADOW) != 0u) ? shadow : 1.0;
+				directLo += EvaluateDirectLightFast(pre, N, V, Ldir, NdotL, gpuLights[di].colorAndVolumetric.rgb * vis);
+			}
+		}
+	}
+
+	// 1) Unshadowed Point Lights (loads ONLY 32B/light: posRange + color + invRangeSq, 0-div atten, 1-div GGX!)
+	for (uint pi = 0u; pi < numPtNoSh; ++pi)
+	{
+		uint idx = s_PointNoShadowIdx[pi];
+		vec4 posRange = gpuLights[idx].positionAndRange;
+		vec3 toLight = posRange.xyz - worldPos;
+		float distSq = dot(toLight, toLight);
+		if (distSq < posRange.w * posRange.w && distSq >= 1e-8)
+		{
+			float invDist = inversesqrt(distSq);
+			vec3 Ldir = toLight * invDist;
+			float NdotL = dot(N, Ldir);
+			if (NdotL > 0.0)
+			{
+				float invRangeSq = gpuLights[idx].shapeParams.y;
+				float atten = ComputeSmoothDistanceAttenFast(distSq, invDist, invRangeSq);
+				directLo += EvaluateDirectLightFast(pre, N, V, Ldir, NdotL, gpuLights[idx].colorAndVolumetric.rgb * atten);
+			}
+		}
+	}
+
+	// 2) Unshadowed Spot Lights (skips normalize() on pre-normalized forward dir, 0-div atten, 1-div GGX!)
+	for (uint si = 0u; si < numSpNoSh; ++si)
+	{
+		uint idx = s_SpotNoShadowIdx[si];
+		vec4 posRange = gpuLights[idx].positionAndRange;
+		vec3 toLight = posRange.xyz - worldPos;
+		float distSq = dot(toLight, toLight);
+		if (distSq < posRange.w * posRange.w && distSq >= 1e-8)
+		{
+			float invDist = inversesqrt(distSq);
+			vec3 Ldir = toLight * invDist;
+			float NdotL = dot(N, Ldir);
+			if (NdotL > 0.0)
+			{
+				vec3 fwd = gpuLights[idx].directionAndType.xyz;
+				vec3 sp = gpuLights[idx].shapeParams.xyz;
+				float spotAtten = ComputeSpotAttenuation(Ldir, fwd, sp.x, sp.y);
+				if (spotAtten > 0.0)
+				{
+					float atten = ComputeSmoothDistanceAttenFast(distSq, invDist, sp.z) * spotAtten;
+					directLo += EvaluateDirectLightFast(pre, N, V, Ldir, NdotL, gpuLights[idx].colorAndVolumetric.rgb * atten);
+				}
+			}
+		}
+	}
+
+	// 3) Shadowed Point & Spot Lights
+	if (numSh > 0u)
+	{
+		for (uint shi = 0u; shi < numSh; ++shi)
+		{
+			GPULight l = gpuLights[s_ShadowedIdx[shi]];
+			vec3 toLight = l.positionAndRange.xyz - worldPos;
+			float distSq = dot(toLight, toLight);
+			float range = l.positionAndRange.w;
+			if (distSq < range * range && distSq >= 1e-8)
+			{
+				float invDist = inversesqrt(distSq);
+				vec3 Ldir = toLight * invDist;
+				float NdotL = dot(N, Ldir);
+				if (NdotL > 0.0)
+				{
+					uint lt = GetLightType(l);
+					if (lt == LIGHT_TYPE_POINT)
+					{
+						float vis = EvaluatePointLightShadow(l, worldPos, N);
+						if (vis > 0.0)
+						{
+							float atten = ComputeSmoothDistanceAttenFast(distSq, invDist, l.shapeParams.y) * vis;
+							directLo += EvaluateDirectLightFast(pre, N, V, Ldir, NdotL, l.colorAndVolumetric.rgb * atten);
+						}
+					}
+					else
+					{
+						float spotAtten = ComputeSpotAttenuation(Ldir, l.directionAndType.xyz, l.shapeParams.x, l.shapeParams.y);
+						if (spotAtten > 0.0)
+						{
+							float vis = EvaluateSpotLightShadow(l, worldPos, N);
+							if (vis > 0.0)
+							{
+								float atten = ComputeSmoothDistanceAttenFast(distSq, invDist, l.shapeParams.z) * (spotAtten * vis);
+								directLo += EvaluateDirectLightFast(pre, N, V, Ldir, NdotL, l.colorAndVolumetric.rgb * atten);
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// 4) Rect Area Lights: HOISTED LTC LUT + tangent basis + Z-only edge integration + horizon early-out
+	if (numAreas > 0u)
+	{
+		vec2 ltcUV = vec2(clamp(roughness, 0.02, 1.0), sqrt(max(1.0 - clamp(NdotV, 0.0, 1.0), 0.0)));
+		ltcUV = ltcUV * (63.0 / 64.0) + (0.5 / 64.0);
+		vec4 t1 = textureLod(ltc1LUT, ltcUV, 0.0);
+		vec4 t2 = textureLod(ltc2LUT, ltcUV, 0.0);
+
+		mat3 Minv = mat3(
+			vec3(t1.x, 0.0, t1.z),
+			vec3(0.0, t1.w, 0.0),
+			vec3(t1.y, 0.0, 1.0)
+		);
+
+		mat3 basisT = LTC_BuildTangentBasisT(N, V);
+		mat3 xformSpec = Minv * basisT;
+
+		vec3 specBRDF = pre.F0 * t2.x + pre.oneMinusF0 * t2.y;
+		vec3 diffBRDF = pre.oneMinusF0 * (1.0 - metallic) * albedo;
+
+		for (uint ai = 0u; ai < numAreas; ++ai)
+		{
+			uint idx = s_AreaIdx[ai];
+			vec4 posRange = gpuLights[idx].positionAndRange;
+			vec3 toCenter = posRange.xyz - worldPos;
+			float range = posRange.w;
+			float distSq = dot(toCenter, toCenter);
+			if (range > 0.0 && distSq >= range * range)
+			{
+				continue;
+			}
+			// Early back-face reject BEFORE loading areaRight/areaUp from SSBO
+			vec4 dirType = gpuLights[idx].directionAndType;
+			bool behind = (dot(toCenter, dirType.xyz) > 0.0);
+			uint fl = (floatBitsToUint(dirType.w) >> 8u) & 0xFFu;
+			if (behind && ((fl & LIGHT_FLAG_TWO_SIDED) == 0u))
+			{
+				continue;
+			}
+
+			vec3 sp = gpuLights[idx].shapeParams.xyz;
+			vec3 ex = gpuLights[idx].areaRightAndShadowIdx.xyz * sp.x;
+			vec3 ey = gpuLights[idx].areaUpAndShadowBias.xyz * sp.y;
+
+			float diffForm = LTC_IntegrateAreaBasisZ(toCenter, ex, ey, basisT, behind);
+			if (diffForm <= 0.0)
+			{
+				continue;
+			}
+			float specForm = LTC_IntegrateAreaBasisZ(toCenter, ex, ey, xformSpec, behind);
+			float windowAtten = (range > 0.0) ? ComputeRangeWindowAttenuation(distSq, sp.z) : 1.0;
+			directLo += (diffBRDF * diffForm + specBRDF * specForm) * (gpuLights[idx].colorAndVolumetric.rgb * windowAtten);
+		}
+	}
+
+	vec3 final = directLo + indirectAO + emissive + ambientAO;
+#ifdef DEFERRED_WRITE_REFLECTION_HISTORY
+	imageStore(outSurfaceColor, pixel, vec4(final, 1.0));
+#endif
+	vec4 scattering = textureLod(scatteringMask, screenUV, 0.0);
+	final = final * scattering.a + scattering.rgb;
+	imageStore(outSceneColor, pixel, vec4(final, 1.0));
+}

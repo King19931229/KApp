@@ -702,9 +702,9 @@ void KGlobalSDFClipmap::AdaptBaseVoxelSizeToScene()
 	{
 		return;
 	}
-	// Scale L0 voxel size proportionally to scene extent (matching SVO_GI's 128-voxel base scale, capped at 10.0)
-	// so compact maps (e.g. CS2 Inferno ext=250 -> h0=1.95) don't suffer 5x coarse voxels & normalBias wall punch-through.
-	const float targetBase = std::max(1.5f, std::min(10.0f, maxExt / 128.0f));
+	// Scale L0 voxel size proportionally to scene extent so both meter-scale rooms (e.g. 5m -> 0.06m)
+	// and large maps (e.g. CS2 Inferno ext=250 -> 2.6, Sponza ext=3000 -> 10.0) avoid coarse voxels & wall punch-through.
+	const float targetBase = std::max(0.05f, std::min(10.0f, maxExt / 96.0f));
 	SetBaseVoxelSize(targetBase);
 }
 

@@ -28,6 +28,14 @@ layout(location = 1) out vec4 outSurfaceColor;
 #include "gbuffer.h"
 #include "lighting_evaluate.h"
 
+#define LIGHT_ENABLE_SHADOW_ATLAS 1
+#define LIGHT_ENABLE_CLUSTERED    1
+#define LIGHT_ENABLE_LTC          1
+#define BINDING_SHADOW_ATLAS_TEX  BINDING_TEXTURE13
+#define BINDING_LTC1_TEX          BINDING_TEXTURE14
+#define BINDING_LTC2_TEX          BINDING_TEXTURE15
+#include "shading/light_buffer.h"
+
 void DecodeGBuffer(in vec2 uv, out vec3 worldPos, out vec3 worldNormal, out vec2 motion, out vec3 baseColor, out vec3 emissive, out float metal, out float roughness, out float ao, out float linearDepth)
 {
 	GBufferEncodeData encode;
@@ -71,14 +79,25 @@ void main()
 
 	DecodeGBuffer(screenCoord, worldPos, worldNormal, motion, albedo, emissive, metallic, roughness, ao, linearDepth);
 
+	bool hasSurface = (linearDepth >= 0.0 && linearDepth < 0.9999 && dot(worldNormal, worldNormal) > 1e-6);
+	if (!hasSurface && debug.debugOption == DRD_NONE)
+	{
+		vec4 skyScattering = texture(scatteringMask, screenCoord);
+		outColor = vec4(skyScattering.rgb, 1.0);
+#ifdef DEFERRED_WRITE_REFLECTION_HISTORY
+		outSurfaceColor = vec4(0.0);
+#endif
+		return;
+	}
+
 	// ao combine
 	ao *= texture(aoMask, screenCoord).r;
 
 	vec4 cameraPos = camera.viewInv * vec4(0.0, 0.0, 0.0, 1.0);
 
-	vec3 N = normalize(worldNormal.xyz);
+	vec3 N = hasSurface ? normalize(worldNormal.xyz) : vec3(0.0, 1.0, 0.0);
 	vec3 V = normalize(cameraPos.xyz - worldPos.xyz);
-	vec3 R = normalize(reflect(-V, N));
+	vec3 R = reflect(-V, N);
 	vec3 L = normalize(-global.sunLightDirAndMaxPBRLod.xyz);
 
 	float NdotV = max(dot(N, V), 0.0);
@@ -88,7 +107,7 @@ void main()
 
 	// IBL
 	float MAX_REFLECTION_LOD = global.sunLightDirAndMaxPBRLod.w;
-	vec3 irradiance = TextureCubeFixed(diffuseIrradiance, CUBEMAP_UVW(N)).rgb;
+	vec3 irradiance = TextureCubeFixedLod(diffuseIrradiance, CUBEMAP_UVW(N), 0.0).rgb;
 
 	vec3 prefilteredColor = textureLod(specularIrradiance, CUBEMAP_UVW(R), roughness * MAX_REFLECTION_LOD).rgb;   
 	vec4 ssr = texture(ssrMask, screenCoord);
@@ -109,6 +128,26 @@ void main()
 	lighting.sunDirection = L;
 	lighting.sunRadiance = vec3(1.0);
 	lighting.sunVisibility = shadow;
+	uint dirCount = lightHeader.counts.x;
+	uint primarySunIndex = 0xFFFFFFFFu;
+	for (uint di = 0u; di < dirCount; ++di)
+	{
+		if ((GetLightFlags(gpuLights[di]) & LIGHT_FLAG_PRIMARY_SUN) != 0u)
+		{
+			primarySunIndex = di;
+			lighting.sunDirection = normalize(-gpuLights[di].directionAndType.xyz);
+			lighting.sunRadiance = gpuLights[di].colorAndVolumetric.rgb;
+			if ((GetLightFlags(gpuLights[di]) & LIGHT_FLAG_CAST_SHADOW) == 0u)
+			{
+				lighting.sunVisibility = 1.0;
+			}
+			break;
+		}
+	}
+	if (primarySunIndex == 0xFFFFFFFFu)
+	{
+		lighting.sunRadiance = vec3(0.0);
+	}
 	lighting.diffuseIrradiance = irradiance;
 	lighting.prefilteredRadiance = prefilteredColor;
 	lighting.integratedBRDF = envBRDF;
@@ -117,6 +156,65 @@ void main()
 	lighting.iblDiffuseFactor = IBL_FACTOR;
 
 	SurfaceLightingResult lightingResult = EvaluateSurfaceLightingDetailed(surface, V, lighting);
+
+	// Accumulate additional directional lights and all local lights (Point / Spot / Rect Area)
+	vec3 extraDirectLo = vec3(0.0);
+	vec3 extraDirectUnshadowed = vec3(0.0);
+	vec3 extraDiffuse = vec3(0.0);
+	vec3 extraSpecular = vec3(0.0);
+
+	for (uint di = 0u; di < dirCount; ++di)
+	{
+		if (di == primarySunIndex) continue;
+		vec3 uLo, diff, spec;
+		extraDirectLo += EvaluateGPULight(surface, worldPos, N, V, gpuLights[di], 1.0, uLo, diff, spec);
+		extraDirectUnshadowed += uLo;
+		extraDiffuse += diff;
+		extraSpecular += spec;
+	}
+
+	uint localCount = lightHeader.counts.y;
+	uint activeLightCount = 0u;
+	if (hasSurface && localCount > 0u)
+	{
+		bool useClustered = (lightHeader.counts.w & LIGHT_HEADER_CLUSTERED) != 0u;
+		if (useClustered)
+		{
+			float viewDepth = max(-(camera.view * vec4(worldPos, 1.0)).z, lightHeader.clusterZParams.z);
+			uint clusterIdx = ComputeClusterIndex(screenCoord, viewDepth);
+			uvec2 gridEntry = clusterLightGrid[clusterIdx];
+			activeLightCount = gridEntry.y;
+			for (uint ci = 0u; ci < gridEntry.y; ++ci)
+			{
+				uint lightIdx = clusterLightIndices[gridEntry.x + ci];
+				GPULight l = gpuLights[lightIdx];
+				vec3 uLo, diff, spec;
+				extraDirectLo += EvaluateGPULightWithLocalShadow(surface, worldPos, N, V, l, uLo, diff, spec);
+				extraDirectUnshadowed += uLo;
+				extraDiffuse += diff;
+				extraSpecular += spec;
+			}
+		}
+		else
+		{
+			activeLightCount = localCount;
+			for (uint li = 0u; li < localCount; ++li)
+			{
+				GPULight l = gpuLights[dirCount + li];
+				vec3 uLo, diff, spec;
+				extraDirectLo += EvaluateGPULightWithLocalShadow(surface, worldPos, N, V, l, uLo, diff, spec);
+				extraDirectUnshadowed += uLo;
+				extraDiffuse += diff;
+				extraSpecular += spec;
+			}
+		}
+	}
+
+	lightingResult.direct.diffuse += extraDiffuse;
+	lightingResult.direct.specular += extraSpecular;
+	lightingResult.direct.unshadowedLo += extraDirectUnshadowed;
+	lightingResult.direct.shadowedLo += extraDirectLo;
+	lightingResult.totalRadiance += extraDirectLo;
 
 	float NdotL = lightingResult.direct.NdotL;
 	float VdotH = lightingResult.direct.VdotH;
@@ -137,7 +235,6 @@ void main()
 	vec3 final = lightingResult.totalRadiance;
 
 #ifdef DEFERRED_WRITE_REFLECTION_HISTORY
-	bool hasSurface = linearDepth < 0.9999 && dot(worldNormal, worldNormal) > 1e-6;
 	outSurfaceColor = hasSurface ? vec4(final, 1.0) : vec4(0.0);
 #endif
 
@@ -223,5 +320,12 @@ void main()
 		case DRD_MOTION:
 			outColor = vec4(motion * 100.0, 0, 0);
 			break;
+		case DRD_LIGHT_HEATMAP:
+		{
+			outColor = hasSurface
+				? vec4(EvaluateLightHeatmapColor(activeLightCount), 1.0)
+				: vec4(0.02, 0.02, 0.04, 1.0);
+			break;
+		}
 	}
 }

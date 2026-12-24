@@ -29,6 +29,8 @@
 #define STACK_SIZE 23
 #define EPS 3.552713678800501e-15
 
+#include "voxel/voxel_hdr.h"
+
 bool GetOctreeIndex(in uvec3 level_pos, in uint level_dim, out uint idx)
 {
 	uint cur = 0u;
@@ -91,7 +93,8 @@ bool StoreOctreeRadiance(in uint level_dim, ivec3 store_pos, in vec4 data)
 	uint idx = 0;
 	if (InsideBound(level_dim, store_pos) && GetOctreeDataIndex(uvec3(store_pos), level_dim, idx))
 	{
-		uint encoded = packUnorm4x8(data);
+		vec4 encodedData = vec4(EncodeVoxelEmissiveHDR(data.rgb), clamp(data.a, 0.0, 1.0));
+		uint encoded = packUnorm4x8(encodedData);
 		uOctreeData[idx][OCTREE_RADIANCE_INDEX] = encoded;
 		return true;
 	}
@@ -344,6 +347,7 @@ vec4 SampleOctreeSingleData(in uint level_dim, in vec3 uvw, in uint data_index)
 				}
 				else
 				{
+					unpacked.xyz = DecodeVoxelEmissiveHDR(unpacked.xyz);
 					vec4 col_unpacked = unpackUnorm4x8(uOctreeData[idx][OCTREE_COLOR_INDEX]);
 					count = col_unpacked.w > 0 ? 1 : 0;
 				}
@@ -601,8 +605,8 @@ bool RayMarchLeaf(vec3 o, vec3 d, out float o_t, out vec3 o_color, out vec3 o_no
 	vec3 radiance = vec3(0);
 #else
 	vec3 norm = 2.0 * unpackUnorm4x8(uOctreeData[data_idx][OCTREE_NORMAL_INDEX]).xyz - vec3(1.0);
-	vec3 emissive = unpackUnorm4x8(uOctreeData[data_idx][OCTREE_EMISSIVE_INDEX]).xyz;
-	vec3 radiance = unpackUnorm4x8(uOctreeData[data_idx][OCTREE_RADIANCE_INDEX]).xyz;
+	vec3 emissive = DecodeVoxelEmissiveHDR(unpackUnorm4x8(uOctreeData[data_idx][OCTREE_EMISSIVE_INDEX]).xyz);
+	vec3 radiance = DecodeVoxelEmissiveHDR(unpackUnorm4x8(uOctreeData[data_idx][OCTREE_RADIANCE_INDEX]).xyz);
 #endif
 	vec3 color = unpackUnorm4x8(uOctreeData[data_idx][OCTREE_COLOR_INDEX]).xyz;
 

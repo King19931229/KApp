@@ -95,7 +95,7 @@ static_assert(CBT_END + 1 == SBT_POINT_NORMAL_UV, "Code miss match");
 enum
 {
 	SBT_BEGIN = SBT_POINT_NORMAL_UV,
-	SBT_END = SBT_DRAWING_GROUP,
+	SBT_END = SBT_CLUSTER_LIGHT_INDICES,
 	SBT_COUNT = SBT_END - SBT_BEGIN + 1
 };
 static_assert(SBT_END + 1 == SHADER_BINDING_TEXTURE0, "Code miss match");

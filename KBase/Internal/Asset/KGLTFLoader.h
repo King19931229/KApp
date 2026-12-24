@@ -174,6 +174,7 @@ protected:
 	std::vector<NodePtr> m_Nodes;
 	// All nodes
 	std::vector<NodePtr> m_LinearNodes;
+	std::vector<KMeshRawData::Light> m_ImportedLights;
 
 	struct Dimensions
 	{
@@ -216,6 +217,7 @@ public:
 	~KGLTFLoader();
 
 	virtual bool Import(const char* pszFile, const KAssetImportOption& importOption, KMeshRawData& result);
+	virtual bool LoadLights(const char* pszFile, std::vector<KMeshRawData::Light>& outLights) override;
 
 	static bool Init();
 	static bool UnInit();

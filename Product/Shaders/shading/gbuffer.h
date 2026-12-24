@@ -5,7 +5,7 @@
 #define GBUFFER_IMAGE1_FORMAT rgba16f
 #define GBUFFER_IMAGE2_FORMAT rgba8
 #define GBUFFER_IMAGE3_FORMAT rg8
-#define GBUFFER_IMAGE4_FORMAT rgba8
+#define GBUFFER_IMAGE4_FORMAT rgba16f
 #define AO_IMAGE_FORMAT r8
 
 #include "numerical.h"
@@ -32,7 +32,7 @@ vec3 DecodePosition(vec4 gbuffer0Data, vec2 screenUV)
 {
 	float depth = LinearDepthToNonLinearDepth(camera.proj, gbuffer0Data.w);
 	vec3 ndc = vec3(2.0 * screenUV - vec2(1.0), depth);
-	vec4 worldPosH = camera.viewInv * camera.projInv * vec4(ndc, 1.0);
+	vec4 worldPosH = camera.viewInv * (camera.projInv * vec4(ndc, 1.0));
 	return worldPosH.xyz / worldPosH.w;
 }
 
@@ -105,14 +105,14 @@ GBufferEncodeData EncodeGBuffer(mat4 view, mat4 proj, vec3 pos, vec3 normal, vec
 
 	GBufferEncodeData data;
 
-	data.gbuffer0.xyz = normalize(normal);
+	float nLenSq = dot(normal, normal);
+	data.gbuffer0.xyz = (nLenSq > 1e-12) ? (normal * inversesqrt(nLenSq)) : vec3(0.0, 1.0, 0.0);
 	data.gbuffer0.w = depth;
-	data.gbuffer1.xy = vec2(motion.x, motion.y);
-	data.gbuffer2.xyz = baseColor;
-	data.gbuffer2.w = ao;
-	data.gbuffer3.x = metal;
-	data.gbuffer3.y = roughness;
-	data.gbuffer4.xyz = emissive;
+	data.gbuffer1 = vec4(motion.x, motion.y, 0.0, 0.0);
+	data.gbuffer2 = vec4(baseColor, ao);
+	data.gbuffer3 = vec4(metal, roughness, 0.0, 0.0);
+	data.gbuffer4 = vec4(emissive, 0.0);
+	data.uv = vec2(0.0);
 
 	return data;
 }

@@ -23,8 +23,11 @@ void KVirtualGeometryScene::OnSceneChanged(EntitySceneOp op, IKEntity* entity)
 	{
 		KRenderComponent* renderComponent = nullptr;
 		KTransformComponent* transformComponent = nullptr;
-		ASSERT_RESULT(entity->GetComponent(CT_RENDER, &renderComponent));
-		ASSERT_RESULT(entity->GetComponent(CT_TRANSFORM, &transformComponent));
+		if (!entity || !entity->GetComponent(CT_RENDER, &renderComponent) || !renderComponent ||
+			!entity->GetComponent(CT_TRANSFORM, &transformComponent) || !transformComponent)
+		{
+			return;
+		}
 		const glm::mat4& transform = transformComponent->GetFinal_RenderThread();
 		if (renderComponent->IsVirtualGeometry())
 		{
@@ -36,7 +39,7 @@ void KVirtualGeometryScene::OnSceneChanged(EntitySceneOp op, IKEntity* entity)
 	if (op == ESO_REMOVE)
 	{
 		IKRenderComponent* renderComponent = nullptr;
-		if (entity->GetComponent(CT_RENDER, &renderComponent))
+		if (entity && entity->GetComponent(CT_RENDER, &renderComponent))
 		{
 			renderComponent->UnRegisterCallback(&m_OnRenderComponentChangedFunc);
 		}
@@ -45,7 +48,10 @@ void KVirtualGeometryScene::OnSceneChanged(EntitySceneOp op, IKEntity* entity)
 	else if (op == ESO_TRANSFORM)
 	{
 		KTransformComponent* transformComponent = nullptr;
-		ASSERT_RESULT(entity->GetComponent(CT_TRANSFORM, &transformComponent));
+		if (!entity || !entity->HasComponent(CT_RENDER) || !entity->GetComponent(CT_TRANSFORM, &transformComponent) || !transformComponent)
+		{
+			return;
+		}
 		const glm::mat4& transform = transformComponent->GetFinal_RenderThread();
 		TransformInstance(entity, transform);
 	}

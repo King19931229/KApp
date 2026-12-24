@@ -213,6 +213,7 @@ bool KRenderCore::InitController()
 			{
 				FLUSH_INFLIGHT_RENDER_JOB();
 				KRenderGlobal::PipelineManager.Reload();
+				KRenderGlobal::LightManager.Reload();
 				KRenderGlobal::CascadedShadowMap.InvalidateStatic();
 				KRenderGlobal::TemporalAntiAliasing.Reload();
 				KRenderGlobal::HDRPostProcess.OnShadersReloaded();
@@ -360,7 +361,7 @@ bool KRenderCore::Init(IKRenderDevicePtr& device, IKRenderWindowPtr& window, KRe
 			m_MainWindowRenderCB = [this](IKRenderer* dispatcher, uint32_t chainImageIndex)
 			{
 				dispatcher->SetSceneCamera(&KRenderGlobal::Scene, &m_Camera);
-				dispatcher->SetCameraCubeDisplay(true);
+				dispatcher->SetCameraCubeDisplay(KRenderGlobal::InEditor || !GRenderImGui.IsPanelOpen());
 			};
 
 			KECSGlobal::Init();
@@ -477,6 +478,7 @@ void KRenderCore::Update()
 
 	bool enableCameraControl = KRenderGlobal::InEditor ? m_EditorViewport.focused : !GRenderImGui.WantCaptureInput();
 	m_CameraMoveController.SetEnable(enableCameraControl);
+	m_GizmoContoller.SetEnable(enableCameraControl);
 }
 
 void KRenderCore::Render()

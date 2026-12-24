@@ -22,6 +22,7 @@
     <ClInclude Include="Interface\Component\IKComponentBase.h" />
     <ClInclude Include="Interface\Component\IKComponentManager.h" />
     <ClInclude Include="Interface\Component\IKDebugComponent.h" />
+    <ClInclude Include="Interface\Component\IKLightComponent.h" />
     <ClInclude Include="Interface\Component\IKRenderComponent.h" />
     <ClInclude Include="Interface\Component\IKTransformComponent.h" />
     <ClInclude Include="Interface\Component\IKUserComponent.h" />

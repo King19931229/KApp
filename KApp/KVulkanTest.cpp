@@ -8,6 +8,7 @@
 #include "KBase/Interface/Component/IKComponentManager.h"
 #include "KBase/Interface/Component/IKRenderComponent.h"
 #include "KBase/Interface/Component/IKDebugComponent.h"
+#include "KBase/Interface/Component/IKLightComponent.h"
 #include "KBase/Interface/Component/IKTransformComponent.h"
 #include "KBase/Interface/Component/IKUserComponent.h"
 
@@ -26,6 +27,7 @@
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <random>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -33,6 +35,7 @@
 #include <Windows.h>
 #undef near
 #undef far
+#undef CM_NONE
 #else
 #include <dirent.h>
 #include <sys/stat.h>
@@ -481,6 +484,44 @@ namespace
 	constexpr float ExampleSceneSize = 1000.0f;
 	constexpr int NoScene = -1;
 	constexpr int StartupScene = -2;
+
+	enum AlchemyPreset
+	{
+		AP_NONE = 0,
+		AP_EMISSIVE_ROOM,
+		AP_MULTI_LIGHT_COMBO,
+		AP_POINT_RGB_SHADOWS,
+		AP_SPOT_CONE_SHADOWS,
+		AP_RECT_AREA_LTC,
+		AP_DIRECTIONAL_SUN_CSM,
+		AP_TRANSLUCENT_MULTILIGHT,
+		AP_THIN_WALL_LEAK_TEST,
+		AP_STRESS_256_LIGHTS,
+		AP_STRESS_1024_LOCAL_LIGHTS,
+	};
+
+	struct AlchemyPresetInfo
+	{
+		AlchemyPreset preset;
+		const char* relativePath;
+		const char* label;
+	};
+
+	constexpr int AlchemyPresetCount = 10;
+	const AlchemyPresetInfo AlchemyPresets[AlchemyPresetCount] =
+	{
+		{ AP_EMISSIVE_ROOM,            "LightingAlchemy/EmissiveRoom.gltf",    "Lighting Alchemy / Emissive Room (Zero-Light HDR GI)" },
+		{ AP_MULTI_LIGHT_COMBO,        "LightingAlchemy/AlchemyRoom.gltf",     "Lighting Alchemy / Multi-Light Combo (Point + Spot + Area)" },
+		{ AP_POINT_RGB_SHADOWS,        "LightingAlchemy/AlchemyRoom.gltf",     "Lighting Alchemy / 3 RGB Point Lights + Cube Shadows" },
+		{ AP_SPOT_CONE_SHADOWS,        "LightingAlchemy/AlchemyRoom.gltf",     "Lighting Alchemy / 2 Spot Lights + Cone Shadows" },
+		{ AP_RECT_AREA_LTC,            "LightingAlchemy/AlchemyRoom.gltf",     "Lighting Alchemy / Rect Area Light (LTC Roughness Sweep)" },
+		{ AP_DIRECTIONAL_SUN_CSM,      "LightingAlchemy/AlchemyRoom.gltf",     "Lighting Alchemy / Directional Sun + CSM" },
+		{ AP_TRANSLUCENT_MULTILIGHT,   "LightingAlchemy/TranslucentRoom.gltf", "Lighting Alchemy / Translucent Multi-Light Glass" },
+		{ AP_THIN_WALL_LEAK_TEST,      "LightingAlchemy/LeakTestRoom.gltf",    "Lighting Alchemy / Thin-Wall Anti-Leak Test (0.22m)" },
+		{ AP_STRESS_256_LIGHTS,        "LightingAlchemy/AlchemyRoom.gltf",     "Lighting Alchemy / 256 Dynamic Lights Stress (Tiled/Clustered)" },
+		{ AP_STRESS_1024_LOCAL_LIGHTS, "LightingAlchemy/AlchemyRoom.gltf",     "Lighting Alchemy / 1024 Localized Lights Stress (Tiled 2.5D)" },
+	};
+
 	constexpr int ReflectionShowcaseSceneCount = 1;
 	const char* ReflectionShowcaseScenePaths[ReflectionShowcaseSceneCount] =
 	{
@@ -510,7 +551,84 @@ namespace
 	{
 		std::string label;
 		std::string resourcePath;
+		AlchemyPreset alchemyPreset = AP_NONE;
 	};
+
+	glm::vec3 SafeNormalizeVec3(const glm::vec3& v, const glm::vec3& fallback)
+	{
+		const float lenSq = glm::dot(v, v);
+		if (lenSq > 1e-10f)
+			return v * (1.0f / std::sqrt(lenSq));
+		return fallback;
+	}
+
+	glm::mat3 MakeLightRotationFromForward(const glm::vec3& forwardDir)
+	{
+		const glm::vec3 fwd = SafeNormalizeVec3(forwardDir, glm::vec3(0.0f, -1.0f, 0.0f));
+		const glm::vec3 upRef = (std::abs(fwd.y) > 0.99f) ? glm::vec3(0.0f, 0.0f, -1.0f) : glm::vec3(0.0f, 1.0f, 0.0f);
+		const glm::vec3 right = SafeNormalizeVec3(glm::cross(fwd, upRef), glm::vec3(1.0f, 0.0f, 0.0f));
+		const glm::vec3 up = SafeNormalizeVec3(glm::cross(right, fwd), glm::vec3(0.0f, 1.0f, 0.0f));
+		return glm::mat3(right, up, -fwd);
+	}
+
+	void ReleaseSceneEntity(IKEntityPtr& entity);
+
+	void AddAlchemyLight(IKScene& scene, const std::string& name, const KLightDesc& desc,
+		const glm::vec3& position, const glm::vec3& forwardDir = glm::vec3(0.0f, -1.0f, 0.0f))
+	{
+		IKEntityPtr lightEntity = KECS::EntityManager->CreateEntity();
+		IKTransformComponent* tf = nullptr;
+		IKLightComponent* light = nullptr;
+		if (lightEntity && lightEntity->RegisterComponent(CT_TRANSFORM, &tf) && lightEntity->RegisterComponent(CT_LIGHT, &light))
+		{
+			lightEntity->SetName(name);
+			tf->SetStatic(false);
+			tf->SetPosition(position);
+			tf->SetRotateMatrix(MakeLightRotationFromForward(forwardDir));
+			light->SetDesc(desc);
+			if (scene.Add(lightEntity))
+			{
+				return;
+			}
+		}
+		ReleaseSceneEntity(lightEntity);
+	}
+
+	void FrameAlchemyPreset(IKRenderCore& renderCore, AlchemyPreset preset, const KAABBBox& bound, float scale)
+	{
+		KCamera* camera = renderCore.GetCamera();
+		glm::vec3 eye(0.0f, 2.00f, 6.20f);
+		glm::vec3 target(0.0f, 1.55f, -0.20f);
+		float fovDeg = 48.0f;
+		float moveSpeed = 0.04f;
+
+		if (preset == AP_EMISSIVE_ROOM)
+		{
+			eye = glm::vec3(0.0f, 1.50f, 4.20f);
+			target = glm::vec3(0.0f, 1.38f, -0.20f);
+			fovDeg = 48.0f;
+			moveSpeed = 0.03f;
+		}
+		else if (preset == AP_THIN_WALL_LEAK_TEST)
+		{
+			eye = glm::vec3(-1.95f, 1.55f, 1.55f);
+			target = glm::vec3(-0.11f, 1.45f, -0.35f);
+			fovDeg = 52.0f;
+			moveSpeed = 0.025f;
+		}
+
+		const float safeScale = (std::isfinite(scale) && scale > 0.0f) ? scale : 1.0f;
+		if (safeScale != 1.0f && !bound.IsNull())
+		{
+			const glm::vec3 center = bound.GetCenter();
+			eye = center + (eye - center) * safeScale;
+			target = center + (target - center) * safeScale;
+		}
+
+		camera->SetPerspective(glm::radians(fovDeg), camera->GetAspect(), 0.05f * safeScale, 100.0f * safeScale);
+		camera->SetViewMatrix(glm::lookAt(eye, target, glm::vec3(0.0f, 1.0f, 0.0f)));
+		renderCore.GetCameraController()->SetSpeed(moveSpeed * safeScale);
+	}
 
 	std::string GetExampleSceneLabel(const std::string& resourceDirectory, const std::string& relativePath)
 	{
@@ -543,19 +661,27 @@ namespace
 		return relativePath;
 	}
 
-	int GetShowcaseSceneOrder(const std::string& resourcePath)
+	int GetShowcaseSceneOrder(const ExampleSceneAsset& asset)
 	{
+		if (asset.alchemyPreset != AP_NONE)
+		{
+			for (int i = 0; i < AlchemyPresetCount; ++i)
+			{
+				if (AlchemyPresets[i].preset == asset.alchemyPreset)
+					return i;
+			}
+		}
 		for (int i = 0; i < ReflectionShowcaseSceneCount; ++i)
 		{
-			if (resourcePath == std::string(ExampleSceneDirectory) + "/" + ReflectionShowcaseScenePaths[i])
-				return i;
+			if (asset.resourcePath == std::string(ExampleSceneDirectory) + "/" + ReflectionShowcaseScenePaths[i])
+				return AlchemyPresetCount + i;
 		}
 		for (int i = 0; i < GiBenchmarkSceneCount; ++i)
 		{
-			if (resourcePath == std::string(ExampleSceneDirectory) + "/" + GiBenchmarkScenePaths[i])
-				return ReflectionShowcaseSceneCount + i;
+			if (asset.resourcePath == std::string(ExampleSceneDirectory) + "/" + GiBenchmarkScenePaths[i])
+				return AlchemyPresetCount + ReflectionShowcaseSceneCount + i;
 		}
-		return ReflectionShowcaseSceneCount + GiBenchmarkSceneCount;
+		return AlchemyPresetCount + ReflectionShowcaseSceneCount + GiBenchmarkSceneCount;
 	}
 
 	void CollectExampleScenes(const std::string& directory, const std::string& relativeDirectory,
@@ -569,6 +695,8 @@ namespace
 			const std::string relativePath = relativeDirectory.empty() ? name : relativeDirectory + "/" + name;
 			if (isDirectory)
 			{
+				if (resourceDirectory == ExampleSceneDirectory && relativePath == "LightingAlchemy")
+					return;
 				CollectExampleScenes(directory + "/" + name, relativePath, resourceDirectory, scenes);
 			}
 			else if (isFile)
@@ -579,7 +707,7 @@ namespace
 				std::string ext = name.substr(dot);
 				std::transform(ext.begin(), ext.end(), ext.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
 				if (ext == ".gltf" || ext == ".glb")
-					scenes.push_back({ GetExampleSceneLabel(resourceDirectory, relativePath), resourceDirectory + "/" + relativePath });
+					scenes.push_back({ GetExampleSceneLabel(resourceDirectory, relativePath), resourceDirectory + "/" + relativePath, AP_NONE });
 			}
 		};
 
@@ -640,25 +768,39 @@ namespace
 					CollectExampleScenes(fullPath, "", resourceDirectory, scenes);
 			}
 		}
+		if (resources)
+		{
+			for (int i = 0; i < AlchemyPresetCount; ++i)
+			{
+				const std::string resPath = std::string(ExampleSceneDirectory) + "/" + AlchemyPresets[i].relativePath;
+				if (resources->IsFileExist(resPath))
+				{
+					scenes.push_back({ AlchemyPresets[i].label, resPath, AlchemyPresets[i].preset });
+				}
+			}
+		}
 		std::sort(scenes.begin(), scenes.end(), [](const ExampleSceneAsset& left, const ExampleSceneAsset& right)
 		{
-			const int leftShowcaseOrder = GetShowcaseSceneOrder(left.resourcePath);
-			const int rightShowcaseOrder = GetShowcaseSceneOrder(right.resourcePath);
+			const int leftShowcaseOrder = GetShowcaseSceneOrder(left);
+			const int rightShowcaseOrder = GetShowcaseSceneOrder(right);
 			if (leftShowcaseOrder != rightShowcaseOrder)
 				return leftShowcaseOrder < rightShowcaseOrder;
 			if (left.label != right.label)
 				return left.label < right.label;
-			return left.resourcePath < right.resourcePath;
+			if (left.resourcePath != right.resourcePath)
+				return left.resourcePath < right.resourcePath;
+			return static_cast<int>(left.alchemyPreset) < static_cast<int>(right.alchemyPreset);
 		});
 		scenes.erase(std::unique(scenes.begin(), scenes.end(), [](const ExampleSceneAsset& left, const ExampleSceneAsset& right)
 		{
-			return left.resourcePath == right.resourcePath;
+			return left.resourcePath == right.resourcePath && left.alchemyPreset == right.alchemyPreset;
 		}), scenes.end());
 		return scenes;
 	}
 
 	void ReleaseSceneEntity(IKEntityPtr& entity)
 	{
+		if (!entity) return;
 		entity->UnRegisterAllComponent();
 		KECS::EntityManager->ReleaseEntity(entity);
 	}
@@ -693,6 +835,7 @@ namespace
 		bound.SetNull();
 		for (const IKEntityPtr& entity : scene.GetEntities())
 		{
+			if (!entity || !entity->HasComponent(CT_RENDER)) continue;
 			KAABBBox entityBound;
 			if (entity->GetBound(entityBound) && !entityBound.IsNull())
 				bound = bound.Merge(entityBound);
@@ -714,12 +857,314 @@ namespace
 			IKTransformComponent* transform = nullptr;
 			if (entity->GetComponent(CT_TRANSFORM, &transform))
 				transform->SetFinal(scale * transform->GetFinal());
+			IKLightComponent* light = nullptr;
+			if (entity->GetComponent(CT_LIGHT, &light) && light)
+			{
+				light->SetRange(light->GetRange() * ratio);
+				light->SetAreaWidth(light->GetAreaWidth() * ratio);
+				light->SetAreaHeight(light->GetAreaHeight() * ratio);
+				if (light->GetLightType() == LT_POINT || light->GetLightType() == LT_SPOT)
+				{
+					light->SetIntensity(light->GetIntensity() * ratio * ratio);
+				}
+			}
 		}
 		return GetSceneBound(scene, bound);
 	}
 
+	void PopulateAlchemyPresetLights(IKScene& scene, AlchemyPreset preset)
+	{
+		switch (preset)
+		{
+		case AP_EMISSIVE_ROOM:
+			// Zero direct light entities: 100% HDR emissive GI bounce.
+			break;
+
+		case AP_MULTI_LIGHT_COMBO:
+		{
+			KLightDesc pt;
+			pt.type = LT_POINT;
+			pt.color = glm::vec3(1.0f, 0.65f, 0.30f);
+			pt.intensity = 16.0f;
+			pt.range = 10.0f;
+			pt.castShadow = true;
+			pt.shadowBias = 0.0015f;
+			pt.shadowNormalBias = 0.04f;
+			AddAlchemyLight(scene, "Point_Warm", pt, glm::vec3(-1.60f, 2.50f, 0.80f));
+
+			KLightDesc sp;
+			sp.type = LT_SPOT;
+			sp.color = glm::vec3(0.25f, 0.80f, 1.0f);
+			sp.intensity = 24.0f;
+			sp.range = 12.0f;
+			sp.innerConeAngle = 18.0f;
+			sp.outerConeAngle = 34.0f;
+			sp.castShadow = true;
+			sp.shadowBias = 0.001f;
+			sp.shadowNormalBias = 0.04f;
+			const glm::vec3 spPos(1.80f, 3.10f, 1.80f);
+			AddAlchemyLight(scene, "Spot_Cyan", sp, spPos, glm::vec3(0.0f, 1.0f, -0.50f) - spPos);
+
+			KLightDesc ar;
+			ar.type = LT_RECT_AREA;
+			ar.color = glm::vec3(1.0f, 0.96f, 0.92f);
+			ar.intensity = 4.5f;
+			ar.range = 12.0f;
+			ar.areaWidth = 2.0f;
+			ar.areaHeight = 1.2f;
+			ar.twoSided = false;
+			AddAlchemyLight(scene, "Area_Overhead", ar, glm::vec3(0.0f, 3.50f, 0.40f), glm::vec3(0.0f, -1.0f, 0.0f));
+			break;
+		}
+
+		case AP_POINT_RGB_SHADOWS:
+		{
+			KLightDesc pWarm;
+			pWarm.type = LT_POINT;
+			pWarm.color = glm::vec3(1.0f, 0.56f, 0.20f);
+			pWarm.intensity = 22.0f;
+			pWarm.range = 10.0f;
+			pWarm.castShadow = true;
+			pWarm.shadowBias = 0.001f;
+			pWarm.shadowNormalBias = 0.03f;
+			AddAlchemyLight(scene, "Point_Orange", pWarm, glm::vec3(1.45f, 2.05f, 1.25f));
+
+			KLightDesc pCyan = pWarm;
+			pCyan.color = glm::vec3(0.18f, 0.85f, 1.0f);
+			pCyan.intensity = 16.0f;
+			AddAlchemyLight(scene, "Point_Cyan", pCyan, glm::vec3(-1.55f, 2.05f, 1.25f));
+
+			KLightDesc pMagenta = pWarm;
+			pMagenta.color = glm::vec3(1.0f, 0.20f, 0.85f);
+			pMagenta.intensity = 10.0f;
+			AddAlchemyLight(scene, "Point_Magenta", pMagenta, glm::vec3(0.0f, 2.15f, 2.20f));
+			break;
+		}
+
+		case AP_SPOT_CONE_SHADOWS:
+		{
+			KLightDesc s1;
+			s1.type = LT_SPOT;
+			s1.color = glm::vec3(1.0f, 0.80f, 0.42f);
+			s1.intensity = 42.0f;
+			s1.range = 12.0f;
+			s1.innerConeAngle = 20.0f;
+			s1.outerConeAngle = 36.0f;
+			s1.castShadow = true;
+			s1.shadowBias = 0.001f;
+			s1.shadowNormalBias = 0.03f;
+			const glm::vec3 s1Pos(1.75f, 2.45f, 2.20f);
+			AddAlchemyLight(scene, "Spot_Warm", s1, s1Pos, glm::vec3(0.0f, 1.15f, -0.45f) - s1Pos);
+
+			KLightDesc s2 = s1;
+			s2.color = glm::vec3(0.28f, 0.68f, 1.0f);
+			s2.intensity = 30.0f;
+			const glm::vec3 s2Pos(-1.85f, 3.00f, 2.10f);
+			AddAlchemyLight(scene, "Spot_Blue", s2, s2Pos, glm::vec3(0.25f, 0.45f, 1.15f) - s2Pos);
+			break;
+		}
+
+		case AP_RECT_AREA_LTC:
+		{
+			KLightDesc areaDesc;
+			areaDesc.type = LT_RECT_AREA;
+			areaDesc.color = glm::vec3(1.0f, 0.96f, 0.90f);
+			areaDesc.intensity = 6.0f;
+			areaDesc.range = 14.0f;
+			areaDesc.areaWidth = 2.2f;
+			areaDesc.areaHeight = 1.2f;
+			areaDesc.twoSided = false;
+			AddAlchemyLight(scene, "Area_LTC_Panel", areaDesc, glm::vec3(0.0f, 3.25f, 1.55f), glm::vec3(0.0f, -0.92f, -0.39f));
+			break;
+		}
+
+		case AP_DIRECTIONAL_SUN_CSM:
+		{
+			KLightDesc sunDesc;
+			sunDesc.type = LT_DIRECTIONAL;
+			sunDesc.color = glm::vec3(1.0f, 0.96f, 0.88f);
+			sunDesc.intensity = 3.5f;
+			sunDesc.castShadow = true;
+			sunDesc.isPrimarySun = true;
+			AddAlchemyLight(scene, "Sun_Primary", sunDesc, glm::vec3(0.0f, 5.0f, 5.0f), glm::vec3(-0.42f, -0.52f, -0.74f));
+			break;
+		}
+
+		case AP_TRANSLUCENT_MULTILIGHT:
+		{
+			KLightDesc pt;
+			pt.type = LT_POINT;
+			pt.color = glm::vec3(1.0f, 0.55f, 0.25f);
+			pt.intensity = 18.0f;
+			pt.range = 10.0f;
+			pt.castShadow = true;
+			AddAlchemyLight(scene, "Point_Warm", pt, glm::vec3(-1.60f, 2.20f, 2.35f));
+
+			KLightDesc sp;
+			sp.type = LT_SPOT;
+			sp.color = glm::vec3(0.30f, 0.78f, 1.0f);
+			sp.intensity = 28.0f;
+			sp.range = 12.0f;
+			sp.innerConeAngle = 20.0f;
+			sp.outerConeAngle = 36.0f;
+			sp.castShadow = true;
+			const glm::vec3 spPos(1.50f, 3.00f, 2.60f);
+			AddAlchemyLight(scene, "Spot_Cyan", sp, spPos, glm::vec3(0.0f, 1.35f, 1.55f) - spPos);
+
+			KLightDesc ar;
+			ar.type = LT_RECT_AREA;
+			ar.color = glm::vec3(1.0f, 0.96f, 0.90f);
+			ar.intensity = 5.0f;
+			ar.range = 12.0f;
+			ar.areaWidth = 2.0f;
+			ar.areaHeight = 1.0f;
+			ar.twoSided = true;
+			AddAlchemyLight(scene, "Area_Overhead", ar, glm::vec3(0.0f, 3.35f, 1.80f), glm::vec3(0.0f, -0.95f, -0.31f));
+			break;
+		}
+
+		case AP_THIN_WALL_LEAK_TEST:
+		{
+			KLightDesc hotLight;
+			hotLight.type = LT_POINT;
+			hotLight.color = glm::vec3(1.0f, 0.35f, 0.10f);
+			hotLight.intensity = 35.0f;
+			hotLight.range = 8.0f;
+			hotLight.castShadow = true;
+			hotLight.shadowBias = 0.001f;
+			hotLight.shadowNormalBias = 0.03f;
+			AddAlchemyLight(scene, "HotLight_RightChamber", hotLight, glm::vec3(1.35f, 1.85f, 0.0f));
+			break;
+		}
+
+		case AP_STRESS_256_LIGHTS:
+		{
+			const int N = 256;
+			std::mt19937 rng(static_cast<uint32_t>(1337 + N));
+			std::uniform_real_distribution<float> distX(-2.55f, 2.55f);
+			std::uniform_real_distribution<float> distY(0.45f, 3.55f);
+			std::uniform_real_distribution<float> distZ(-2.55f, 2.55f);
+			std::uniform_real_distribution<float> distCol(0.25f, 1.0f);
+
+			for (int i = 0; i < N; ++i)
+			{
+				KLightDesc d;
+				const float scaleInt = 28.0f / static_cast<float>(N);
+				d.color = glm::vec3(distCol(rng), distCol(rng), distCol(rng));
+				d.intensity = std::max(0.35f, scaleInt * 3.0f);
+				d.range = 4.5f;
+				d.shadowBias = 0.0015f;
+				d.shadowNormalBias = 0.04f;
+
+				const glm::vec3 pos(distX(rng), distY(rng), distZ(rng));
+				const glm::vec3 fwd = SafeNormalizeVec3(glm::vec3(0.0f, 1.2f, -0.4f) - pos, glm::vec3(0.0f, -1.0f, 0.0f));
+
+				if (i < 2)
+				{
+					d.type = LT_SPOT;
+					d.innerConeAngle = 18.0f;
+					d.outerConeAngle = 35.0f;
+					d.range = 10.0f;
+					d.intensity = 10.0f;
+					d.castShadow = true;
+				}
+				else if (i < 4)
+				{
+					d.type = LT_POINT;
+					d.range = 8.0f;
+					d.intensity = 6.0f;
+					d.castShadow = true;
+				}
+				else if ((i % 10) < 6)
+				{
+					d.type = LT_POINT;
+				}
+				else if ((i % 10) < 8)
+				{
+					d.type = LT_SPOT;
+					d.innerConeAngle = 20.0f;
+					d.outerConeAngle = 38.0f;
+				}
+				else
+				{
+					d.type = LT_RECT_AREA;
+					d.areaWidth = 0.8f;
+					d.areaHeight = 0.6f;
+					d.twoSided = true;
+					d.intensity = std::max(0.25f, scaleInt * 2.0f);
+				}
+				AddAlchemyLight(scene, "StressLight_" + std::to_string(i), d, pos, fwd);
+			}
+			break;
+		}
+
+		case AP_STRESS_1024_LOCAL_LIGHTS:
+		{
+			const int N = 1024;
+			std::mt19937 rng(static_cast<uint32_t>(4242 + N));
+			std::uniform_real_distribution<float> distX(-2.65f, 2.65f);
+			std::uniform_real_distribution<float> distY(0.35f, 3.65f);
+			std::uniform_real_distribution<float> distZ(-2.65f, 2.65f);
+			std::uniform_real_distribution<float> distCol(0.25f, 1.0f);
+
+			for (int i = 0; i < N; ++i)
+			{
+				KLightDesc d;
+				d.type = ((i % 3) == 0) ? LT_SPOT : LT_POINT;
+				d.color = glm::vec3(distCol(rng), distCol(rng), distCol(rng));
+				d.intensity = 1.8f * (256.0f / static_cast<float>(N));
+				d.range = 1.4f;
+				d.innerConeAngle = 22.0f;
+				d.outerConeAngle = 36.0f;
+				const glm::vec3 pos(distX(rng), distY(rng), distZ(rng));
+				const glm::vec3 fwd = SafeNormalizeVec3(glm::vec3(0.0f, 1.0f, -0.4f) - pos, glm::vec3(0.0f, -1.0f, 0.0f));
+				AddAlchemyLight(scene, "LocalStressLight_" + std::to_string(i), d, pos, fwd);
+			}
+			break;
+		}
+
+		default:
+			break;
+		}
+	}
+
+	bool LoadAlchemyPresetScene(IKEngine& engine, const ExampleSceneAsset& asset)
+	{
+		IKEntityPtr entity = KECS::EntityManager->CreateEntity();
+		IKRenderComponent* render = nullptr;
+		IKTransformComponent* transform = nullptr;
+		KAABBBox bound;
+		if (entity->RegisterComponent(CT_TRANSFORM, &transform) && entity->RegisterComponent(CT_RENDER, &render) &&
+			render->InitAsAsset(asset.resourcePath, false) &&
+			render->GetLocalBound(bound) && !bound.IsNull())
+		{
+			entity->SetName(asset.label);
+			transform->SetStatic(true);
+			transform->SetFinal(glm::mat4(1.0f));
+			if (engine.GetScene()->Add(entity))
+			{
+				KRenderApplication::SetSceneLightingPreset(true);
+
+				PopulateAlchemyPresetLights(*engine.GetScene(), asset.alchemyPreset);
+				FrameAlchemyPreset(*engine.GetRenderCore(), asset.alchemyPreset, bound, 1.0f);
+				engine.Wait();
+				KRenderApplication::RefreshSceneGIAndLights();
+				return true;
+			}
+			engine.GetScene()->Remove(entity);
+		}
+		ReleaseSceneEntity(entity);
+		return false;
+	}
+
 	bool LoadExampleScene(IKEngine& engine, const ExampleSceneAsset& asset)
 	{
+		if (asset.alchemyPreset != AP_NONE)
+		{
+			return LoadAlchemyPresetScene(engine, asset);
+		}
+
+		KRenderApplication::SetSceneLightingPreset(false);
 		IKEntityPtr entity = KECS::EntityManager->CreateEntity();
 		IKRenderComponent* render = nullptr;
 		IKTransformComponent* transform = nullptr;
@@ -735,12 +1180,56 @@ namespace
 			if (longestEdge > 0.0f && std::isfinite(scale) && scale > 0.0f)
 			{
 				// Center the entire glTF scene and fit its longest edge to engine units.
-				transform->SetFinal(glm::scale(glm::mat4(1), glm::vec3(scale)) *
-					glm::translate(glm::mat4(1), -bound.GetCenter()));
+				const glm::mat4 normMat = glm::scale(glm::mat4(1), glm::vec3(scale)) *
+					glm::translate(glm::mat4(1), -bound.GetCenter());
+				transform->SetFinal(normMat);
 				bound = bound.Transform(transform->GetFinal());
 				if (engine.GetScene()->Add(entity))
 				{
+					if (IKAssetLoaderPtr loader = KAssetLoader::GetLoader(asset.resourcePath.c_str()))
+					{
+						std::vector<KMeshRawData::Light> importedLights;
+						if (loader->LoadLights(asset.resourcePath.c_str(), importedLights))
+						{
+							bool assignedPrimarySun = false;
+							for (const KMeshRawData::Light& imp : importedLights)
+							{
+								IKEntityPtr lightEntity = KECS::EntityManager->CreateEntity();
+								IKTransformComponent* lightTf = nullptr;
+								IKLightComponent* lightComp = nullptr;
+								if (lightEntity && lightEntity->RegisterComponent(CT_TRANSFORM, &lightTf) && lightEntity->RegisterComponent(CT_LIGHT, &lightComp))
+								{
+									lightEntity->SetName(imp.name);
+									lightTf->SetFinal(normMat * imp.worldMatrix);
+									KLightDesc desc;
+									desc.type = static_cast<LightType>(imp.type);
+									desc.color = imp.color;
+									desc.intensity = (desc.type == LT_DIRECTIONAL) ? imp.intensity : (imp.intensity * scale * scale);
+									desc.range = std::max(imp.range * scale, 10.0f);
+									desc.innerConeAngle = imp.innerConeAngle;
+									desc.outerConeAngle = imp.outerConeAngle;
+									desc.castShadow = (desc.type == LT_DIRECTIONAL || desc.type == LT_SPOT);
+									if (desc.type == LT_DIRECTIONAL && !assignedPrimarySun)
+									{
+										desc.isPrimarySun = true;
+										assignedPrimarySun = true;
+									}
+									lightComp->SetDesc(desc);
+									if (!engine.GetScene()->Add(lightEntity))
+									{
+										ReleaseSceneEntity(lightEntity);
+									}
+								}
+								else
+								{
+									ReleaseSceneEntity(lightEntity);
+								}
+							}
+						}
+					}
 					FrameScene(*engine.GetRenderCore(), bound);
+					engine.Wait();
+					KRenderApplication::RefreshSceneGIAndLights();
 					return true;
 				}
 				engine.GetScene()->Remove(entity);
@@ -760,6 +1249,10 @@ namespace
 		float m_LastRequestedScale = 1.0f;
 		float m_AppliedScale = 1.0f; // Game thread only.
 		bool m_FrameRequested = false;
+		bool m_RequestToggleOpen = false;
+		bool m_LastCollapsed = true;
+		std::string m_StartupSceneName;
+		char m_SceneFilter[128] = {};
 		std::atomic<bool> m_SwitchPending{ false };
 		std::atomic<bool> m_ScaleUpdatePending{ false };
 
@@ -774,7 +1267,17 @@ namespace
 				m_Engine.Wait();
 				UnloadScene(*m_Engine.GetScene());
 				m_Engine.GetRenderCore()->CollectUnusedResources();
+				if (index == NoScene)
+				{
+					KRenderApplication::SetSceneLightingPreset(false);
+					KRenderApplication::RefreshSceneGIAndLights();
+				}
 				const bool loaded = index == NoScene || LoadExampleScene(m_Engine, m_Scenes[index]);
+				if (!loaded)
+				{
+					KRenderApplication::SetSceneLightingPreset(false);
+					KRenderApplication::RefreshSceneGIAndLights();
+				}
 				m_CurrentScene = loaded ? index : NoScene;
 				m_FailedScene = loaded ? NoScene : index;
 				m_AppliedScale = 1.0f;
@@ -797,21 +1300,49 @@ namespace
 				{
 					m_AppliedScale = scale;
 					if (frameScene)
-						FrameScene(*m_Engine.GetRenderCore(), bound);
+					{
+						if (m_CurrentScene >= 0 && m_Scenes[m_CurrentScene].alchemyPreset != AP_NONE)
+							FrameAlchemyPreset(*m_Engine.GetRenderCore(), m_Scenes[m_CurrentScene].alchemyPreset, bound, m_AppliedScale);
+						else
+							FrameScene(*m_Engine.GetRenderCore(), bound);
+					}
+					KRenderApplication::RefreshSceneGIAndLights();
 				}
 				m_ScaleUpdatePending.store(false);
 			}), NamedThread::GAME_THREAD, {});
 		}
 	public:
-		ExampleScenePicker(IKEngine& engine, bool startupSceneLoaded)
-			: m_Engine(engine), m_Scenes(FindExampleScenes()), m_CurrentScene(startupSceneLoaded ? StartupScene : NoScene)
+		ExampleScenePicker(IKEngine& engine, bool startupSceneLoaded, const std::string& startupSceneName)
+			: m_Engine(engine), m_Scenes(FindExampleScenes()), m_CurrentScene(startupSceneLoaded ? StartupScene : NoScene), m_StartupSceneName(startupSceneName)
 		{
 		}
 
 		void Draw()
 		{
-			ImGui::SetNextWindowPos(ImVec2(16, 48), ImGuiCond_FirstUseEver);
-			if (ImGui::Begin("Vulkan & glTF Sample Scenes", nullptr, ImGuiWindowFlags_AlwaysAutoResize))
+			const ImGuiIO& io = ImGui::GetIO();
+			if (!io.WantTextInput && ImGui::IsKeyPressed(ImGuiKey_F3, false))
+			{
+				m_RequestToggleOpen = true;
+			}
+
+			const float uiScale = std::max(1.0f, ImGui::GetFontSize() / 16.0f);
+			const float menuHeight = ImGui::GetFrameHeight();
+			const float compactWidth = ImGui::CalcTextSize("Sample Scenes [F3]").x + 50.0f * uiScale;
+			const float expandedWidth = std::min(340.0f * uiScale, io.DisplaySize.x * 0.45f);
+			bool targetCollapsed = m_LastCollapsed;
+			ImGui::SetNextWindowPos(ImVec2(10.0f, menuHeight + 8.0f), ImGuiCond_FirstUseEver);
+			ImGui::SetNextWindowCollapsed(true, ImGuiCond_FirstUseEver);
+			if (m_RequestToggleOpen)
+			{
+				m_RequestToggleOpen = false;
+				targetCollapsed = !m_LastCollapsed;
+				ImGui::SetNextWindowCollapsed(targetCollapsed, ImGuiCond_Always);
+			}
+			ImGui::SetNextWindowSize(ImVec2(targetCollapsed ? compactWidth : expandedWidth, 0.0f), ImGuiCond_Always);
+			ImGui::SetNextWindowBgAlpha(0.90f);
+			const bool expanded = ImGui::Begin("Sample Scenes [F3]", nullptr, ImGuiWindowFlags_NoResize);
+			m_LastCollapsed = ImGui::IsWindowCollapsed();
+			if (expanded)
 			{
 				if (m_SwitchPending.load())
 				{
@@ -819,16 +1350,50 @@ namespace
 				}
 				else
 				{
+					const char* startupLabel = m_StartupSceneName.empty() ? "Startup scene" : m_StartupSceneName.c_str();
 					const char* current = m_CurrentScene >= 0 ? m_Scenes[m_CurrentScene].label.c_str() :
-						(m_CurrentScene == StartupScene ? "Startup scene" : "None");
+						(m_CurrentScene == StartupScene ? startupLabel : "None");
 					int requested = m_CurrentScene;
-					ImGui::SetNextItemWidth(440.0f);
+					std::string filterLower = m_SceneFilter;
+					std::transform(filterLower.begin(), filterLower.end(), filterLower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+					int matchCount = 0;
+					for (int i = 0; i < static_cast<int>(m_Scenes.size()); ++i)
+					{
+						if (filterLower.empty()) { ++matchCount; continue; }
+						std::string labelLower = m_Scenes[i].label;
+						std::transform(labelLower.begin(), labelLower.end(), labelLower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+						if (labelLower.find(filterLower) != std::string::npos) ++matchCount;
+					}
+
+					const float clearW = ImGui::CalcTextSize("X").x + ImGui::GetStyle().FramePadding.x * 2.0f + 4.0f;
+					const bool hasFilter = m_SceneFilter[0] != '\0';
+					ImGui::SetNextItemWidth(hasFilter ? -(clearW + ImGui::GetStyle().ItemSpacing.x) : -1.0f);
+					ImGui::InputTextWithHint("##scene_filter", "Filter scenes...", m_SceneFilter, sizeof(m_SceneFilter));
+					if (hasFilter)
+					{
+						ImGui::SameLine();
+						if (ImGui::Button("X##clear_scene_filter", ImVec2(clearW, 0.0f)))
+						{
+							m_SceneFilter[0] = '\0';
+							filterLower.clear();
+						}
+						ImGui::TextDisabled("%d / %zu match%s", matchCount, m_Scenes.size(), matchCount == 1 ? "" : "es");
+					}
+
+					ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Scene").x - 10.0f);
 					if (ImGui::BeginCombo("Scene", current, ImGuiComboFlags_HeightLarge))
 					{
-						if (ImGui::Selectable("None", m_CurrentScene == NoScene))
+						if (filterLower.empty() && ImGui::Selectable("None", m_CurrentScene == NoScene))
 							requested = NoScene;
 						for (int i = 0; i < static_cast<int>(m_Scenes.size()); ++i)
 						{
+							if (!filterLower.empty())
+							{
+								std::string labelLower = m_Scenes[i].label;
+								std::transform(labelLower.begin(), labelLower.end(), labelLower.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+								if (labelLower.find(filterLower) == std::string::npos)
+									continue;
+							}
 							const bool selected = i == m_CurrentScene;
 							if (ImGui::Selectable(m_Scenes[i].label.c_str(), selected))
 								requested = i;
@@ -845,7 +1410,7 @@ namespace
 					bool frameScene = false;
 					if (m_CurrentScene >= 0)
 					{
-						ImGui::SetNextItemWidth(240.0f);
+						ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Scale").x - 10.0f);
 						if (ImGui::DragFloat("Scale", &requestedScale, 0.01f, 0.01f, 100.0f, "%.3fx"))
 							requestedScale = std::max(0.01f, std::min(100.0f, requestedScale));
 						if (ImGui::Button("Reset scale"))
@@ -856,7 +1421,7 @@ namespace
 						ImGui::SameLine();
 						frameScene |= ImGui::Button("Frame scene");
 					}
-					if (requested != m_CurrentScene)
+					if (requested != m_CurrentScene && !m_ScaleUpdatePending.load())
 						RequestScene(requested);
 					else if (m_CurrentScene >= 0)
 					{
@@ -950,6 +1515,7 @@ int main(int argc, char** argv)
 	}
 	InitQEM(engine);
 	bool startupSceneLoaded = false;
+	std::string startupSceneName;
 	if (!scenePath.empty())
 	{
 		startupSceneLoaded = engine->GetScene()->Load(scenePath.c_str());
@@ -961,6 +1527,7 @@ int main(int argc, char** argv)
 			KEngineGlobal::DestroyEngine();
 			return 1;
 		}
+		KFileTool::FileName(scenePath, startupSceneName);
 	}
 	else
 	{
@@ -970,12 +1537,16 @@ int main(int argc, char** argv)
 			char scene[1024] = {};
 			stream->ReadLine(scene, ARRAY_SIZE(scene));
 			startupSceneLoaded = engine->GetScene()->Load(scene);
+			if (startupSceneLoaded)
+			{
+				KFileTool::FileName(scene, startupSceneName);
+			}
 		}
 		stream->Close();
 		stream = nullptr;
 	}
 
-	ExampleScenePicker scenePicker(*engine, startupSceneLoaded);
+	ExampleScenePicker scenePicker(*engine, startupSceneLoaded, startupSceneName);
 	KRenderCoreUIRenderCallback sceneUI = [&scenePicker]() { scenePicker.Draw(); };
 	engine->GetRenderCore()->RegisterUIRenderCallback(&sceneUI);
 #if 0

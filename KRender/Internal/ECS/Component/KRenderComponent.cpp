@@ -192,6 +192,7 @@ void KRenderComponent::MeshPostInit()
 	{
 		(*callback)(this, true);
 	}
+	KRenderGlobal::LightManager.InvalidateLocalShadows();
 }
 
 void KRenderComponent::VirtualGeometryPostInit()
@@ -200,6 +201,7 @@ void KRenderComponent::VirtualGeometryPostInit()
 	{
 		(*callback)(this, true);
 	}
+	KRenderGlobal::LightManager.InvalidateLocalShadows();
 }
 
 bool KRenderComponent::InitAsMesh(const std::string& mesh, bool async)
@@ -355,6 +357,22 @@ bool KRenderComponent::GetAllTextrueBinding(std::vector<IKMaterialTextureBinding
 		binding.push_back(material->GetTextureBinding());
 	}
 	return true;
+}
+
+bool KRenderComponent::GetAllMaterials(std::vector<IKMaterialPtr>& materials)
+{
+	materials.clear();
+	materials.reserve(m_MaterialSubMeshes.size());
+	for (KMaterialSubMeshPtr& materialSubMesh : m_MaterialSubMeshes)
+	{
+		if (!materialSubMesh) continue;
+		KMaterialRef material = materialSubMesh->GetMaterial();
+		if (material)
+		{
+			materials.push_back(material.Get());
+		}
+	}
+	return !materials.empty();
 }
 
 bool KRenderComponent::RegisterCallback(RenderComponentObserverFunc* callback)

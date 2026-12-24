@@ -1,42 +1,89 @@
 #pragma once
 #include <stdint.h>
+#include <string>
 
 class KRenderImGui
 {
 public:
-	enum SettingMenuItem
+	enum Category
 	{
-		CSM,
-		SSR,
-		TAA,
-		DOF,
-		HDR,
-		RTAO,
-		SVO_GI,
-		CLIPMAP_GI,
-		GLOBAL_SDF,
-		HIZ_OC,
-		HARDWARE_OC,
-		VOLUMETIRIC_FOG,
-		VIRTUAL_GEOMETRY,
-		VIRTUAL_TEXTURE,
-		SETTING_MENU_ITEM_COUNT
+		CAT_VIEW = 0,
+		CAT_LIGHTING,
+		CAT_GI,
+		CAT_EFFECTS,
+		CAT_SCENE,
+		CAT_SYSTEM,
+		CATEGORY_COUNT
 	};
-	static const char* SettingMenuName[SETTING_MENU_ITEM_COUNT];
 
-	enum DebugMenuItem
+	enum PanelId
 	{
-		DEFERRED,
-		ADVANCED_CONTROL,
-		VULKAN,
-		DEBUG_MENU_ITEM_COUNT
+		PANEL_LIGHTS = 0,
+		PANEL_CSM,
+		PANEL_VOLUMETRIC_FOG,
+		PANEL_GLOBAL_SDF,
+		PANEL_SDF_GI,
+		PANEL_CLIPMAP_GI,
+		PANEL_SVO_GI,
+		PANEL_REFLECTION,
+		PANEL_RTAO,
+		PANEL_TAA,
+		PANEL_DOF,
+		PANEL_HDR,
+		PANEL_VIRTUAL_GEOMETRY,
+		PANEL_VIRTUAL_TEXTURE,
+		PANEL_HIZ_OC,
+		PANEL_HARDWARE_OC,
+		PANEL_LOD_GPU_SCENE,
+		PANEL_PIPELINE,
+		PANEL_VULKAN,
+		PANEL_UI_OPTIONS,
+		PANEL_COUNT
 	};
-	static const char* DebugMenuName[DEBUG_MENU_ITEM_COUNT];
 
-	static constexpr char* ConfigFile = "render_gui.json";
+	static constexpr const char* ConfigFile = "render_gui.json";
 protected:
-	bool m_SettingMenuEnable[SETTING_MENU_ITEM_COUNT];
-	bool m_DebugMenuEnable[DEBUG_MENU_ITEM_COUNT];
+	bool m_PanelOpen;
+	bool m_PanelCollapsed;
+	bool m_ShowStatsHUD;
+	bool m_RequestResetLayout;
+	bool m_PopoutOpen[PANEL_COUNT];
+	bool m_ForceExpand[PANEL_COUNT];
+	bool m_ForceCollapse[PANEL_COUNT];
+	int m_ActiveTab;
+	int m_RequestSwitchTab;
+	int m_UIScaleMode;
+	int m_PreviousDisplayWidth;
+	int m_PreviousDisplayHeight;
+	int m_HudPreviousDisplayWidth;
+	int m_HudPreviousDisplayHeight;
+	int m_PopoutPreviousDisplayWidth;
+	int m_PopoutPreviousDisplayHeight;
+	float m_LastInspectorLeft;
+	float m_LastInspectorWidth;
+	char m_SearchBuffer[128];
+	std::string m_LastSearchQuery;
+
+	void LoadDefaults();
+	float GetLogicalUIScale() const;
+	void ApplyFontScale();
+	void HandleHotkeys();
+	void DrawMainMenuBar(const struct KRenderStatistics& statistics);
+	void DrawStatsHUD(const struct KRenderStatistics& statistics);
+	void DrawInspector(const struct KRenderStatistics& statistics);
+	void DrawDiagnosticBanner();
+	void DrawOverviewTab(const struct KRenderStatistics& statistics);
+	void DrawCategoryTab(Category category);
+	void DrawSearchResults();
+	void DrawPopoutWindows();
+	void DrawPanelSection(PanelId id, bool defaultOpen, bool showCategoryBadge);
+	void DrawPanelContents(PanelId id);
+	void DrawPopoutButton(PanelId id);
+	bool GetPanelEnabled(PanelId id, bool& hasState) const;
+	const char* GetPanelStatusBadge(PanelId id, bool& highlight) const;
+	void SetCategoryExpanded(Category category, bool expanded);
+	void CloseAllPopouts();
+	void JumpToPanel(PanelId id);
 public:
 	KRenderImGui();
 	~KRenderImGui();
@@ -46,6 +93,8 @@ public:
 	void Run();
 
 	bool WantCaptureInput() const;
+	bool IsPanelOpen() const { return m_PanelOpen; }
+	bool IsInspectorExpanded() const { return m_PanelOpen && !m_PanelCollapsed; }
 };
 
 extern KRenderImGui GRenderImGui;

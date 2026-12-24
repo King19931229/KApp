@@ -50,6 +50,7 @@ namespace KRenderGlobal
 	KOcclusionBox OcclusionBox;
 	KShadowMap ShadowMap;
 	KCascadedShadowMap CascadedShadowMap;
+	KLightManager LightManager;
 	KRTAO RTAO;
 	KVoxilzer Voxilzer;
 	KClipmapVoxilzer ClipmapVoxilzer;

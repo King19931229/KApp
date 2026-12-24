@@ -42,6 +42,7 @@ def compile_shaders(output):
     sources += sorted(p for p in (shaders / 'tests').glob('svo_*') if p.suffix in ('.vert', '.geom', '.frag', '.comp'))
     variants = [(p, '#define SVO_MIP 1\n#define SVO_SLICE 0\n' if p.name == 'svo_mip_sample.frag' else '') for p in sources]
     variants += [(shaders / 'tests/svo_volume_upload.comp', '#define SVO_R8 1\n')]
+    variants += [(shaders / 'tests/svo_volume_upload.comp', '#define SVO_RGBA16F 1\n')]
     variants += [(shaders / 'tests/svo_volume_read.comp', '#define SVO_SCREEN 1\n')]
     for index, (source, macros) in enumerate(variants):
         relative = source.relative_to(shaders).as_posix()

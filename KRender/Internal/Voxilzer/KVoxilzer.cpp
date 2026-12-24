@@ -35,8 +35,11 @@ KVoxilzer::KVoxilzer()
 	, m_VoxelDrawWireFrame(true)
 	, m_VoxelDebugUpdate(false)
 	, m_VoxelNeedUpdate(true)
+	, m_RadianceNeedUpdate(false)
 	, m_VoxelUseOctree(true)
 	, m_VoxelLastUseOctree(true)
+	, m_LastLightRevision(0)
+	, m_LastMaterialRevision(0)
 {
 	m_OnSceneChangedFunc = std::bind(&KVoxilzer::OnSceneChanged, this, std::placeholders::_1, std::placeholders::_2);
 }
@@ -76,17 +79,17 @@ void KVoxilzer::UpdateInternal(KRHICommandListBase& commandList)
 		m_OctreeNonLeafCount = lastBuildinfo[0] + lastBuildinfo[1];
 		m_OctreeLeafCounterBuffer->Read(&m_OctreeLeafCount);
 
-		KRenderGlobal::ImmediateCommandList.BeginRecord();
-		KRenderGlobal::ImmediateCommandList.PipelineMemoryBarrier(PIPELINE_STAGE_ALL_COMMANDS, PIPELINE_STAGE_ALL_COMMANDS);
-		UpdateRadiance(KRenderGlobal::ImmediateCommandList);
-		KRenderGlobal::ImmediateCommandList.PipelineMemoryBarrier(PIPELINE_STAGE_ALL_COMMANDS, PIPELINE_STAGE_ALL_COMMANDS);
-		KRenderGlobal::ImmediateCommandList.EndRecord();
-
 		ShrinkOctree();
 		KRenderGlobal::ImmediateCommandList.BeginRecord();
 		KRenderGlobal::ImmediateCommandList.PipelineMemoryBarrier(PIPELINE_STAGE_ALL_COMMANDS, PIPELINE_STAGE_ALL_COMMANDS);
 		KRenderGlobal::ImmediateCommandList.EndRecord();
 		CheckOctreeData();
+
+		// Run radiance injection on the active commandList so it executes after
+		// LightManager.Update / UpdateLocalShadows recorded earlier in this frame.
+		commandList.PipelineMemoryBarrier(PIPELINE_STAGE_ALL_COMMANDS, PIPELINE_STAGE_ALL_COMMANDS);
+		UpdateRadiance(commandList);
+		commandList.PipelineMemoryBarrier(PIPELINE_STAGE_ALL_COMMANDS, PIPELINE_STAGE_ALL_COMMANDS);
 	}
 	else
 	{
@@ -121,11 +124,33 @@ void KVoxilzer::UpdateVoxel(KRHICommandListBase& commandList)
 			SetupVoxelReleatedData();
 		}
 
+		const uint64_t currentLightRevision = KRenderGlobal::LightManager.GetLightRevision();
+		const uint64_t currentMaterialRevision = KRenderGlobal::GetMaterialRevision();
+		if (currentLightRevision != m_LastLightRevision)
+		{
+			m_RadianceNeedUpdate = true;
+		}
+		if (currentMaterialRevision != m_LastMaterialRevision)
+		{
+			m_VoxelNeedUpdate = true;
+		}
+
 		if (m_VoxelDebugUpdate || m_VoxelNeedUpdate || m_VoxelLastUseOctree != m_VoxelUseOctree)
 		{
 			UpdateInternal(commandList);
 			m_VoxelNeedUpdate = false;
+			m_RadianceNeedUpdate = false;
+			m_LastLightRevision = currentLightRevision;
+			m_LastMaterialRevision = currentMaterialRevision;
 			m_VoxelLastUseOctree = m_VoxelUseOctree;
+		}
+		else if (m_RadianceNeedUpdate)
+		{
+			commandList.PipelineMemoryBarrier(PIPELINE_STAGE_ALL_COMMANDS, PIPELINE_STAGE_ALL_COMMANDS);
+			UpdateRadiance(commandList);
+			commandList.PipelineMemoryBarrier(PIPELINE_STAGE_ALL_COMMANDS, PIPELINE_STAGE_ALL_COMMANDS);
+			m_RadianceNeedUpdate = false;
+			m_LastLightRevision = currentLightRevision;
 		}
 	}
 }
@@ -177,6 +202,7 @@ void KVoxilzer::Reload()
 	{
 		pipeline->Reload();
 	}
+	m_RadianceNeedUpdate = true;
 }
 
 void KVoxilzer::UpdateProjectionMatrices(KRHICommandListBase& commandList)
@@ -249,8 +275,8 @@ void KVoxilzer::UpdateProjectionMatrices(KRHICommandListBase& commandList)
 	miscs3[0] = 0;
 	// traceShadowHit
 	miscs3[1] = 0.5f;
-	// maxTracingDistanceGlobal (0.50 covers cross-courtyard/street bounces without prematurely truncating cones)
-	miscs3[2] = 0.50f;
+	// maxTracingDistanceGlobal (0.90 covers full room bounces without premature truncation)
+	miscs3[2] = 0.90f;
 
 	KConstantDefinition::VOXEL VOXEL;
 	for (uint32_t i = 0; i < 3; ++i)
@@ -272,7 +298,7 @@ void KVoxilzer::SetupVoxelBuffer()
 	uint32_t dimension = m_VolumeDimension;
 	m_VoxelAlbedo->InitFromStorage3D(dimension, dimension, dimension, 1, PF_R8G8B8A8_UNORM);
 	m_VoxelNormal->InitFromStorage3D(dimension, dimension, dimension, 1, PF_R8G8B8A8_UNORM);
-	m_VoxelRadiance->InitFromStorage3D(dimension, dimension, dimension, 1, PF_R8G8B8A8_UNORM);
+	m_VoxelRadiance->InitFromStorage3D(dimension, dimension, dimension, 1, PF_R16G16B16A16_FLOAT);
 	m_VoxelEmissive->InitFromStorage3D(dimension, dimension, dimension, 1, PF_R8G8B8A8_UNORM);
 	m_StaticFlag->InitFromStorage3D(dimension, dimension, dimension, 1, PF_R8_UNORM);
 }
@@ -372,7 +398,7 @@ void KVoxilzer::SetupVoxelReleatedData()
 
 	for (uint32_t i = 0; i < 6; ++i)
 	{
-		m_VoxelTexMipmap[i]->InitFromStorage3D(baseMipmapDimension, baseMipmapDimension, baseMipmapDimension, m_NumMipmap, PF_R8G8B8A8_UNORM);
+		m_VoxelTexMipmap[i]->InitFromStorage3D(baseMipmapDimension, baseMipmapDimension, baseMipmapDimension, m_NumMipmap, PF_R16G16B16A16_FLOAT);
 	}
 
 	SetupVoxelDrawPipeline();
@@ -535,6 +561,18 @@ void KVoxilzer::SetupRadiancePipeline()
 	injectRadiancePipeline->BindUniformBuffer(SHADER_BINDING_VOXEL, voxelBuffer);
 	injectRadiancePipeline->BindSampler(SHADER_BINDING_TEXTURE5, KRenderGlobal::CubeMap.GetDiffuseIrradiance()->GetFrameBuffer(),
 		KRenderGlobal::CubeMap.GetDiffuseIrradianceSampler(), false);
+
+	if (KRenderGlobal::LightManager.IsInitialized() &&
+		KRenderGlobal::LightManager.GetShadowAtlasTarget() &&
+		KRenderGlobal::LightManager.GetShadowAtlasTarget()->GetFrameBuffer())
+	{
+		injectRadiancePipeline->BindStorageBuffer(SHADER_BINDING_LIGHT_DATA, KRenderGlobal::LightManager.GetLightDataBuffer(), COMPUTE_RESOURCE_IN, true);
+		injectRadiancePipeline->BindStorageBuffer(SHADER_BINDING_SHADOW_ATLAS_DATA, KRenderGlobal::LightManager.GetShadowAtlasDataBuffer(), COMPUTE_RESOURCE_IN, true);
+		injectRadiancePipeline->BindSampler(VOXEL_BINDING_LOCAL_SHADOW_ATLAS,
+			KRenderGlobal::LightManager.GetShadowAtlasTarget()->GetFrameBuffer(),
+			KRenderGlobal::LightManager.GetShadowAtlasSampler(),
+			true);
+	}
 
 	if (m_VoxelUseOctree)
 	{
@@ -840,12 +878,42 @@ void KVoxilzer::VoxelizeStaticScene(KRHICommandListBase& commandList)
 					struct ObjectData
 					{
 						glm::mat4 model;
+						glm::vec4 baseColorFactor;
+						glm::vec4 emissiveFactor;
 						uint32_t srgbToLinear;
-						uint32_t pad[3];
+						uint32_t emissiveSrgbToLinear;
+						uint32_t pad[2];
 					}objectData;
 					objectData.model = finalTran;
+					objectData.baseColorFactor = glm::vec4(1.0f);
+					objectData.emissiveFactor = glm::vec4(0.0f);
 					objectData.srgbToLinear = 0u;
-					objectData.pad[0] = objectData.pad[1] = objectData.pad[2] = 0u;
+					objectData.emissiveSrgbToLinear = 0u;
+					objectData.pad[0] = objectData.pad[1] = 0u;
+
+					auto readMaterialVec4 = [](const IKMaterialParameterPtr& parameter, const char* name, const glm::vec4& defaultValue) -> glm::vec4
+					{
+						if (!parameter) return defaultValue;
+						const IKMaterialValuePtr value = parameter->GetValue(name);
+						if (!value || value->GetType() != MaterialValueType::FLOAT || !value->GetData()) return defaultValue;
+						glm::vec4 result = defaultValue;
+						const uint8_t count = std::min<uint8_t>(value->GetVecSize(), 4);
+						memcpy(&result[0], value->GetData(), sizeof(float) * count);
+						return result;
+					};
+
+					if (const KMaterialRef material = materialSubMesh->GetMaterial())
+					{
+						if (const IKMaterialParameterPtr parameter = material->GetParameter())
+						{
+							if (parameter->HasValue("baseColorFactor"))
+								objectData.baseColorFactor = readMaterialVec4(parameter, "baseColorFactor", glm::vec4(1.0f));
+							else
+								objectData.baseColorFactor = readMaterialVec4(parameter, "diffuseFactor", glm::vec4(1.0f));
+							objectData.emissiveFactor = readMaterialVec4(parameter, "emissiveFactor", glm::vec4(0.0f));
+						}
+					}
+
 					if (const IKMaterialTextureBinding* texBinding = command.textureBinding)
 					{
 						IKTexturePtr diffuseTex;
@@ -853,6 +921,12 @@ void KVoxilzer::VoxelizeStaticScene(KRHICommandListBase& commandList)
 						if (texBinding->GetTextureForBinding(MTS_DIFFUSE, diffuseTex, diffuseSampler) && diffuseTex)
 						{
 							objectData.srgbToLinear = KPixelFormatHelper::IsSRGBFormat(diffuseTex->GetTextureFormat()) ? 0u : 1u;
+						}
+						IKTexturePtr emissiveTex;
+						IKSamplerPtr emissiveSampler;
+						if (texBinding->GetTextureForBinding(MTS_EMISSIVE, emissiveTex, emissiveSampler) && emissiveTex)
+						{
+							objectData.emissiveSrgbToLinear = KPixelFormatHelper::IsSRGBFormat(emissiveTex->GetTextureFormat()) ? 0u : 1u;
 						}
 					}
 
@@ -938,12 +1012,42 @@ void KVoxilzer::VoxelizeStaticSceneCounter(KRHICommandListBase& commandList, boo
 					struct ObjectData
 					{
 						glm::mat4 model;
+						glm::vec4 baseColorFactor;
+						glm::vec4 emissiveFactor;
 						uint32_t srgbToLinear;
-						uint32_t pad[3];
+						uint32_t emissiveSrgbToLinear;
+						uint32_t pad[2];
 					}objectData;
 					objectData.model = finalTran;
+					objectData.baseColorFactor = glm::vec4(1.0f);
+					objectData.emissiveFactor = glm::vec4(0.0f);
 					objectData.srgbToLinear = 0u;
-					objectData.pad[0] = objectData.pad[1] = objectData.pad[2] = 0u;
+					objectData.emissiveSrgbToLinear = 0u;
+					objectData.pad[0] = objectData.pad[1] = 0u;
+
+					auto readMaterialVec4 = [](const IKMaterialParameterPtr& parameter, const char* name, const glm::vec4& defaultValue) -> glm::vec4
+					{
+						if (!parameter) return defaultValue;
+						const IKMaterialValuePtr value = parameter->GetValue(name);
+						if (!value || value->GetType() != MaterialValueType::FLOAT || !value->GetData()) return defaultValue;
+						glm::vec4 result = defaultValue;
+						const uint8_t count = std::min<uint8_t>(value->GetVecSize(), 4);
+						memcpy(&result[0], value->GetData(), sizeof(float) * count);
+						return result;
+					};
+
+					if (const KMaterialRef material = materialSubMesh->GetMaterial())
+					{
+						if (const IKMaterialParameterPtr parameter = material->GetParameter())
+						{
+							if (parameter->HasValue("baseColorFactor"))
+								objectData.baseColorFactor = readMaterialVec4(parameter, "baseColorFactor", glm::vec4(1.0f));
+							else
+								objectData.baseColorFactor = readMaterialVec4(parameter, "diffuseFactor", glm::vec4(1.0f));
+							objectData.emissiveFactor = readMaterialVec4(parameter, "emissiveFactor", glm::vec4(0.0f));
+						}
+					}
+
 					if (const IKMaterialTextureBinding* texBinding = command.textureBinding)
 					{
 						IKTexturePtr diffuseTex;
@@ -951,6 +1055,12 @@ void KVoxilzer::VoxelizeStaticSceneCounter(KRHICommandListBase& commandList, boo
 						if (texBinding->GetTextureForBinding(MTS_DIFFUSE, diffuseTex, diffuseSampler) && diffuseTex)
 						{
 							objectData.srgbToLinear = KPixelFormatHelper::IsSRGBFormat(diffuseTex->GetTextureFormat()) ? 0u : 1u;
+						}
+						IKTexturePtr emissiveTex;
+						IKSamplerPtr emissiveSampler;
+						if (texBinding->GetTextureForBinding(MTS_EMISSIVE, emissiveTex, emissiveSampler) && emissiveTex)
+						{
+							objectData.emissiveSrgbToLinear = KPixelFormatHelper::IsSRGBFormat(emissiveTex->GetTextureFormat()) ? 0u : 1u;
 						}
 					}
 
@@ -1493,6 +1603,9 @@ bool KVoxilzer::Init(IKRenderScene* scene, const KCamera* camera, uint32_t dimen
 	m_Width = width;
 	m_Height = height;
 	m_VoxelNeedUpdate = true;
+	m_RadianceNeedUpdate = false;
+	m_LastLightRevision = 0;
+	m_LastMaterialRevision = 0;
 	m_VoxelLastUseOctree = m_VoxelUseOctree;
 
 	IKRenderDevice* renderDevice = KRenderGlobal::RenderDevice;
@@ -1668,6 +1781,10 @@ bool KVoxilzer::UnInit()
 
 	SAFE_UNINIT(m_OctreeInitDataPipeline);
 	SAFE_UNINIT(m_OctreeAssignDataPipeline);
+
+	m_LastLightRevision = 0;
+	m_LastMaterialRevision = 0;
+	m_RadianceNeedUpdate = false;
 
 	return true;
 }

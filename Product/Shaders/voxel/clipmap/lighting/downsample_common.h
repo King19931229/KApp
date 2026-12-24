@@ -20,7 +20,8 @@ bool DownsamplePosition(uint level, out ivec3 writePos, out ivec3 childPos, out 
 	vec3 edgeDistance = min(worldPos - voxel_clipmap.region_min_and_voxelsize[level - 1].xyz,
 		voxel_clipmap.region_max_and_extent[level - 1].xyz - (worldPos + voxelSize)) / voxelSize;
 	float edge = min(edgeDistance.x, min(edgeDistance.y, edgeDistance.z));
-	lerpFactor = clamp((downsampleTransitionRegionSize - edge) / (downsampleTransitionRegionSize + 1.0), 0.0, 1.0);
+	float t = clamp((downsampleTransitionRegionSize - edge) / (downsampleTransitionRegionSize + 1.0), 0.0, 1.0);
+	lerpFactor = t * t * (3.0 - 2.0 * t);
 	// Preserve the native coarse border, and never wrap missing child voxels.
 	return edge >= 1.0;
 }

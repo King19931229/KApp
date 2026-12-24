@@ -23,6 +23,8 @@ layout(local_size_x = REFLECTION_SCREEN_GROUP_SIZE, local_size_y = REFLECTION_SC
 #include "material/material_evaluate.h"
 #include "reflection/rt_surface.h"
 #include "shading/lighting_evaluate.h"
+#define BINDING_LIGHT_DATA_SLOT 22
+#include "shading/light_buffer.h"
 
 layout(binding = 0) uniform accelerationStructureEXT TopLevelAS;
 
@@ -156,19 +158,18 @@ bool RTShouldConfirmShadowCandidate(in rayQueryEXT rq, uint mappingCount, inout 
 	return RTShouldConfirmOpacityAlpha(alpha, isBlend, (!isBlend) && alphaMasked, alphaCutoff, seed);
 }
 
-float TraceSunVisibility(vec3 worldPos, vec3 geometricNormal, vec3 sunDir, uint mappingCount, inout uint seed)
+float TraceVisibility(vec3 worldPos, vec3 geometricNormal, vec3 lightDir, float shadowMaxT, uint mappingCount, inout uint seed)
 {
 	if ((translucentParams.countsAndFlags.z & RT_SHADE_FLAG_UNSHADOWED) != 0u)
 	{
 		return 1.0;
 	}
-	if (dot(geometricNormal, sunDir) <= 0.0)
+	if (dot(geometricNormal, lightDir) <= 0.0 || shadowMaxT <= 1e-4)
 	{
 		return 0.0;
 	}
 
-	vec3 shadowOrigin = ComputeAdaptiveOriginOffset(worldPos, geometricNormal, sunDir);
-	float shadowMaxT = max(translucentParams.sunRadianceAndShadowMaxT.w, 1.0);
+	vec3 shadowOrigin = ComputeAdaptiveOriginOffset(worldPos, geometricNormal, lightDir);
 
 	rayQueryEXT shadowRQ;
 	rayQueryInitializeEXT(
@@ -178,11 +179,16 @@ float TraceSunVisibility(vec3 worldPos, vec3 geometricNormal, vec3 sunDir, uint 
 		0x05u,
 		shadowOrigin,
 		1e-4,
-		sunDir,
+		lightDir,
 		shadowMaxT);
 	RT_PROCEED_RAY_QUERY_WITH_TEST(shadowRQ, RTShouldConfirmShadowCandidate(shadowRQ, mappingCount, seed));
 
 	return (rayQueryGetIntersectionTypeEXT(shadowRQ, true) == gl_RayQueryCommittedIntersectionNoneEXT) ? 1.0 : 0.0;
+}
+
+float TraceSunVisibility(vec3 worldPos, vec3 geometricNormal, vec3 sunDir, uint mappingCount, inout uint seed)
+{
+	return TraceVisibility(worldPos, geometricNormal, sunDir, max(translucentParams.sunRadianceAndShadowMaxT.w, 1.0), mappingCount, seed);
 }
 
 bool IntersectRayAABB(vec3 origin, vec3 dir, vec3 boxMin, vec3 boxMax, float tMin, float tMax)
@@ -393,7 +399,46 @@ void main()
 		lighting.ao = material.ao;
 		lighting.iblDiffuseFactor = iblDiffuseFactor;
 
-		vec3 glassLi = SanitizeRadiance(EvaluateSurfaceLighting(material, V_hit, lighting));
+		vec3 glassRaw = EvaluateSurfaceLighting(material, V_hit, lighting);
+		uint dirCount = lightHeader.counts.x;
+		uint localCount = lightHeader.counts.y;
+		for (uint di = 0u; di < dirCount; ++di)
+		{
+			GPULight dl = gpuLights[di];
+			if ((GetLightFlags(dl) & LIGHT_FLAG_PRIMARY_SUN) != 0u) continue;
+			vec3 lDir = RTSafeNormalize(-dl.directionAndType.xyz, vec3(0.0, 1.0, 0.0));
+			float vis = ((GetLightFlags(dl) & LIGHT_FLAG_CAST_SHADOW) != 0u && (shadedLayers == 0 || alpha > 0.2))
+				? TraceSunVisibility(recon.materialInput.worldPos, recon.materialInput.geometricNormal, lDir, mappingCount, shadowSeed)
+				: 1.0;
+			vec3 uLo, diff, spec;
+			glassRaw += EvaluateGPULight(material, recon.materialInput.worldPos, N_hit, V_hit, dl, vis, uLo, diff, spec);
+		}
+		for (uint li = 0u; li < localCount; ++li)
+		{
+			GPULight ll = gpuLights[dirCount + li];
+			vec3 toLight = ll.positionAndRange.xyz - recon.materialInput.worldPos;
+			float distSq = dot(toLight, toLight);
+			float range = ll.positionAndRange.w;
+			if (distSq >= range * range || distSq < 1e-8) continue;
+			uint lType = GetLightType(ll);
+			float vis = 1.0;
+			if (lType != LIGHT_TYPE_RECT_AREA)
+			{
+				float invDist = inversesqrt(distSq);
+				vec3 lDir = toLight * invDist;
+				if (dot(N_hit, lDir) <= 0.0) continue;
+				if (lType == LIGHT_TYPE_SPOT && ComputeSpotAttenuation(lDir, ll.directionAndType.xyz, ll.shapeParams.x, ll.shapeParams.y) <= 0.0) continue;
+				if ((GetLightFlags(ll) & LIGHT_FLAG_CAST_SHADOW) != 0u && (shadedLayers == 0 || alpha > 0.2))
+				{
+					float dist = distSq * invDist;
+					vis = TraceVisibility(recon.materialInput.worldPos, recon.materialInput.geometricNormal, lDir, max(dist - 0.05, 1e-3), mappingCount, shadowSeed);
+					if (vis <= 0.0) continue;
+				}
+			}
+			vec3 uLo, diff, spec;
+			glassRaw += EvaluateGPULight(material, recon.materialInput.worldPos, N_hit, V_hit, ll, vis, uLo, diff, spec);
+		}
+		vec3 glassLi = SanitizeRadiance(glassRaw);
 		accumColor += transmittance * alpha * glassLi;
 		transmittance *= (1.0 - alpha);
 

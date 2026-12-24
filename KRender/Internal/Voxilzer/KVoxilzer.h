@@ -33,9 +33,11 @@ enum VoxelBinding
 
 	VOXEL_BINDING_OCTREE,
 	VOXEL_BINDING_OCTREE_DATA,
-	VOXEL_BINDING_OCTREE_MIPMAP_DATA
+	VOXEL_BINDING_OCTREE_MIPMAP_DATA,
+	VOXEL_BINDING_LOCAL_SHADOW_ATLAS
 };
 static_assert(VOXEL_BINDING_OCTREE_MIPMAP_DATA == SHADER_BINDING_TEXTURE16, "must match");
+static_assert(VOXEL_BINDING_LOCAL_SHADOW_ATLAS == SHADER_BINDING_TEXTURE17, "must match");
 
 class KVoxilzer
 {
@@ -174,8 +176,12 @@ protected:
 	bool m_VoxelDrawWireFrame;
 	bool m_VoxelDebugUpdate;
 	bool m_VoxelNeedUpdate;
+	bool m_RadianceNeedUpdate;
 	bool m_VoxelUseOctree;
 	bool m_VoxelLastUseOctree;
+
+	uint64_t m_LastLightRevision;
+	uint64_t m_LastMaterialRevision;
 
 	KRTDebugDrawer m_LightDebugDrawer;
 	KRTDebugDrawer m_OctreeRayTestDebugDrawer;

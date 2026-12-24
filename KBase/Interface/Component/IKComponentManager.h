@@ -38,6 +38,7 @@ namespace KECS
 			ENUM(TRANSFORM);
 			ENUM(RENDER);
 			ENUM(DEBUG);
+			ENUM(LIGHT);
 		default:
 			assert(false);
 			return "UNKNOWN";
@@ -50,7 +51,8 @@ namespace KECS
 #define CMP(enum_string) if (!strcmp(str, #enum_string)) return CT_##enum_string;
 		CMP(TRANSFORM);
 		CMP(RENDER);
-		CMP(TRANSFORM);
+		CMP(DEBUG);
+		CMP(LIGHT);
 		return CT_UNKNOWN;
 #undef CMP
 	}

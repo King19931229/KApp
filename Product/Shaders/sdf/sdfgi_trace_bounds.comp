@@ -1,0 +1,114 @@
+#define SDF_QUERY_SAMPLER_BINDING 0
+#define SDF_QUERY_UBO_BINDING 1
+
+#include "sdf/sdfgi_common.h"
+#include "sdf/sdf_query.h"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 8) in;
+
+layout(std140, binding = 2) uniform SDFGIUniformUBO
+{
+	SDFGI_UNIFORM_FIELDS
+} sdfgi;
+
+layout(std430, binding = 3) buffer TraceBounds
+{
+	uvec4 args[SDFGI_MAX_CLIPMAP_LEVELS];
+	uvec4 lo[SDFGI_MAX_CLIPMAP_LEVELS];
+	uvec4 hi[SDFGI_MAX_CLIPMAP_LEVELS];
+} bounds;
+
+shared uint s_MinX;
+shared uint s_MinY;
+shared uint s_MinZ;
+shared uint s_MaxX;
+shared uint s_MaxY;
+shared uint s_MaxZ;
+shared uint s_AnyHit;
+
+float FetchSDFRaw(uint level, ivec3 physCoord)
+{
+	if (level == 0u) return texelFetch(SDF_GlobalVolumes[0], physCoord, 0).r;
+#if SDF_CLIPMAP_LEVEL_COUNT > 1
+	if (level == 1u) return texelFetch(SDF_GlobalVolumes[1], physCoord, 0).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 2
+	if (level == 2u) return texelFetch(SDF_GlobalVolumes[2], physCoord, 0).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 3
+	if (level == 3u) return texelFetch(SDF_GlobalVolumes[3], physCoord, 0).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 4
+	if (level == 4u) return texelFetch(SDF_GlobalVolumes[4], physCoord, 0).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 5
+	if (level == 5u) return texelFetch(SDF_GlobalVolumes[5], physCoord, 0).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 6
+	if (level == 6u) return texelFetch(SDF_GlobalVolumes[6], physCoord, 0).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 7
+	if (level == 7u) return texelFetch(SDF_GlobalVolumes[7], physCoord, 0).r;
+#endif
+	return texelFetch(SDF_GlobalVolumes[0], physCoord, 0).r;
+}
+
+void main()
+{
+	if (gl_LocalInvocationIndex == 0u)
+	{
+		s_MinX = 0xffffffffu;
+		s_MinY = 0xffffffffu;
+		s_MinZ = 0xffffffffu;
+		s_MaxX = 0u;
+		s_MaxY = 0u;
+		s_MaxZ = 0u;
+		s_AnyHit = 0u;
+	}
+	barrier();
+
+	uint dim = sdfgi.gridAndFrame.x;
+	uint levelCount = min(sdfgi.gridAndFrame.y, uint(SDF_CLIPMAP_LEVEL_COUNT));
+	if (dim == 0u || levelCount == 0u)
+	{
+		return;
+	}
+
+	uint groupsPerLevel = (dim + 7u) >> 3u;
+	uint level = gl_WorkGroupID.z / groupsPerLevel;
+	uint localZ = (gl_WorkGroupID.z - level * groupsPerLevel) * 8u + gl_LocalInvocationID.z;
+	uvec3 localCoord = uvec3(gl_GlobalInvocationID.x, gl_GlobalInvocationID.y, localZ);
+
+	if (level < levelCount && all(lessThan(localCoord, uvec3(dim))))
+	{
+		ivec3 logicalMin = sdfgi.logicalMinAndDim[level].xyz;
+		ivec3 physCoord = SDFGI_PositiveMod(logicalMin + ivec3(localCoord), int(dim));
+		float rawDistVoxels = FetchSDFRaw(level, physCoord);
+
+		// Include all voxels within 1.5 voxels of any surface (covers hitEps and thin-surface valleys)
+		float truncVoxels = sdfQuery.traceParams.x;
+		float surfaceThresh = min(max(sdfQuery.traceParams.y * 2.0, 1.5), max(truncVoxels - 0.125, 0.5));
+		if (rawDistVoxels <= surfaceThresh)
+		{
+			atomicMin(s_MinX, localCoord.x);
+			atomicMin(s_MinY, localCoord.y);
+			atomicMin(s_MinZ, localCoord.z);
+			atomicMax(s_MaxX, localCoord.x);
+			atomicMax(s_MaxY, localCoord.y);
+			atomicMax(s_MaxZ, localCoord.z);
+			s_AnyHit = 1u;
+		}
+	}
+
+	barrier();
+
+	if (gl_LocalInvocationIndex == 0u && s_AnyHit != 0u && level < levelCount)
+	{
+		atomicMin(bounds.lo[level].x, s_MinX);
+		atomicMin(bounds.lo[level].y, s_MinY);
+		atomicMin(bounds.lo[level].z, s_MinZ);
+		atomicMax(bounds.hi[level].x, s_MaxX);
+		atomicMax(bounds.hi[level].y, s_MaxY);
+		atomicMax(bounds.hi[level].z, s_MaxZ);
+	}
+}

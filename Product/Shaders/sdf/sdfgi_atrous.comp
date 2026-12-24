@@ -91,7 +91,9 @@ void main()
 			{
 				continue;
 			}
-			float wL = exp(-abs(SDFGI_Luminance(tapRGB) - centerLuma) / lumaSigma);
+			// Relative luminance sigma scales naturally with HDR emissive intensity (eliminates blotching on bright walls).
+			float adaptiveLumaSigma = lumaSigma * max(centerLuma, 0.20);
+			float wL = exp(-abs(SDFGI_Luminance(tapRGB) - centerLuma) / adaptiveLumaSigma);
 			float w = kernel[dx + 1] * kernel[dy + 1] * wN * wZ * wL;
 			sumRGB += tapRGB * w;
 			sumW += w;

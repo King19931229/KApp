@@ -30,7 +30,12 @@ layout(binding = BINDING_OBJECT)
 uniform Object_DYN_UNIFORM
 {
 	mat4 model;
+	vec4 baseColorFactor;
+	vec4 emissiveFactor;
 	uint srgbToLinear;
+	uint emissiveSrgbToLinear;
+	uint pad0;
+	uint pad1;
 }object;
 
 #if 0
@@ -74,13 +79,18 @@ void main()
 		{
 			albedo.rgb = pow(max(albedo.rgb, vec3(0.0)), vec3(2.2));
 		}
+		albedo.rgb *= max(object.baseColorFactor.rgb, vec3(0.0));
 		// premultiplied alpha
 		albedo.rgb *= opacity;
 		albedo.a = 1.0f;
-		// emission value
-		vec4 emissive = vec4(0);//texture(emissiveMap, In.texCoord.xy);
-		emissive.rgb = emissive.rgb;// * material.emissive;
-		emissive.a = 1.0f;
+		// HDR emission value (sRGB->Linear decode + emissiveFactor + invertible HDR encode)
+		vec3 emissiveLinear = texture(emissiveMap, In.texCoord.xy).rgb;
+		if (object.emissiveSrgbToLinear != 0u)
+		{
+			emissiveLinear = pow(max(emissiveLinear, vec3(0.0)), vec3(2.2));
+		}
+		emissiveLinear *= max(object.emissiveFactor.rgb, vec3(0.0));
+		vec4 emissive = vec4(EncodeVoxelEmissiveHDR(emissiveLinear), 1.0f);
 		// bring normal to 0-1 range
 		vec4 normal = vec4(EncodeNormal(normalize(In.normal)), 1.0f);
 		uint unormal = packUnorm4x8(normal);

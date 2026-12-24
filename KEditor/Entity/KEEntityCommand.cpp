@@ -2,6 +2,7 @@
 #include "Entity/KEEntityManipulator.h"
 #include "KEditorGlobal.h"
 #include "KBase/Interface/Component/IKTransformComponent.h"
+#include "KBase/Interface/Component/IKLightComponent.h"
 
 static void RestoreEntity(KEEntityPtr entity)
 {
@@ -10,6 +11,33 @@ static void RestoreEntity(KEEntityPtr entity)
 	entity->soul->SetTransform(entity->createInfo.transform);
 	IKTransformComponent* transform = nullptr;
 	if (entity->soul->GetComponent(CT_TRANSFORM, &transform)) transform->SetStatic(entity->createInfo.isStatic);
+}
+
+static bool ReinitEntity(KEEntityPtr entity)
+{
+	if (!entity->createInfo.path.empty())
+	{
+		if (!KEditorGlobal::ResourcePorter.InitEntity(entity->createInfo.path, entity->soul))
+		{
+			return false;
+		}
+	}
+	else
+	{
+		entity->soul->RegisterComponent(CT_TRANSFORM);
+		std::string allocName = KEditorGlobal::EntityNamePool.AllocName(entity->createInfo.hasLight ? "Light" : "Entity");
+		entity->soul->SetName(allocName);
+	}
+	if (entity->createInfo.hasLight)
+	{
+		IKLightComponent* light = nullptr;
+		if (entity->soul->RegisterComponent(CT_LIGHT, &light) && light)
+		{
+			light->SetDesc(entity->createInfo.lightDesc);
+		}
+	}
+	RestoreEntity(entity);
+	return true;
 }
 
 KEEntitySceneJoinCommand::KEEntitySceneJoinCommand(KEEntityPtr entity, IKScene* scene, KEEntityManipulator* manipulator)
@@ -38,11 +66,8 @@ void KEEntitySceneJoinCommand::Execute()
 {
 	ForwardExecute([this](KEEntityPtr entity)
 	{
-		if (KEditorGlobal::ResourcePorter.InitEntity(
-			entity->createInfo.path,
-			entity->soul))
+		if (ReinitEntity(entity))
 		{
-			RestoreEntity(entity);
 			m_Manipulator->AddEditorEntity(entity);
 		}
 	});
@@ -90,11 +115,8 @@ void KEEntitySceneEraseCommand::Undo()
 {
 	BackwardExecute([this](KEEntityPtr entity)
 	{
-		if (KEditorGlobal::ResourcePorter.InitEntity(
-			entity->createInfo.path,
-			entity->soul))
+		if (ReinitEntity(entity))
 		{
-			RestoreEntity(entity);
 			m_Manipulator->AddEditorEntity(entity);
 		}
 	});

@@ -19,7 +19,8 @@ const float GI_DIFFUSE_APERTURE = 0.45;
 const float GI_BOUNCE_STRENGTH  = 1.0;
 const float GI_AO_FALLOFF       = 725.0;
 const float GI_AO_ALPHA         = 0.01;
-const float GI_SAMPLING_FACTOR  = 1.0;
+// Oversampled step eliminates thin-wall skip-through light leaks and SVO geometric banding while staying fast.
+const float GI_SAMPLING_FACTOR  = 0.60;
 
 const vec3 GI_DIFFUSE_CONE_DIRECTIONS[6] = vec3[6](
 	vec3( 0.0,       1.0,  0.0),
@@ -88,22 +89,45 @@ vec3 GI_ClipmapWorldPosToSampleCoord(vec3 posW, float regionExtent, uint level, 
 
 bool GI_ClipmapContainsSample(vec3 posW, uint level)
 {
-	float margin = GI_CLIPMAP_CB.region_min_and_voxelsize[level].w;
+	float margin = GI_CLIPMAP_CB.region_min_and_voxelsize[level].w * 1.5;
 	vec3 regionMin = GI_CLIPMAP_CB.region_min_and_voxelsize[level].xyz + margin;
 	vec3 regionMax = GI_CLIPMAP_CB.region_max_and_extent[level].xyz - margin;
 	return all(greaterThanEqual(posW, regionMin)) && all(lessThan(posW, regionMax));
 }
 
+float GI_ClipmapBoxBlend(vec3 posW, uint level)
+{
+	vec3 rMin = GI_CLIPMAP_CB.region_min_and_voxelsize[level].xyz;
+	vec3 rMax = GI_CLIPMAP_CB.region_max_and_extent[level].xyz;
+	float vox = GI_CLIPMAP_CB.region_min_and_voxelsize[level].w;
+	vec3 lvlCenter = (rMin + rMax) * 0.5;
+	vec3 halfExt = max((rMax - rMin) * 0.5 - vec3(1.5 * vox), vec3(vox));
+	vec3 normDist = abs(posW - lvlCenter) / halfExt;
+	float boxFrac = max(normDist.x, max(normDist.y, normDist.z));
+	// Reach 1.0 strictly inside the 4-voxel scroll snap margin so camera movement never causes cascade popping.
+	return smoothstep(0.55, 0.88, boxFrac);
+}
+
 float GI_ClipmapMinLevel(vec3 center, vec3 posW)
 {
 	uint levelCount = GI_CLIPMAP_CB.miscs2[0];
-	float baseExtent = GI_CLIPMAP_CB.region_max_and_extent[0].w;
-	float radius = max(baseExtent * 0.5, 1e-4);
-	float dist = distance(center, posW);
-	float level = max(0.0, ceil(log2(max(dist / radius, 1.0))));
-	float scaledRadius = radius * exp2(level);
-	float transition = clamp((dist / max(scaledRadius, 1e-4) - 0.5) * 2.0, 0.0, 1.0);
-	return min(level + transition, float(levelCount - 1u));
+	for (uint level = 0u; level < levelCount; ++level)
+	{
+		if (!GI_ClipmapContainsSample(posW, level))
+		{
+			continue;
+		}
+		if (level + 1u == levelCount || !GI_ClipmapContainsSample(posW, level + 1u))
+		{
+			return float(level);
+		}
+		float blend = GI_ClipmapBoxBlend(posW, level);
+		if (blend < 0.999)
+		{
+			return float(level) + blend;
+		}
+	}
+	return float(max(levelCount, 1u) - 1u);
 }
 
 float GI_ClipmapAvailableLevel(vec3 posW, float desiredLevel)
@@ -125,7 +149,12 @@ float GI_ClipmapAvailableLevel(vec3 posW, float desiredLevel)
 		{
 			return float(level);
 		}
-		return (level == lower) ? desiredLevel : float(level);
+		float boxLevel = float(level) + GI_ClipmapBoxBlend(posW, level);
+		float result = max((level == lower) ? desiredLevel : float(level), boxLevel);
+		if (result < float(level + 1u))
+		{
+			return result;
+		}
 	}
 	return -1.0;
 }
@@ -176,7 +205,7 @@ vec4 GI_TraceCone(vec3 position, vec3 normal, vec3 direction, float aperture, ve
 	float maxDistance = lastExtent * GI_CLIPMAP_CB.miscs3[1];
 	float falloff = 0.5 * GI_AO_FALLOFF / lastExtent;
 
-	float startLevel = GI_ClipmapAvailableLevel(position, GI_ClipmapMinLevel(cameraPos, position));
+	float startLevel = GI_ClipmapAvailableLevel(position, 0.0);
 	if (startLevel < 0.0)
 	{
 		return vec4(0.0);
@@ -184,18 +213,17 @@ vec4 GI_TraceCone(vec3 position, vec3 normal, vec3 direction, float aperture, ve
 
 	vec3 weight = direction * direction;
 	float startVoxel = baseVoxelSize * exp2(startLevel);
-	float dst = startVoxel;
-	vec3 startPosition = position + normal * (2.0 * startVoxel);
+	float dst = 0.75 * startVoxel;
+	vec3 startPosition = position + normal * (1.25 * startVoxel);
 	vec4 coneSample = vec4(0.0);
 	float occlusion = 0.0;
 	float curSegmentLength = dst;
 
-	for (int stepIdx = 0; stepIdx < 32 && coneSample.a < 1.0 && dst <= maxDistance; ++stepIdx)
+	for (int stepIdx = 0; stepIdx < 48 && coneSample.a < 0.99 && dst <= maxDistance; ++stepIdx)
 	{
 		vec3 conePosition = startPosition + direction * dst;
 		float diameter = 2.0 * aperture * dst;
-		float desired = max(GI_ClipmapMinLevel(cameraPos, conePosition),
-			max(startLevel, log2(max(diameter / baseVoxelSize, 1.0))));
+		float desired = max(startLevel, log2(max(diameter / baseVoxelSize, 1.0)));
 		float mipLevel = GI_ClipmapAvailableLevel(conePosition, desired);
 		if (mipLevel < 0.0)
 		{
@@ -252,7 +280,8 @@ vec3 GI_SVOWorldToVoxel(vec3 position)
 
 vec4 GI_SVOAnisoSample(vec3 coord, vec3 weight, uvec3 face, float lod)
 {
-	float anisoLevel = max(lod - 1.0, 0.0);
+	// voxelTexMipmap mip 0 already has dimension (volDim / 2) whose texel size equals anisoVoxelWorldSize.
+	float anisoLevel = max(lod, 0.0);
 	return weight.x * textureLod(GI_SVO_MIPMAPS[face.x], coord, anisoLevel)
 		 + weight.y * textureLod(GI_SVO_MIPMAPS[face.y], coord, anisoLevel)
 		 + weight.z * textureLod(GI_SVO_MIPMAPS[face.z], coord, anisoLevel);
@@ -290,8 +319,8 @@ vec4 GI_TraceCone(vec3 position, vec3 normal, vec3 direction, float aperture, ve
 
 	float voxelWorldSize = 2.0 / (invExtent * float(volDim));
 	vec3 weight = direction * direction;
-	float dst = voxelWorldSize;
-	vec3 startPosition = position + normal * (2.0 * voxelWorldSize);
+	float dst = 0.75 * voxelWorldSize;
+	vec3 startPosition = position + normal * (1.25 * voxelWorldSize);
 	vec4 coneSample = vec4(0.0);
 	float occlusion = 0.0;
 	float maxDistance = GI_SVO_CB.miscs3[2] / invExtent;
@@ -299,32 +328,54 @@ vec4 GI_TraceCone(vec3 position, vec3 normal, vec3 direction, float aperture, ve
 
 	float enter = 0.0;
 	float leave = 0.0;
-	if (!GI_SVOIntersectWorldAABB(position, direction, enter, leave))
+	if (!GI_SVOIntersectWorldAABB(startPosition, direction, enter, leave))
 	{
 		return vec4(0.0);
 	}
 
-	for (int stepIdx = 0; stepIdx < 64 && coneSample.a < 1.0 && dst <= maxDistance; ++stepIdx)
+	// Clamp final cone step continuously onto the AABB boundary wall so discrete step counts never cause wall/sphere stripes.
+	float traceEnd = min(maxDistance, max(leave - 0.15 * voxelWorldSize, dst));
+	float halfTexel = 0.5 / float(max(volDim / 2u, 1u));
+	float curSegmentLength = dst;
+	for (int stepIdx = 0; stepIdx < 48 && coneSample.a < 0.99 && dst <= traceEnd + 1e-4; ++stepIdx)
 	{
-		vec3 conePosition = startPosition + direction * dst;
-		float diameter = 2.0 * aperture * dst;
+		float sampleDst = min(dst, traceEnd);
+		vec3 conePosition = startPosition + direction * sampleDst;
+		float diameter = 2.0 * aperture * sampleDst;
 		float mipLevel = log2(max(diameter / voxelWorldSize, 1.0));
-		vec3 coord = GI_SVOWorldToVoxel(conePosition);
-		if (any(lessThan(coord, vec3(0.0))) || any(greaterThan(coord, vec3(1.0))))
-		{
-			break;
-		}
+		vec3 coord = clamp(GI_SVOWorldToVoxel(conePosition), vec3(halfTexel), vec3(1.0 - halfTexel));
+
+		float voxelAtMip = voxelWorldSize * exp2(mipLevel);
+		float correctionQuotient = curSegmentLength / max(voxelAtMip, 1e-4);
 
 		vec4 anisoSample = GI_SVOAnisoSample(coord, weight, visibleFace, mipLevel);
 		anisoSample.rgb = max(anisoSample.rgb, vec3(0.0));
 		anisoSample.a = clamp(anisoSample.a, 0.0, 1.0);
+		float opacity = clamp(1.0 - pow(max(1.0 - anisoSample.a, 0.0), correctionQuotient), 0.0, 1.0);
+		anisoSample.rgb *= (anisoSample.a > 1e-5) ? (opacity / anisoSample.a) : 0.0;
+		anisoSample.a = opacity;
 		coneSample += (1.0 - coneSample.a) * anisoSample;
 
 		if (traceOcclusion && occlusion < 1.0)
 		{
-			occlusion += ((1.0 - occlusion) * anisoSample.a) / (1.0 + falloff * diameter);
+			occlusion += ((1.0 - occlusion) * opacity) / (1.0 + falloff * diameter);
 		}
-		dst += max(diameter, voxelWorldSize) * GI_SAMPLING_FACTOR;
+		if (dst >= traceEnd - 1e-5)
+		{
+			break;
+		}
+		float dstLast = dst;
+		float nextDst = dst + max(diameter, voxelAtMip) * GI_SAMPLING_FACTOR;
+		if (nextDst > traceEnd)
+		{
+			dst = traceEnd;
+			curSegmentLength = max(traceEnd - dstLast, 1e-4);
+		}
+		else
+		{
+			dst = nextDst;
+			curSegmentLength = dst - dstLast;
+		}
 	}
 
 	return vec4(GI_SanitizeVec3(coneSample.rgb), traceOcclusion ? clamp(occlusion, 0.0, 1.0) : clamp(coneSample.a, 0.0, 1.0));

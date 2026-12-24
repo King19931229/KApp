@@ -518,13 +518,14 @@ bool KMaterialSubMesh::GetRenderCommand(RenderStage stage, KRenderCommand& comma
 		{
 			const bool voxelStage = stage >= RENDER_STAGE_VOXEL && stage <= RENDER_STAGE_CLIPMAP_VOXEL;
 			bool voxelDiffuseBound = false;
+			bool voxelEmissiveBound = false;
 			if (textureBinding)
 			{
 				bool hasVirtualTexture = false;
 				for (uint8_t i = 0; i < MAX_MATERIAL_TEXTURE_BINDING; ++i)
 				{
 					// TODO Voxel不应该碰撞
-					if (stage >= RENDER_STAGE_VOXEL && stage <= RENDER_STAGE_CLIPMAP_VOXEL && i != MTS_DIFFUSE)
+					if (voxelStage && i != MTS_DIFFUSE && i != MTS_EMISSIVE)
 					{
 						continue;
 					}
@@ -533,9 +534,12 @@ bool KMaterialSubMesh::GetRenderCommand(RenderStage stage, KRenderCommand& comma
 					hasVirtualTexture |= textureBinding->GetIsVirtualTexture(i);
 					if (textureBinding->GetTextureForBinding(i, texture, sampler))
 					{
-						uint32_t binding = SHADER_BINDING_TEXTURE0 + i;
+						uint32_t binding = (voxelStage && i == MTS_EMISSIVE)
+							? SHADER_BINDING_TEXTURE2
+							: (SHADER_BINDING_TEXTURE0 + i);
 						pipeline->SetSampler(binding, texture->GetFrameBuffer(), sampler, true);
 						if (voxelStage && i == MTS_DIFFUSE) voxelDiffuseBound = true;
+						if (voxelStage && i == MTS_EMISSIVE) voxelEmissiveBound = true;
 					}
 				}
 
@@ -552,12 +556,17 @@ bool KMaterialSubMesh::GetRenderCommand(RenderStage stage, KRenderCommand& comma
 					pipeline->SetStorageBuffer(SHADER_BINDING_VIRTUAL_TEXTURE_FEEDBACK_RESULT, ST_FRAGMENT, KRenderGlobal::VirtualTextureManager.GetVirtualTextureFeedbackBuffer());
 				}
 			}
-			if (voxelStage && !voxelDiffuseBound)
+			if (voxelStage && (!voxelDiffuseBound || !voxelEmissiveBound))
 			{
 				KTextureRef white;
 				KSamplerRef sampler;
 				if (KRenderGlobal::TextureManager.GetWhiteTexture(white) && KRenderGlobal::SamplerManager.GetErrorSampler(sampler))
-					pipeline->SetSampler(SHADER_BINDING_TEXTURE0, white->GetFrameBuffer(), sampler.Get(), true);
+				{
+					if (!voxelDiffuseBound)
+						pipeline->SetSampler(SHADER_BINDING_TEXTURE0, white->GetFrameBuffer(), sampler.Get(), true);
+					if (!voxelEmissiveBound)
+						pipeline->SetSampler(SHADER_BINDING_TEXTURE2, white->GetFrameBuffer(), sampler.Get(), true);
+				}
 			}
 			m_PipelinesPreqReady[stage] = true;
 		}

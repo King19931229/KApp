@@ -71,6 +71,13 @@ void KVolumetricFog::InitializePipeline()
 			m_VoxelLightInjectPipeline[i]->BindSampler(VOLUMETRIC_FOG_BINDING_DYNAMIC_CSM0 + cascadedIndex, shadowRT->GetFrameBuffer(), csmSampler, false);
 		}
 
+		if (KRenderGlobal::LightManager.IsInitialized())
+		{
+			m_VoxelLightInjectPipeline[i]->BindStorageBuffer(SBT_LIGHT_DATA, KRenderGlobal::LightManager.GetLightDataBuffer(), COMPUTE_RESOURCE_IN, true);
+			m_VoxelLightInjectPipeline[i]->BindStorageBuffer(SBT_SHADOW_ATLAS_DATA, KRenderGlobal::LightManager.GetShadowAtlasDataBuffer(), COMPUTE_RESOURCE_IN, true);
+			m_VoxelLightInjectPipeline[i]->BindSampler(SHADER_BINDING_TEXTURE12, KRenderGlobal::LightManager.GetShadowAtlasTarget()->GetFrameBuffer(), KRenderGlobal::LightManager.GetShadowAtlasSampler(), false);
+		}
+
 		m_VoxelLightInjectPipeline[i]->Init("volumetricfog/inject_light.comp", KShaderCompileEnvironment(), KRenderGlobal::EnableAsyncShaderCompile);
 	}
 
@@ -285,7 +292,7 @@ void KVolumetricFog::UpdateScattering(KRHICommandList& commandList)
 	commandList.Render(command);
 	commandList.EndRenderPass();
 
-	commandList.Transition(m_ScatteringTarget->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
+	commandList.Transition(m_ScatteringTarget->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
 
 	commandList.EndDebugMarker();
 }
@@ -313,7 +320,7 @@ bool KVolumetricFog::Execute(KRHICommandList& commandList)
 			commandList.BeginRenderPass(m_ScatteringPass, SUBPASS_CONTENTS_INLINE);
 			commandList.SetViewport(m_ScatteringPass->GetViewPort());
 			commandList.EndRenderPass();
-			commandList.Transition(m_ScatteringTarget->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
+			commandList.Transition(m_ScatteringTarget->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
 			commandList.EndDebugMarker();
 			m_ScatteringCleared = true;
 		}

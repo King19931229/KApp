@@ -191,7 +191,7 @@ static std::vector<glm::vec4> ReadVolume(IKFrameBufferPtr image, uint32_t mip = 
 }
 
 static void UploadVolume(IKFrameBufferPtr image, const std::vector<glm::vec4>& values,
-	uint32_t mip = 0, bool r8 = false)
+	uint32_t mip = 0, bool r8 = false, bool rgba16f = false)
 {
 	Resources resources;
 	auto input = resources.Buffer(values.size() * sizeof(glm::vec4), values.data());
@@ -200,6 +200,7 @@ static void UploadVolume(IKFrameBufferPtr image, const std::vector<glm::vec4>& v
 	pipeline->BindStorageImage(1, image, PF_UNKNOWN, COMPUTE_RESOURCE_OUT, mip, false);
 	KShaderCompileEnvironment env;
 	if (r8) env.macros.push_back({ "SVO_R8", "1" });
+	else if (rgba16f) env.macros.push_back({ "SVO_RGBA16F", "1" });
 	Check(pipeline->Init("tests/svo_volume_upload.comp", env, false), "Compile SVO volume upload");
 	Dispatch(pipeline, (std::max(1u, image->GetWidth() >> mip) + 7) / 8,
 		(std::max(1u, image->GetHeight() >> mip) + 7) / 8,
@@ -344,7 +345,7 @@ static std::vector<glm::vec4> ReferenceMip(const std::vector<glm::vec4>& source,
 			const auto back = source[Index(size, far.x, far.y, far.z)];
 			sum += front + back * (1 - front.a);
 		}
-		result[Index(destSize, x, y, z)] = Quantize(sum * 0.25f);
+		result[Index(destSize, x, y, z)] = sum * 0.25f;
 	}
 	return result;
 }
@@ -429,7 +430,7 @@ static void TestMips(IKRenderScene* scene, const KCamera* camera)
 					float((z + face) % 3) / 32, float(1 + (x + y + z + face) % 3) / 8);
 				values[Index(size, x, y, z)] = Quantize(v);
 			}
-			UploadVolume(probe.GetVoxelTexMipmap(face), values);
+			UploadVolume(probe.GetVoxelTexMipmap(face), values, 0, false, true);
 		}
 		Batch commands(immediate);
 		probe.Mips(commands);
@@ -471,7 +472,8 @@ static void TestEmpty(IKRenderScene* scene, const KCamera* camera)
 		if (!octree)
 		{
 			const std::vector<glm::vec4> dirty(16 * 16 * 16, glm::vec4(0.25f, 0.5f, 0.125f, 1));
-			for (auto image : { probe.GetVoxelAlbedo(), probe.GetVoxelNormal(), probe.GetVoxelEmissive(), probe.GetVoxelRadiance() }) UploadVolume(image, dirty);
+			for (auto image : { probe.GetVoxelAlbedo(), probe.GetVoxelNormal(), probe.GetVoxelEmissive() }) UploadVolume(image, dirty);
+			UploadVolume(probe.GetVoxelRadiance(), dirty, 0, false, true);
 			UploadVolume(probe.GetStaticFlag(), dirty, 0, true);
 		}
 		Batch commands(immediate);
@@ -699,6 +701,13 @@ int main(int argc, char** argv)
 			TestQueries();
 			auto scene = engine->GetRenderCore()->GetRenderScene();
 			auto camera = engine->GetRenderCore()->GetCamera();
+			if (KRenderGlobal::LightManager.IsInitialized())
+			{
+				Batch lightBatch(true);
+				KRenderGlobal::LightManager.Update(lightBatch, camera);
+				KRenderGlobal::LightManager.UpdateLocalShadows(lightBatch, scene);
+				lightBatch.Finish();
+			}
 			TestBuilds(scene, camera);
 			TestMips(scene, camera);
 			TestEmpty(scene, camera);

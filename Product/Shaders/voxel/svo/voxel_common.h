@@ -25,6 +25,7 @@
 #define VOXEL_BINDING_OCTREE BINDING_TEXTURE14
 #define VOXEL_BINDING_OCTREE_DATA BINDING_TEXTURE15
 #define VOXEL_BINDING_OCTREE_MIPMAP_DATA BINDING_TEXTURE16
+#define VOXEL_BINDING_LOCAL_SHADOW_ATLAS BINDING_TEXTURE17
 
 uint volumeDimension = voxel.miscs[0];
 uint storeVisibility = voxel.miscs[1];
@@ -108,6 +109,8 @@ vec3 DecodeNormal(vec3 normal)
 {
 	return normal * 2.0f - vec3(1.0f);
 }
+
+#include "voxel/voxel_hdr.h"
 
 float Linstep(float low, float high, float value)
 {

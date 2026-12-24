@@ -14,6 +14,24 @@
 #include "KVulkanDebug.h"
 #include "Internal/KRenderGlobal.h"
 
+namespace
+{
+	VkImageLayout ResolveComputeImageLayout(bool isStorageImage, VkImageLayout currentLayout)
+	{
+		if (isStorageImage)
+		{
+			return VK_IMAGE_LAYOUT_GENERAL;
+		}
+		if (currentLayout == VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL ||
+			currentLayout == VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL ||
+			currentLayout == VK_IMAGE_LAYOUT_UNDEFINED)
+		{
+			return VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+		}
+		return currentLayout;
+	}
+}
+
 KVulkanComputePipeline::KVulkanComputePipeline()
 	: m_DescriptorLayout(VK_NULL_HANDEL)
 	, m_DescriptorTicket(nullptr)
@@ -160,16 +178,26 @@ VkWriteDescriptorSet KVulkanComputePipeline::PopulateImageWrite(BindingInfo& bin
 	{
 		IKFrameBufferPtr frameBuffer = image.images[i];
 		KVulkanFrameBuffer* vulkanFrameBuffer = static_cast<KVulkanFrameBuffer*>(frameBuffer.get());
+		ASSERT_RESULT(vulkanFrameBuffer != nullptr);
+		if (!vulkanFrameBuffer)
+		{
+			continue;
+		}
 
-		if(type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+		if (type == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
 		{
 			KVulkanSampler* vulkanSampler = static_cast<KVulkanSampler*>(image.samplers[i].get());
-			type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+			ASSERT_RESULT(vulkanSampler != nullptr);
+			if (!vulkanSampler)
+			{
+				continue;
+			}
+			const VkImageLayout sampledLayout = ResolveComputeImageLayout(false, vulkanFrameBuffer->GetImageLayout());
 			image.imageDescriptors[i] =
 			{
 				vulkanSampler->GetVkSampler(),
 				(image.format == PF_UNKNOWN) ? vulkanFrameBuffer->GetImageView() : vulkanFrameBuffer->GetReinterpretImageView(image.format),
-				vulkanFrameBuffer->GetImageLayout()
+				sampledLayout
 			};
 		}
 		else
@@ -178,7 +206,7 @@ VkWriteDescriptorSet KVulkanComputePipeline::PopulateImageWrite(BindingInfo& bin
 			{
 				VK_NULL_HANDLE,
 				image.format == PF_UNKNOWN ? vulkanFrameBuffer->GetMipmapImageView(image.mipmap, 1) : vulkanFrameBuffer->GetMipmapReinterpretImageView(image.format, image.mipmap, 1),
-				vulkanFrameBuffer->GetImageLayout()
+				ResolveComputeImageLayout(true, vulkanFrameBuffer->GetImageLayout())
 			};
 		}
 	}
@@ -629,6 +657,10 @@ bool KVulkanComputePipeline::SetupBarrier(IKCommandBufferPtr buffer, bool input)
 		for (size_t i = 0; i < binding.image.images.size(); ++i)
 		{
 			KVulkanFrameBuffer* vulkanFrameBuffer = static_cast<KVulkanFrameBuffer*>(binding.image.images[i].get());
+			if (!vulkanFrameBuffer)
+			{
+				continue;
+			}
 
 			VkFormat format = vulkanFrameBuffer->GetForamt();
 			VkImageAspectFlags flags = VK_IMAGE_ASPECT_COLOR_BIT;
@@ -674,9 +706,11 @@ bool KVulkanComputePipeline::SetupBarrier(IKCommandBufferPtr buffer, bool input)
 			imgMemBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 			imgMemBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 
+			const VkImageLayout barrierLayout = ResolveComputeImageLayout(binding.type == BindingInfo::IMAGE, vulkanFrameBuffer->GetImageLayout());
+
 			imgMemBarrier.image = vulkanFrameBuffer->GetImage();
-			imgMemBarrier.oldLayout = vulkanFrameBuffer->GetImageLayout();
-			imgMemBarrier.newLayout = vulkanFrameBuffer->GetImageLayout();
+			imgMemBarrier.oldLayout = barrierLayout;
+			imgMemBarrier.newLayout = barrierLayout;
 			imgMemBarrier.subresourceRange = range;
 
 			imageBarriers.push_back(imgMemBarrier);

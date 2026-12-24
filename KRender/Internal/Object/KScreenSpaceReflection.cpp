@@ -469,6 +469,10 @@ void KScreenSpaceReflection::BindRTResources(const KGPUSceneComputeView& view, c
 		std::vector<IKSamplerPtr> volumeSamplers(volumeImages.size(), cache.GetVolumeSampler());
 		m_RTShadePipeline->BindSamplers(RT_SHADE_WORLD_GI_BINDING, volumeImages, volumeSamplers, false);
 	}
+	if (KRenderGlobal::LightManager.IsInitialized())
+	{
+		m_RTShadePipeline->BindStorageBuffer(29, KRenderGlobal::LightManager.GetLightDataBuffer(), COMPUTE_RESOURCE_IN, true);
+	}
 
 	if (m_RTTranslucentPipeline)
 	{
@@ -494,6 +498,10 @@ void KScreenSpaceReflection::BindRTResources(const KGPUSceneComputeView& view, c
 		m_RTTranslucentPipeline->BindSampler(19, KRenderGlobal::HiZBuffer.GetMinBuffer()->GetFrameBuffer(), hiZSampler, true);
 		m_RTTranslucentPipeline->BindDynamicUniformBuffer(20);
 		m_RTTranslucentPipeline->BindStorageBuffer(21, m_PackingDiagnosticsBuffer, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, true);
+		if (KRenderGlobal::LightManager.IsInitialized())
+		{
+			m_RTTranslucentPipeline->BindStorageBuffer(22, KRenderGlobal::LightManager.GetLightDataBuffer(), COMPUTE_RESOURCE_IN, true);
+		}
 	}
 
 	m_BoundGPUSceneRevision = view.snapshotRevision;
@@ -788,8 +796,9 @@ void KScreenSpaceReflection::DispatchRTBatches(KRHICommandList& commandList, con
 		(screen.image ? WORLD_GI_SCREEN_ENABLED : 0u);
 	RTShadeParamsGPU shade;
 	const float maxPBRLod = float(KRenderGlobal::CubeMap.GetSpecularIrradiance()->GetFrameBuffer()->GetMipmaps() - 1);
+	const glm::vec3 sunRad = KRenderGlobal::LightManager.IsInitialized() ? KRenderGlobal::LightManager.GetEffectiveSunRadiance() : glm::vec3(1.0f);
 	shade.sunLightDirAndMaxPBRLod = glm::vec4(KRenderGlobal::CascadedShadowMap.GetCamera().GetForward(), maxPBRLod);
-	shade.sunRadianceAndShadowMaxT = glm::vec4(1.0f, 1.0f, 1.0f, std::max(camera.GetFar(), 100.0f));
+	shade.sunRadianceAndShadowMaxT = glm::vec4(sunRad, std::max(camera.GetFar(), 100.0f));
 	const uint32_t rtQuality = static_cast<uint32_t>(std::max<int32_t>(RT_SHADE_QUALITY_1BOUNCE_NO_GI, std::min<int32_t>(RT_SHADE_QUALITY_2BOUNCE_1GI, m_RTShadeQuality)));
 	shade.countsAndFlags = glm::uvec4(rayCount, rtQuality,
 		(m_RTUnshadowed ? RT_SHADE_FLAG_UNSHADOWED : 0u) |
@@ -1190,8 +1199,9 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 			commandList.BeginDebugMarker("Reflection_RTTranslucent", glm::vec4(0.35f, 0.85f, 1.0f, 1.0f));
 			RTTranslucentParamsGPU params;
 			const float maxPBRLod = float(KRenderGlobal::CubeMap.GetSpecularIrradiance()->GetFrameBuffer()->GetMipmaps() - 1);
+			const glm::vec3 sunRad = KRenderGlobal::LightManager.IsInitialized() ? KRenderGlobal::LightManager.GetEffectiveSunRadiance() : glm::vec3(1.0f);
 			params.sunLightDirAndMaxPBRLod = glm::vec4(KRenderGlobal::CascadedShadowMap.GetCamera().GetForward(), maxPBRLod);
-			params.sunRadianceAndShadowMaxT = glm::vec4(1.0f, 1.0f, 1.0f, std::max(camera->GetFar(), 100.0f));
+			params.sunRadianceAndShadowMaxT = glm::vec4(sunRad, std::max(camera->GetFar(), 100.0f));
 			const KAABBBox& bound = rtScene->GetTranslucentWorldBound();
 			const bool hasFiniteBound = bound.IsDefault();
 			params.boundsMinAndHasBounds = glm::vec4(hasFiniteBound ? bound.GetMin() : glm::vec3(0.0f), hasFiniteBound ? 1.0f : 0.0f);

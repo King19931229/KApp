@@ -110,6 +110,7 @@ enum DeferredRenderDebug
 	DRD_INDIRECT,
 	DRD_SCATTERING,
 	DRD_MOTION,
+	DRD_LIGHT_HEATMAP,
 
 	DRD_COUNT
 };
@@ -153,5 +154,6 @@ constexpr DeferredRenderDebugDescription GDeferredRenderDebugDescription[DRD_COU
 	{ DRD_DIRECT, "Direct"},
 	{ DRD_INDIRECT, "Indirect"},
 	{ DRD_SCATTERING, "Scattering"},
-	{ DRD_MOTION, "Motion"}
+	{ DRD_MOTION, "Motion"},
+	{ DRD_LIGHT_HEATMAP, "Light Heatmap"}
 };

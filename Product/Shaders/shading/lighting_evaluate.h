@@ -126,6 +126,59 @@ vec3 EvaluateDirectLight(
 	return EvaluateDirectLightDetailed(material, N, V, L, incidentRadiance, visibility).shadowedLo;
 }
 
+// Algebraic-cancelled per-pixel PBR invariants (matches EvaluateDirectLightDetailed):
+// 4*NdotV*NdotL in Cook-Torrance cancels (2*NdotV)*(2*NdotL) in Smith-GGX -> 3 divisions collapsed to 1.
+struct SurfacePBRPrecomp
+{
+	vec3  F0;
+	vec3  oneMinusF0;
+	vec3  diffuseScale;  // (1.0 - metallic) * baseColor / PI
+	float nv;
+	float a2;
+	float a2Minus1;
+	float oneMinusA2;
+	float specPrefactor; // (a2 / PI) / (nv + sqrt(nv*nv*(1-a2) + a2))
+};
+
+SurfacePBRPrecomp BuildSurfacePBRPrecomp(vec3 baseColor, float metallic, float roughness, float NdotV)
+{
+	SurfacePBRPrecomp pre;
+	pre.F0 = mix(vec3(0.04), baseColor, metallic);
+	pre.oneMinusF0 = vec3(1.0) - pre.F0;
+	pre.diffuseScale = (1.0 - metallic) * baseColor * (1.0 / PI);
+	float alpha = roughness * roughness;
+	pre.a2 = max(alpha * alpha, MEDIUMP_FLT_MIN);
+	pre.a2Minus1 = pre.a2 - 1.0;
+	pre.oneMinusA2 = 1.0 - pre.a2;
+	pre.nv = max(NdotV, MEDIUMP_FLT_MIN);
+	float visV = pre.nv + sqrt(pre.nv * pre.nv * pre.oneMinusA2 + pre.a2);
+	pre.specPrefactor = (pre.a2 * (1.0 / PI)) / visV;
+	return pre;
+}
+
+vec3 EvaluateDirectLightFast(const in SurfacePBRPrecomp pre, vec3 N, vec3 V, vec3 L, float NdotL, vec3 radiance)
+{
+	vec3 halfSum = V + L;
+	float halfLenSq = dot(halfSum, halfSum);
+	vec3 H = (halfLenSq > 1e-12) ? (halfSum * inversesqrt(halfLenSq)) : N;
+
+	float NdotH = max(dot(N, H), MEDIUMP_FLT_MIN);
+	float VdotH = max(dot(V, H), 0.0);
+
+	float nl = max(NdotL, MEDIUMP_FLT_MIN);
+	float dDenom = NdotH * NdotH * pre.a2Minus1 + 1.0;
+	float visL = nl + sqrt(nl * nl * pre.oneMinusA2 + pre.a2);
+	float grazingScale = min(4000.0 * pre.nv * nl, 1.0);
+	float specScale = (pre.specPrefactor * grazingScale) / max(dDenom * dDenom * visL, 1e-20);
+
+	float om = max(1.0 - VdotH, 0.0);
+	float om2 = om * om;
+	float om5 = om2 * om2 * om;
+	vec3 F = pre.F0 + pre.oneMinusF0 * om5;
+
+	return ((vec3(1.0) - F) * pre.diffuseScale + F * specScale) * (radiance * NdotL);
+}
+
 IBLEval EvaluateIBLDetailed(
 	MaterialSurface material,
 	vec3 N,

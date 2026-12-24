@@ -81,6 +81,7 @@ public:
 
 	bool GetAllAccelerationStructure(std::vector<IKAccelerationStructurePtr>& as) override;
 	bool GetAllTextrueBinding(std::vector<IKMaterialTextureBindingPtr>& binding) override;
+	bool GetAllMaterials(std::vector<IKMaterialPtr>& materials) override;
 
 	IKQueryPtr GetOCQuery();
 	IKQueryPtr GetOCInstacneQuery();

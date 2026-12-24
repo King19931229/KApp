@@ -87,8 +87,8 @@ void main()
 	vec3 mean = (count > 0.0) ? (m1 / count) : currColor;
 	vec3 variance = (count > 0.0) ? max(m2 / count - mean * mean, vec3(0.0)) : vec3(0.0);
 	vec3 stddev = sqrt(variance);
-	vec3 clampMin = max(mean - stddev * 2.25, vec3(0.0));
-	vec3 clampMax = mean + stddev * 2.25 + vec3(0.02);
+	vec3 clampMin = max(mean - stddev * 3.0, vec3(0.0));
+	vec3 clampMax = mean + stddev * 3.0 + vec3(0.03);
 
 	vec2 currUV = (vec2(fullPx) + 0.5) / vec2(fullSize);
 	// RawTrace/History/NormalDepth are in jittered raster space; gb1.xy maps current raster UV to previous raster UV.

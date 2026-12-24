@@ -395,6 +395,42 @@ IKPipelinePtr KMaterial::CreatePipelineInternal(const PipelineCreateContext& con
 			}
 		}
 
+		if (KRenderGlobal::LightManager.IsInitialized())
+		{
+			uint32_t lightSSBOFlags[4] = { 0, 0, 0, 0 };
+			constexpr uint16_t lightBindings[4] = {
+				SBT_LIGHT_DATA,
+				SBT_SHADOW_ATLAS_DATA,
+				SBT_CLUSTER_LIGHT_GRID,
+				SBT_CLUSTER_LIGHT_INDICES
+			};
+			auto AccumulateSSBO = [&](const std::vector<KShaderInformation::Storage>& storages, ShaderType stage)
+			{
+				for (const KShaderInformation::Storage& storage : storages)
+				{
+					for (uint32_t i = 0; i < 4; ++i)
+					{
+						if (storage.bindingIndex == lightBindings[i])
+						{
+							lightSSBOFlags[i] |= stage;
+						}
+					}
+				}
+			};
+			AccumulateSSBO(vsInfo.storageBuffers, ST_VERTEX);
+			AccumulateSSBO(fsInfo.storageBuffers, ST_FRAGMENT);
+			for (uint32_t i = 0; i < 4; ++i)
+			{
+				if (lightSSBOFlags[i])
+				{
+					if (IKStorageBufferPtr ssbo = KRenderGlobal::LightManager.GetGlobalStorageBuffer(lightBindings[i]))
+					{
+						pipeline->SetStorageBuffer(lightBindings[i], lightSSBOFlags[i], ssbo);
+					}
+				}
+			}
+		}
+
 		return pipeline;
 	}
 

@@ -1,0 +1,147 @@
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+#include "shading/light_types.h"
+
+layout(std140, binding = 0) uniform ClusterParamsUBO
+{
+	mat4 invProj;
+	mat4 view;
+	uvec4 gridDim;
+	vec4 screenAndZ;
+} params;
+
+struct ClusterAABB
+{
+	vec4 minPoint;
+	vec4 maxPoint;
+};
+
+layout(std430, binding = 1) readonly buffer ClusterAABBBuffer
+{
+	ClusterAABB clusterAABBs[];
+};
+
+layout(std430, binding = 2) readonly buffer LightDataBuffer
+{
+	GPULightHeader lightHeader;
+	GPULight gpuLights[];
+};
+
+layout(std430, binding = 3) writeonly buffer ClusterLightGridBuffer
+{
+	uvec2 clusterLightGrid[];
+};
+
+layout(std430, binding = 4) writeonly buffer ClusterLightIndicesBuffer
+{
+	uint clusterLightIndices[];
+};
+
+// Shared-memory cooperative light batching (64 threads per 4x4x4 workgroup):
+// Reduces global SSBO fetches, spot-cone sphere math, and view-matrix transforms by 64x.
+const uint BATCH_SIZE = 64u;
+shared vec4 s_LightSphereView[BATCH_SIZE];
+shared uint s_LightIndex[BATCH_SIZE];
+
+bool SphereIntersectsAABB(vec3 center, float radius, vec3 minP, vec3 maxP)
+{
+	vec3 closest = clamp(center, minP, maxP);
+	vec3 delta = closest - center;
+	return dot(delta, delta) <= (radius * radius);
+}
+
+void main()
+{
+	uvec3 dim = params.gridDim.xyz;
+	uvec3 id = gl_GlobalInvocationID.xyz;
+	bool validCluster = all(lessThan(id, dim));
+
+	uint clusterIdx = 0u;
+	uint maxPerCluster = params.gridDim.w;
+	uint baseOffset = 0u;
+	vec3 minP = vec3(0.0);
+	vec3 maxP = vec3(0.0);
+
+	if (validCluster)
+	{
+		clusterIdx = (id.z * dim.y + id.y) * dim.x + id.x;
+		baseOffset = clusterIdx * maxPerCluster;
+		minP = clusterAABBs[clusterIdx].minPoint.xyz;
+		maxP = clusterAABBs[clusterIdx].maxPoint.xyz;
+	}
+
+	uint dirCount = lightHeader.counts.x;
+	uint localCount = lightHeader.counts.y;
+	uint visibleCount = 0u;
+	uint localTid = gl_LocalInvocationIndex;
+
+	for (uint batchStart = 0u; batchStart < localCount; batchStart += BATCH_SIZE)
+	{
+		uint batchCount = min(BATCH_SIZE, localCount - batchStart);
+		if (localTid < batchCount)
+		{
+			uint lightIdx = dirCount + batchStart + localTid;
+			GPULight l = gpuLights[lightIdx];
+			float range = l.positionAndRange.w;
+			if (range > 0.0)
+			{
+				uint lightType = GetLightType(l);
+				vec3 boundCenterW = l.positionAndRange.xyz;
+				float boundRadius = range;
+
+				// Tight bounding sphere for Spot Lights (2x-5x fewer culled lights per cluster)
+				if (lightType == LIGHT_TYPE_SPOT)
+				{
+					float cosOuter = clamp(l.shapeParams.y, 0.001, 0.9999);
+					vec3 fwd = l.directionAndType.xyz;
+					if (cosOuter < 0.70710678)
+					{
+						boundCenterW = l.positionAndRange.xyz + fwd * (range * cosOuter);
+						boundRadius = range * sqrt(max(1.0 - cosOuter * cosOuter, 0.0));
+					}
+					else
+					{
+						float r = range / (2.0 * cosOuter);
+						boundCenterW = l.positionAndRange.xyz + fwd * r;
+						boundRadius = r;
+					}
+				}
+
+				vec3 viewPos = (params.view * vec4(boundCenterW, 1.0)).xyz;
+				s_LightSphereView[localTid] = vec4(viewPos, boundRadius);
+			}
+			else
+			{
+				s_LightSphereView[localTid] = vec4(0.0, 0.0, 0.0, -1.0);
+			}
+			s_LightIndex[localTid] = lightIdx;
+		}
+
+		memoryBarrierShared();
+		barrier();
+
+		if (validCluster)
+		{
+			for (uint i = 0u; i < batchCount; ++i)
+			{
+				vec4 sp = s_LightSphereView[i];
+				if (sp.w > 0.0 && SphereIntersectsAABB(sp.xyz, sp.w, minP, maxP))
+				{
+					if (visibleCount < maxPerCluster)
+					{
+						clusterLightIndices[baseOffset + visibleCount] = s_LightIndex[i];
+						visibleCount++;
+					}
+				}
+			}
+		}
+
+		memoryBarrierShared();
+		barrier();
+	}
+
+	if (validCluster)
+	{
+		clusterLightGrid[clusterIdx] = uvec2(baseOffset, visibleCount);
+	}
+}

@@ -15,15 +15,15 @@ layout(binding = VOXEL_BINDING_OCTREE) buffer uuOctree { uint uOctree[]; };
 layout(binding = VOXEL_BINDING_OCTREE_DATA) buffer uuOctreeData { uvec4 uOctreeData[]; };
 layout(binding = VOXEL_BINDING_OCTREE_MIPMAP_DATA) buffer uuOctreeMipmapData { uint uOctreeMipmapData[][6]; };
 layout(binding = VOXEL_BINDING_TEXMIPMAP_OUT) uniform sampler3D voxelTexMipmap[6];
-layout(binding = VOXEL_BINDING_TEXMIPMAP_IN, rgba8) uniform readonly image3D voxelMipmap;
+layout(binding = VOXEL_BINDING_TEXMIPMAP_IN, rgba16f) uniform readonly image3D voxelMipmap;
 #include "voxel/svo/octree/octree_common.h"
 #include "voxel/svo/octree/octree_util.h"
 #else
 layout(binding = VOXEL_BINDING_ALBEDO, rgba8) uniform readonly image3D voxelAlbedo;
 layout(binding = VOXEL_BINDING_NORMAL, rgba8) uniform readonly image3D voxelNormal;
 layout(binding = VOXEL_BINDING_EMISSION, rgba8) uniform readonly image3D voxelEmission;
-layout(binding = VOXEL_BINDING_RADIANCE, rgba8) uniform readonly image3D voxelRadiance;
-layout(binding = VOXEL_BINDING_TEXMIPMAP_OUT, rgba8) uniform readonly image3D voxelMipmap;
+layout(binding = VOXEL_BINDING_RADIANCE, rgba16f) uniform readonly image3D voxelRadiance;
+layout(binding = VOXEL_BINDING_TEXMIPMAP_OUT, rgba16f) uniform readonly image3D voxelMipmap;
 #endif
 
 const vec4 colorChannels = vec4(1.0);

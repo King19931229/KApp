@@ -10,6 +10,12 @@ class KDeferredRenderer
 {
 public:
 	typedef std::vector<RenderPassCallFuncType*> RenderPassCallFuncList;
+
+	enum : uint32_t
+	{
+		TILED_TILE_SIZE_X = 16u,
+		TILED_TILE_SIZE_Y = 8u
+	};
 protected:
 	IKRenderPassPtr			m_RenderPass[DRS_STAGE_COUNT];
 	KDrawStatsStageId		m_DrawStatsStages[DRS_STAGE_COUNT] = {};
@@ -24,12 +30,15 @@ protected:
 
 	IKPipelinePtr m_LightingPipeline;
 	IKPipelinePtr m_LightingHistoryPipeline;
+	IKComputePipelinePtr m_TiledLightingPipeline;
+	IKComputePipelinePtr m_TiledLightingHistoryPipeline;
 	IKRenderPassPtr m_LightingHistoryPass;
 	IKPipelinePtr m_DrawSceneColorPipeline;
 	IKPipelinePtr m_DrawProcessResultPipeline;
 	IKPipelinePtr m_DrawFinalPipeline;
 	IKFrameBufferPtr m_BoundProcessResultTarget;
 	IKFrameBufferPtr m_BoundGIMask;
+	IKFrameBufferPtr m_TiledBoundGIMask;
 
 	KShaderRef m_QuadVS;
 	KShaderRef m_DeferredLightingFS;
@@ -37,6 +46,9 @@ protected:
 	KShaderRef m_SceneColorDrawFS;
 
 	uint32_t m_CurrentVirtualFeedbackTargetBinding = 0;
+	uint32_t m_Width = 1;
+	uint32_t m_Height = 1;
+	bool m_UseTiledDeferred = true;
 
 	DeferredRenderDebug m_DebugOption;
 
@@ -83,6 +95,14 @@ public:
 
 	inline DeferredRenderDebug GetDebugOption() const { return m_DebugOption; }
 	inline void SetDebugOption(DeferredRenderDebug option) { m_DebugOption = option; }
+	inline bool GetUseTiledDeferred() const { return m_UseTiledDeferred; }
+	inline void SetUseTiledDeferred(bool enable) { m_UseTiledDeferred = enable; }
+	inline bool IsTiledDeferredReady() const { return m_TiledLightingPipeline != nullptr && m_TiledLightingHistoryPipeline != nullptr; }
+	inline bool WillUseTiledDeferred(bool writeReflectionHistory) const
+	{
+		const IKComputePipelinePtr& pipe = writeReflectionHistory ? m_TiledLightingHistoryPipeline : m_TiledLightingPipeline;
+		return m_UseTiledDeferred && pipe != nullptr && (m_DebugOption == DRD_NONE || m_DebugOption == DRD_LIGHT_HEATMAP);
+	}
 
 	void Reload();
 };

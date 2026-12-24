@@ -1,0 +1,76 @@
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(std140, binding = 0) uniform ClusterParamsUBO
+{
+	mat4 invProj;
+	mat4 view;
+	uvec4 gridDim;
+	vec4 screenAndZ; // xy = screenSize, z = nearZ, w = farZ
+} params;
+
+struct ClusterAABB
+{
+	vec4 minPoint;
+	vec4 maxPoint;
+};
+
+layout(std430, binding = 1) writeonly buffer ClusterAABBBuffer
+{
+	ClusterAABB clusterAABBs[];
+};
+
+vec3 ScreenToView(vec2 uv)
+{
+	// z = 0.5 stays safely finite even under infinite-far projection
+	vec4 clip = vec4(uv * 2.0 - 1.0, 0.5, 1.0);
+	vec4 view = params.invProj * clip;
+	return view.xyz / view.w;
+}
+
+vec3 IntersectLineToZPlane(vec3 dir, float zDistance)
+{
+	// View space looks down -Z so view-space Z of a plane at positive distance d is -d.
+	float t = (-zDistance) / min(dir.z, -1e-6);
+	return dir * t;
+}
+
+void main()
+{
+	uvec3 dim = params.gridDim.xyz;
+	uvec3 id = gl_GlobalInvocationID.xyz;
+	if (any(greaterThanEqual(id, dim)))
+	{
+		return;
+	}
+
+	uint clusterIdx = (id.z * dim.y + id.y) * dim.x + id.x;
+
+	vec2 uvMin = vec2(id.xy) / vec2(dim.xy);
+	vec2 uvMax = vec2(id.xy + uvec2(1u)) / vec2(dim.xy);
+
+	vec3 ray00 = ScreenToView(vec2(uvMin.x, uvMin.y));
+	vec3 ray10 = ScreenToView(vec2(uvMax.x, uvMin.y));
+	vec3 ray01 = ScreenToView(vec2(uvMin.x, uvMax.y));
+	vec3 ray11 = ScreenToView(vec2(uvMax.x, uvMax.y));
+
+	float nearZ = params.screenAndZ.z;
+	float farZ = params.screenAndZ.w;
+	float ratio = farZ / max(nearZ, 1e-4);
+	float tileNear = nearZ * pow(ratio, float(id.z) / float(dim.z));
+	float tileFar = nearZ * pow(ratio, float(id.z + 1u) / float(dim.z));
+
+	vec3 p0 = IntersectLineToZPlane(ray00, tileNear);
+	vec3 p1 = IntersectLineToZPlane(ray10, tileNear);
+	vec3 p2 = IntersectLineToZPlane(ray01, tileNear);
+	vec3 p3 = IntersectLineToZPlane(ray11, tileNear);
+	vec3 p4 = IntersectLineToZPlane(ray00, tileFar);
+	vec3 p5 = IntersectLineToZPlane(ray10, tileFar);
+	vec3 p6 = IntersectLineToZPlane(ray01, tileFar);
+	vec3 p7 = IntersectLineToZPlane(ray11, tileFar);
+
+	vec3 minP = min(min(min(p0, p1), min(p2, p3)), min(min(p4, p5), min(p6, p7)));
+	vec3 maxP = max(max(max(p0, p1), max(p2, p3)), max(max(p4, p5), max(p6, p7)));
+
+	clusterAABBs[clusterIdx].minPoint = vec4(minP, 0.0);
+	clusterAABBs[clusterIdx].maxPoint = vec4(maxP, 0.0);
+}

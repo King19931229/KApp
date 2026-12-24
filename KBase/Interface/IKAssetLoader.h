@@ -169,6 +169,19 @@ struct KMeshRawData
 	};
 	std::vector<ModelPart> parts;
 
+	struct Light
+	{
+		std::string name;
+		int32_t type = 1; // 0=Directional, 1=Point, 2=Spot, 3=RectArea (matches LightType)
+		glm::vec3 color = glm::vec3(1.0f);
+		float intensity = 1.0f;
+		float range = 200.0f;
+		float innerConeAngle = 0.0f;  // degrees
+		float outerConeAngle = 45.0f; // degrees
+		glm::mat4 worldMatrix = glm::mat4(1.0f);
+	};
+	std::vector<Light> lights;
+
 	struct Extend
 	{
 		float min[3];
@@ -208,6 +221,7 @@ typedef std::shared_ptr<IKAssetLoader> IKAssetLoaderPtr;
 struct IKAssetLoader
 {
 	virtual bool Import(const char* pszFile, const KAssetImportOption& importOption, KMeshRawData& result) = 0;
+	virtual bool LoadLights(const char* pszFile, std::vector<KMeshRawData::Light>& outLights) { outLights.clear(); return false; }
 };
 
 namespace KAssetLoader

@@ -65,6 +65,7 @@ private:
 	const KCamera* m_Camera = nullptr;
 	EntityObserverFunc m_SceneObserver;
 	uint64_t m_MaterialRevision = 0;
+	uint64_t m_LightRevision = 0;
 	bool m_Reinhard = false;
 	bool m_HistoryValid = false;
 
