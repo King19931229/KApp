@@ -2,6 +2,7 @@
 #define SDF_QUERY_UBO_BINDING 1
 
 #include "sdf/sdfgi_common.h"
+#include "shading/shading_public.h"
 #define SDF_USE_TRACE_BOUNDS
 layout(std430, binding = 9) readonly buffer TraceBounds
 {
@@ -21,7 +22,7 @@ layout(std140, binding = 3) uniform SDFGIUniformUBO
 } sdfgi;
 
 layout(binding = 4) uniform sampler2D GBuffer0;
-layout(binding = 5) uniform samplerCube DiffuseIrradiance;
+layout(binding = 5) uniform samplerCube SpecularIrradiance;
 
 layout(std140, binding = 6) uniform CameraInfo
 {
@@ -31,38 +32,26 @@ layout(std140, binding = 6) uniform CameraInfo
 layout(binding = 7, rgba16f) uniform writeonly image2D RawTraceOutput;
 layout(binding = 8, rgba16f) uniform writeonly image2D CurrNormalDepthOutput;
 
+layout(binding = 10) uniform sampler2D HiZMinBuffer;
+layout(binding = 11) uniform sampler2D GBuffer2;
+layout(binding = 12) uniform sampler2D GBuffer3;
+layout(binding = 13) uniform sampler2D GBuffer4;
+layout(binding = 14) uniform sampler2D ShadowMask;
+layout(binding = 15) uniform sampler2D PrevHistoryInput;
+
+#define BINDING_LIGHT_DATA_SLOT        16
+#define LIGHT_ENABLE_SHADOW_ATLAS      1
+#define BINDING_SHADOW_ATLAS_DATA_SLOT 17
+#define BINDING_SHADOW_ATLAS_TEX       18
+#define LIGHT_ENABLE_CLUSTERED         1
+#define BINDING_CLUSTER_GRID_SLOT      19
+#define BINDING_CLUSTER_INDICES_SLOT   20
+#include "shading/light_buffer.h"
 #include "shading/gbuffer.h"
 
 #ifndef CUBEMAP_UVW
 #define CUBEMAP_UVW(uvw) vec3(-uvw.x, -uvw.y, -uvw.z)
 #endif
-
-vec4 FetchRadianceTexel(uint level, ivec3 physCoord)
-{
-	if (level == 0u) return texelFetch(RadianceVolumes[0], physCoord, 0);
-#if SDFGI_CLIPMAP_LEVEL_COUNT > 1
-	if (level == 1u) return texelFetch(RadianceVolumes[1], physCoord, 0);
-#endif
-#if SDFGI_CLIPMAP_LEVEL_COUNT > 2
-	if (level == 2u) return texelFetch(RadianceVolumes[2], physCoord, 0);
-#endif
-#if SDFGI_CLIPMAP_LEVEL_COUNT > 3
-	if (level == 3u) return texelFetch(RadianceVolumes[3], physCoord, 0);
-#endif
-#if SDFGI_CLIPMAP_LEVEL_COUNT > 4
-	if (level == 4u) return texelFetch(RadianceVolumes[4], physCoord, 0);
-#endif
-#if SDFGI_CLIPMAP_LEVEL_COUNT > 5
-	if (level == 5u) return texelFetch(RadianceVolumes[5], physCoord, 0);
-#endif
-#if SDFGI_CLIPMAP_LEVEL_COUNT > 6
-	if (level == 6u) return texelFetch(RadianceVolumes[6], physCoord, 0);
-#endif
-#if SDFGI_CLIPMAP_LEVEL_COUNT > 7
-	if (level == 7u) return texelFetch(RadianceVolumes[7], physCoord, 0);
-#endif
-	return vec4(0.0);
-}
 
 vec4 SampleRadianceVolumeLinear(uint level, vec3 uvw)
 {
@@ -91,12 +80,9 @@ vec4 SampleRadianceVolumeLinear(uint level, vec3 uvw)
 	return vec4(0.0);
 }
 
-// Fast-path hardware premultiplied trilinear query (1 TMU op vs 8 texelFetches) for interior voxels,
-// falling back to bounds-checked 8-tap on the outer 0.55-voxel clipmap seam (guarding against FP32/TMU subtexel wrap).
-// Strictly preserves A == 0 (CacheMiss) vs A == 1, RGB == 0 (cached black surface) because invalid voxels store (0,0,0,0).
-vec4 SampleRadianceLevel8Tap(vec3 worldPos, uint level)
+// Fast branchless hardware bilinear-XY + exact toroidal-Z query on a single directional face (zero cross-face bleed, zero seam loop).
+vec4 SampleRadianceFace(vec3 worldPos, uint level, int face)
 {
-	float voxelSize = sdfgi.levelMinAndVoxelSize[level].w;
 	vec3 levelMin = sdfgi.levelMinAndVoxelSize[level].xyz;
 	vec3 levelMax = sdfgi.levelMaxAndExtent[level].xyz;
 	if (any(lessThan(worldPos, levelMin)) || any(greaterThanEqual(worldPos, levelMax)))
@@ -104,60 +90,109 @@ vec4 SampleRadianceLevel8Tap(vec3 worldPos, uint level)
 		return vec4(0.0);
 	}
 
-	int dim = sdfgi.logicalMinAndDim[level].w;
-	ivec3 logicalMin = sdfgi.logicalMinAndDim[level].xyz;
+	int radDim = int(sdfgi.gridAndFrame.x);
+	float radDimF = float(radDim);
+	float sdfDimF = float(max(sdfgi.logicalMinAndDim[level].w, 1));
+	float radVoxelSize = sdfgi.levelMinAndVoxelSize[level].w * (sdfDimF / radDimF);
+	ivec3 radLogicalMin = sdfgi.logicalMinAndDim[level].xyz >> 1;
 
-	float seamMargin = 0.55 * voxelSize;
-	if (all(greaterThan(worldPos, levelMin + vec3(seamMargin))) &&
-		all(lessThan(worldPos, levelMax - vec3(seamMargin))))
+	vec3 rel = (worldPos - levelMin) / radVoxelSize;
+	// Clamp XY to [0.5, radDim - 0.5] so hardware bilinear never wraps across the toroidal clipmap seam!
+	vec2 relXY = clamp(rel.xy, vec2(0.5), vec2(radDimF - 0.5));
+	ivec2 physMinXY = SDFGI_PositiveMod(radLogicalMin, radDim).xy;
+	vec2 uv = (vec2(physMinXY) + relXY) / radDimF;
+
+	float fz = rel.z - 0.5;
+	int iz0 = clamp(int(floor(fz)), 0, radDim - 1);
+	int iz1 = clamp(iz0 + 1, 0, radDim - 1);
+	float tz = clamp(fz - float(iz0), 0.0, 1.0);
+	int pz0 = SDFGI_PositiveModScalar(radLogicalMin.z + iz0, radDim);
+	int pz1 = SDFGI_PositiveModScalar(radLogicalMin.z + iz1, radDim);
+
+	float invTotalZ = 1.0 / (radDimF * float(SDFGI_RADIANCE_FACES));
+	vec4 t;
+	if (pz0 == pz1 || tz < 0.05)
 	{
-		// Relative to levelMin + wrapped logicalMin avoids float mantissa loss when |worldPos| >> extent.
-		vec3 uvw = (vec3(SDFGI_PositiveMod(logicalMin, dim)) + (worldPos - levelMin) / voxelSize) / float(dim);
-		vec4 t = SampleRadianceVolumeLinear(level, uvw);
-		if (t.a > 1e-4)
-		{
-			return vec4(t.rgb / t.a, 1.0);
-		}
-		return vec4(0.0);
+		float w0 = (float(face * radDim + pz0) + 0.5) * invTotalZ;
+		t = SampleRadianceVolumeLinear(level, vec3(uv, w0));
 	}
+	else if (tz > 0.95)
+	{
+		float w1 = (float(face * radDim + pz1) + 0.5) * invTotalZ;
+		t = SampleRadianceVolumeLinear(level, vec3(uv, w1));
+	}
+	else
+	{
+		float w0 = (float(face * radDim + pz0) + 0.5) * invTotalZ;
+		float w1 = (float(face * radDim + pz1) + 0.5) * invTotalZ;
+		vec4 t0 = SampleRadianceVolumeLinear(level, vec3(uv, w0));
+		vec4 t1 = SampleRadianceVolumeLinear(level, vec3(uv, w1));
+		t = mix(t0, t1, tz);
+	}
+	return (t.a > 1e-4) ? vec4(t.rgb / t.a, 1.0) : vec4(0.0);
+}
 
-	vec3 f = (worldPos - levelMin) / voxelSize - vec3(0.5);
-	ivec3 baseLocal = ivec3(floor(f));
-	vec3 frac = f - vec3(baseLocal);
-
+// 6-face directional reconstruction aligned with expected surface normal queryDir (= -rayDir).
+vec4 SampleDirectionalLevel(vec3 worldPos, vec3 queryDir, uint level)
+{
+	vec3 wAxis = queryDir * queryDir;
 	vec3 sumRGB = vec3(0.0);
 	float sumW = 0.0;
 
-	for (int dz = 0; dz <= 1; ++dz)
+	if (wAxis.x > 0.14)
 	{
-		float wz = (dz == 0) ? (1.0 - frac.z) : frac.z;
-		for (int dy = 0; dy <= 1; ++dy)
-		{
-			float wyz = wz * ((dy == 0) ? (1.0 - frac.y) : frac.y);
-			for (int dx = 0; dx <= 1; ++dx)
-			{
-				ivec3 localC = baseLocal + ivec3(dx, dy, dz);
-				if (any(lessThan(localC, ivec3(0))) || any(greaterThanEqual(localC, ivec3(dim))))
-				{
-					continue;
-				}
-				ivec3 phys = SDFGI_PositiveMod(logicalMin + localC, dim);
-				vec4 tap = FetchRadianceTexel(level, phys);
-				if (tap.a > 0.5)
-				{
-					float w = wyz * ((dx == 0) ? (1.0 - frac.x) : frac.x);
-					// Ensure a valid neighbor right on an exact grid plane still contributes even if frac == 0/1.
-					w = max(w, 1e-4);
-					sumRGB += tap.rgb * w;
-					sumW += w;
-				}
-			}
-		}
+		vec4 sx = SampleRadianceFace(worldPos, level, (queryDir.x >= 0.0) ? 0 : 1);
+		if (sx.a > 0.5) { sumRGB += sx.rgb * wAxis.x; sumW += wAxis.x; }
+	}
+	if (wAxis.y > 0.14)
+	{
+		vec4 sy = SampleRadianceFace(worldPos, level, (queryDir.y >= 0.0) ? 2 : 3);
+		if (sy.a > 0.5) { sumRGB += sy.rgb * wAxis.y; sumW += wAxis.y; }
+	}
+	if (wAxis.z > 0.14)
+	{
+		vec4 sz = SampleRadianceFace(worldPos, level, (queryDir.z >= 0.0) ? 4 : 5);
+		if (sz.a > 0.5) { sumRGB += sz.rgb * wAxis.z; sumW += wAxis.z; }
 	}
 
 	if (sumW > 0.0)
 	{
 		return vec4(sumRGB / sumW, 1.0);
+	}
+	return vec4(0.0);
+}
+
+// Fast 1-tap-Z single-hit fallback to reuse a populated directional face when hitting an oblique/side neon or wall voxel.
+vec4 SampleVoxelAnyFaceFast(vec3 worldPos, uint level)
+{
+	vec3 levelMin = sdfgi.levelMinAndVoxelSize[level].xyz;
+	vec3 levelMax = sdfgi.levelMaxAndExtent[level].xyz;
+	if (any(lessThan(worldPos, levelMin)) || any(greaterThanEqual(worldPos, levelMax)))
+	{
+		return vec4(0.0);
+	}
+	int radDim = int(sdfgi.gridAndFrame.x);
+	float radDimF = float(radDim);
+	float sdfDimF = float(max(sdfgi.logicalMinAndDim[level].w, 1));
+	float radVoxelSize = sdfgi.levelMinAndVoxelSize[level].w * (sdfDimF / radDimF);
+	ivec3 radLogicalMin = sdfgi.logicalMinAndDim[level].xyz >> 1;
+
+	vec3 rel = (worldPos - levelMin) / radVoxelSize;
+	vec2 relXY = clamp(rel.xy, vec2(0.5), vec2(radDimF - 0.5));
+	ivec2 physMinXY = SDFGI_PositiveMod(radLogicalMin, radDim).xy;
+	vec2 uv = (vec2(physMinXY) + relXY) / radDimF;
+	int iz = clamp(int(floor(rel.z)), 0, radDim - 1);
+	int pz = SDFGI_PositiveModScalar(radLogicalMin.z + iz, radDim);
+	float invTotalZ = 1.0 / (radDimF * float(SDFGI_RADIANCE_FACES));
+
+	for (int f = 0; f < int(SDFGI_RADIANCE_FACES); ++f)
+	{
+		float w = (float(f * radDim + pz) + 0.5) * invTotalZ;
+		vec4 t = SampleRadianceVolumeLinear(level, vec3(uv, w));
+		if (t.a > 0.25)
+		{
+			return vec4(t.rgb / t.a, 1.0);
+		}
 	}
 	return vec4(0.0);
 }
@@ -171,17 +206,16 @@ float SDFGI_LevelBoxBlend(vec3 worldPos, uint level)
 	vec3 halfExt = max((levelMax - levelMin) * 0.5 - vec3(1.5 * vox), vec3(vox));
 	vec3 d = abs(worldPos - lvlCenter) / halfExt;
 	float boxFrac = max(d.x, max(d.y, d.z));
-	// Reach 1.0 strictly inside the clipmap scroll margin so camera snaps never pop.
-	return smoothstep(0.60, 0.90, boxFrac);
+	return smoothstep(0.68, 0.92, boxFrac);
 }
 
-vec4 QueryRadianceCache(vec3 worldPos, int preferredLevel)
+vec4 QueryRadianceCache(vec3 worldPos, vec3 queryDir, int preferredLevel)
 {
 	uint levelCount = min(sdfgi.gridAndFrame.y, uint(SDFGI_CLIPMAP_LEVEL_COUNT));
 	uint startLevel = uint(clamp(preferredLevel, 0, int(levelCount) - 1));
 	for (uint l = startLevel; l < levelCount; ++l)
 	{
-		vec4 res = SampleRadianceLevel8Tap(worldPos, l);
+		vec4 res = SampleDirectionalLevel(worldPos, queryDir, l);
 		if (res.a > 0.5)
 		{
 			if (l + 1u < levelCount)
@@ -189,7 +223,7 @@ vec4 QueryRadianceCache(vec3 worldPos, int preferredLevel)
 				float edgeBlend = SDFGI_LevelBoxBlend(worldPos, l);
 				if (edgeBlend > 0.001)
 				{
-					vec4 coarse = SampleRadianceLevel8Tap(worldPos, l + 1u);
+					vec4 coarse = SampleDirectionalLevel(worldPos, queryDir, l + 1u);
 					if (coarse.a > 0.5)
 					{
 						return vec4(mix(res.rgb, coarse.rgb, edgeBlend), 1.0);
@@ -199,16 +233,215 @@ vec4 QueryRadianceCache(vec3 worldPos, int preferredLevel)
 			return res;
 		}
 	}
-	// Try finer level if hit happened at a coarse boundary where finer level holds screen samples.
 	if (startLevel > 0u)
 	{
-		vec4 res = SampleRadianceLevel8Tap(worldPos, startLevel - 1u);
+		vec4 res = SampleDirectionalLevel(worldPos, queryDir, startLevel - 1u);
 		if (res.a > 0.5)
 		{
 			return res;
 		}
 	}
 	return vec4(0.0);
+}
+
+vec3 SampleDirectionalSky(vec3 dir)
+{
+	float skyLod = clamp(sdfgi.slicePosAndMaxDist.w * 0.65, 1.5, max(sdfgi.slicePosAndMaxDist.w, 1.5));
+	vec3 sky = textureLod(SpecularIrradiance, CUBEMAP_UVW(dir), skyLod).rgb;
+	return SDFGI_IsFinite3(sky) ? max(sky, vec3(0.0)) : vec3(0.0);
+}
+
+// Fetch primary directional sun once per thread for screen-space hit shading & off-screen analytical fallback.
+void LoadPrimarySun(out bool hasSun, out vec3 sunDirToLight, out vec3 sunRadiance, out bool sunCastsShadow)
+{
+	hasSun = false;
+	sunDirToLight = normalize(sdfgi.sunDirAndRadAlpha.xyz);
+	sunRadiance = vec3(0.0);
+	sunCastsShadow = true;
+
+	uint dirCount = lightHeader.counts.x;
+	for (uint di = 0u; di < dirCount; ++di)
+	{
+		GPULight dl = gpuLights[di];
+		uint flags = GetLightFlags(dl);
+		if ((flags & LIGHT_FLAG_PRIMARY_SUN) != 0u)
+		{
+			hasSun = true;
+			sunDirToLight = normalize(-dl.directionAndType.xyz);
+			sunRadiance = max(dl.colorAndVolumetric.rgb, vec3(0.0));
+			sunCastsShadow = (flags & LIGHT_FLAG_CAST_SHADOW) != 0u;
+			return;
+		}
+	}
+}
+
+// Fast 8-step Screen-Space HiZ contact trace with hoisted per-pixel start state & L2-resident HiZ mip lookup.
+bool TraceScreenSpaceContact(
+	vec3 startW, vec4 clip0, vec2 uv0, float viewZStart, float nearClipW, float hiZMip,
+	vec3 rayDir, float ssMaxDist, float jitter,
+	ivec2 fullSize, ivec2 halfSize, float localVox,
+	bool hasSun, vec3 sunDirToLight, vec3 sunRadiance, bool sunCastsShadow,
+	out vec3 outRadiance, out float outClearedT)
+{
+	outRadiance = vec3(0.0);
+	outClearedT = 0.0;
+
+	vec3 endW = startW + rayDir * ssMaxDist;
+	vec4 clip1 = camera.viewProj * vec4(endW, 1.0);
+	float effMaxDist = ssMaxDist;
+	if (clip1.w < nearClipW)
+	{
+		float alpha = clamp((clip0.w - nearClipW) / max(clip0.w - clip1.w, 1e-4), 0.0, 1.0);
+		if (alpha < 0.05) return false;
+		endW = mix(startW, endW, alpha);
+		clip1 = camera.viewProj * vec4(endW, 1.0);
+		effMaxDist = ssMaxDist * alpha;
+	}
+
+	vec2 uv1 = (clip1.xy / clip1.w) * 0.5 + 0.5;
+	vec2 pixDelta = (uv1 - uv0) * vec2(fullSize);
+	if (dot(pixDelta, pixDelta) < 4.0)
+	{
+		return false;
+	}
+
+	float viewZEnd = -(camera.view * vec4(endW, 1.0)).z;
+
+	// 6 quadratic-concentrated steps: crisp near-contact occlusion with 25% fewer HiZ reads per ray!
+	const int kSteps = 6;
+	float invSteps = 1.0 / float(kSteps);
+	float multiBounceWeight = clamp(sdfgi.slicePosAndMaxDist.z, 0.0, 1.0);
+
+	for (int s = 0; s < kSteps; ++s)
+	{
+		float u = (float(s) + 0.25 + 0.75 * jitter) * invSteps;
+		float frac = u * (0.35 + 0.65 * u);
+		vec4 clip = mix(clip0, clip1, frac);
+		if (clip.w <= nearClipW)
+		{
+			return false;
+		}
+		vec2 uv = (clip.xy / clip.w) * 0.5 + 0.5;
+		if (any(lessThan(uv, vec2(0.002))) || any(greaterThan(uv, vec2(0.998))))
+		{
+			return false;
+		}
+
+		float rayViewZ = mix(viewZStart, viewZEnd, frac);
+		float sceneDeviceD = textureLod(HiZMinBuffer, uv, hiZMip).r;
+		if (sceneDeviceD >= 1.0 - 1e-6)
+		{
+			outClearedT = effMaxDist * frac;
+			continue;
+		}
+		float sceneViewZ = NonLinearDepthToViewZ(camera.proj, sceneDeviceD);
+		float depthEps = max(0.012 * sceneViewZ, 0.02);
+		float thickness = max(0.06 * sceneViewZ, 0.55 * localVox);
+
+		if (rayViewZ > sceneViewZ + depthEps && rayViewZ < sceneViewZ + thickness)
+		{
+			ivec2 hitPx = clamp(ivec2(uv * vec2(fullSize)), ivec2(0), fullSize - ivec2(1));
+			vec4 hitGB0 = texelFetch(GBuffer0, hitPx, 0);
+			float hitDepth = DecodeDepth(hitGB0);
+			vec3 hitN = DecodeNormal(hitGB0);
+			if (!(hitDepth >= 0.0 && hitDepth < 0.9999) || dot(hitN, hitN) < 1e-6)
+			{
+				continue;
+			}
+			hitN = normalize(hitN);
+			// Reject grazing back-faces of foreground occluders.
+			if (dot(hitN, -rayDir) < -0.15)
+			{
+				continue;
+			}
+			vec2 hitCenterUV = (vec2(hitPx) + 0.5) / vec2(fullSize);
+			vec3 hitWorldPos = DecodePosition(hitGB0, hitCenterUV);
+			vec3 hitDelta = hitWorldPos - startW;
+			float maxDistSq = effMaxDist * effMaxDist * 1.5625;
+			if (!SDFGI_IsFinite3(hitWorldPos) || dot(hitDelta, hitDelta) > maxDistSq)
+			{
+				continue;
+			}
+
+			vec4 hitMat = texelFetch(GBuffer2, hitPx, 0);
+			vec3 hitAlbedo = clamp(DecodeBaseColor(hitMat), vec3(0.0), vec3(1.0));
+			float hitMetal = clamp(DecodeMetal(texelFetch(GBuffer3, hitPx, 0)), 0.0, 1.0);
+			vec3 hitEmissive = max(DecodeEmissive(texelFetch(GBuffer4, hitPx, 0)), vec3(0.0));
+			vec3 hitF0 = mix(vec3(0.04), hitAlbedo, hitMetal);
+			vec3 hitDiffScale = (vec3(1.0) - hitF0) * (1.0 - hitMetal) * hitAlbedo;
+
+			vec3 directDiff = vec3(0.0);
+			if (hasSun)
+			{
+				float hitNdotL = dot(hitN, sunDirToLight);
+				if (hitNdotL > 1e-4)
+				{
+					bool hasShadowMask = (sdfgi.debugAndSlice.w & 2u) != 0u;
+					float hitShadow = (sunCastsShadow && hasShadowMask) ? clamp(texelFetch(ShadowMask, hitPx, 0).r, 0.0, 1.0) : 1.0;
+					directDiff = hitDiffScale * (sunRadiance * (hitNdotL * hitShadow / SDFGI_PI));
+				}
+			}
+
+			// Pixel-exact clustered local light evaluation (Point / Spot / Rect Area + fast 1-tap Shadow Atlas) at the near-field hit!
+			uint localCount = lightHeader.counts.y;
+			if (localCount > 0u && hitMetal < 0.99 && dot(hitAlbedo, vec3(1.0)) > 1e-4)
+			{
+				uint dirCount = lightHeader.counts.x;
+				if ((lightHeader.counts.w & LIGHT_HEADER_CLUSTERED) != 0u)
+				{
+					float hitViewDepth = max(sceneViewZ, lightHeader.clusterZParams.z);
+					uint clusterIdx = ComputeClusterIndex(hitCenterUV, hitViewDepth);
+					uvec2 gridEntry = clusterLightGrid[clusterIdx];
+					uint maxClusterEval = min(gridEntry.y, 6u);
+					for (uint ci = 0u; ci < maxClusterEval; ++ci)
+					{
+						uint lightIdx = clusterLightIndices[gridEntry.x + ci];
+						directDiff += EvaluateGPULightDiffuseShadowedFast(hitAlbedo, hitMetal, hitWorldPos, hitN, gpuLights[lightIdx]);
+					}
+				}
+				else
+				{
+					uint maxEval = min(localCount, 6u);
+					for (uint li = 0u; li < maxEval; ++li)
+					{
+						directDiff += EvaluateGPULightDiffuseShadowedFast(hitAlbedo, hitMetal, hitWorldPos, hitN, gpuLights[dirCount + li]);
+					}
+				}
+			}
+
+			vec3 multiBounce = vec3(0.0);
+			if (multiBounceWeight > 0.0 && (sdfgi.debugAndSlice.w & 4u) != 0u)
+			{
+				vec4 prevClip = camera.prevViewProj * vec4(hitWorldPos, 1.0);
+				if (prevClip.w > 1e-4)
+				{
+					vec2 prevUV = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
+					if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0))))
+					{
+						ivec2 hitHalf = clamp(ivec2(prevUV * vec2(halfSize)), ivec2(0), halfSize - ivec2(1));
+						vec4 prevH = texelFetch(PrevHistoryInput, hitHalf, 0);
+						if (prevH.a > 0.5 && SDFGI_IsFinite3(prevH.rgb))
+						{
+							multiBounce = hitDiffScale * clamp(prevH.rgb, vec3(0.0), vec3(64.0)) * (multiBounceWeight * DecodeAO(hitMat));
+						}
+					}
+				}
+			}
+
+			outRadiance = clamp(directDiff + multiBounce + hitEmissive, vec3(0.0), vec3(128.0));
+			return true;
+		}
+		else if (rayViewZ <= sceneViewZ + depthEps)
+		{
+			outClearedT = effMaxDist * frac;
+		}
+		else
+		{
+			// Ray passed behind a foreground occluder; hand off immediately to Global SDF trace.
+			return false;
+		}
+	}
+	return false;
 }
 
 void main()
@@ -221,14 +454,16 @@ void main()
 	}
 
 	ivec2 fullSize = ivec2(sdfgi.screenAndHalfSize.xy);
-	ivec2 fullPx = min(halfPx * 2, fullSize - ivec2(1));
+	ivec2 traceScale = max((fullSize + halfSize - ivec2(1)) / max(halfSize, ivec2(1)), ivec2(1));
+	ivec2 centerOff = traceScale >> 1;
+	ivec2 fullPx = min(halfPx * traceScale + centerOff, fullSize - ivec2(1));
 	vec4 gb0 = texelFetch(GBuffer0, fullPx, 0);
 	float depth = DecodeDepth(gb0);
 	vec3 worldNormal = DecodeNormal(gb0);
 
 	if (!(depth >= 0.0 && depth < 0.9999) || !SDFGI_IsFinite3(worldNormal) || dot(worldNormal, worldNormal) < 1e-6)
 	{
-		imageStore(RawTraceOutput, halfPx, vec4(0.0));
+		imageStore(RawTraceOutput, halfPx, vec4(0.0, 0.0, 0.0, 1.0));
 		imageStore(CurrNormalDepthOutput, halfPx, vec4(0.0, 0.0, 0.0, 1.0));
 		return;
 	}
@@ -240,13 +475,11 @@ void main()
 
 	if (!SDFGI_IsFinite3(worldPos))
 	{
-		imageStore(RawTraceOutput, halfPx, vec4(0.0));
+		imageStore(RawTraceOutput, halfPx, vec4(0.0, 0.0, 0.0, 1.0));
 		return;
 	}
 
 	uint levelCount = min(sdfgi.gridAndFrame.y, uint(SDFGI_CLIPMAP_LEVEL_COUNT));
-	// Smoothly blend clipmap cascades across the outer margin of each snapped level for BOTH MeshSDF and GBufferFlood,
-	// preventing sudden 2x normalBias jumps or cascade seam popping as the camera moves.
 	uint minLevel = 0u;
 	float localVoxelSize = sdfgi.levelMinAndVoxelSize[levelCount - 1u].w;
 	for (uint l = 0u; l < levelCount; ++l)
@@ -273,25 +506,51 @@ void main()
 	}
 
 	uint rayCount = clamp(uint(round(sdfgi.traceConfig.x)), 1u, 16u);
-	float normalBias = max(sdfgi.traceConfig.y, 0.25) * localVoxelSize;
+	float normalBias = max(sdfgi.traceConfig.y, 0.5) * localVoxelSize;
 	float skyIntensity = max(sdfgi.traceConfig.w, 0.0);
 	float maxTraceDist = max(sdfgi.slicePosAndMaxDist.y, localVoxelSize * 8.0);
 	uint frameIndex = sdfgi.gridAndFrame.z;
 	uint maxSteps = clamp(sdfgi.gridAndFrame.w, 8u, 256u);
 
 	vec3 rayOrigin = worldPos + N * normalBias;
-	float tStart = 0.25 * localVoxelSize;
+	float ssMaxDist = clamp(2.8 * localVoxelSize, 0.6, 55.0);
+
+	// Hoist ray-invariant Stage A start state once per pixel (eliminates 3 redundant mat4*vec4 per pixel!).
+	float ssLocalVox = sdfgi.levelMinAndVoxelSize[minLevel].w;
+	float viewZ0 = -(camera.view * vec4(worldPos, 1.0)).z;
+	float ssStartBias = max(0.025 * viewZ0, 0.08 * ssLocalVox);
+	vec3 ssStartW = worldPos + N * ssStartBias;
+	vec4 ssClip0 = camera.viewProj * vec4(ssStartW, 1.0);
+	float ssNearClipW = max(camera.parameters.x * 1.05, 0.05);
+	vec2 ssUv0 = (ssClip0.w > 1e-4) ? ((ssClip0.xy / ssClip0.w) * 0.5 + 0.5) : vec2(-1.0);
+	bool ssValidStart = (ssClip0.w > 1e-4) && all(greaterThanEqual(ssUv0, vec2(0.0))) && all(lessThanEqual(ssUv0, vec2(1.0)));
+	float ssViewZStart = ssValidStart ? (-(camera.view * vec4(ssStartW, 1.0)).z) : 0.0;
+	float ssHiZMip = (traceScale.x >= 4) ? 2.0 : ((traceScale.x >= 2) ? 1.0 : 0.0);
+
+	bool hasSun;
+	vec3 sunDirToLight;
+	vec3 sunRadiance;
+	bool sunCastsShadow;
+	LoadPrimarySun(hasSun, sunDirToLight, sunRadiance, sunCastsShadow);
 
 	vec3 irradianceSum = vec3(0.0);
-	float cacheMissCount = 0.0;
+	float skyVisSum = 0.0;
 
-	// Stratified hemisphere sampling cuts stochastic variance by 3-4x at zero extra ray cost.
+	// Stratified 3x2 / 2x2 or antithetic 2-ray (opposite azimuth phi=u.y + alternating elevation r^2=u.x) hemisphere sampling.
 	uint strataX = (rayCount >= 6u) ? 3u : ((rayCount >= 4u) ? 2u : 1u);
 	uint strataY = max(rayCount / strataX, 1u);
+	float rotPhi = fract(float(frameIndex & 1023u) * 0.61803399);
 	for (uint r = 0u; r < rayCount; ++r)
 	{
 		vec2 xi = SDFGI_BlueNoiseish2D(uvec2(halfPx), frameIndex, r);
-		if (rayCount >= 4u && r < strataX * strataY)
+		float ssJitter = xi.x;
+		if (rayCount == 2u)
+		{
+			// Opposite azimuth hemispheres (180 deg apart in phi = u.y) rotated by golden ratio per frame,
+			// with independent radial elevation u.x so grazing neon & overhead sky are both unbiased every frame!
+			xi.y = fract((float(r) + xi.y) * 0.5 + rotPhi);
+		}
+		else if (rayCount >= 4u && r < strataX * strataY)
 		{
 			uint sx = r % strataX;
 			uint sy = r / strataX;
@@ -299,48 +558,111 @@ void main()
 		}
 		vec3 rayDir = SDFGI_SampleCosineHemisphere(xi, N);
 
+		// Stage A: Pixel-exact Screen-Space HiZ Contact Trace for near-field details.
+		vec3 ssRad = vec3(0.0);
+		float ssClearedT = 0.0;
+		if (ssValidStart && TraceScreenSpaceContact(
+			ssStartW, ssClip0, ssUv0, ssViewZStart, ssNearClipW, ssHiZMip,
+			rayDir, ssMaxDist, ssJitter,
+			fullSize, halfSize, ssLocalVox,
+			hasSun, sunDirToLight, sunRadiance, sunCastsShadow,
+			ssRad, ssClearedT))
+		{
+			irradianceSum += ssRad;
+			continue;
+		}
+
+		// Stage B: Seamless Global SDF Sphere Trace for mid/far-field & off-screen geometry.
+		float tStart = max(ssClearedT * 0.75, 0.25 * localVoxelSize);
 		SDFTraceResult hit = SDF_TraceRay(rayOrigin, rayDir, tStart, maxTraceDist, maxSteps, skyIntensity == 0.0, minLevel);
 		if (hit.status == SDF_TRACE_HIT)
 		{
 			uint hitLvl = uint(clamp(hit.hitLevel, 0, int(levelCount) - 1));
 			float hitVox = sdfgi.levelMinAndVoxelSize[hitLvl].w;
-			// Probe the incoming front-side first (matches +0.25v injection bias) to avoid punching through thin walls.
-			vec4 cached = QueryRadianceCache(hit.hitPos - rayDir * (0.25 * hitVox), hit.hitLevel);
+			vec3 queryDir = -rayDir;
+
+			// Query 6-face directional cache on the incoming front-face side.
+			vec3 frontProbe = hit.hitPos - rayDir * (0.35 * hitVox);
+			vec4 cached = QueryRadianceCache(frontProbe, queryDir, hit.hitLevel);
 			if (cached.a <= 0.5)
 			{
-				cached = QueryRadianceCache(hit.hitPos, hit.hitLevel);
+				cached = QueryRadianceCache(hit.hitPos + rayDir * (0.25 * hitVox), queryDir, hit.hitLevel);
 			}
-			if (cached.a <= 0.5)
+			if (cached.a <= 0.5 && hitLvl <= 1u)
 			{
-				// Fallback slight forward probe for MeshSDF hitEps bloat (capped at 0.35v so it stays inside front wall face).
-				cached = QueryRadianceCache(hit.hitPos + rayDir * (0.35 * hitVox), hit.hitLevel);
+				cached = SampleVoxelAnyFaceFast(frontProbe, hitLvl);
 			}
+
 			if (cached.a > 0.5)
 			{
 				irradianceSum += cached.rgb;
 			}
 			else
 			{
-				// CacheMiss: never substitute sky radiance (prevents indoor light leaking).
-				cacheMissCount += 1.0;
+				// Stage C: View-independent analytical world-space fallback strictly for truly unseen geometry.
+				// Uses physical 18% mid-grey photographic reflectance + lightweight binary occlusion rays (zero register spill!).
+				vec3 hitN = SDF_EstimateHitNormal(hit.hitPos, rayDir, hit.hitLevel);
+				if (dot(hitN, -rayDir) < 0.0)
+				{
+					hitN = -hitN;
+				}
+				const vec3 kNeutralDiffuseAlbedo = vec3(0.18);
+				const vec3 kNeutralDiffuseScale = kNeutralDiffuseAlbedo * (1.0 - 0.04);
+				vec3 estRad = vec3(0.0);
+				if (hasSun)
+				{
+					float hitNdotL = dot(hitN, sunDirToLight);
+					if (hitNdotL > 0.04)
+					{
+						float sunVis = 1.0;
+						if (sunCastsShadow)
+						{
+							vec3 shRo = hit.hitPos + hitN * (1.60 * hitVox);
+							sunVis = SDF_TraceOcclusionFast(shRo, sunDirToLight, 0.5 * hitVox, maxTraceDist * 0.40, 6u, hitLvl) ? 0.0 : 1.0;
+						}
+						estRad += kNeutralDiffuseScale * (sunRadiance * (hitNdotL * sunVis / SDFGI_PI));
+					}
+				}
+				// Off-screen local light evaluation: streetlights & neon signs behind the camera still bounce accurate colored GI!
+				uint localCount = lightHeader.counts.y;
+				if (localCount > 0u)
+				{
+					uint dirCount = lightHeader.counts.x;
+					uint maxLocalFallback = min(localCount, 8u);
+					for (uint li = 0u; li < maxLocalFallback; ++li)
+					{
+						estRad += EvaluateGPULightDiffuseShadowedFast(kNeutralDiffuseAlbedo, 0.0, hit.hitPos, hitN, gpuLights[dirCount + li]);
+					}
+				}
+				if (skyIntensity > 0.0 && hitN.y > -0.15)
+				{
+					vec3 upProbeDir = normalize(hitN + vec3(0.0, 0.75, 0.0));
+					if (!SDF_TraceOcclusionFast(hit.hitPos + hitN * (1.5 * hitVox), upProbeDir, 0.5 * hitVox, maxTraceDist * 0.30, 5u, hitLvl))
+					{
+						estRad += kNeutralDiffuseAlbedo * SampleDirectionalSky(upProbeDir) * skyIntensity;
+					}
+				}
+				irradianceSum += estRad;
 			}
 		}
-		else if (hit.status == SDF_TRACE_MISS)
+		else if (hit.status == SDF_TRACE_MISS || hit.status == SDF_TRACE_OUT_OF_COVERAGE)
 		{
+			// Stage D: Exact unbiased cosine-weighted Monte Carlo estimator for open sky radiance:
+			// E_sky / PI = (1 / N) * sum(L_sky(rayDir)); multiplied by albedo * kD in deferred shading.
+			skyVisSum += 1.0;
 			if (skyIntensity > 0.0)
 			{
-				vec3 skyRad = max(textureLod(DiffuseIrradiance, CUBEMAP_UVW(rayDir), 0.0).rgb, vec3(0.0));
-				irradianceSum += skyRad * skyIntensity;
+				irradianceSum += SampleDirectionalSky(rayDir) * skyIntensity;
 			}
 		}
-		// SDF_TRACE_STEP_LIMIT / SDF_TRACE_OUT_OF_COVERAGE: contributes 0 (no fake sky).
+		// SDF_TRACE_STEP_LIMIT: conservative occluded (no fake sky leak).
 	}
 
 	vec3 avgIrradiance = irradianceSum / float(rayCount);
-	float missFraction = cacheMissCount / float(rayCount);
+	float avgSkyVis = skyVisSum / float(rayCount);
 	if (!SDFGI_IsFinite3(avgIrradiance))
 	{
 		avgIrradiance = vec3(0.0);
 	}
-	imageStore(RawTraceOutput, halfPx, vec4(max(avgIrradiance, vec3(0.0)), missFraction));
+	imageStore(RawTraceOutput, halfPx, vec4(max(avgIrradiance, vec3(0.0)), clamp(avgSkyVis, 0.0, 1.0)));
 }

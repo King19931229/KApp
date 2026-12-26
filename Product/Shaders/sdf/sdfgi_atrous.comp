@@ -7,11 +7,19 @@ layout(binding = 1) uniform sampler2D CurrNormalDepth;
 
 layout(std140, binding = 2) uniform SDFGIAtrousParams
 {
-	uvec4 sizeAndStep; // xy = halfSize, z = stepWidth (1, 2, 4), w = reserved
+	uvec4 sizeAndStep; // xy = halfSize, z = stepWidth (1, 2, 4, 8), w = isFirstPass (1 reads SkyVisInput)
 	vec4 sigmas;       // x = normalSigma, y = depthSigma, z = lumaSigma, w = reserved
 } params;
 
 layout(binding = 3, rgba16f) uniform writeonly image2D OutputIrradiance;
+layout(binding = 4) uniform sampler2D CurrSkyVisInput;
+
+layout(std140, binding = 5) uniform CameraInfo
+{
+#include "camera_fields.h"
+} camera;
+
+#include "shading/gbuffer.h"
 
 void main()
 {
@@ -26,41 +34,49 @@ void main()
 	float centerDepth = centerND.w;
 	vec3 centerN = centerND.xyz;
 	vec4 centerVal = texelFetch(InputIrradiance, px, 0);
+	bool isFirstPass = (params.sizeAndStep.w != 0u);
+	float centerSkyVis = isFirstPass
+		? clamp(texelFetch(CurrSkyVisInput, px, 0).r, 0.0, 1.0)
+		: clamp(centerVal.a, 0.0, 1.0);
+	float histLen = isFirstPass ? max(centerVal.a, 1.0) : 16.0;
+
 	if (!(centerDepth >= 0.0 && centerDepth < 0.9999) || dot(centerN, centerN) < 1e-6)
 	{
-		imageStore(OutputIrradiance, px, vec4(0.0));
+		imageStore(OutputIrradiance, px, vec4(0.0, 0.0, 0.0, 1.0));
 		return;
 	}
 
 	int stepWidth = int(max(params.sizeAndStep.z, 1u));
-	// A zero footprint is invariant under the normalized bilateral kernel.
-	// Keep the sample count in alpha and do not approximate near-black values.
-	vec3 taps[9];
-	bool black = all(equal(centerVal.rgb, vec3(0)));
-	for (int dy = -1; dy <= 1; ++dy)
-	{
-		for (int dx = -1; dx <= 1; ++dx)
-		{
-			if (dx == 0 && dy == 0) continue;
-			ivec2 q = clamp(px + ivec2(dx, dy) * stepWidth, ivec2(0), halfSize - 1);
-			vec3 c = texelFetch(InputIrradiance, q, 0).rgb;
-			taps[(dy + 1) * 3 + dx + 1] = c;
-			black = black && all(equal(c, vec3(0)));
-		}
-	}
-	if (black)
-	{
-		imageStore(OutputIrradiance, px, centerVal);
-		return;
-	}
+	vec2 invHalf = 1.0 / vec2(halfSize);
+	vec2 centerUV = (vec2(px) + 0.5) * invHalf;
+	float camNear = camera.parameters.x;
+	float camFar = camera.parameters.y;
+	float depthRange = camFar - camNear;
+	vec2 projScale = vec2(camera.projInv[0][0], camera.projInv[1][1]);
+	vec2 projJitter = vec2(camera.proj[2][0], camera.proj[2][1]);
+
+	// Exact view-space plane distance (0 matrix multiplies inside the 3x3 loop!).
+	float centerViewZ = max(camNear + centerDepth * depthRange, 0.1);
+	vec3 centerViewPos = vec3(((2.0 * centerUV - 1.0) + projJitter) * projScale * centerViewZ, -centerViewZ);
+	vec3 centerViewN = normalize(mat3(camera.view) * centerN);
+	// Plane-distance threshold scales gently with view distance & step width: zero bleeding across walls, zero dark halos on grazing streets.
+	float planeScale = max(centerViewZ * max(params.sigmas.y, 1e-4) * float(stepWidth), 0.05);
+	float negInvPlaneScaleLog2 = -1.44269504 / planeScale;
+
 	float normalSigma = max(params.sigmas.x, 1.0);
-	float depthSigma = max(params.sigmas.y, 1e-4);
-	float lumaSigma = max(params.sigmas.z, 0.1);
+	// Relax luminance edge-stopping smoothly across all A-Trous passes (especially early passes & freshly lit/disoccluded
+	// pixels) so sparse Monte Carlo hits on narrow neon/emissive surfaces and fast-moving lights diffuse into silky gradients
+	// without stepWidth=4/8 checkerboard stipple, while wN and view-space plane distance wZ enforce razor-sharp geometry edges!
+	float disoccBoost = isFirstPass ? mix(2.5, 1.0, clamp((histLen - 1.0) / 5.0, 0.0, 1.0)) : 1.0;
+	float passLumaBoost = (stepWidth <= 2) ? 3.2 : ((stepWidth <= 4) ? 2.4 : 1.8);
+	float lumaSigma = max(params.sigmas.z, 0.1) * disoccBoost * passLumaBoost;
+	float negInvLumaSigmaLog2 = -1.44269504 / lumaSigma;
 	float centerLuma = SDFGI_Luminance(centerVal.rgb);
 
 	const float kernel[3] = float[3](0.25, 0.5, 0.25);
 
 	vec3 sumRGB = centerVal.rgb * 0.25;
+	float sumSky = centerSkyVis * 0.25;
 	float sumW = 0.25;
 
 	for (int dy = -1; dy <= 1; ++dy)
@@ -82,24 +98,38 @@ void main()
 				continue;
 			}
 			float nDot = max(dot(centerN, tapND.xyz), 0.0);
-			float wN = pow(nDot, normalSigma);
-			float relDepth = abs(tapND.w - centerDepth) / max(centerDepth * depthSigma * float(stepWidth), 1e-4);
-			float wZ = exp(-relDepth);
-
-			vec3 tapRGB = taps[(dy + 1) * 3 + dx + 1];
-			if (!SDFGI_IsFinite3(tapRGB))
+			if (nDot < 0.25)
 			{
 				continue;
 			}
-			// Relative luminance sigma scales naturally with HDR emissive intensity (eliminates blotching on bright walls).
-			float adaptiveLumaSigma = lumaSigma * max(centerLuma, 0.20);
-			float wL = exp(-abs(SDFGI_Luminance(tapRGB) - centerLuma) / adaptiveLumaSigma);
+			float wN = pow(nDot, normalSigma);
+
+			vec2 tapUV = (vec2(tapPx) + 0.5) * invHalf;
+			float tapViewZ = max(camNear + tapND.w * depthRange, 0.1);
+			vec3 tapViewPos = vec3(((2.0 * tapUV - 1.0) + projJitter) * projScale * tapViewZ, -tapViewZ);
+			float planeDist = abs(dot(tapViewPos - centerViewPos, centerViewN));
+			float wZ = exp2(planeDist * negInvPlaneScaleLog2);
+
+			vec4 tapVal = texelFetch(InputIrradiance, tapPx, 0);
+			if (!SDFGI_IsFinite3(tapVal.rgb))
+			{
+				continue;
+			}
+			float tapSky = isFirstPass
+				? clamp(texelFetch(CurrSkyVisInput, tapPx, 0).r, 0.0, 1.0)
+				: clamp(tapVal.a, 0.0, 1.0);
+
+			float tapLuma = SDFGI_Luminance(tapVal.rgb);
+			float pairLuma = max(max(centerLuma, tapLuma), 0.20);
+			float wL = exp2(abs(tapLuma - centerLuma) * negInvLumaSigmaLog2 / pairLuma);
 			float w = kernel[dx + 1] * kernel[dy + 1] * wN * wZ * wL;
-			sumRGB += tapRGB * w;
+			sumRGB += tapVal.rgb * w;
+			sumSky += tapSky * w;
 			sumW += w;
 		}
 	}
 
 	vec3 outRGB = (sumW > 1e-5) ? (sumRGB / sumW) : centerVal.rgb;
-	imageStore(OutputIrradiance, px, vec4(max(outRGB, vec3(0.0)), centerVal.a));
+	float outSky = (sumW > 1e-5) ? (sumSky / sumW) : centerSkyVis;
+	imageStore(OutputIrradiance, px, vec4(max(outRGB, vec3(0.0)), clamp(outSky, 0.0, 1.0)));
 }

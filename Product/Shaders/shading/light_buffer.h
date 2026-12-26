@@ -143,6 +143,46 @@ float SampleLocalShadowTile(int tileIdx, vec3 worldPos, vec3 worldNormal, float 
 	return vis * (1.0 / 9.0);
 }
 
+// Fast 1-tap shadow atlas lookup for secondary GI bounce (hemisphere integration naturally filters visibility).
+float SampleLocalShadowTileFast(int tileIdx, vec3 worldPos, vec3 worldNormal, float lightRange)
+{
+	if (tileIdx < 0 || uint(tileIdx) >= lightHeader.counts.z)
+	{
+		return 1.0;
+	}
+	GPUShadowTile tile = shadowTiles[tileIdx];
+	vec3 biasedPos = worldPos + worldNormal * tile.params.y;
+	vec4 clipPos = tile.lightViewProj * vec4(biasedPos, 1.0);
+	if (clipPos.w <= 1e-5)
+	{
+		return 1.0;
+	}
+	vec3 ndc = clipPos.xyz / clipPos.w;
+	vec2 tileUV = ndc.xy * 0.5 + 0.5;
+	if (any(lessThan(tileUV, vec2(0.0))) || any(greaterThan(tileUV, vec2(1.0))) || ndc.z <= 0.0 || ndc.z >= 1.0)
+	{
+		return 1.0;
+	}
+
+	float texelSize = tile.params.z;
+	vec2 sampleMin = tile.atlasRect.xy + vec2(texelSize * 0.5);
+	vec2 sampleMax = tile.atlasRect.xy + tile.atlasRect.zw - vec2(texelSize * 0.5);
+	vec2 sampleUV = clamp(tile.atlasRect.xy + tileUV * tile.atlasRect.zw, sampleMin, sampleMax);
+
+	float nearZ = max(tile.params.w, 1e-3);
+	float farZ = max(lightRange, nearZ + 0.1);
+	float fragLinear = LinearizeLocalShadowDepth(ndc.z, nearZ, farZ);
+	float worldBias = clamp(tile.params.x * farZ * 0.5, 0.005, 0.08);
+	float compareLinear = fragLinear - worldBias;
+	if (compareLinear <= nearZ)
+	{
+		return 1.0;
+	}
+	float compareNDC = (farZ - (nearZ * farZ) / compareLinear) / (farZ - nearZ);
+	float shadowDepth = textureLod(localShadowAtlas, sampleUV, 0.0).r;
+	return (compareNDC <= shadowDepth) ? 1.0 : 0.0;
+}
+
 int SelectPointShadowFace(vec3 dir)
 {
 	vec3 a = abs(dir);
@@ -173,6 +213,32 @@ float EvaluateLocalLightShadow(GPULight l, vec3 worldPos, vec3 worldNormal)
 		vec3 lightToFrag = worldPos - l.positionAndRange.xyz;
 		int face = SelectPointShadowFace(lightToFrag);
 		return SampleLocalShadowTile(baseIdx + face, worldPos, worldNormal, lightRange);
+	}
+	return 1.0;
+}
+
+float EvaluateLocalLightShadowFast(GPULight l, vec3 worldPos, vec3 worldNormal)
+{
+	if ((lightHeader.counts.w & LIGHT_HEADER_SHADOW_ATLAS) == 0u)
+	{
+		return 1.0;
+	}
+	int baseIdx = GetLightShadowBaseIndex(l);
+	if (baseIdx < 0)
+	{
+		return 1.0;
+	}
+	float lightRange = l.positionAndRange.w;
+	uint type = GetLightType(l);
+	if (type == LIGHT_TYPE_SPOT)
+	{
+		return SampleLocalShadowTileFast(baseIdx, worldPos, worldNormal, lightRange);
+	}
+	else if (type == LIGHT_TYPE_POINT)
+	{
+		vec3 lightToFrag = worldPos - l.positionAndRange.xyz;
+		int face = SelectPointShadowFace(lightToFrag);
+		return SampleLocalShadowTileFast(baseIdx + face, worldPos, worldNormal, lightRange);
 	}
 	return 1.0;
 }
@@ -782,6 +848,71 @@ vec3 EvaluateGPULightDiffuse(vec3 albedo, float metallic, vec3 worldPos, vec3 N,
 		float windowAtten = (range > 0.0) ? ComputeRangeWindowAttenuation(distSq, l.shapeParams.z) : 1.0;
 		// diffForm = (1/PI)*integral(cos theta d_omega), matching EvaluateRectAreaLightLTC diffuse exactly.
 		return (vec3(1.0) - F0) * (1.0 - metallic) * albedo * (diffForm * windowAtten * visibility) * l.colorAndVolumetric.rgb;
+	}
+	return vec3(0.0);
+}
+
+// Fast local-light diffuse bounce evaluator for GI: rejects range, backface, and spot cone BEFORE 1-tap shadow fetch.
+vec3 EvaluateGPULightDiffuseShadowedFast(vec3 albedo, float metallic, vec3 worldPos, vec3 N, GPULight l)
+{
+	vec3 F0 = mix(vec3(0.04), albedo, metallic);
+	vec3 diffScale = (vec3(1.0) - F0) * (1.0 - metallic) * albedo;
+
+	uint type = GetLightType(l);
+	if (type == LIGHT_TYPE_POINT)
+	{
+		vec3 toLight = l.positionAndRange.xyz - worldPos;
+		float distSq = dot(toLight, toLight);
+		float range = l.positionAndRange.w;
+		if (distSq >= range * range || distSq < 1e-8) return vec3(0.0);
+		float invDist = inversesqrt(distSq);
+		vec3 L = toLight * invDist;
+		float NdotL = dot(N, L);
+		if (NdotL <= 0.0) return vec3(0.0);
+		float vis = 1.0;
+#ifdef LIGHT_ENABLE_SHADOW_ATLAS
+		vis = EvaluateLocalLightShadowFast(l, worldPos, N);
+		if (vis <= 0.0) return vec3(0.0);
+#endif
+		float atten = ComputeSmoothDistanceAttenFast(distSq, invDist, l.shapeParams.y);
+		return diffScale * l.colorAndVolumetric.rgb * (atten * NdotL * vis / LIGHT_PI);
+	}
+	else if (type == LIGHT_TYPE_SPOT)
+	{
+		vec3 toLight = l.positionAndRange.xyz - worldPos;
+		float distSq = dot(toLight, toLight);
+		float range = l.positionAndRange.w;
+		if (distSq >= range * range || distSq < 1e-8) return vec3(0.0);
+		float invDist = inversesqrt(distSq);
+		vec3 L = toLight * invDist;
+		float NdotL = dot(N, L);
+		if (NdotL <= 0.0) return vec3(0.0);
+		float spotAtten = ComputeSpotAttenuation(L, normalize(l.directionAndType.xyz), l.shapeParams.x, l.shapeParams.y);
+		if (spotAtten <= 0.0) return vec3(0.0);
+		float vis = 1.0;
+#ifdef LIGHT_ENABLE_SHADOW_ATLAS
+		vis = EvaluateLocalLightShadowFast(l, worldPos, N);
+		if (vis <= 0.0) return vec3(0.0);
+#endif
+		float atten = ComputeSmoothDistanceAttenFast(distSq, invDist, l.shapeParams.z) * spotAtten;
+		return diffScale * l.colorAndVolumetric.rgb * (atten * NdotL * vis / LIGHT_PI);
+	}
+	else if (type == LIGHT_TYPE_RECT_AREA)
+	{
+		vec3 toCenter = l.positionAndRange.xyz - worldPos;
+		float distSq = dot(toCenter, toCenter);
+		float range = l.positionAndRange.w;
+		if (range > 0.0 && distSq >= range * range) return vec3(0.0);
+		bool behind = (dot(toCenter, l.directionAndType.xyz) > 0.0);
+		bool twoSided = (GetLightFlags(l) & LIGHT_FLAG_TWO_SIDED) != 0u;
+		if (behind && !twoSided) return vec3(0.0);
+		mat3 basisT = LTC_BuildTangentBasisT(N, N);
+		vec3 ex = l.areaRightAndShadowIdx.xyz * l.shapeParams.x;
+		vec3 ey = l.areaUpAndShadowBias.xyz * l.shapeParams.y;
+		float diffForm = LTC_IntegrateAreaBasisZ(toCenter, ex, ey, basisT, behind);
+		if (diffForm <= 0.0) return vec3(0.0);
+		float windowAtten = (range > 0.0) ? ComputeRangeWindowAttenuation(distSq, l.shapeParams.z) : 1.0;
+		return diffScale * (diffForm * windowAtten) * l.colorAndVolumetric.rgb;
 	}
 	return vec3(0.0);
 }

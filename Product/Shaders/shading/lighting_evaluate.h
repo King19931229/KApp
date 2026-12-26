@@ -251,7 +251,7 @@ SurfaceLightingResult EvaluateSurfaceLightingDetailed(
 		lighting.sunVisibility);
 
 	result.ambientAO = result.ibl.ambient * lighting.ao;
-	result.indirectAO = lighting.indirectGI * (1.0 - material.metallic) * lighting.ao;
+	result.indirectAO = lighting.indirectGI * result.ibl.kD * lighting.ao;
 	result.totalRadiance = result.direct.shadowedLo + result.indirectAO + material.emissive + result.ambientAO;
 	return result;
 }

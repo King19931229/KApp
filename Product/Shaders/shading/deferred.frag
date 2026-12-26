@@ -111,7 +111,14 @@ void main()
 
 	vec3 prefilteredColor = textureLod(specularIrradiance, CUBEMAP_UVW(R), roughness * MAX_REFLECTION_LOD).rgb;   
 	vec4 ssr = texture(ssrMask, screenCoord);
-	prefilteredColor = mix(prefilteredColor, ssr.rgb, ssr.a);
+	vec4 giSample = texture(giMask, screenCoord);
+	bool sdfgiOwnsSky = (global.miscs[2] != 0u);
+	float skyVis = sdfgiOwnsSky ? clamp(giSample.a, 0.0, 1.0) : 1.0;
+	// Physically consistent specular environment: sky cubemap weighted by ray-traced skyVis,
+	// plus local scene diffuse-bounce radiance for occluded rough surfaces (zero hardcoded floor).
+	vec3 localSpecEnv = giSample.rgb / max(albedo, vec3(0.04));
+	vec3 specEnv = prefilteredColor * skyVis + localSpecEnv * ((1.0 - skyVis) * roughness * roughness);
+	prefilteredColor = mix(specEnv, ssr.rgb, ssr.a);
 
 	vec2 envBRDF = texture(integrateBRDF, vec2(NdotV, roughness)).rg;
 
@@ -151,9 +158,9 @@ void main()
 	lighting.diffuseIrradiance = irradiance;
 	lighting.prefilteredRadiance = prefilteredColor;
 	lighting.integratedBRDF = envBRDF;
-	lighting.indirectGI = texture(giMask, screenCoord).rgb;
+	lighting.indirectGI = giSample.rgb;
 	lighting.ao = ao;
-	lighting.iblDiffuseFactor = IBL_FACTOR;
+	lighting.iblDiffuseFactor = sdfgiOwnsSky ? 0.0 : IBL_FACTOR;
 
 	SurfaceLightingResult lightingResult = EvaluateSurfaceLightingDetailed(surface, V, lighting);
 

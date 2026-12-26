@@ -77,8 +77,8 @@ bool SDF_ContainsLevel(vec3 posW, uint level, float marginVoxels)
 float SDF_SampleLevelWorld(vec3 posW, uint level)
 {
 	float voxelSize = sdfQuery.levelMinAndVoxelSize[level].w;
-	float extent = sdfQuery.levelMaxAndExtent[level].w;
-	vec3 uvw = fract(posW / max(extent, 1e-5));
+	float invExtent = 1.0 / max(sdfQuery.levelMaxAndExtent[level].w, 1e-5);
+	vec3 uvw = fract(posW * invExtent);
 	return SDF_SampleVolumeRaw(level, uvw) * voxelSize;
 }
 
@@ -197,17 +197,33 @@ SDFTraceResult SDF_TraceRay(vec3 ro, vec3 rd, float tMin, float tMax, uint maxSt
 	float hitEpsScale = sdfQuery.traceParams.y;
 	float stepScale = sdfQuery.traceParams.z;
 	float minStepScale = sdfQuery.traceParams.w;
+	bool isUnsignedFlood = ((sdfQuery.gridParams.w & 1u) != 0u);
+	float hitEpsMult = isUnsignedFlood ? max(hitEpsScale, 0.36) : hitEpsScale;
+	float valleyMaxMult = isUnsignedFlood ? 0.65 : 0.55;
+	float minApproach = isUnsignedFlood ? -0.18 : -0.32;
+	float minExit = isUnsignedFlood ? 0.18 : 0.28;
+	float minDelta = isUnsignedFlood ? 0.45 : 0.80;
 
 	float t = tStart;
 	float prevT = tStart;
 	float prevD = 1e30;
 	float lastStepLen = 0.0;
+	float lastVoxelSize = sdfQuery.levelMinAndVoxelSize[0].w;
 	// Valley tracker for thin / single-sided unsigned surfaces (handles both 3-point V and 4-point straddled minima).
 	float valleyD = 1e30;
 	float valleyT = tStart;
 	float valleyVoxel = sdfQuery.levelMinAndVoxelSize[0].w;
 	int valleyLevel = 0;
 	float valleyApproachSlope = 0.0;
+#ifdef SDF_USE_TRACE_BOUNDS
+	uint baseMinLevel = min(minLevel, outerLevel);
+#else
+	uint baseMinLevel = 0u;
+#endif
+	uint curMinLevel = baseMinLevel;
+	uint emptyStreak = 0u;
+	float baseVoxelSize = sdfQuery.levelMinAndVoxelSize[baseMinLevel].w;
+	float coneNearDist = 16.0 * baseVoxelSize;
 
 	for (uint stepIdx = 0u; stepIdx < maxSteps; ++stepIdx)
 	{
@@ -228,11 +244,7 @@ SDFTraceResult SDF_TraceRay(vec3 ro, vec3 rd, float tMin, float tMax, uint maxSt
 #endif
 		vec3 p = ro + rd * t;
 		int level = -1;
-#ifdef SDF_USE_TRACE_BOUNDS
-		float d = SDF_SampleGlobal(p, minLevel, level);
-#else
-		float d = SDF_SampleGlobal(p, 0u, level);
-#endif
+		float d = SDF_SampleGlobal(p, curMinLevel, level);
 		if (level < 0)
 		{
 			res.status = SDF_TRACE_MISS;
@@ -243,7 +255,8 @@ SDFTraceResult SDF_TraceRay(vec3 ro, vec3 rd, float tMin, float tMax, uint maxSt
 		}
 
 		float voxelSize = sdfQuery.levelMinAndVoxelSize[level].w;
-		float hitEps = hitEpsScale * voxelSize;
+		lastVoxelSize = voxelSize;
+		float hitEps = hitEpsMult * voxelSize;
 		if (d <= hitEps)
 		{
 			if (stepIdx > 0u)
@@ -273,60 +286,92 @@ SDFTraceResult SDF_TraceRay(vec3 ro, vec3 rd, float tMin, float tMax, uint maxSt
 			return res;
 		}
 
+		// Skip valley division and state updates on open-air steps (~90% of march steps!).
 		if (stepIdx > 0u && lastStepLen > 1e-5)
 		{
-			float currSlope = (d - prevD) / lastStepLen;
-			if (level != valleyLevel || d > 1.8 * voxelSize)
+			if (d <= 1.8 * voxelSize || valleyD <= valleyMaxMult * valleyVoxel)
 			{
-				// Reset valley tracker outside near-field or across clipmap level transitions.
-				valleyD = d;
-				valleyT = t;
-				valleyVoxel = voxelSize;
-				valleyLevel = level;
-				valleyApproachSlope = (d <= 1.8 * voxelSize && currSlope < 0.0) ? currSlope : 0.0;
-			}
-			else if (d <= valleyD)
-			{
-				valleyD = d;
-				valleyT = t;
-				valleyVoxel = voxelSize;
-				valleyLevel = level;
-				if (currSlope < -0.05)
+				float currSlope = (d - prevD) / lastStepLen;
+				if (level != valleyLevel || d > 1.8 * voxelSize)
 				{
-					valleyApproachSlope = min(valleyApproachSlope, currSlope);
+					valleyD = d;
+					valleyT = t;
+					valleyVoxel = voxelSize;
+					valleyLevel = level;
+					valleyApproachSlope = (d <= 1.8 * voxelSize && currSlope < 0.0) ? currSlope : 0.0;
+				}
+				else if (d <= valleyD)
+				{
+					valleyD = d;
+					valleyT = t;
+					valleyVoxel = voxelSize;
+					valleyLevel = level;
+					if (currSlope < -0.05)
+					{
+						valleyApproachSlope = min(valleyApproachSlope, currSlope);
+					}
+				}
+				else
+				{
+					float valleyMaxD = valleyMaxMult * valleyVoxel;
+					if (valleyD <= valleyMaxD &&
+						valleyApproachSlope < minApproach &&
+						currSlope > minExit &&
+						(currSlope - valleyApproachSlope) > minDelta)
+					{
+						float denom = max(currSlope - valleyApproachSlope, 1e-4);
+						float refineOffset = clamp(-valleyApproachSlope / denom - 0.5, -0.5, 0.5) * lastStepLen;
+						float refinedT = clamp(valleyT + refineOffset, tStart, tEnd);
+						res.status = SDF_TRACE_HIT;
+						res.hitT = refinedT;
+						res.hitPos = ro + rd * refinedT;
+						res.hitLevel = valleyLevel;
+						res.steps = stepIdx + 1u;
+						return res;
+					}
+					if (d > 1.25 * valleyVoxel)
+					{
+						valleyD = 1e30;
+						valleyApproachSlope = 0.0;
+					}
 				}
 			}
 			else
 			{
-				// Rising back out of a near-field minimum within the same clipmap level: safety net for sub-voxel thin features.
-				if (valleyD <= 0.55 * valleyVoxel &&
-					valleyApproachSlope < -0.32 &&
-					currSlope > 0.28 &&
-					(currSlope - valleyApproachSlope) > 0.80)
-				{
-					// Smooth sub-step parabolic vertex refinement eliminates discrete stepping contour bands.
-					float denom = max(currSlope - valleyApproachSlope, 1e-4);
-					float refineOffset = clamp(-valleyApproachSlope / denom - 0.5, -0.5, 0.5) * lastStepLen;
-					float refinedT = clamp(valleyT + refineOffset, tStart, tEnd);
-					res.status = SDF_TRACE_HIT;
-					res.hitT = refinedT;
-					res.hitPos = ro + rd * refinedT;
-					res.hitLevel = valleyLevel;
-					res.steps = stepIdx + 1u;
-					return res;
-				}
-				if (d > 1.25 * valleyVoxel)
-				{
-					valleyD = 1e30;
-					valleyApproachSlope = 0.0;
-				}
+				valleyD = 1e30;
+				valleyApproachSlope = 0.0;
 			}
 		}
 
 		float truncWorld = truncVoxels * voxelSize;
-		bool useConservativeEmptyStep = ((sdfQuery.gridParams.w & 2u) != 0u);
-		float effectiveScale = (!useConservativeEmptyStep && d >= 0.90 * truncWorld) ? 1.0 : stepScale;
+		bool inOpenAir = (d >= 0.88 * truncWorld);
+		float effectiveScale = inOpenAir ? 1.0 : stepScale;
 		float stepLen = max(d * effectiveScale, minStepScale * voxelSize);
+
+		// Cone-aware clipmap level escalation: open-sky and long-distance rays monotonically graduate
+		// into coarser clipmaps matching diffuse cone spread, preventing distant grazing L0 warp stalls!
+		if (inOpenAir || (t > 24.0 * voxelSize && d > 0.65 * truncWorld))
+		{
+			emptyStreak += 1u;
+			if ((emptyStreak >= 2u || d >= 0.94 * truncWorld || t > 24.0 * voxelSize) && curMinLevel < outerLevel)
+			{
+				curMinLevel = max(curMinLevel + 1u, uint(level) + 1u);
+				curMinLevel = min(curMinLevel, outerLevel);
+				emptyStreak = 0u;
+			}
+		}
+		else if (d < 0.80 * truncWorld)
+		{
+			if (t < coneNearDist)
+			{
+				curMinLevel = baseMinLevel;
+			}
+			else if (curMinLevel > baseMinLevel)
+			{
+				curMinLevel = max(baseMinLevel, curMinLevel - 1u);
+			}
+			emptyStreak = 0u;
+		}
 
 		prevT = t;
 		prevD = d;
@@ -334,11 +379,51 @@ SDFTraceResult SDF_TraceRay(vec3 ro, vec3 rd, float tMin, float tMax, uint maxSt
 		t += stepLen;
 	}
 
-	res.status = SDF_TRACE_STEP_LIMIT;
+	// If step budget expired deep in open air (far from any wall), classify as sky miss rather than fake occlusion.
+	res.status = (prevD >= 2.5 * lastVoxelSize) ? SDF_TRACE_MISS : SDF_TRACE_STEP_LIMIT;
 	res.hitT = t;
 	res.hitPos = ro + rd * t;
 	res.steps = maxSteps;
 	return res;
+}
+
+// Ultra-lightweight binary occlusion raymarch (zero valley/secant/bounds registers) for secondary sun & sky probes.
+bool SDF_TraceOcclusionFast(vec3 ro, vec3 rd, float tStart, float tMax, uint maxSteps, uint startLevel)
+{
+	uint levelCount = min(sdfQuery.gridParams.y, uint(SDF_CLIPMAP_LEVEL_COUNT));
+	if (levelCount == 0u || maxSteps == 0u)
+	{
+		return false;
+	}
+	uint outerLevel = levelCount - 1u;
+	uint curLvl = min(startLevel, outerLevel);
+	float truncVoxels = sdfQuery.traceParams.x;
+	float t = tStart;
+	for (uint s = 0u; s < maxSteps; ++s)
+	{
+		if (t > tMax)
+		{
+			return false;
+		}
+		vec3 p = ro + rd * t;
+		int lvl = -1;
+		float d = SDF_SampleGlobal(p, curLvl, lvl);
+		if (lvl < 0)
+		{
+			return false;
+		}
+		float vox = sdfQuery.levelMinAndVoxelSize[lvl].w;
+		if (d <= 0.40 * vox)
+		{
+			return true;
+		}
+		if (d >= 0.88 * truncVoxels * vox && curLvl < outerLevel)
+		{
+			curLvl = min(max(curLvl + 1u, uint(lvl) + 1u), outerLevel);
+		}
+		t += max(d, 0.50 * vox);
+	}
+	return false;
 }
 
 vec3 SDF_EstimateNormal(vec3 posW, int preferredLevel)

@@ -942,6 +942,11 @@ bool KRenderer::UpdateGlobal()
 		GLOBAL.SUN_LIGHT_DIRECTION_AND_PBR_MAX_REFLECTION_LOD = sunLightDirAndMaxReflectionLod;
 		GLOBAL.MISCS[0] = KRenderGlobal::ABufferDepthPeeling.GetMaxElementCount();
 		GLOBAL.MISCS[1] = KRenderGlobal::ScreenSpaceReflection.GetForceMirror() ? 1u : 0u;
+		const bool mainView = m_SwapChain && m_SwapChain->GetWindow() == KRenderGlobal::MainWindow;
+		const bool sdfgiOwnsSky = mainView &&
+			KRenderGlobal::GIMethod == KRenderGlobal::SDF_GI &&
+			KRenderGlobal::SDFGI.IsActive();
+		GLOBAL.MISCS[2] = sdfgiOwnsSky ? 1u : 0u;
 
 		m_RHICommandList.UpdateUniformBuffer(globalBuffer, &GLOBAL, 0, (uint32_t)sizeof(GLOBAL));
 		return true;

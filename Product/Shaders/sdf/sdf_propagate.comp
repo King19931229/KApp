@@ -22,7 +22,6 @@ shared uint s_TileHasNear;
 const float SQRT2 = 1.41421356237;
 const float SQRT3 = 1.73205080757;
 
-// Ordered: 6 face (0..5), 12 edge (6..17), 8 corner (18..25). Excludes (0,0,0).
 const ivec3 kNeighborOff[26] = ivec3[26](
 	ivec3(-1,  0,  0), ivec3( 1,  0,  0),
 	ivec3( 0, -1,  0), ivec3( 0,  1,  0),
@@ -131,6 +130,27 @@ float TileAbs(int baseIdx, int dx, int dy, int dz)
 	return abs(s_Tile[baseIdx + dz * 100 + dy * 10 + dx]);
 }
 
+float SampleCoarseUpperBound(uint level, uint levelCount, int dimMask, ivec3 q, vec3 C, float invH, float T)
+{
+	for (uint j = level + 1u; j < levelCount; ++j)
+	{
+		ivec3 qj = q >> int(j - level);
+		SDFFloodLevelDesc coarseLvl = floodGrid.levels[j];
+		if (SDF_InsideBounds(qj, coarseLvl.currentMinAndDim.xyz, coarseLvl.currentMaxAndFullReset.xyz))
+		{
+			float dCoarse = LoadPing(j, SDF_PositiveModPow2(qj, dimMask));
+			if (abs(dCoarse) < coarseLvl.voxelSizeAndTrunc.y - 0.1)
+			{
+				float hj = coarseLvl.voxelSizeAndTrunc.x;
+				vec3 coarseCenter = (vec3(qj) + vec3(0.5)) * hj;
+				return min(T, (abs(dCoarse) * hj + length(coarseCenter - C)) * invH);
+			}
+			return T;
+		}
+	}
+	return T;
+}
+
 void main()
 {
 	uint dimU = floodGrid.gridAndRenderSize.x;
@@ -150,6 +170,7 @@ void main()
 	float h = lvl.voxelSizeAndTrunc.x;
 	float T = lvl.voxelSizeAndTrunc.y;
 	float invH = lvl.voxelSizeAndTrunc.w;
+	bool enableCoarseToFine = (floodGrid.floodConfig.w != 0u);
 
 	ivec3 groupOrigin = ivec3(
 		int(gl_WorkGroupID.x * 8u),
@@ -179,10 +200,8 @@ void main()
 				atomicOr(s_TileHasNear, 1u);
 			}
 		}
-		else if (floodGrid.floodConfig.z == 0u && floodGrid.floodConfig.w != 0u)
+		else if (enableCoarseToFine)
 		{
-			// For an unsigned boundary tile, a coarse candidate is at least
-			// abs(distance) * coarseVoxelSize / h before the center offset.
 			for (uint j = level + 1u; j < levelCount; ++j)
 			{
 				ivec3 parent = qLoad >> int(j - level);
@@ -211,23 +230,19 @@ void main()
 	ivec3 q = currentMin + local;
 	ivec3 phys = SDF_PositiveModPow2(q, dimMask);
 
-	uint seedMode = floodGrid.floodConfig.x;
-	bool use26 = (floodGrid.floodConfig.y != 0u);
-	bool signedProp = (floodGrid.floodConfig.z != 0u);
-
 	uint seed = LoadSeed(level, phys);
 	if (SDF_IsValidSeed(seed))
 	{
-		float d = SDF_UnpackSeed(seed);
-		float outSeed = (seedMode == SDF_SEED_MODE_SIGNED_2VOXEL || signedProp)
-			? clamp(d, -T, T)
-			: min(abs(d), T);
-		StorePong(level, phys, outSeed);
+		StorePong(level, phys, min(SDF_UnpackSeed(seed), T));
 		return;
 	}
 
-	// Seeds take priority even when both the tile and its halo were empty last frame.
-	if (!signedProp && s_TileHasNear == 0u)
+	// Race-free coarse-to-fine warm start on newly scrolled slices so moving the camera never opens SDF holes.
+	bool newlyScrolled = (lvl.previousMinAndHistoryValid.w != 0) &&
+		(lvl.currentMaxAndFullReset.w == 0) &&
+		!SDF_InsideBounds(q, lvl.previousMinAndHistoryValid.xyz, lvl.previousMaxAndReserved.xyz);
+
+	if (s_TileHasNear == 0u && !(newlyScrolled && enableCoarseToFine && (level + 1u) < levelCount))
 	{
 		StorePong(level, phys, T);
 		return;
@@ -237,8 +252,7 @@ void main()
 	int baseIdx = tileBase.z * 100 + tileBase.y * 10 + tileBase.x;
 	bool isInterior = all(greaterThan(local, ivec3(0))) && all(lessThan(local, ivec3(dim - 1)));
 
-	// Fast path (~95.4% of voxels, zero divergence in interior workgroups): branchless unrolled shared-tile Bellman step.
-	if (isInterior && !signedProp)
+	if (isInterior)
 	{
 		float mFace = min(
 			min(min(TileAbs(baseIdx, -1, 0, 0), TileAbs(baseIdx, 1, 0, 0)),
@@ -246,78 +260,57 @@ void main()
 			min(TileAbs(baseIdx, 0, 0, -1), TileAbs(baseIdx, 0, 0, 1)));
 		float bestAbs = min(T, mFace + 1.0);
 
-		if (use26)
-		{
-			float mEdge0 = min(
-				min(min(TileAbs(baseIdx, -1, -1, 0), TileAbs(baseIdx, 1, -1, 0)),
-				    min(TileAbs(baseIdx, -1,  1, 0), TileAbs(baseIdx, 1,  1, 0))),
-				min(min(TileAbs(baseIdx, -1, 0, -1), TileAbs(baseIdx, 1, 0, -1)),
-				    min(TileAbs(baseIdx, -1, 0,  1), TileAbs(baseIdx, 1, 0,  1))));
-			float mEdge1 = min(
-				min(TileAbs(baseIdx, 0, -1, -1), TileAbs(baseIdx, 0, 1, -1)),
-				min(TileAbs(baseIdx, 0, -1,  1), TileAbs(baseIdx, 0, 1,  1)));
-			bestAbs = min(bestAbs, min(mEdge0, mEdge1) + SQRT2);
+		float mEdge0 = min(
+			min(min(TileAbs(baseIdx, -1, -1, 0), TileAbs(baseIdx, 1, -1, 0)),
+			    min(TileAbs(baseIdx, -1,  1, 0), TileAbs(baseIdx, 1,  1, 0))),
+			min(min(TileAbs(baseIdx, -1, 0, -1), TileAbs(baseIdx, 1, 0, -1)),
+			    min(TileAbs(baseIdx, -1, 0,  1), TileAbs(baseIdx, 1, 0,  1))));
+		float mEdge1 = min(
+			min(TileAbs(baseIdx, 0, -1, -1), TileAbs(baseIdx, 0, 1, -1)),
+			min(TileAbs(baseIdx, 0, -1,  1), TileAbs(baseIdx, 0, 1,  1)));
+		bestAbs = min(bestAbs, min(mEdge0, mEdge1) + SQRT2);
 
-			float mCorner0 = min(
-				min(TileAbs(baseIdx, -1, -1, -1), TileAbs(baseIdx, 1, -1, -1)),
-				min(TileAbs(baseIdx, -1,  1, -1), TileAbs(baseIdx, 1,  1, -1)));
-			float mCorner1 = min(
-				min(TileAbs(baseIdx, -1, -1,  1), TileAbs(baseIdx, 1, -1,  1)),
-				min(TileAbs(baseIdx, -1,  1,  1), TileAbs(baseIdx, 1,  1,  1)));
-			bestAbs = min(bestAbs, min(mCorner0, mCorner1) + SQRT3);
+		float mCorner0 = min(
+			min(TileAbs(baseIdx, -1, -1, -1), TileAbs(baseIdx, 1, -1, -1)),
+			min(TileAbs(baseIdx, -1,  1, -1), TileAbs(baseIdx, 1,  1, -1)));
+		float mCorner1 = min(
+			min(TileAbs(baseIdx, -1, -1,  1), TileAbs(baseIdx, 1, -1,  1)),
+			min(TileAbs(baseIdx, -1,  1,  1), TileAbs(baseIdx, 1,  1,  1)));
+		bestAbs = min(bestAbs, min(mCorner0, mCorner1) + SQRT3);
+
+		if (newlyScrolled && enableCoarseToFine && (level + 1u) < levelCount)
+		{
+			vec3 C = (vec3(q) + vec3(0.5)) * h;
+			bestAbs = min(bestAbs, SampleCoarseUpperBound(level, levelCount, dimMask, q, C, invH, T));
 		}
 
 		StorePong(level, phys, bestAbs);
 		return;
 	}
 
-	// Boundary / Signed-propagation path (supports coarse-to-fine lookup & deterministic sign tie-break).
-	bool enableCoarseToFine = (floodGrid.floodConfig.w != 0u);
-	int neighborCount = use26 ? 26 : 6;
+	// Boundary path with coarse-to-fine lookup.
 	vec3 C = (vec3(q) + vec3(0.5)) * h;
-
 	float bestAbs = T;
-	float bestSign = 1.0;
-
-	for (int k = 0; k < neighborCount; ++k)
+	for (int k = 0; k < 26; ++k)
 	{
 		ivec3 off = kNeighborOff[k];
 		ivec3 qn = q + off;
 		float candidate = T;
-		float signN = 1.0;
-
-		if (isInterior || SDF_InsideBounds(qn, currentMin, currentMax))
+		if (SDF_InsideBounds(qn, currentMin, currentMax))
 		{
 			ivec3 tCoord = tileBase + off;
-			float d = s_Tile[tCoord.z * 100 + tCoord.y * 10 + tCoord.x];
-			candidate = abs(d) + kNeighborCost[k];
-			signN = (d < 0.0) ? -1.0 : 1.0;
+			candidate = abs(s_Tile[tCoord.z * 100 + tCoord.y * 10 + tCoord.x]) + kNeighborCost[k];
 		}
 		else if (enableCoarseToFine && (level + 1u) < levelCount)
 		{
-			for (uint j = level + 1u; j < levelCount; ++j)
-			{
-				ivec3 qj = qn >> int(j - level);
-				SDFFloodLevelDesc coarseLvl = floodGrid.levels[j];
-				if (SDF_InsideBounds(qj, coarseLvl.currentMinAndDim.xyz, coarseLvl.currentMaxAndFullReset.xyz))
-				{
-					float dCoarse = LoadPing(j, SDF_PositiveModPow2(qj, dimMask));
-					float hj = coarseLvl.voxelSizeAndTrunc.x;
-					vec3 coarseCenter = (vec3(qj) + vec3(0.5)) * hj;
-					candidate = (abs(dCoarse) * hj + length(coarseCenter - C)) * invH;
-					signN = (dCoarse < 0.0) ? -1.0 : 1.0;
-					break;
-				}
-			}
+			candidate = SampleCoarseUpperBound(level, levelCount, dimMask, qn, C, invH, T);
 		}
-
-		if (candidate < bestAbs || (candidate == bestAbs && candidate < T && signN > bestSign))
-		{
-			bestAbs = candidate;
-			bestSign = signN;
-		}
+		bestAbs = min(bestAbs, candidate);
+	}
+	if (newlyScrolled && enableCoarseToFine && (level + 1u) < levelCount)
+	{
+		bestAbs = min(bestAbs, SampleCoarseUpperBound(level, levelCount, dimMask, q, C, invH, T));
 	}
 
-	float outVal = signedProp ? ((bestAbs >= T) ? T : (bestSign * bestAbs)) : bestAbs;
-	StorePong(level, phys, outVal);
+	StorePong(level, phys, bestAbs);
 }

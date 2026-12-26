@@ -23,6 +23,12 @@ layout(binding = 3, r32ui) uniform uimage3D SeedVolumes[SDF_CLIPMAP_LEVEL_COUNT]
 layout(binding = 4, r16f) uniform writeonly image3D SDFVolumesA[SDF_CLIPMAP_LEVEL_COUNT];
 layout(binding = 5, r16f) uniform writeonly image3D SDFVolumesB[SDF_CLIPMAP_LEVEL_COUNT];
 
+layout(std140, binding = 6) uniform SDFFloodDirtyBoxesUBO
+{
+	vec4 minBoxes[128];
+	vec4 maxBoxes[128];
+} dirtyBoxes;
+
 uint LoadSeed(uint level, ivec3 phys)
 {
 	if (level == 0u) return imageLoad(SeedVolumes[0], phys).r;
@@ -281,6 +287,23 @@ void main()
 
 	float h = lvl.voxelSizeAndTrunc.x;
 	vec3 center = (vec3(q) + vec3(0.5)) * h;
+
+	// Immediately erase stale seeds left behind by moved dynamic entities (including fast emissive flyers/occluders
+	// near walls or behind blockers where depth-buffer carving alone cannot clear the old silhouette).
+	uint dirtyBoxCount = min(floodGrid.floodConfig.y, 128u);
+	if (dirtyBoxCount > 0u)
+	{
+		vec3 margin = vec3(0.85 * h);
+		for (uint bi = 0u; bi < dirtyBoxCount; ++bi)
+		{
+			if (all(greaterThanEqual(center, dirtyBoxes.minBoxes[bi].xyz - margin)) &&
+				all(lessThanEqual(center, dirtyBoxes.maxBoxes[bi].xyz + margin)))
+			{
+				StoreSeed(level, phys, SDF_INVALID_SEED);
+				return;
+			}
+		}
+	}
 
 	if (IsVoxelConfirmedEmpty(center, h))
 	{

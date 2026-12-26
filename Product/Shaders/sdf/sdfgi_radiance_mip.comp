@@ -1,0 +1,143 @@
+#include "sdf/sdfgi_common.h"
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(binding = 0, rgba16f) uniform image3D RadianceVolumes[SDFGI_CLIPMAP_LEVEL_COUNT];
+
+layout(std140, binding = 1) uniform SDFGIUniformUBO
+{
+	SDFGI_UNIFORM_FIELDS
+} sdfgi;
+
+layout(std140, binding = 2) uniform SDFGIMipParams
+{
+	uvec4 srcDstDim; // x = srcLevel, y = dstLevel, z = radDim, w = halfRadDim
+	vec4 mipConfig;  // x = mipAlpha, yzw = reserved
+} mipParams;
+
+vec4 LoadRad(uint level, ivec3 coord)
+{
+	if (level == 0u) return imageLoad(RadianceVolumes[0], coord);
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 1
+	if (level == 1u) return imageLoad(RadianceVolumes[1], coord);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 2
+	if (level == 2u) return imageLoad(RadianceVolumes[2], coord);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 3
+	if (level == 3u) return imageLoad(RadianceVolumes[3], coord);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 4
+	if (level == 4u) return imageLoad(RadianceVolumes[4], coord);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 5
+	if (level == 5u) return imageLoad(RadianceVolumes[5], coord);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 6
+	if (level == 6u) return imageLoad(RadianceVolumes[6], coord);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 7
+	if (level == 7u) return imageLoad(RadianceVolumes[7], coord);
+#endif
+	return vec4(0.0);
+}
+
+void StoreRad(uint level, ivec3 coord, vec4 val)
+{
+	if (level == 0u) { imageStore(RadianceVolumes[0], coord, val); return; }
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 1
+	if (level == 1u) { imageStore(RadianceVolumes[1], coord, val); return; }
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 2
+	if (level == 2u) { imageStore(RadianceVolumes[2], coord, val); return; }
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 3
+	if (level == 3u) { imageStore(RadianceVolumes[3], coord, val); return; }
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 4
+	if (level == 4u) { imageStore(RadianceVolumes[4], coord, val); return; }
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 5
+	if (level == 5u) { imageStore(RadianceVolumes[5], coord, val); return; }
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 6
+	if (level == 6u) { imageStore(RadianceVolumes[6], coord, val); return; }
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 7
+	if (level == 7u) { imageStore(RadianceVolumes[7], coord, val); return; }
+#endif
+}
+
+void main()
+{
+	uint srcLevel = mipParams.srcDstDim.x;
+	uint dstLevel = mipParams.srcDstDim.y;
+	int radDim = int(mipParams.srcDstDim.z);
+	int halfRadDim = int(max(mipParams.srcDstDim.w, 1u));
+	uint mipGroups = uint((halfRadDim + 3) / 4);
+	int f = int(gl_WorkGroupID.z / max(mipGroups, 1u));
+	if (f >= int(SDFGI_RADIANCE_FACES))
+	{
+		return;
+	}
+	int subZ = int((gl_WorkGroupID.z - uint(f) * mipGroups) * 4u + gl_LocalInvocationID.z);
+	ivec3 subCoord = ivec3(int(gl_GlobalInvocationID.x), int(gl_GlobalInvocationID.y), subZ);
+	if (any(greaterThanEqual(subCoord, ivec3(halfRadDim))))
+	{
+		return;
+	}
+
+	ivec3 srcMin = sdfgi.logicalMinAndDim[srcLevel].xyz >> 1;
+	ivec3 srcMax = srcMin + ivec3(radDim);
+	ivec3 dstMin = sdfgi.logicalMinAndDim[dstLevel].xyz >> 1;
+	ivec3 dstMax = dstMin + ivec3(radDim);
+
+	// Directly map only the (radDim/2)^3 dst voxels covered by srcLevel (8x fewer threads, 6 faces parallel in Z!).
+	ivec3 dstBase = srcMin >> 1;
+	ivec3 dstLogical = dstBase + subCoord;
+	if (any(lessThan(dstLogical, dstMin)) || any(greaterThanEqual(dstLogical, dstMax)))
+	{
+		return;
+	}
+	ivec3 childBase = dstLogical * 2;
+	if (any(lessThan(childBase + ivec3(1), srcMin)) || any(greaterThanEqual(childBase, srcMax)))
+	{
+		return;
+	}
+
+	ivec3 dstPhys = SDFGI_PositiveMod(dstLogical, radDim);
+	vec3 sumRGB = vec3(0.0);
+	float validCount = 0.0;
+	for (int dz = 0; dz <= 1; ++dz)
+	{
+		for (int dy = 0; dy <= 1; ++dy)
+		{
+			for (int dx = 0; dx <= 1; ++dx)
+			{
+				ivec3 cq = childBase + ivec3(dx, dy, dz);
+				if (all(greaterThanEqual(cq, srcMin)) && all(lessThan(cq, srcMax)))
+				{
+					ivec3 cPhys = SDFGI_PositiveMod(cq, radDim);
+					vec4 tap = LoadRad(srcLevel, ivec3(cPhys.x, cPhys.y, f * radDim + cPhys.z));
+					if (tap.a > 0.5 && SDFGI_IsFinite3(tap.rgb))
+					{
+						sumRGB += tap.rgb;
+						validCount += 1.0;
+					}
+				}
+			}
+		}
+	}
+
+	if (validCount > 0.0)
+	{
+		vec3 avgChild = sumRGB / validCount;
+		ivec3 dstTexel = ivec3(dstPhys.x, dstPhys.y, f * radDim + dstPhys.z);
+		vec4 existing = LoadRad(dstLevel, dstTexel);
+		float mipAlpha = clamp(mipParams.mipConfig.x, 0.15, 1.0);
+		vec3 outRGB = (existing.a > 0.5 && SDFGI_IsFinite3(existing.rgb))
+			? mix(existing.rgb, avgChild, mipAlpha)
+			: avgChild;
+		StoreRad(dstLevel, dstTexel, vec4(outRGB, 1.0));
+	}
+}

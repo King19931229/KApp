@@ -6,13 +6,6 @@
 
 #define SDF_INVALID_SEED 0xFFFFFFFFu
 
-#define SDF_SEED_MODE_UNSIGNED_OCCUPANCY 0u
-#define SDF_SEED_MODE_UNSIGNED_PLANE     1u
-#define SDF_SEED_MODE_SIGNED_2VOXEL      2u
-
-#define SDF_FLOOD_INJECT_RESET 0u
-#define SDF_FLOOD_INJECT_WRITE 1u
-
 #define SDF_BRICK_SIZE 8u
 #define SDF_BRICK_UNIQUE 7u
 #define SDF_ATLAS_BRICKS_X 32u
@@ -67,7 +60,7 @@ struct SDFFloodLevelDesc
 #define SDF_FLOOD_GRID_UBO_FIELDS \
 	SDFFloodLevelDesc levels[SDF_MAX_CLIPMAP_LEVELS]; \
 	uvec4 gridAndRenderSize; /* x = dim, y = levelCount, z = renderW, w = renderH */ \
-	uvec4 floodConfig;       /* x = seedMode, y = neighborMode (0=6, 1=26), z = signedPropagation, w = enableCoarseToFine */ \
+	uvec4 floodConfig;       /* x = baseHiZMip, y = dirtyBoxCount, z = reserved, w = enableCoarseToFine */ \
 	vec4 tolerances;         /* x = depthTolVoxels, y = depthTolBase, z = hiZMaxMip, w = allowSkyEmpty */
 
 bool SDF_IsFinite1(float v)
@@ -92,16 +85,13 @@ bool SDF_IsValidSeed(uint packedSeed)
 
 uint SDF_PackSeed(float d)
 {
-	// Caller must filter NaN/Inf. abs(-0.0) normalizes to +0.0; tie-break prefers positive sign (LSB=0).
-	float a = abs(d);
-	uint bits = floatBitsToUint(a);
-	return (bits << 1u) | uint(d < 0.0);
+	// Unsigned Euclidean seed: non-negative IEEE-754 floats preserve exact order under uint atomicMin.
+	return floatBitsToUint(max(d, 0.0));
 }
 
 float SDF_UnpackSeed(uint packedSeed)
 {
-	float a = uintBitsToFloat(packedSeed >> 1u);
-	return ((packedSeed & 1u) != 0u) ? -a : a;
+	return uintBitsToFloat(packedSeed);
 }
 
 #endif

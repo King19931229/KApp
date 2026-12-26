@@ -1887,35 +1887,21 @@ void KRenderImGui::DrawPanelContents(PanelId id)
 
 		if (isFlood)
 		{
-			ImGui::SeparatorText("GBuffer Flood");
+			ImGui::SeparatorText("GBuffer Flood (Euclidean)");
 			auto& cfg = sdf.GetFloodConfig();
 			if (BeginPropertyGrid("SDFFloodGrid"))
 			{
-				const char* seedModeNames[] = {
-					"Unsigned Occupancy (0.0)",
-					"Unsigned Dist (Euclidean)",
-					"Signed 2-Voxel (GeoN)"
-				};
-				BeginPropertyRow("Seed Mode");
-				int seedMode = static_cast<int>(cfg.seedMode);
-				if (ImGui::Combo("##flood_seed", &seedMode, seedModeNames, 3))
-				{
-					cfg.seedMode = static_cast<KSDFloodSeedMode>(seedMode);
-				}
-
-				BeginPropertyRow("Iterations (K)", "Jump-flooding propagation passes per update.");
+				BeginPropertyRow("Iterations (K)", "26-neighbor Euclidean propagation passes per frame.");
 				int iterations = static_cast<int>(cfg.iterations);
 				if (ImGui::SliderInt("##flood_iter", &iterations, 1, 8))
 				{
 					cfg.iterations = static_cast<uint32_t>(iterations);
 				}
 
-				BeginPropertyRow("Depth Tol (vox)", "GBuffer depth validation tolerance in voxels.");
+				BeginPropertyRow("Depth Tol (vox)", "HiZ depth validation tolerance in voxels.");
 				ImGui::SliderFloat("##flood_tol", &cfg.depthToleranceVoxels, 0.0f, 4.0f, "%.2f");
 				EndPropertyGrid();
 			}
-			PropertyCheckbox("26 Neighbors (off = 6 Face)", &cfg.use26Neighbors);
-			PropertyCheckbox("Signed Propagation (off = 1-voxel Shell)", &cfg.signedPropagation);
 			PropertyCheckbox("Coarse-to-Fine Boundary", &cfg.enableCoarseToFine);
 			PropertyCheckbox("Allow Sky Empty Clear", &cfg.allowSkyEmpty);
 			if (ImGui::Button("Invalidate Flood History"))
@@ -2058,7 +2044,7 @@ void KRenderImGui::DrawPanelContents(PanelId id)
 				"Indirect Diffuse (giMask)",
 				"Denoised Irradiance",
 				"Raw Trace",
-				"CacheMiss Mask",
+				"Macro Sky Visibility",
 				"Radiance Slice",
 				"Radiance Valid Mask"
 			};

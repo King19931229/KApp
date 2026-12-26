@@ -19,19 +19,9 @@ enum class KGlobalSDFBuildMode : uint32_t
 	GBufferFlood = 1
 };
 
-enum class KSDFloodSeedMode : uint32_t
-{
-	UnsignedOccupancy = 0, // A0: single-cell 0.0 occupancy seed
-	UnsignedPlane = 1,     // A1: single-cell exact Euclidean ||C - P|| / h (zero normal noise/bloat)
-	Signed2Voxel = 2       // B:  normal-straddled 2-voxel (q0 + opposite face neighbor along N)
-};
-
 struct KSDFloodConfig
 {
-	uint32_t iterations = 1u;
-	bool use26Neighbors = true;
-	KSDFloodSeedMode seedMode = KSDFloodSeedMode::Signed2Voxel;
-	bool signedPropagation = false;
+	uint32_t iterations = 2u;
 	bool enableCoarseToFine = true;
 	bool allowSkyEmpty = true;
 	float depthToleranceVoxels = 0.15f;
@@ -157,6 +147,7 @@ private:
 		glm::mat4 lastTransform = glm::mat4(1.0f);
 		uint32_t meshSDFIndex = UINT32_MAX;
 		bool hasValidSDF = false;
+		bool hasWorldBound = false;
 	};
 
 	struct ActiveInstanceCPU
@@ -203,6 +194,7 @@ private:
 	KSamplerRef m_VolumeSampler;
 	IKUniformBufferPtr m_QueryUniformBuffer;
 	IKUniformBufferPtr m_FloodGridUniformBuffer;
+	IKUniformBufferPtr m_DirtyBoxUniformBuffer;
 
 	IKStorageBufferPtr m_InstanceBuffer;
 	size_t m_InstanceBufferCapacity = 0;
@@ -236,11 +228,9 @@ private:
 	uint64_t m_UpdateSequence = 0;
 	bool m_LastFrameFullRebuild = false;
 
-	KGlobalSDFBuildMode m_BuildMode = KGlobalSDFBuildMode::MeshSDF;
+	KGlobalSDFBuildMode m_BuildMode = KGlobalSDFBuildMode::GBufferFlood;
 	glm::vec3 m_FloodCenter = glm::vec3(0.0f);
 	KSDFloodConfig m_FloodConfig;
-	KSDFloodSeedMode m_LastFloodSeedMode = KSDFloodSeedMode::Signed2Voxel;
-	bool m_LastFloodSignedPropagation = false;
 	uint32_t m_ReadSDFIndex = 0u;
 	uint64_t m_SDFResourceRevision = 1u;
 	std::array<KClipmapIntBox, MAX_LEVELS> m_PreviousLevelBounds{};

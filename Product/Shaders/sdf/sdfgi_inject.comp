@@ -1,6 +1,5 @@
 #include "sdf/sdfgi_common.h"
 #include "shading/shading_public.h"
-layout(binding = 11) uniform samplerCube DiffuseIrradiance;
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -40,6 +39,8 @@ layout(std430, binding = 10) buffer SDFGIResolveArgsBuffer
 	uvec4 levels[];
 } resolveArgs;
 
+layout(binding = 11) uniform sampler2D PrevHistoryInput;
+
 #define BINDING_LIGHT_DATA_SLOT        12
 #define LIGHT_ENABLE_SHADOW_ATLAS      1
 #define BINDING_SHADOW_ATLAS_DATA_SLOT 13
@@ -49,28 +50,32 @@ layout(std430, binding = 10) buffer SDFGIResolveArgsBuffer
 #define BINDING_CLUSTER_INDICES_SLOT   16
 #include "shading/light_buffer.h"
 
-// Workgroup-local coalescing eliminates L2 global atomic contention on close-up surfaces (30-60x fewer global atomics, bit-exact result).
-shared uint s_DominantIdx;
-shared uint s_SumR;
-shared uint s_SumG;
-shared uint s_SumB;
-shared uint s_SumW;
-
 #include "shading/gbuffer.h"
+
+void AccumulateVoxelFace(uint level, uint radDimU, uint maxActiveVoxels, ivec3 physCoord, uint face, uvec3 q)
+{
+	uint linearIdx = (((face * radDimU + uint(physCoord.z)) * radDimU + uint(physCoord.y)) * radDimU) + uint(physCoord.x);
+	uint prevCount = atomicAdd(accum.cells[linearIdx].w, 1u);
+	if (prevCount >= SDFGI_MAX_SAMPLES_PER_VOXEL)
+	{
+		return;
+	}
+	if (q.x > 0u) atomicAdd(accum.cells[linearIdx].x, q.x);
+	if (q.y > 0u) atomicAdd(accum.cells[linearIdx].y, q.y);
+	if (q.z > 0u) atomicAdd(accum.cells[linearIdx].z, q.z);
+	if (prevCount == 0u)
+	{
+		uint slot = atomicAdd(resolveArgs.levels[level].w, 1u);
+		if (slot < maxActiveVoxels)
+		{
+			activeList.indices[slot] = linearIdx;
+			atomicMax(resolveArgs.levels[level].x, (slot >> 6u) + 1u);
+		}
+	}
+}
 
 void main()
 {
-	uint localIdx = gl_LocalInvocationIndex;
-	if (localIdx == 0u)
-	{
-		s_DominantIdx = 0xFFFFFFFFu;
-		s_SumR = 0u;
-		s_SumG = 0u;
-		s_SumB = 0u;
-		s_SumW = 0u;
-	}
-	barrier();
-
 	uint level = injectParams.levelStridePhase.x;
 	uint stride = max(injectParams.levelStridePhase.y, 1u);
 	uint phase = injectParams.levelStridePhase.z;
@@ -79,151 +84,143 @@ void main()
 		: ivec2(0, 0);
 	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy * stride) + offset;
 	ivec2 fullSize = ivec2(sdfgi.screenAndHalfSize.xy);
-
-	bool valid = false;
-	uint linearIdx = 0xFFFFFFFFu;
-	uvec3 q = uvec3(0u);
-
-	if (all(lessThan(pixel, fullSize)))
+	if (any(greaterThanEqual(pixel, fullSize)))
 	{
-		vec4 gb0 = texelFetch(GBuffer0, pixel, 0);
-		float depth = DecodeDepth(gb0);
-		vec3 worldNormal = DecodeNormal(gb0);
-		if ((depth >= 0.0 && depth < 0.9999) && SDFGI_IsFinite3(worldNormal) && dot(worldNormal, worldNormal) >= 1e-6)
+		return;
+	}
+
+	vec4 gb0 = texelFetch(GBuffer0, pixel, 0);
+	float depth = DecodeDepth(gb0);
+	vec3 worldNormal = DecodeNormal(gb0);
+	if (!(depth >= 0.0 && depth < 0.9999) || !SDFGI_IsFinite3(worldNormal) || dot(worldNormal, worldNormal) < 1e-6)
+	{
+		return;
+	}
+
+	vec2 uv = (vec2(pixel) + 0.5) / vec2(fullSize);
+	vec3 worldPos = DecodePosition(gb0, uv);
+	if (!SDFGI_IsFinite3(worldPos))
+	{
+		return;
+	}
+
+	int radDim = int(sdfgi.gridAndFrame.x);
+	uint radDimU = uint(max(radDim, 1));
+	int sdfDim = max(sdfgi.logicalMinAndDim[level].w, 1);
+	float sdfVoxelSize = sdfgi.levelMinAndVoxelSize[level].w;
+	float radVoxelSize = sdfVoxelSize * (float(sdfDim) / float(radDimU));
+	vec3 levelMin = sdfgi.levelMinAndVoxelSize[level].xyz;
+	vec3 levelMax = sdfgi.levelMaxAndExtent[level].xyz;
+	ivec3 radLogicalMin = sdfgi.logicalMinAndDim[level].xyz >> 1;
+
+	vec3 N = normalize(worldNormal);
+	// Slight front-face offset prevents opposite sides of thin walls from sharing the same directional voxel.
+	vec3 injectPos = worldPos + N * (0.20 * radVoxelSize);
+	if (any(lessThan(injectPos, levelMin)) || any(greaterThanEqual(injectPos, levelMax)))
+	{
+		return;
+	}
+
+	ivec3 localCoord = clamp(ivec3(floor((injectPos - levelMin) / radVoxelSize)), ivec3(0), ivec3(radDim - 1));
+	ivec3 logicalCoord = radLogicalMin + localCoord;
+	ivec3 physCoord = SDFGI_PositiveMod(logicalCoord, radDim);
+
+	vec4 material = texelFetch(GBuffer2, pixel, 0);
+	vec3 albedo = clamp(DecodeBaseColor(material), vec3(0.0), vec3(1.0));
+	float metallic = clamp(DecodeMetal(texelFetch(GBuffer3, pixel, 0)), 0.0, 1.0);
+	vec3 emissive = max(DecodeEmissive(texelFetch(GBuffer4, pixel, 0)), vec3(0.0));
+	float shadow = (injectParams.levelStridePhase.w != 0u)
+		? clamp(texelFetch(ShadowMask, pixel, 0).r, 0.0, 1.0)
+		: 1.0;
+
+	vec3 directDiffuse = vec3(0.0);
+	uint dirCount = lightHeader.counts.x;
+	for (uint di = 0u; di < dirCount; ++di)
+	{
+		GPULight dl = gpuLights[di];
+		float vis = ((GetLightFlags(dl) & LIGHT_FLAG_PRIMARY_SUN) != 0u && (GetLightFlags(dl) & LIGHT_FLAG_CAST_SHADOW) != 0u) ? shadow : 1.0;
+		directDiffuse += EvaluateGPULightDiffuse(albedo, metallic, worldPos, N, dl, vis);
+	}
+	uint localCount = lightHeader.counts.y;
+	if (localCount > 0u && metallic < 0.99 && dot(albedo, vec3(1.0)) > 1e-4)
+	{
+		if ((lightHeader.counts.w & LIGHT_HEADER_CLUSTERED) != 0u)
 		{
-			vec2 uv = (vec2(pixel) + 0.5) / vec2(fullSize);
-			vec3 worldPos = DecodePosition(gb0, uv);
-			if (SDFGI_IsFinite3(worldPos))
+			float viewDepth = max(-(camera.view * vec4(worldPos, 1.0)).z, lightHeader.clusterZParams.z);
+			uint clusterIdx = ComputeClusterIndex(uv, viewDepth);
+			uvec2 gridEntry = clusterLightGrid[clusterIdx];
+			for (uint ci = 0u; ci < gridEntry.y; ++ci)
 			{
-				int dim = sdfgi.logicalMinAndDim[level].w;
-				float voxelSize = sdfgi.levelMinAndVoxelSize[level].w;
-				vec3 levelMin = sdfgi.levelMinAndVoxelSize[level].xyz;
-				vec3 levelMax = sdfgi.levelMaxAndExtent[level].xyz;
-				ivec3 logicalMin = sdfgi.logicalMinAndDim[level].xyz;
+				uint lightIdx = clusterLightIndices[gridEntry.x + ci];
+				directDiffuse += EvaluateGPULightDiffuseShadowedFast(albedo, metallic, worldPos, N, gpuLights[lightIdx]);
+			}
+		}
+		else
+		{
+			for (uint li = 0u; li < localCount; ++li)
+			{
+				directDiffuse += EvaluateGPULightDiffuseShadowedFast(albedo, metallic, worldPos, N, gpuLights[dirCount + li]);
+			}
+		}
+	}
 
-				// Bias slightly toward the front-facing side (+0.25 voxel) so opposite sides of thin walls
-				// land in separate radiance voxels, preventing cross-wall light leaking.
-				vec3 N = normalize(worldNormal);
-				vec3 injectPos = worldPos + N * (0.25 * voxelSize);
-
-				// Check bounds in float first to avoid float-to-int overflow UB for distant world positions.
-				if (all(greaterThanEqual(injectPos, levelMin)) && all(lessThan(injectPos, levelMax)))
+	// Energy-conserving physical multi-bounce feedback: outgoing radiance = (1 - F0) * (1 - metallic) * albedo * (E / PI).
+	// Reprojects worldPos through camera.prevViewProj so fast camera pans never bake wrong-surface history into the 3D cache.
+	vec3 multiBounce = vec3(0.0);
+	float multiBounceWeight = clamp(sdfgi.slicePosAndMaxDist.z, 0.0, 1.0);
+	if (multiBounceWeight > 0.0 && (sdfgi.debugAndSlice.w & 4u) != 0u)
+	{
+		vec4 prevClip = camera.prevViewProj * vec4(worldPos, 1.0);
+		if (prevClip.w > 1e-4)
+		{
+			vec2 prevUV = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
+			if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0))))
+			{
+				ivec2 halfSize = ivec2(sdfgi.screenAndHalfSize.zw);
+				ivec2 prevHalfPx = clamp(ivec2(prevUV * vec2(halfSize)), ivec2(0), halfSize - ivec2(1));
+				vec4 prevH = texelFetch(PrevHistoryInput, prevHalfPx, 0);
+				if (prevH.a > 0.5 && SDFGI_IsFinite3(prevH.rgb))
 				{
-					ivec3 localCoord = clamp(ivec3(floor((injectPos - levelMin) / voxelSize)), ivec3(0), ivec3(dim - 1));
-					ivec3 logicalCoord = logicalMin + localCoord;
-					vec4 material = texelFetch(GBuffer2, pixel, 0);
-					vec3 albedo = clamp(DecodeBaseColor(material), vec3(0.0), vec3(1.0));
-					float metallic = clamp(DecodeMetal(texelFetch(GBuffer3, pixel, 0)), 0.0, 1.0);
-					vec3 emissive = max(DecodeEmissive(texelFetch(GBuffer4, pixel, 0)), vec3(0.0));
-					float shadow = (injectParams.levelStridePhase.w != 0u)
-						? clamp(texelFetch(ShadowMask, pixel, 0).r, 0.0, 1.0)
-						: 1.0;
-
-					// Bounce the diffuse light actually incident on this surface. Use normal-incidence
-					// Fresnel for a view-independent cache. Ray misses still use Sky Intensity alone.
-					vec3 directDiffuse = vec3(0.0);
-					uint dirCount = lightHeader.counts.x;
-					for (uint di = 0u; di < dirCount; ++di)
-					{
-						GPULight dl = gpuLights[di];
-						float vis = ((GetLightFlags(dl) & LIGHT_FLAG_PRIMARY_SUN) != 0u && (GetLightFlags(dl) & LIGHT_FLAG_CAST_SHADOW) != 0u) ? shadow : 1.0;
-						directDiffuse += EvaluateGPULightDiffuse(albedo, metallic, worldPos, N, dl, vis);
-					}
-					uint localCount = lightHeader.counts.y;
-					if (localCount > 0u)
-					{
-						if ((lightHeader.counts.w & LIGHT_HEADER_CLUSTERED) != 0u)
-						{
-							float viewDepth = max(-(camera.view * vec4(worldPos, 1.0)).z, lightHeader.clusterZParams.z);
-							uint clusterIdx = ComputeClusterIndex(uv, viewDepth);
-							uvec2 gridEntry = clusterLightGrid[clusterIdx];
-							for (uint ci = 0u; ci < gridEntry.y; ++ci)
-							{
-								uint lightIdx = clusterLightIndices[gridEntry.x + ci];
-								GPULight ll = gpuLights[lightIdx];
-								float vis = EvaluateLocalLightShadow(ll, worldPos, N);
-								directDiffuse += EvaluateGPULightDiffuse(albedo, metallic, worldPos, N, ll, vis);
-							}
-						}
-						else
-						{
-							for (uint li = 0u; li < localCount; ++li)
-							{
-								GPULight ll = gpuLights[dirCount + li];
-								float vis = EvaluateLocalLightShadow(ll, worldPos, N);
-								directDiffuse += EvaluateGPULightDiffuse(albedo, metallic, worldPos, N, ll, vis);
-							}
-						}
-					}
 					vec3 F0 = mix(vec3(0.04), albedo, metallic);
-					vec3 environment = sdfgi.slicePosAndMaxDist.z > 0.0
-						? textureLod(DiffuseIrradiance, -N, 0.0).rgb : vec3(0.0);
-					vec3 diffuseIBL = (1.0 - F0) * (1.0 - metallic) * albedo *
-						(IBL_FACTOR * DecodeAO(material)) * environment;
-					vec3 outgoingRadiance = directDiffuse + diffuseIBL + emissive;
-					if (SDFGI_IsFinite3(outgoingRadiance))
-					{
-						vec3 clampedL = clamp(outgoingRadiance, vec3(0.0), vec3(32.0));
-						q = uvec3(round(clampedL * SDFGI_ACCUM_SCALE));
-
-						ivec3 physCoord = SDFGI_PositiveMod(logicalCoord, dim);
-						linearIdx = (uint(physCoord.z) * uint(dim) + uint(physCoord.y)) * uint(dim) + uint(physCoord.x);
-						valid = true;
-						atomicMin(s_DominantIdx, linearIdx);
-					}
+					vec3 prevIrr = clamp(prevH.rgb, vec3(0.0), vec3(64.0));
+					multiBounce = (vec3(1.0) - F0) * (1.0 - metallic) * albedo * prevIrr * (multiBounceWeight * DecodeAO(material));
 				}
 			}
 		}
 	}
 
-	barrier();
-
-	uint domIdx = s_DominantIdx;
-	uint dimU = uint(max(sdfgi.logicalMinAndDim[level].w, 1));
-	uint maxActiveVoxels = dimU * dimU * dimU;
-	if (valid)
+	vec3 outgoingRadiance = directDiffuse + multiBounce + emissive;
+	if (!SDFGI_IsFinite3(outgoingRadiance))
 	{
-		if (linearIdx == domIdx)
-		{
-			if (q.x > 0u) atomicAdd(s_SumR, q.x);
-			if (q.y > 0u) atomicAdd(s_SumG, q.y);
-			if (q.z > 0u) atomicAdd(s_SumB, q.z);
-			atomicAdd(s_SumW, 1u);
-		}
-		else if (accum.cells[linearIdx].w < SDFGI_MAX_SAMPLES_PER_VOXEL)
-		{
-			if (q.x > 0u) atomicAdd(accum.cells[linearIdx].x, q.x);
-			if (q.y > 0u) atomicAdd(accum.cells[linearIdx].y, q.y);
-			if (q.z > 0u) atomicAdd(accum.cells[linearIdx].z, q.z);
-			uint prevCount = atomicAdd(accum.cells[linearIdx].w, 1u);
-			if (prevCount == 0u)
-			{
-				uint slot = atomicAdd(resolveArgs.levels[level].w, 1u);
-				if (slot < maxActiveVoxels)
-				{
-					activeList.indices[slot] = linearIdx;
-					atomicMax(resolveArgs.levels[level].x, (slot >> 6u) + 1u);
-				}
-			}
-		}
+		return;
 	}
 
-	barrier();
+	vec3 clampedL = clamp(outgoingRadiance, vec3(0.0), vec3(128.0));
+	uvec3 q = uvec3(round(clampedL * SDFGI_ACCUM_SCALE));
+	uint maxActiveVoxels = radDimU * radDimU * radDimU * SDFGI_RADIANCE_FACES;
 
-	if (localIdx == 0u && s_SumW > 0u && domIdx != 0xFFFFFFFFu && accum.cells[domIdx].w < SDFGI_MAX_SAMPLES_PER_VOXEL)
+	// Inject into all facing directional slots (|N_axis| >= 0.35) so horizontal roads (+Y) and vertical walls (+Z/-Z) never contaminate each other.
+	vec3 aN = abs(N);
+	bool wroteAny = false;
+	if (aN.x >= 0.35)
 	{
-		if (s_SumR > 0u) atomicAdd(accum.cells[domIdx].x, s_SumR);
-		if (s_SumG > 0u) atomicAdd(accum.cells[domIdx].y, s_SumG);
-		if (s_SumB > 0u) atomicAdd(accum.cells[domIdx].z, s_SumB);
-		uint prevCount = atomicAdd(accum.cells[domIdx].w, s_SumW);
-		if (prevCount == 0u)
-		{
-			uint slot = atomicAdd(resolveArgs.levels[level].w, 1u);
-			if (slot < maxActiveVoxels)
-			{
-				activeList.indices[slot] = domIdx;
-				atomicMax(resolveArgs.levels[level].x, (slot >> 6u) + 1u);
-			}
-		}
+		AccumulateVoxelFace(level, radDimU, maxActiveVoxels, physCoord, (N.x >= 0.0) ? 0u : 1u, q);
+		wroteAny = true;
+	}
+	if (aN.y >= 0.35)
+	{
+		AccumulateVoxelFace(level, radDimU, maxActiveVoxels, physCoord, (N.y >= 0.0) ? 2u : 3u, q);
+		wroteAny = true;
+	}
+	if (aN.z >= 0.35)
+	{
+		AccumulateVoxelFace(level, radDimU, maxActiveVoxels, physCoord, (N.z >= 0.0) ? 4u : 5u, q);
+		wroteAny = true;
+	}
+	if (!wroteAny)
+	{
+		uint domFace = (aN.x >= aN.y && aN.x >= aN.z) ? ((N.x >= 0.0) ? 0u : 1u)
+			: ((aN.y >= aN.z) ? ((N.y >= 0.0) ? 2u : 3u) : ((N.z >= 0.0) ? 4u : 5u));
+		AccumulateVoxelFace(level, radDimU, maxActiveVoxels, physCoord, domFace, q);
 	}
 }

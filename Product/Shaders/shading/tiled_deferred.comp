@@ -502,15 +502,22 @@ void main()
 	// IBL + GI + Emissive
 	float MAX_REFLECTION_LOD = global.sunLightDirAndMaxPBRLod.w;
 	vec3 irradiance = TextureCubeFixedLod(diffuseIrradiance, CUBEMAP_UVW(N), 0.0).rgb;
+	vec4 giSample = textureLod(giMask, screenUV, 0.0);
+	bool sdfgiOwnsSky = (global.miscs[2] != 0u);
+	float skyVis = sdfgiOwnsSky ? clamp(giSample.a, 0.0, 1.0) : 1.0;
+	float iblDiffScale = sdfgiOwnsSky ? 0.0 : IBL_FACTOR;
+
 	vec3 prefilteredColor = textureLod(specularIrradiance, CUBEMAP_UVW(R), roughness * MAX_REFLECTION_LOD).rgb;
 	vec4 ssr = textureLod(ssrMask, screenUV, 0.0);
-	prefilteredColor = mix(prefilteredColor, ssr.rgb, ssr.a);
+	vec3 localSpecEnv = giSample.rgb / max(albedo, vec3(0.04));
+	vec3 specEnv = prefilteredColor * skyVis + localSpecEnv * ((1.0 - skyVis) * roughness * roughness);
+	prefilteredColor = mix(specEnv, ssr.rgb, ssr.a);
 	vec2 envBRDF = textureLod(integrateBRDF, vec2(NdotV, roughness), 0.0).rg;
 
 	vec3 F_ibl = FresnelSchlickRoughness(NdotV, pre.F0, roughness);
 	vec3 kD_ibl = (vec3(1.0) - F_ibl) * (1.0 - metallic);
-	vec3 ambientAO = (IBL_FACTOR * kD_ibl * (irradiance * albedo) + prefilteredColor * (F_ibl * envBRDF.x + envBRDF.y)) * ao;
-	vec3 indirectAO = textureLod(giMask, screenUV, 0.0).rgb * (1.0 - metallic) * ao;
+	vec3 ambientAO = (iblDiffScale * kD_ibl * (irradiance * albedo) + prefilteredColor * (F_ibl * envBRDF.x + envBRDF.y)) * ao;
+	vec3 indirectAO = giSample.rgb * kD_ibl * ao;
 
 	vec3 directLo = vec3(0.0);
 

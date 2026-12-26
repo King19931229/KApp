@@ -67,7 +67,7 @@ void main()
 	}
 	barrier();
 
-	uint dim = sdfgi.gridAndFrame.x;
+	uint dim = uint(max(sdfgi.logicalMinAndDim[0].w, 0));
 	uint levelCount = min(sdfgi.gridAndFrame.y, uint(SDF_CLIPMAP_LEVEL_COUNT));
 	if (dim == 0u || levelCount == 0u)
 	{
@@ -85,7 +85,6 @@ void main()
 		ivec3 physCoord = SDFGI_PositiveMod(logicalMin + ivec3(localCoord), int(dim));
 		float rawDistVoxels = FetchSDFRaw(level, physCoord);
 
-		// Include all voxels within 1.5 voxels of any surface (covers hitEps and thin-surface valleys)
 		float truncVoxels = sdfQuery.traceParams.x;
 		float surfaceThresh = min(max(sdfQuery.traceParams.y * 2.0, 1.5), max(truncVoxels - 0.125, 0.5));
 		if (rawDistVoxels <= surfaceThresh)

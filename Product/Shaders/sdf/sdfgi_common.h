@@ -3,8 +3,9 @@
 
 #define SDFGI_MAX_CLIPMAP_LEVELS    8
 #define SDFGI_ACCUM_SCALE           1024.0
-#define SDFGI_MAX_SAMPLES_PER_VOXEL 32768u
+#define SDFGI_MAX_SAMPLES_PER_VOXEL 16384u
 #define SDFGI_PI                    3.14159265359
+#define SDFGI_RADIANCE_FACES        6u
 
 #define SDFGI_DEBUG_OFF                 0u
 #define SDFGI_DEBUG_INDIRECT_DIFFUSE    1u
@@ -21,15 +22,15 @@
 #define SDFGI_UNIFORM_FIELDS \
 	vec4 levelMinAndVoxelSize[SDFGI_MAX_CLIPMAP_LEVELS]; \
 	vec4 levelMaxAndExtent[SDFGI_MAX_CLIPMAP_LEVELS]; \
-	ivec4 logicalMinAndDim[SDFGI_MAX_CLIPMAP_LEVELS]; \
-	uvec4 gridAndFrame;       /* x = dim, y = levelCount, z = frameIndex, w = maxTraceSteps */ \
+	ivec4 logicalMinAndDim[SDFGI_MAX_CLIPMAP_LEVELS]; /* xyz = SDF logicalMin, w = SDF dim */ \
+	uvec4 gridAndFrame;       /* x = radDim, y = levelCount, z = frameIndex, w = maxTraceSteps */ \
 	uvec4 screenAndHalfSize;  /* x = fullW, y = fullH, z = halfW, w = halfH */ \
 	vec4 traceConfig;         /* x = raysPerPixel, y = normalBiasVoxels, z = giIntensity, w = skyIntensity */ \
 	vec4 denoiseConfig;       /* x = temporalAlpha, y = historyMaxFrames, z = atrousNormalSigma, w = atrousDepthSigma */ \
 	vec4 sunDirAndRadAlpha;   /* xyz = sunDirToLight, w = radianceTemporalAlpha */ \
 	uvec4 debugAndSlice;      /* x = debugView, y = sliceLevel, z = sliceAxis, w = historyValid */ \
-	vec4 slicePosAndMaxDist;  /* x = slicePos, y = maxTraceDist, z = diffuse IBL bounce, w = reserved */ \
-	vec4 floodCenter;         /* xyz = unsnapped grid anchor */
+	vec4 slicePosAndMaxDist;  /* x = slicePos, y = maxTraceDist, z = multiBounceWeight, w = specMaxLod */ \
+	vec4 floodCenter;         /* xyz = unsnapped grid anchor, w = sdfDim */
 
 int SDFGI_PositiveModScalar(int x, int dim)
 {
@@ -44,7 +45,6 @@ int SDFGI_PositiveModScalar(int x, int dim)
 
 ivec3 SDFGI_PositiveMod(ivec3 logicalCoord, int dim)
 {
-	// Clipmap dimensions are normally powers of two. Masking also wraps negative coordinates.
 	if ((dim & (dim - 1)) == 0)
 	{
 		return logicalCoord & ivec3(dim - 1);
@@ -98,7 +98,6 @@ uint SDFGI_WangHash(uint x)
 
 vec2 SDFGI_BlueNoiseish2D(uvec2 pixel, uint frameIndex, uint sampleIdx)
 {
-	// Cranley-Patterson rotation with R2 low-discrepancy sequence per frame + per ray.
 	uint h0 = SDFGI_WangHash(pixel.x * 1973u + pixel.y * 9277u + 26699u);
 	uint h1 = SDFGI_WangHash(h0 ^ 0x9e3779b9u);
 	vec2 base = vec2(float(h0 & 0x00FFFFFFu), float(h1 & 0x00FFFFFFu)) * (1.0 / 16777216.0);
