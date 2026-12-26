@@ -124,11 +124,11 @@ void KMeshSDFManager::UnInit()
 		SAFE_UNINIT(upload.stagingBuffer);
 	}
 	m_PendingUploads.clear();
-	for (RetiredBuffer& retired : m_InFlightRetired)
+	for (RetiredBuffer& retired : m_RetiredBuffers)
 	{
 		SAFE_UNINIT(retired.buffer);
 	}
-	m_InFlightRetired.clear();
+	m_RetiredBuffers.clear();
 	m_DataToIndex.clear();
 	m_Entries.clear();
 	m_IndirectionCPU.clear();
@@ -209,7 +209,7 @@ bool KMeshSDFManager::EnsureDescBufferCapacity(size_t count)
 
 	if (m_DescBuffer)
 	{
-		m_InFlightRetired.push_back({ KRenderGlobal::CurrentFrameNum, std::move(m_DescBuffer) });
+		m_RetiredBuffers.push_back({ KRenderGlobal::CurrentFrameNum, std::move(m_DescBuffer) });
 	}
 	m_DescBuffer = newBuffer;
 	m_DescBufferCapacity = newCap;
@@ -244,7 +244,7 @@ bool KMeshSDFManager::EnsureIndirectionBufferCapacity(size_t count)
 
 	if (m_IndirectionBuffer)
 	{
-		m_InFlightRetired.push_back({ KRenderGlobal::CurrentFrameNum, std::move(m_IndirectionBuffer) });
+		m_RetiredBuffers.push_back({ KRenderGlobal::CurrentFrameNum, std::move(m_IndirectionBuffer) });
 	}
 	m_IndirectionBuffer = newBuffer;
 	m_IndirectionBufferCapacity = newCap;
@@ -403,24 +403,6 @@ void KMeshSDFManager::FlushPendingUploads(KRHICommandList& commandList)
 	m_WarnedFull = m_MissingBricks != 0;
 	m_MissingBricks = 0;
 
-	// Retire staging / resized buffers that are safely past all in-flight frames.
-	if (!m_InFlightRetired.empty())
-	{
-		const uint32_t currentFrame = KRenderGlobal::CurrentFrameNum;
-		const uint32_t safeDelay = KRenderGlobal::NumFramesInFlight + 1u;
-		auto removeIt = std::remove_if(m_InFlightRetired.begin(), m_InFlightRetired.end(),
-			[currentFrame, safeDelay](RetiredBuffer& item)
-			{
-				if (currentFrame >= item.submitFrame + safeDelay)
-				{
-					SAFE_UNINIT(item.buffer);
-					return true;
-				}
-				return false;
-			});
-		m_InFlightRetired.erase(removeIt, m_InFlightRetired.end());
-	}
-
 	if (!m_PendingUploads.empty())
 	{
 		commandList.BeginDebugMarker("MeshSDF_BrickUpload", glm::vec4(0.3f, 0.7f, 1.0f, 1.0f));
@@ -445,7 +427,7 @@ void KMeshSDFManager::FlushPendingUploads(KRHICommandList& commandList)
 				// Each brick is 8x8x8, workgroup is 4x4x4 -> (2, 2, 2 * brickCount) workgroups in ONE dispatch!
 				commandList.Execute(m_UploadPipeline, 2u, 2u, 2u * upload.brickCount, &usage);
 			}
-			m_InFlightRetired.push_back({ KRenderGlobal::CurrentFrameNum, std::move(upload.stagingBuffer) });
+			m_RetiredBuffers.push_back({ KRenderGlobal::CurrentFrameNum, std::move(upload.stagingBuffer) });
 		}
 		commandList.PipelineMemoryBarrier(PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_COMPUTE_SHADER);
 		commandList.EndDebugMarker();
@@ -460,7 +442,7 @@ void KMeshSDFManager::FlushPendingUploads(KRHICommandList& commandList)
 	{
 		if (EnsureDescBufferCapacity(m_Entries.size()))
 		{
-			// Strictly append-only write: never overwrite [0, m_UploadedDescCount) while in-flight frames may read it.
+			// Strictly append-only write while pending GPU work may read the buffer.
 			if (m_UploadedDescCount < m_Entries.size())
 			{
 				const size_t newCount = m_Entries.size() - m_UploadedDescCount;
@@ -484,7 +466,7 @@ void KMeshSDFManager::FlushPendingUploads(KRHICommandList& commandList)
 	{
 		if (EnsureIndirectionBufferCapacity(m_IndirectionCPU.size()))
 		{
-			// Strictly append-only write: never overwrite [0, m_UploadedIndirCount) while in-flight frames may read it.
+			// Strictly append-only write while pending GPU work may read the buffer.
 			if (m_UploadedIndirCount < m_IndirectionCPU.size())
 			{
 				const size_t newCount = m_IndirectionCPU.size() - m_UploadedIndirCount;
@@ -497,6 +479,21 @@ void KMeshSDFManager::FlushPendingUploads(KRHICommandList& commandList)
 			m_IndirectionBufferDirty = false;
 		}
 	}
+}
+
+void KMeshSDFManager::DestroyReadyRetiredResources(uint64_t completedFrame)
+{
+	auto removeIt = std::remove_if(m_RetiredBuffers.begin(), m_RetiredBuffers.end(),
+		[completedFrame](RetiredBuffer& item)
+		{
+			if (item.submitFrame <= completedFrame)
+			{
+				SAFE_UNINIT(item.buffer);
+				return true;
+			}
+			return false;
+		});
+	m_RetiredBuffers.erase(removeIt, m_RetiredBuffers.end());
 }
 
 void KMeshSDFManager::EnqueueAsyncBake(

@@ -10,7 +10,7 @@ protected:
 	mutable std::mutex m_Mutex;
 	KRenderDrawStatistics m_DrawStatistics;
 	std::vector<KRenderStageStatistics> m_PendingDrawStages;
-	uint32_t m_PendingDrawFrame = 0;
+	uint64_t m_PendingDrawFrame = 0;
 	bool m_DrawFrameActive = false;
 
 	struct FrameData
@@ -39,7 +39,7 @@ public:
 	~KStatistics();
 
 	virtual KDrawStatsStageId RegisterDrawStatsStage(const char* name);
-	void BeginDrawFrame(uint32_t frameNumber);
+	void BeginDrawFrame(uint64_t frameNumber);
 	void AccumulateSubmittedDraws(const std::vector<KRenderStageStatistics>& stages);
 	void EndDrawFrame();
 	void ResetDrawStatistics();

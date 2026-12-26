@@ -218,7 +218,7 @@ public:
 	KVulkanDescriptorManager& GetDescriptorManager() { return m_DescriptorManager; }
 	void RegisterCommandPool(KVulkanCommandPool* pool);
 	void UnRegisterCommandPool(KVulkanCommandPool* pool);
-	void ReleaseFrameResources(uint32_t frameNum);
+	void RecycleCompletedFrameResources(uint64_t completedFrame) override;
 
 	virtual bool Wait();
 	virtual bool Tick();

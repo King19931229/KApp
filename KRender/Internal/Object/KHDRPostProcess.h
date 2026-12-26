@@ -31,7 +31,7 @@ public:
 protected:
 	struct RetiredResources
 	{
-		IKFencePtr fence;
+		uint64_t lastUseFrame = 0;
 		IKRenderTargetPtr toneMappedTarget;
 		IKStorageBufferPtr reduceBuffer;
 		IKComputePipelinePtr reducePipeline;
@@ -54,7 +54,7 @@ protected:
 	IKFrameBufferPtr m_BoundToneMapOutput;
 	IKFrameBufferPtr m_BoundReduceInput;
 
-	IKFencePtr m_LastFrameFence;
+	uint64_t m_LastUseFrame = 0;
 	std::vector<RetiredResources> m_Retired;
 
 	uint32_t m_Width = 0;
@@ -96,7 +96,6 @@ protected:
 	float m_SplitPosition = 0.5f;
 	std::string m_Status;
 
-	void ReleaseRetired(bool all = false);
 	void UpdateStatus();
 	IKFrameBufferPtr ResolveFallbackInput() const;
 	bool EnsureExposureBuffer();
@@ -110,6 +109,7 @@ public:
 	KHDRPostProcess();
 	~KHDRPostProcess();
 
+	void DestroyReadyRetiredResources(uint64_t completedFrame);
 	bool Init(uint32_t width, uint32_t height);
 	bool UnInit();
 	bool Resize(uint32_t width, uint32_t height);
@@ -119,7 +119,6 @@ public:
 
 	void InvalidateExposureHistory();
 	void SetFrameDeltaTime(float dt) { m_FrameDeltaTime = dt; }
-	void SetFrameCompletionFence(const IKFencePtr& fence) { m_LastFrameFence = fence; }
 
 	bool Execute(KRHICommandList& commandList,
 		IKRenderTargetPtr inputColor,

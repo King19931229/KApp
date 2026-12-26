@@ -166,7 +166,7 @@ private:
 	uint64_t m_BoundSDFResourceRevision = 0;
 	uint64_t m_LastMaterialRevision = 0;
 	uint64_t m_LastLightRevision = 0;
-	uint32_t m_LastExecutedFrameNum = UINT32_MAX;
+	uint64_t m_LastExecutedFrameNum = UINT64_MAX;
 	glm::vec3 m_LastSunDirToLight = glm::vec3(0.0f, 1.0f, 0.0f);
 	bool m_HasLastSunDir = false;
 	bool m_NeedFullRadianceClear = true;

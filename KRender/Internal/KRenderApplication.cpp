@@ -172,7 +172,7 @@ namespace KRenderApplication
 		std::atomic<uint32_t> completed { 0 }, lastImage { 0 };
 		constexpr uint32_t warmup = 60;
 		std::chrono::steady_clock::time_point start, finish;
-		KDevicePresentCallback presented = [&](uint32_t image, uint32_t)
+		KDevicePresentCallback presented = [&](uint32_t image, uint64_t)
 		{
 			lastImage = image;
 			const uint32_t frame = ++completed;

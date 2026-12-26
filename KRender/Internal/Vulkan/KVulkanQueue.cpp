@@ -2,7 +2,6 @@
 #include "KVulkanCommandBuffer.h"
 #include "KVulkanGlobal.h"
 #include "KVulkanHelper.h"
-#include "Internal/KRenderGlobal.h"
 #include "KBase/Interface/IKLog.h"
 
 KVulkanSemaphore::KVulkanSemaphore()
@@ -16,48 +15,31 @@ KVulkanSemaphore::~KVulkanSemaphore()
 bool KVulkanSemaphore::Init()
 {
 	UnInit();
-	m_Semaphores.resize(KRenderGlobal::NumFramesInFlight);
-	for (size_t i = 0; i < m_Semaphores.size(); ++i)
-	{
-		VkSemaphoreCreateInfo semaphoreInfo = {};
-		semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
-		VK_ASSERT_RESULT(vkCreateSemaphore(KVulkanGlobal::device, &semaphoreInfo, nullptr, &m_Semaphores[i]));
-	}
-	return true;
+	VkSemaphoreCreateInfo semaphoreInfo = {};
+	semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+	return VK_CHECK_OOM(vkCreateSemaphore(KVulkanGlobal::device, &semaphoreInfo, nullptr, &m_Semaphore)) == VK_SUCCESS;
 }
 
 bool KVulkanSemaphore::UnInit()
 {
-	if (m_Semaphores.size() > 0)
+	if (m_Semaphore != VK_NULL_HANDLE)
 	{
-		for (size_t i = 0; i < m_Semaphores.size(); ++i)
-		{
-			vkDestroySemaphore(KVulkanGlobal::device, m_Semaphores[i], nullptr);
-		}
-		m_Semaphores.clear();
+		vkDestroySemaphore(KVulkanGlobal::device, m_Semaphore, nullptr);
+		m_Semaphore = VK_NULL_HANDLE;
 	}
 	return true;
 }
 
 bool KVulkanSemaphore::SetDebugName(const char* name)
 {
-	for (size_t i = 0; i < m_Semaphores.size(); ++i)
-	{
-		KVulkanHelper::DebugUtilsSetObjectName(KVulkanGlobal::device, (uint64_t)m_Semaphores[i], VK_OBJECT_TYPE_SEMAPHORE, (std::string(name) + "_" + std::to_string(i)).c_str());
-	}
+	if (m_Semaphore != VK_NULL_HANDLE)
+		KVulkanHelper::DebugUtilsSetObjectName(KVulkanGlobal::device, (uint64_t)m_Semaphore, VK_OBJECT_TYPE_SEMAPHORE, name);
 	return true;
 }
 
 VkSemaphore KVulkanSemaphore::GetVkSemaphore()
 {
-	if (m_Semaphores.size() > 0)
-	{
-		return m_Semaphores[KRenderGlobal::CurrentInFlightFrameIndex];
-	}
-	else
-	{
-		return VK_NULL_HANDEL;
-	}
+	return m_Semaphore;
 }
 
 KVulkanFence::KVulkanFence()
@@ -90,7 +72,10 @@ bool KVulkanFence::UnInit()
 	}
 	if (m_Handle != VK_NULL_HANDLE)
 	{
-		vkDestroyFence(KVulkanGlobal::device, m_Handle, nullptr);
+		if (KVulkanGlobal::device != VK_NULL_HANDLE)
+		{
+			vkDestroyFence(KVulkanGlobal::device, m_Handle, nullptr);
+		}
 		m_Handle = VK_NULL_HANDLE;
 	}
 	m_Payload = {};
@@ -145,6 +130,11 @@ void KVulkanFence::UpdateStatus() const
 {
 	if (m_Status == Status::Pending && m_Payload.submitted && m_Handle != VK_NULL_HANDLE)
 	{
+		if (KVulkanGlobal::device == VK_NULL_HANDLE)
+		{
+			m_Status = Status::Failed;
+			return;
+		}
 		const VkResult result = vkGetFenceStatus(KVulkanGlobal::device, m_Handle);
 		if (result == VK_SUCCESS)
 		{
@@ -168,7 +158,7 @@ IKFence::Status KVulkanFence::GetStatus() const
 	return m_Status.load();
 }
 
-VkResult KVulkanFence::Submit(VkQueue queue, const VkSubmitInfo& info, uint32_t frameNum)
+VkResult KVulkanFence::Submit(VkQueue queue, const VkSubmitInfo& info)
 {
 	std::lock_guard<std::mutex> lock(m_Mutex);
 	if (m_Status != Status::Pending || m_Payload.submitted)
@@ -181,7 +171,7 @@ VkResult KVulkanFence::Submit(VkQueue queue, const VkSubmitInfo& info, uint32_t 
 		: VK_ERROR_INITIALIZATION_FAILED;
 	if (result == VK_SUCCESS)
 	{
-		m_Payload = { frameNum, true, submissionId };
+		m_Payload = { true, submissionId };
 	}
 	else
 	{
@@ -196,91 +186,6 @@ void KVulkanFence::SetFailed()
 	if (m_Status == Status::Pending && !m_Payload.submitted)
 	{
 		m_Status = Status::Failed;
-	}
-}
-
-bool KVulkanFence::WaitForFrame(uint32_t& frameNum)
-{
-	std::lock_guard<std::mutex> lock(m_Mutex);
-	if (!m_Payload.submitted)
-	{
-		return false;
-	}
-	const bool waited = WaitLocked();
-	ASSERT_RESULT(waited);
-	if (!waited)
-	{
-		return false;
-	}
-	frameNum = m_Payload.frameNum;
-	m_Payload.submitted = false;
-	return true;
-}
-
-bool KVulkanFence::InitSlots(std::vector<IKFencePtr>& fences, const char* name)
-{
-	fences.resize(KRenderGlobal::NumFramesInFlight);
-	for (size_t i = 0; i < fences.size(); ++i)
-	{
-		IKFencePtr& fence = fences[i];
-		if (!KRenderGlobal::RenderDevice->CreateFence(fence) || !fence->Init(true))
-		{
-			SAFE_UNINIT_CONTAINER(fences);
-			fences.clear();
-			return false;
-		}
-		fence->SetDebugName((std::string(name) + "_" + std::to_string(i)).c_str());
-	}
-	return true;
-}
-
-bool KVulkanFence::ResetSlot(IKFencePtr& fence)
-{
-	IKFencePtr next;
-	if (!KRenderGlobal::RenderDevice->CreateFence(next))
-	{
-		return false;
-	}
-	auto* previous = static_cast<KVulkanFence*>(fence.get());
-	{
-		std::lock_guard<std::mutex> lock(previous->m_Mutex);
-		if (previous->m_Payload.submitted || previous->m_Handle == VK_NULL_HANDLE)
-		{
-			return false;
-		}
-		// Keep the old object's terminal status when the slot reuses its native handle.
-		if (previous->m_Status == Status::Pending)
-		{
-			previous->m_Status = Status::Failed;
-		}
-		static_cast<KVulkanFence*>(next.get())->m_Handle = previous->m_Handle;
-		previous->m_Handle = VK_NULL_HANDLE;
-	}
-	fence = std::move(next);
-	return fence->Reset();
-}
-
-std::vector<KVulkanFence::Payload> KVulkanFence::GetFramePayloads(const std::vector<IKFencePtr>& fences)
-{
-	std::vector<Payload> result;
-	result.reserve(fences.size());
-	for (const auto& fence : fences)
-	{
-		auto* vulkanFence = static_cast<const KVulkanFence*>(fence.get());
-		std::lock_guard<std::mutex> lock(vulkanFence->m_Mutex);
-		result.push_back(vulkanFence->m_Payload);
-	}
-	return result;
-}
-
-void KVulkanFence::SetFramePayloads(const std::vector<IKFencePtr>& fences, const std::vector<Payload>& payloads)
-{
-	ASSERT_RESULT(payloads.size() == fences.size());
-	for (size_t i = 0; i < fences.size() && i < payloads.size(); ++i)
-	{
-		auto* vulkanFence = static_cast<KVulkanFence*>(fences[i].get());
-		std::lock_guard<std::mutex> lock(vulkanFence->m_Mutex);
-		vulkanFence->m_Payload = payloads[i];
 	}
 }
 
@@ -406,7 +311,7 @@ bool KVulkanQueue::Submit(IKCommandBufferPtr buffer, std::vector<KSemaphoreWaitI
 		submitInfo.pSignalSemaphores = singalSemaphores.data();
 
 		const VkResult result = vulkanFence
-			? vulkanFence->Submit(m_vkQueue, submitInfo, vulkanBuffer ? vulkanBuffer->GetFrameNum() : KRenderGlobal::CurrentFrameNum)
+			? vulkanFence->Submit(m_vkQueue, submitInfo)
 			: KVulkanGlobal::QueueSubmit(m_vkQueue, 1, &submitInfo, VK_NULL_HANDLE);
 		if (result != VK_SUCCESS)
 		{

@@ -162,7 +162,8 @@ public:
 	KRHICommandList& GetRHICommandList() { return m_RHICommandList; }
 
 	bool Update();
-	void ReleaseFrameResources(uint32_t frameNum);
+	void OnGpuFrameCompleted(uint64_t completedFrame);
+	void DestroyReadyRetiredResources(uint64_t completedFrame);
 	void RemoveUnreferenced();
 	bool Render(uint32_t chainImageIndex, const IKFencePtr& presentFence);
 	bool Execute(uint32_t chainImageIndex, const IKFencePtr& presentFence);

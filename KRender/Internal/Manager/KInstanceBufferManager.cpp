@@ -38,12 +38,12 @@ bool KInstanceBufferManager::UnInit()
 	return true;
 }
 
-void KInstanceBufferManager::Release(uint32_t frameNum)
+void KInstanceBufferManager::RecycleFrameAllocations(uint64_t completedFrame)
 {
 	std::lock_guard<decltype(m_Lock)> lockGuard(m_Lock);
 	for (FrameInstanceBlock& frameBlock : m_InstanceBlocks)
 	{
-		if (!frameBlock.occupied || frameBlock.frameNum != frameNum) continue;
+		if (!frameBlock.occupied || frameBlock.frameNum > completedFrame) continue;
 		for (auto it = frameBlock.blocks.begin(); it != frameBlock.blocks.end();)
 		{
 			if (it->useCount == 0 && it != frameBlock.blocks.begin())
@@ -89,7 +89,7 @@ bool KInstanceBufferManager::InternalAlloc(uint32_t count,
 {
 	std::lock_guard<decltype(m_Lock)> lockGuard(m_Lock);
 
-	const uint32_t frameNum = KRenderGlobal::CurrentFrameNum;
+	const uint64_t frameNum = KRenderGlobal::CurrentFrameNum;
 	FrameInstanceBlock* selected = nullptr;
 	FrameInstanceBlock* available = nullptr;
 	for (FrameInstanceBlock& group : m_InstanceBlocks)

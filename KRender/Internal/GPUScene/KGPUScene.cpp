@@ -909,7 +909,7 @@ void KGPUScene::RebuildInstance()
 	}
 	m_InstancesDirty = true;
 	m_UploadSnapshot.reset();
-	m_LastInstanceUploadFrame = UINT32_MAX;
+	m_LastInstanceUploadFrame = UINT64_MAX;
 
 	size_t instanceBufferCount = std::max((size_t)GPUSCENE_GROUP_SIZE,
 		(size_t)KMath::SmallestPowerOf2GreaterEqualThan(m_Instances.size()));
@@ -1286,7 +1286,7 @@ bool KGPUScene::UnInit()
 	m_MaterialParamsDirty = true;
 	m_InstancesDirty = true;
 	m_UploadSnapshot.reset();
-	m_LastInstanceUploadFrame = UINT32_MAX;
+	m_LastInstanceUploadFrame = UINT64_MAX;
 	m_HasBasePassDrawArgs = false;
 
 	for (uint32_t i = 0; i < VF_SCENE_COUNT; ++i)
@@ -1328,7 +1328,7 @@ bool KGPUScene::RebuildDirtyBuffer()
 	bool flushed = false;
 	if (m_DataDirtyBits)
 	{
-		FLUSH_INFLIGHT_RENDER_JOB();
+		FLUSH_PENDING_RENDER_JOB();
 		flushed = true;
 		UnInitShadowDrawSets();
 		RebuildEntityDataIndex();
@@ -1357,7 +1357,7 @@ bool KGPUScene::RebuildDirtyBuffer()
 		m_MaterialParamsDirty = true;
 		m_InstancesDirty = true;
 		m_UploadSnapshot.reset();
-		m_LastInstanceUploadFrame = UINT32_MAX;
+		m_LastInstanceUploadFrame = UINT64_MAX;
 	}
 	m_DataDirtyBits = 0;
 	return flushed;
@@ -1461,8 +1461,8 @@ bool KGPUScene::Execute(KRHICommandList& commandList, IKRenderScene* scene, cons
 		return false;
 	}
 
-	const bool flushedInFlight = RebuildDirtyBuffer();
-	UpdateMaterialParameterBuffers(commandList, flushedInFlight);
+	const bool flushedPending = RebuildDirtyBuffer();
+	UpdateMaterialParameterBuffers(commandList, flushedPending);
 	UpdateInstanceDataBuffer(commandList, lodView);
 
 	uint32_t megaShaderNum = (uint32_t)m_MegaShaders.size();
@@ -1659,10 +1659,10 @@ void KGPUScene::UpdateMaterialParameterBuffers(KRHICommandList& commandList, boo
 	{
 		return;
 	}
-	// Drain in-flight GPU reads of persistent material parameter buffers before overwriting (only runs on material edit/rebuild).
+	// Drain pending GPU reads of persistent material parameter buffers before overwriting (only runs on material edit/rebuild).
 	if (!alreadyFlushed)
 	{
-		FLUSH_INFLIGHT_RENDER_JOB();
+		FLUSH_PENDING_RENDER_JOB();
 	}
 	// Imported PBR has rigid shadow vertices and texture/parameter-only
 	// opacity. File-defined shaders and streaming virtual textures may vary over time.

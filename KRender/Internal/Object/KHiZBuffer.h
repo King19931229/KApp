@@ -22,7 +22,7 @@ protected:
 	const void* m_ViewCamera = nullptr;
 	const void* m_ViewScene = nullptr;
 	glm::mat4 m_ViewProjection = glm::mat4(1.0f);
-	uint32_t m_ViewFrameNumber = 0;
+	uint64_t m_ViewFrameNumber = 0;
 	bool m_ViewValid = false;
 
 	IKPipelinePtr m_ReadDepthPipeline;
@@ -48,9 +48,9 @@ public:
 
 	uint32_t GetNumMips() const { return m_NumMips; }
 	const glm::mat4& GetViewProjection() const { return m_ViewProjection; }
-	bool MatchesPreviousView(const void* camera, const void* scene, uint32_t frameNumber) const
+	bool MatchesPreviousView(const void* camera, const void* scene, uint64_t frameNumber) const
 	{
-		return m_ViewValid && m_ViewCamera == camera && m_ViewScene == scene && uint32_t(frameNumber - m_ViewFrameNumber) == 1;
+		return m_ViewValid && m_ViewCamera == camera && m_ViewScene == scene && (frameNumber - m_ViewFrameNumber) == 1;
 	}
 
 	bool Construct(KRHICommandList& commandList);

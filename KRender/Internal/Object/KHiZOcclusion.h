@@ -30,18 +30,18 @@ protected:
 		IKRenderTargetPtr position;
 		IKRenderTargetPtr extent;
 		IKRenderTargetPtr result;
+		IKRenderTargetPtr readback;
 		IKPipelinePtr preparePipeline;
 		IKPipelinePtr executePipeline;
 		IKRenderPassPtr preparePass;
 		IKRenderPassPtr executePass;
 		KRTDebugDrawer debugDrawer;
-		IKFencePtr fence;
+		uint64_t lastUseFrame = 0;
 		std::vector<Candidate> candidates;
 	};
 
 	std::list<Batch> m_Batches;
 	Batch* m_CurrentBatch = nullptr;
-	IKRenderTargetPtr m_ReadbackTarget;
 
 	KShaderRef m_QuadVS;
 	KShaderRef m_PrepareCullFS;
@@ -55,7 +55,6 @@ protected:
 	void InitBatch(Batch& batch);
 	void ConfigurePipelines(Batch& batch);
 	void PushCandidatesInformation(KRHICommandList& commandList, Batch& batch);
-	void PullCandidatesResult();
 
 	uint32_t CalcBlockX(uint32_t idx);
 	uint32_t CalcBlockY(uint32_t idx);
@@ -74,6 +73,7 @@ public:
 	bool Init();
 	bool UnInit();
 
+	void ReadCompletedResults(uint64_t completedFrame);
 	bool Reload();
 	bool Resize();
 

@@ -34,6 +34,6 @@ public:
 	bool AcquireFromUserData(const KMeshRawData& userData, const std::string& label, KMeshRef& ref);
 	bool New(KMeshRef& ref);
 
-	bool AcquireOCQuery(std::vector<IKQueryPtr>& queries);
-	bool ReleaseOCQuery(std::vector<IKQueryPtr>& queries);
+	bool AcquireOCQuery(IKQueryPtr& query);
+	bool ReleaseOCQuery(IKQueryPtr& query);
 };

@@ -53,7 +53,7 @@ void KVoxilzer::UpdateInternal(KRHICommandListBase& commandList)
 	if (m_VoxelUseOctree)
 	{
 		// The synchronous rebuild replaces buffers used by earlier frames.
-		FLUSH_INFLIGHT_RENDER_JOB();
+		FLUSH_PENDING_RENDER_JOB();
 		UpdateProjectionMatrices(KRenderGlobal::ImmediateCommandList);
 
 		KRenderGlobal::ImmediateCommandList.BeginRecord();
@@ -120,7 +120,7 @@ void KVoxilzer::UpdateVoxel(KRHICommandListBase& commandList)
 	{
 		if (m_VoxelLastUseOctree != m_VoxelUseOctree)
 		{
-			FLUSH_INFLIGHT_RENDER_JOB();
+			FLUSH_PENDING_RENDER_JOB();
 			SetupVoxelReleatedData();
 		}
 

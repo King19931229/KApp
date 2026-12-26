@@ -2,7 +2,7 @@
 #include "IKRenderConfig.h"
 #include <functional>
 
-typedef std::function<void(uint32_t chainIndex, uint32_t frameIndex)> KDevicePresentCallback;
+typedef std::function<void(uint32_t chainIndex, uint64_t frameNum)> KDevicePresentCallback;
 typedef std::function<void(uint32_t width, uint32_t height)> KSwapChainRecreateCallback;
 
 enum SwapChainAcquireResult
@@ -18,17 +18,16 @@ struct IKSwapChain
 	virtual bool Init(IKRenderWindow* window) = 0;
 	virtual bool UnInit() = 0;
 	virtual IKRenderWindow* GetWindow() = 0;
-	virtual uint32_t GetFrameInFlight() = 0;
 	virtual uint32_t GetWidth() = 0;
 	virtual uint32_t GetHeight() = 0;
 
-	virtual bool WaitForInFlightFrame(uint32_t& completedFrameNum) = 0;
 	virtual SwapChainAcquireResult AcquireNextImage(uint32_t& imageIndex) = 0;
 	virtual void PresentQueue(bool& needResize) = 0;
 
 	virtual IKSemaphorePtr GetImageAvailableSemaphore() = 0;
 	virtual IKSemaphorePtr GetRenderFinishSemaphore() = 0;
-	virtual IKFencePtr GetInFlightFence() = 0;
+	// Transfer ownership to Core after a successful acquire.
+	virtual IKFencePtr TakeCompletionFence() = 0;
 
 	virtual IKRenderPassPtr GetRenderPass(uint32_t chainIndex) = 0;
 	virtual IKFrameBufferPtr GetColorFrameBuffer(uint32_t chainIndex) = 0;

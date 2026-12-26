@@ -90,7 +90,6 @@ bool KVirtualGeometryScene::Init(IKRenderScene* scene, const KCamera* camera)
 	{
 		m_Scene = scene;
 		m_Camera = camera;
-		uint32_t frameCount = KRenderGlobal::NumFramesInFlight;
 
 		m_PrevViewProj = m_Camera->GetProjectiveMatrix() * m_Camera->GetViewMatrix();
 		{
@@ -273,14 +272,10 @@ bool KVirtualGeometryScene::Init(IKRenderScene* scene, const KCamera* camera)
 					}
 				};
 
-				m_NodeCullPipelines[i].resize(frameCount);
-				for (uint32_t frameIndex = 0; frameIndex < frameCount; ++frameIndex)
-				{
-					KRenderGlobal::RenderDevice->CreateComputePipeline(m_NodeCullPipelines[i][frameIndex]);
-					BindNodeCullResource(m_NodeCullPipelines[i][frameIndex], (InstanceCull)i);
-					m_NodeCullPipelines[i][frameIndex]->BindStorageBuffer(BINDING_STREAMING_REQUEST, KRenderGlobal::VirtualGeometryManager.GetStreamingRequestPipeline(frameIndex), COMPUTE_RESOURCE_IN, true);
-					m_NodeCullPipelines[i][frameIndex]->Init("virtualgeometry/node_and_cluster_cull.comp", nodeCullEnv, KRenderGlobal::EnableAsyncShaderCompile);
-				}
+				KRenderGlobal::RenderDevice->CreateComputePipeline(m_NodeCullPipelines[i]);
+				BindNodeCullResource(m_NodeCullPipelines[i], (InstanceCull)i);
+				m_NodeCullPipelines[i]->BindStorageBuffer(BINDING_STREAMING_REQUEST, KRenderGlobal::VirtualGeometryManager.GetStreamingRequestBuffer(), COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, true);
+				m_NodeCullPipelines[i]->Init("virtualgeometry/node_and_cluster_cull.comp", nodeCullEnv, KRenderGlobal::EnableAsyncShaderCompile);
 
 				auto BindNodeClusterResource = [this](IKComputePipelinePtr pipeline, InstanceCull cullMode)
 				{
@@ -304,15 +299,11 @@ bool KVirtualGeometryScene::Init(IKRenderScene* scene, const KCamera* camera)
 				BindNodeClusterResource(m_ClusterCullPipelines[i], (InstanceCull)i);
 				m_ClusterCullPipelines[i]->Init("virtualgeometry/node_and_cluster_cull.comp", clusterCullEnv, KRenderGlobal::EnableAsyncShaderCompile);
 
-				m_PersistentCullPipelines[i].resize(frameCount);
-				for (uint32_t frameIndex = 0; frameIndex < frameCount; ++frameIndex)
-				{
-					KRenderGlobal::RenderDevice->CreateComputePipeline(m_PersistentCullPipelines[i][frameIndex]);
-					BindNodeCullResource(m_PersistentCullPipelines[i][frameIndex], (InstanceCull)i);
-					BindNodeClusterResource(m_PersistentCullPipelines[i][frameIndex], (InstanceCull)i);
-					m_PersistentCullPipelines[i][frameIndex]->BindStorageBuffer(BINDING_STREAMING_REQUEST, KRenderGlobal::VirtualGeometryManager.GetStreamingRequestPipeline(frameIndex), COMPUTE_RESOURCE_IN, true);
-					m_PersistentCullPipelines[i][frameIndex]->Init("virtualgeometry/node_and_cluster_cull.comp", persistentCullEnv, KRenderGlobal::EnableAsyncShaderCompile);
-				}
+				KRenderGlobal::RenderDevice->CreateComputePipeline(m_PersistentCullPipelines[i]);
+				BindNodeCullResource(m_PersistentCullPipelines[i], (InstanceCull)i);
+				BindNodeClusterResource(m_PersistentCullPipelines[i], (InstanceCull)i);
+				m_PersistentCullPipelines[i]->BindStorageBuffer(BINDING_STREAMING_REQUEST, KRenderGlobal::VirtualGeometryManager.GetStreamingRequestBuffer(), COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, true);
+				m_PersistentCullPipelines[i]->Init("virtualgeometry/node_and_cluster_cull.comp", persistentCullEnv, KRenderGlobal::EnableAsyncShaderCompile);
 
 				KRenderGlobal::RenderDevice->CreateComputePipeline(m_CalcDrawArgsPipeline[i]);
 				m_CalcDrawArgsPipeline[i]->BindStorageBuffer(BINDING_QUEUE_STATE, m_QueueStateBuffer, COMPUTE_RESOURCE_IN, true);
@@ -453,8 +444,8 @@ bool KVirtualGeometryScene::UnInit()
 		SAFE_UNINIT(m_InstanceCullPipeline[i]);
 		SAFE_UNINIT(m_InitNodeCullArgsPipeline[i]);
 		SAFE_UNINIT(m_InitClusterCullArgsPipeline[i]);
-		SAFE_UNINIT_CONTAINER(m_NodeCullPipelines[i]);
-		SAFE_UNINIT_CONTAINER(m_PersistentCullPipelines[i]);
+		SAFE_UNINIT(m_NodeCullPipelines[i]);
+		SAFE_UNINIT(m_PersistentCullPipelines[i]);
 		SAFE_UNINIT(m_ClusterCullPipelines[i]);
 		SAFE_UNINIT(m_CalcDrawArgsPipeline[i]);
 		SAFE_UNINIT(m_InitBinningPipline[i]);
@@ -700,7 +691,7 @@ bool KVirtualGeometryScene::UpdateInstanceData(KRHICommandList& commandList)
 
 			if (m_IndirectDrawBuffer->GetBufferSize() != targetBufferSize)
 			{
-				FLUSH_INFLIGHT_RENDER_JOB();
+				FLUSH_PENDING_RENDER_JOB();
 				m_IndirectDrawBuffer->UnInit();
 				m_IndirectDrawBuffer->InitMemory(targetBufferSize, nullptr);
 				m_IndirectDrawBuffer->InitDevice(true, false);
@@ -714,7 +705,7 @@ bool KVirtualGeometryScene::UpdateInstanceData(KRHICommandList& commandList)
 
 			if (m_IndirectMeshBuffer->GetBufferSize() != targetBufferSize)
 			{
-				FLUSH_INFLIGHT_RENDER_JOB();
+				FLUSH_PENDING_RENDER_JOB();
 				m_IndirectMeshBuffer->UnInit();
 				m_IndirectMeshBuffer->InitMemory(targetBufferSize, nullptr);
 				m_IndirectMeshBuffer->InitDevice(true, false);
@@ -731,7 +722,7 @@ bool KVirtualGeometryScene::UpdateInstanceData(KRHICommandList& commandList)
 
 		if (m_BinningHeaderBuffer->GetBufferSize() != targetBufferSize)
 		{
-			FLUSH_INFLIGHT_RENDER_JOB();
+			FLUSH_PENDING_RENDER_JOB();
 			m_BinningHeaderBuffer->UnInit();
 			m_BinningHeaderBuffer->InitMemory(targetBufferSize, nullptr);
 			m_BinningHeaderBuffer->InitDevice(false, false);
@@ -757,7 +748,7 @@ bool KVirtualGeometryScene::UpdateInstanceData(KRHICommandList& commandList)
 
 		if (m_InstanceDataBuffer->GetBufferSize() != targetBufferSize)
 		{
-			FLUSH_INFLIGHT_RENDER_JOB();
+			FLUSH_PENDING_RENDER_JOB();
 
 			m_InstanceDataBuffer->UnInit();
 			m_InstanceDataBuffer->InitMemory(targetBufferSize, nullptr);
@@ -776,7 +767,7 @@ bool KVirtualGeometryScene::UpdateInstanceData(KRHICommandList& commandList)
 
 		if (m_MainCullResultBuffer->GetBufferSize() != targetBufferSize)
 		{
-			FLUSH_INFLIGHT_RENDER_JOB();
+			FLUSH_PENDING_RENDER_JOB();
 
 			m_MainCullResultBuffer->UnInit();
 			m_MainCullResultBuffer->InitMemory(targetBufferSize, nullptr);
@@ -806,9 +797,10 @@ std::string KVirtualGeometryScene::InstanceCullString(KVirtualGeometryScene::Ins
 bool KVirtualGeometryScene::Execute(KRHICommandList& commandList, InstanceCull cullMode)
 {
 	UpdateInstanceData(commandList);
+	if (m_Instances.empty()) return true;
 
 	std::string cullString = InstanceCullString(cullMode);
-	uint32_t currentFrame = KRenderGlobal::CurrentInFlightFrameIndex;
+	const auto requestBuffer = KRenderGlobal::VirtualGeometryManager.GetStreamingRequestBuffer();
 
 	commandList.BeginDebugMarker("VirtualGeometry" + cullString, glm::vec4(1));
 	if (m_InitQueueStatePipeline)
@@ -837,11 +829,13 @@ bool KVirtualGeometryScene::Execute(KRHICommandList& commandList, InstanceCull c
 		if (KRenderGlobal::VirtualGeometryManager.GetUsePersistentCull())
 		{
 			commandList.BeginDebugMarker("VirtualGeometry_NodeCull_Persistent", glm::vec4(1));
-			commandList.Execute(m_PersistentCullPipelines[cullMode][currentFrame], 1024, 1, 1, nullptr);
+			m_PersistentCullPipelines[cullMode]->BindStorageBuffer(BINDING_STREAMING_REQUEST, requestBuffer, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, true);
+			commandList.Execute(m_PersistentCullPipelines[cullMode], 1024, 1, 1, nullptr);
 			commandList.EndDebugMarker();
 		}
 		else
 		{
+			m_NodeCullPipelines[cullMode]->BindStorageBuffer(BINDING_STREAMING_REQUEST, requestBuffer, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, true);
 			for (uint32_t level = 0; level < 12; ++level)
 			{
 				commandList.BeginDebugMarker(("VirtualGeometry_NodeProcess_" + std::to_string(level) + "_" + cullString).c_str(), glm::vec4(1));
@@ -851,7 +845,7 @@ bool KVirtualGeometryScene::Execute(KRHICommandList& commandList, InstanceCull c
 					commandList.EndDebugMarker();
 
 					commandList.BeginDebugMarker(("VirtualGeometry_NodeCull_" + std::to_string(level) + "_" + cullString).c_str(), glm::vec4(1));
-					commandList.ExecuteIndirect(m_NodeCullPipelines[cullMode][currentFrame], m_IndirectAgrsBuffer, nullptr);
+					commandList.ExecuteIndirect(m_NodeCullPipelines[cullMode], m_IndirectAgrsBuffer, nullptr);
 					commandList.EndDebugMarker();
 				}
 				commandList.EndDebugMarker();
@@ -1057,14 +1051,8 @@ bool KVirtualGeometryScene::Reload()
 		{
 			m_InitClusterCullArgsPipeline[i]->Reload();
 		}
-		for(IKComputePipelinePtr pipeline : m_NodeCullPipelines[i])
-		{
-			pipeline->Reload();
-		}
-		for (IKComputePipelinePtr pipeline : m_PersistentCullPipelines[i])
-		{
-			pipeline->Reload();
-		}
+		if (m_NodeCullPipelines[i]) m_NodeCullPipelines[i]->Reload();
+		if (m_PersistentCullPipelines[i]) m_PersistentCullPipelines[i]->Reload();
 		if (m_ClusterCullPipelines[i])
 		{
 			m_ClusterCullPipelines[i]->Reload();

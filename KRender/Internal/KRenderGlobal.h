@@ -153,9 +153,7 @@ namespace KRenderGlobal
 	extern bool InEditor;
 	extern bool ShaderDevelopmentMode;
 
-	extern uint32_t CurrentInFlightFrameIndex;
-	extern uint32_t CurrentFrameNum;
-	extern uint32_t NumFramesInFlight;
+	extern uint64_t CurrentFrameNum;
 
 	extern uint32_t MinExtraGraphicsQueueNum;
 	extern uint32_t MinComputeQueueNum;
@@ -169,7 +167,7 @@ namespace KRenderGlobal
 	extern IKRenderDevice* RenderDevice;
 };
 
-#define FLUSH_INFLIGHT_RENDER_JOB()\
+#define FLUSH_PENDING_RENDER_JOB()\
 {\
 	KRenderGlobal::Renderer.GetRHICommandList().Flush(RHICommandFlush::FlushRHIThread);\
 	KRenderGlobal::RenderDevice->Wait();\

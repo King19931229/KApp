@@ -153,13 +153,13 @@ protected:
 
 	struct RetiredResources
 	{
-		IKFencePtr fence;
+		uint64_t lastUseFrame = 0;
 		std::vector<IKComputePipelinePtr> pipelines;
 		std::vector<IKRenderTargetPtr> targets;
 		std::vector<IKStorageBufferPtr> buffers;
 		void UnInit();
 	};
-	IKFencePtr m_LastUseFence;
+	uint64_t m_LastUseFrame = 0;
 	std::vector<RetiredResources> m_RetiredResources;
 	uint32_t m_RTUnavailableFrames;
 	size_t m_BoundRTTextureCount;
@@ -190,7 +190,6 @@ protected:
 	void Retire(IKStorageBufferPtr& buffer);
 	void RetireRTResources(bool buffers);
 	void RetireWorkingResources();
-	void ReleaseRetiredResources(bool all = false);
 	KShaderCompileEnvironment CreateHitInfoEnvironment() const;
 	bool CanUseRayQuery(KGPUSceneComputeView& outView, std::shared_ptr<KRayTraceScene>& outRTScene, bool& supported) const;
 	bool EnsureRTPipelines(const KGPUSceneComputeView& view, const std::shared_ptr<KRayTraceScene>& rtScene);
@@ -202,6 +201,7 @@ public:
 	KScreenSpaceReflection();
 	~KScreenSpaceReflection();
 
+	void DestroyReadyRetiredResources(uint64_t completedFrame);
 	bool Init(uint32_t width, uint32_t height, float ratio, bool resolveInFullResolution);
 	bool UnInit();
 

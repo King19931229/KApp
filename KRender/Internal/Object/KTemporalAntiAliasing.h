@@ -22,10 +22,10 @@ class KTemporalAntiAliasing
 	struct Retired
 	{
 		Resources resources;
-		IKFencePtr fence;
+		uint64_t lastUseFrame = 0;
 	};
 	std::vector<Retired> m_Retired;
-	IKFencePtr m_LastFence;
+	uint64_t m_LastUseFrame = 0;
 	uint32_t m_Width = 0, m_Height = 0;
 	uint32_t m_ReadIndex = 0, m_OutputIndex = 0;
 	uint64_t m_Generation = 1;
@@ -37,9 +37,9 @@ class KTemporalAntiAliasing
 	float m_FrameDeltaTime = 1.0f / 60.0f;
 	int m_DebugView = 0;
 	std::string m_Status;
-	void ReleaseRetired(bool all = false);
 	bool CreateResolvePipelines(IKComputePipelinePtr (&pipelines)[2], const Resources& histories, IKRenderTargetPtr diagnostics);
 public:
+	void DestroyReadyRetiredResources(uint64_t completedFrame);
 	bool Init(uint32_t width, uint32_t height);
 	bool UnInit();
 	bool Resize(uint32_t width, uint32_t height);
@@ -47,7 +47,7 @@ public:
 	bool ApplySettings();
 	void InvalidateHistory();
 	bool Execute(KRHICommandList& commandList, const KViewFrameState& frame);
-	void CommitSubmittedFrame(const IKFencePtr& completionFence);
+	void CommitSubmittedFrame();
 	void ResolveOverlayDepth(KRHICommandList& commandList);
 	void DrawDiagnostics(IKRenderPassPtr pass, KRHICommandList& commandList);
 	void SetFrameDeltaTime(float dt) { m_FrameDeltaTime = dt; }

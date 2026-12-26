@@ -1925,19 +1925,18 @@ void KVulkanRenderDevice::UnRegisterCommandPool(KVulkanCommandPool* pool)
 	m_CommandPools.erase(pool);
 }
 
-void KVulkanRenderDevice::ReleaseFrameResources(uint32_t frameNum)
+void KVulkanRenderDevice::RecycleCompletedFrameResources(uint64_t completedFrame)
 {
-	m_BufferManager.Release(frameNum);
-	for (KVulkanCommandPool* pool : m_CommandPools) pool->Release(frameNum);
-	m_DescriptorManager.Release(frameNum);
+	m_BufferManager.RecycleFrameAllocations(completedFrame);
+	for (KVulkanCommandPool* pool : m_CommandPools) pool->RecycleFrameAllocations(completedFrame);
+	m_DescriptorManager.RecycleFrameAllocations(completedFrame);
 }
 
 bool KVulkanRenderDevice::Wait()
 {
 	if (m_Device != VK_NULL_HANDLE)
 	{
-		KVulkanGlobal::DeviceWaitIdle(m_Device);
-		return true;
+		return KVulkanGlobal::DeviceWaitIdle(m_Device) == VK_SUCCESS;
 	}
 	return false;
 }

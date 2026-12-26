@@ -80,8 +80,7 @@ bool KHiZOcclusion::Init()
 	desc.magFilter = FM_NEAREST;
 	KRenderGlobal::SamplerManager.Acquire(desc, m_Sampler);
 
-	KRenderGlobal::RenderDevice->CreateRenderTarget(m_ReadbackTarget);
-	return m_ReadbackTarget->InitFromReadback(OCCLUSION_TARGRT_DIMENSION, OCCLUSION_TARGRT_DIMENSION, 1, 1, PF_R8_UNORM);
+	return true;
 }
 
 void KHiZOcclusion::InitBatch(Batch& batch)
@@ -93,6 +92,8 @@ void KHiZOcclusion::InitBatch(Batch& batch)
 	device->CreateRenderTarget(batch.position);
 	device->CreateRenderTarget(batch.extent);
 	device->CreateRenderTarget(batch.result);
+	device->CreateRenderTarget(batch.readback);
+	ASSERT_RESULT(batch.readback->InitFromReadback(OCCLUSION_TARGRT_DIMENSION, OCCLUSION_TARGRT_DIMENSION, 1, 1, PF_R8_UNORM));
 	batch.position->InitFromColor(OCCLUSION_TARGRT_DIMENSION, OCCLUSION_TARGRT_DIMENSION, 1, 1, PF_R32G32B32A32_FLOAT);
 	batch.extent->InitFromColor(OCCLUSION_TARGRT_DIMENSION, OCCLUSION_TARGRT_DIMENSION, 1, 1, PF_R32G32B32A32_FLOAT);
 	batch.result->InitFromColor(OCCLUSION_TARGRT_DIMENSION, OCCLUSION_TARGRT_DIMENSION, 1, 1, PF_R8_UNORM);
@@ -150,10 +151,10 @@ bool KHiZOcclusion::UnInit()
 		SAFE_UNINIT(batch.position);
 		SAFE_UNINIT(batch.extent);
 		SAFE_UNINIT(batch.result);
+		SAFE_UNINIT(batch.readback);
 	}
 	m_Batches.clear();
 	m_CurrentBatch = nullptr;
-	SAFE_UNINIT(m_ReadbackTarget);
 
 	m_QuadVS.Release();
 	m_PrepareCullFS.Release();
@@ -174,31 +175,18 @@ bool KHiZOcclusion::Reload()
 	return true;
 }
 
-void KHiZOcclusion::PullCandidatesResult()
+void KHiZOcclusion::ReadCompletedResults(uint64_t completedFrame)
 {
 	for (Batch& batch : m_Batches)
 	{
-		if (!batch.fence)
-		{
-			continue;
-		}
-		const auto status = batch.fence->GetStatus();
-		if (status == IKFence::Status::Pending)
-		{
-			break;
-		}
-		if (status == IKFence::Status::Failed)
-		{
-			// Failure to submit the fence does not make the batch safe to reuse.
-			continue;
-		}
+		if (batch.candidates.empty()) continue;
+		if (batch.lastUseFrame > completedFrame) break;
 
 		if (m_Enable)
 		{
-			IKFrameBufferPtr src = batch.result->GetFrameBuffer();
-			IKFrameBufferPtr dest = m_ReadbackTarget->GetFrameBuffer();
-			std::vector<uint8_t> readback(src->GetWidth() * src->GetHeight());
-			if (src->CopyToReadback(dest.get()) && dest->Readback(readback.data(), readback.size()))
+			auto dest = batch.readback->GetFrameBuffer();
+			std::vector<uint8_t> readback(dest->GetWidth() * dest->GetHeight());
+			if (dest->Readback(readback.data(), readback.size()))
 			{
 				for (uint32_t y = 0; y < OCCLUSION_TARGRT_DIMENSION; ++y)
 				{
@@ -216,7 +204,6 @@ void KHiZOcclusion::PullCandidatesResult()
 		batch.tempPosition->UnInit();
 		batch.tempExtent->UnInit();
 		batch.candidates.clear();
-		batch.fence.reset();
 	}
 }
 
@@ -381,7 +368,14 @@ void KHiZOcclusion::PushCandidatesInformation(KRHICommandList& commandList, Batc
 	}
 	commandList.EndDebugMarker();
 
-	commandList.Transition(batch.result->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
+	// Include the copy in this submission so the frame fence also covers host readback.
+	auto result = batch.result->GetFrameBuffer();
+	auto readback = batch.readback->GetFrameBuffer();
+	commandList.Transition(result, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_TRANSFER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_TRANSFER_SRC);
+	commandList.Transition(readback, PIPELINE_STAGE_TOP_OF_PIPE, PIPELINE_STAGE_TRANSFER, IMAGE_LAYOUT_UNDEFINED, IMAGE_LAYOUT_TRANSFER_DST);
+	commandList.Blit(result, readback);
+	commandList.Transition(readback, PIPELINE_STAGE_TRANSFER, PIPELINE_STAGE_HOST, IMAGE_LAYOUT_TRANSFER_DST, IMAGE_LAYOUT_GENERAL);
+	commandList.Transition(result, PIPELINE_STAGE_TRANSFER, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_TRANSFER_SRC, IMAGE_LAYOUT_SHADER_READ_ONLY);
 }
 
 bool KHiZOcclusion::DebugRender(IKRenderPassPtr renderPass, KRHICommandList& commandList)
@@ -397,13 +391,12 @@ bool KHiZOcclusion::DebugRender(IKRenderPassPtr renderPass, KRHICommandList& com
 bool KHiZOcclusion::Execute(KRHICommandList& commandList, const std::vector<IKEntity*>& cullRes)
 {
 	m_CurrentBatch = nullptr;
-	PullCandidatesResult();
 	if (!m_Enable)
 	{
 		return true;
 	}
 
-	auto available = std::find_if(m_Batches.begin(), m_Batches.end(), [](const Batch& batch) { return !batch.fence; });
+	auto available = std::find_if(m_Batches.begin(), m_Batches.end(), [](const Batch& batch) { return batch.candidates.empty(); });
 	std::vector<Candidate> candidates;
 	if (available != m_Batches.end())
 	{
@@ -451,7 +444,7 @@ bool KHiZOcclusion::Execute(KRHICommandList& commandList, const std::vector<IKEn
 		}
 		Batch& batch = m_Batches.back();
 		batch.candidates.swap(candidates);
-		batch.fence = commandList.RegisterFrameCompletionFence();
+		batch.lastUseFrame = KRenderGlobal::CurrentFrameNum;
 		PushCandidatesInformation(commandList, batch);
 		m_CurrentBatch = &batch;
 	}

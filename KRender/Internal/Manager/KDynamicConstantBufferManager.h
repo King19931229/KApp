@@ -20,7 +20,7 @@ protected:
 
 	struct FrameConstantBlock
 	{
-		uint32_t frameNum;
+		uint64_t frameNum;
 		bool occupied;
 		std::vector<ConstantBlock> blocks;
 
@@ -44,7 +44,7 @@ public:
 
 	bool Init(uint64_t aligment, uint32_t blockSize);
 	bool UnInit();
-	void Release(uint32_t frameNum);
+	void RecycleFrameAllocations(uint64_t completedFrame);
 
 	bool Alloc(const void* data, KDynamicConstantBufferUsage& usage);
 };

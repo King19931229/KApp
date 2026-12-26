@@ -55,7 +55,7 @@ protected:
 	struct DescriptorSetBlockList
 	{
 		std::vector<DescriptorSetBlock> blocks;
-		uint32_t currentFrame = 0;
+		uint64_t currentFrame = 0;
 		bool occupied = false;
 		VkCommandPool commandPool = VK_NULL_HANDLE;
 		std::shared_ptr<KVulkanDescriptorArena> arena;
@@ -92,7 +92,7 @@ public:
 		const std::vector<VkDescriptorPoolSize>& poolSizes, uint32_t blockSize, bool trim);
 	bool UnInit();
 
-	void Release(uint32_t frameNum);
+	void RecycleFrameAllocations(uint64_t completedFrame);
 	void ReleaseCommandPool(VkCommandPool commandPool);
 	void SetArenaProvider(std::function<std::shared_ptr<KVulkanDescriptorArena>(VkCommandPool)> provider)
 	{

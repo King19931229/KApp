@@ -623,11 +623,11 @@ size_t KVulkanGraphicsDescriptorWriter::HashCombine(const VkWriteDescriptorSet& 
 	return hash;
 }
 
-void KVulkanDescriptorPool::Release(uint32_t frameNum)
+void KVulkanDescriptorPool::RecycleFrameAllocations(uint64_t completedFrame)
 {
 	for (DescriptorSetBlockList& blockList : m_Descriptors)
 	{
-		if (!blockList.occupied || blockList.currentFrame != frameNum)
+		if (!blockList.occupied || blockList.currentFrame > completedFrame)
 		{
 			continue;
 		}
@@ -690,7 +690,7 @@ KVulkanDescriptorPoolAllocatedSetPtr KVulkanDescriptorPool::InternalAlloc(bool r
 #endif
 
 	newSet = false;
-	uint32_t frameNum = KRenderGlobal::CurrentFrameNum;
+	uint64_t frameNum = KRenderGlobal::CurrentFrameNum;
 	DescriptorSetBlockList* list = nullptr;
 	for (DescriptorSetBlockList& candidate : m_Descriptors)
 	{

@@ -4,6 +4,7 @@
 #include "Interface/IKQueue.h"
 #include "Interface/IKRayTracePipeline.h"
 #include "Interface/IKSwapChain.h"
+#include "Interface/IKRenderWindow.h"
 #include "Internal/KRenderGlobal.h"
 
 KRHIThread::KRHIThread()
@@ -166,13 +167,18 @@ void KAddLowLevelRenderJobCmd::Execute(KRHICommandList& commandList)
 
 void KQueueSubmitCmd::Execute(KRHICommandList& commandList)
 {
-	queue->Submit(commandBuffer, waits, singals, fence);
+	// A failed submit leaves its signal semaphores unsignaled. Skip dependent work.
+	if (!commandList.m_SubmitFailed && !queue->Submit(commandBuffer, waits, singals, fence))
+	{
+		commandList.m_SubmitFailed = true;
+	}
 }
 
 void KSwapChainPresentCmd::Execute(KRHICommandList& commandList)
 {
-	if (fence->GetStatus() == IKFence::Status::Failed)
+	if (commandList.m_SubmitFailed)
 	{
+		commandList.m_SubmitFailed = false;
 		callback(swapChain, false, false);
 		return;
 	}
@@ -180,7 +186,13 @@ void KSwapChainPresentCmd::Execute(KRHICommandList& commandList)
 	swapChain->PresentQueue(needResize);
 	if (needResize)
 	{
-		KRenderGlobal::RenderDevice->RecreateSwapChain(swapChain);
+		IKRenderWindow* window = swapChain->GetWindow();
+		needResize = KRenderGlobal::RenderDevice->RecreateSwapChain(swapChain);
+		if (!needResize && !window->IsMinimized())
+		{
+			callback(swapChain, false, false);
+			return;
+		}
 	}
 	callback(swapChain, needResize, true);
 }
@@ -544,16 +556,9 @@ void KRHICommandList::QueueSubmit(IKQueuePtr queue, std::vector<KSemaphoreWaitIn
 	ExecuteOrInsertNextCommand(command);
 }
 
-IKFencePtr KRHICommandList::RegisterFrameCompletionFence()
-{
-	ASSERT_RESULT(m_PresentFence);
-	return m_PresentFence;
-}
-
 void KRHICommandList::Present(IKSwapChain* swapChain, SwapChainPresentCallbackType callback)
 {
-	ASSERT_RESULT(m_PresentFence);
-	KRHICommandBasePtr command = KRHICommandBasePtr(KNEW KSwapChainPresentCmd(swapChain, std::move(m_PresentFence), callback));
+	KRHICommandBasePtr command = KRHICommandBasePtr(KNEW KSwapChainPresentCmd(swapChain, callback));
 	ExecuteOrInsertNextCommand(command);
 }
 

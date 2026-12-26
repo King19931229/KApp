@@ -167,7 +167,7 @@ protected:
 
 	struct RetiredWorkingResources
 	{
-		IKFencePtr completionFence;
+		uint64_t lastUseFrame = 0;
 		std::vector<IKRenderTargetPtr> targets;
 		std::vector<IKRenderPassPtr> passes;
 		std::vector<IKPipelinePtr> pipelines;
@@ -175,15 +175,13 @@ protected:
 		std::vector<KShaderRef> shaders;
 		void UnInit();
 	};
-	// 只在切档/切换 Bracketing 时暂存飞行帧的旧对象；Fence 完成即释放，不建立第二套常驻卷积资源。
-	IKFencePtr m_LastFrameFence;
+	uint64_t m_LastUseFrame = 0;
 	std::vector<RetiredWorkingResources> m_RetiredWorkingResources;
 
 	void QueryCapabilities();
 	bool IsSceneColorNonNegativeGuaranteed(std::string& reason) const;
 	bool CanUseBracketed(std::string& reason) const;
 
-	void ReleaseRetiredWorkingResources(bool all = false);
 	bool RebuildWorkingResources(uint32_t width, uint32_t height, uint32_t downsampleFactor,
 		bool bracketed, bool retireCurrent, PixelFormat bracketedFormat = PF_R8G8B8A8_UNORM);
 	bool EnsureAutoFocusResources();
@@ -199,6 +197,7 @@ public:
 	KDepthOfField();
 	~KDepthOfField();
 
+	void DestroyReadyRetiredResources(uint64_t completedFrame);
 	bool Init(uint32_t width, uint32_t height, float ratio);
 	bool UnInit();
 
@@ -237,9 +236,7 @@ public:
 	uint32_t GetWorkingWidth() const { return m_Width; }
 	uint32_t GetWorkingHeight() const { return m_Height; }
 	bool HasPendingResolutionChange() const;
-	// 帧边界重建工作资源；沿用已提交帧的完成 Fence 延迟销毁，不增加 CPU/GPU 等待。
 	bool ApplySettings();
-	void SetFrameCompletionFence(const IKFencePtr& fence) { m_LastFrameFence = fence; }
 
 	bool Reload();
 	bool Resize(uint32_t width, uint32_t height);

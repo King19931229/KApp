@@ -167,8 +167,7 @@ bool KRenderComponent::SaveAsMesh(const std::string& path) const
 
 void KRenderComponent::MeshPostInit()
 {
-	KRenderGlobal::MeshManager.AcquireOCQuery(m_OCQueries);
-	m_OCInstanceQueries.resize(m_OCQueries.size());
+	KRenderGlobal::MeshManager.AcquireOCQuery(m_OCQuery);
 
 	const std::vector<KSubMeshPtr>& subMeshes = m_Mesh->GetSubMeshes();
 	const std::vector<KMaterialRef>& subMaterials = m_Mesh->GetSubMaterials();
@@ -273,12 +272,8 @@ bool KRenderComponent::UnInit()
 		{
 			m_Mesh.Release();
 		}
-		if (!m_OCQueries.empty())
-		{
-			KRenderGlobal::MeshManager.ReleaseOCQuery(m_OCQueries);
-			m_OCQueries.clear();
-		}
-		m_OCInstanceQueries.clear();
+		m_OCInstanceQuery.reset();
+		KRenderGlobal::MeshManager.ReleaseOCQuery(m_OCQuery);
 		m_VGResource.Release();
 	});
 	FLUSH_RENDER_COMMAND();
@@ -405,22 +400,18 @@ bool KRenderComponent::UnRegisterCallback(RenderComponentObserverFunc* callback)
 
 IKQueryPtr KRenderComponent::GetOCQuery()
 {
-	return KRenderGlobal::CurrentInFlightFrameIndex < m_OCQueries.size() ? m_OCQueries[KRenderGlobal::CurrentInFlightFrameIndex] : nullptr;
+	return m_OCQuery;
 }
 
 IKQueryPtr KRenderComponent::GetOCInstacneQuery()
 {
-	return KRenderGlobal::CurrentInFlightFrameIndex < m_OCInstanceQueries.size() ? m_OCInstanceQueries[KRenderGlobal::CurrentInFlightFrameIndex] : nullptr;
+	return m_OCInstanceQuery;
 }
 
 bool KRenderComponent::SetOCInstanceQuery(IKQueryPtr query)
 {
-	if (KRenderGlobal::CurrentInFlightFrameIndex < m_OCInstanceQueries.size())
-	{
-		m_OCInstanceQueries[KRenderGlobal::CurrentInFlightFrameIndex] = query;
-		return true;
-	}
-	return false;
+	m_OCInstanceQuery = std::move(query);
+	return true;
 }
 
 bool KRenderComponent::HasTransparentSubMesh() const

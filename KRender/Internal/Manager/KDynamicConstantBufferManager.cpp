@@ -37,12 +37,12 @@ bool KDynamicConstantBufferManager::UnInit()
 	return true;
 }
 
-void KDynamicConstantBufferManager::Release(uint32_t frameNum)
+void KDynamicConstantBufferManager::RecycleFrameAllocations(uint64_t completedFrame)
 {
 	std::lock_guard<decltype(m_Lock)> lockGuard(m_Lock);
 	for (FrameConstantBlock& frameBlock : m_ConstantBlocks)
 	{
-		if (!frameBlock.occupied || frameBlock.frameNum != frameNum) continue;
+		if (!frameBlock.occupied || frameBlock.frameNum > completedFrame) continue;
 		for (auto it = frameBlock.blocks.begin(); it != frameBlock.blocks.end();)
 		{
 			if (it->useSize == 0 && it != frameBlock.blocks.begin())
@@ -85,7 +85,7 @@ bool KDynamicConstantBufferManager::InternalAlloc(uint32_t size,
 	{
 		std::lock_guard<decltype(m_Lock)> lockGuard(m_Lock);
 
-		const uint32_t frameNum = KRenderGlobal::CurrentFrameNum;
+		const uint64_t frameNum = KRenderGlobal::CurrentFrameNum;
 		FrameConstantBlock* selected = nullptr;
 		FrameConstantBlock* available = nullptr;
 		for (FrameConstantBlock& group : m_ConstantBlocks)

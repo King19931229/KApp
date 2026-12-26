@@ -252,6 +252,7 @@ void KUIOverlayBase::PreparePipeline()
 	pipeline->SetPrimitiveTopology(PT_TRIANGLE_LIST);
 	pipeline->SetBlendEnable(true);
 	pipeline->SetColorBlend(BF_SRC_ALPHA, BF_ONE_MINUS_SRC_ALPHA, BO_ADD);
+	pipeline->SetAlphaBlend(BF_ONE, BF_ONE_MINUS_SRC_ALPHA, BO_ADD);
 	pipeline->SetCullMode(CM_NONE);
 	pipeline->SetFrontFace(FF_COUNTER_CLOCKWISE);
 	pipeline->SetPolygonMode(PM_FILL);

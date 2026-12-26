@@ -485,7 +485,7 @@ void KSDFGI::UnInit()
 	m_HistoryValid = false;
 	m_HistorySlot = 0;
 	m_FrameIndex = 0;
-	m_LastExecutedFrameNum = UINT32_MAX;
+	m_LastExecutedFrameNum = UINT64_MAX;
 	m_HasLastSunDir = false;
 	m_LastSDFUpdateSequence = 0;
 	m_LastMaterialRevision = 0;
@@ -805,7 +805,7 @@ void KSDFGI::Execute(KRHICommandList& commandList, const KCamera* camera, uint64
 	}
 
 	// If SDFGI was disabled/skipped for one or more frames, invalidate temporal history.
-	if (m_LastExecutedFrameNum == UINT32_MAX ||
+	if (m_LastExecutedFrameNum == UINT64_MAX ||
 		uint32_t(KRenderGlobal::CurrentFrameNum - m_LastExecutedFrameNum) != 1u)
 	{
 		m_HistoryValid = false;

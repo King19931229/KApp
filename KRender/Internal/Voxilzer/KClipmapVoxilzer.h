@@ -67,7 +67,7 @@ protected:
 	float m_VoxelSize;
 	uint32_t m_LevelIdx;
 	uint32_t m_MinUpdateChange;
-	uint32_t m_UpdateFrameNum;
+	uint64_t m_UpdateFrameNum;
 	int32_t m_Extent;
 
 	glm::ivec3 m_Movement;

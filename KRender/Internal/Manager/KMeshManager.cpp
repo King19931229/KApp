@@ -179,25 +179,20 @@ bool KMeshManager::AcquireFromUserData(const KMeshRawData& userData, const std::
 	return false;
 }
 
-bool KMeshManager::AcquireOCQuery(std::vector<IKQueryPtr>& queries)
+bool KMeshManager::AcquireOCQuery(IKQueryPtr& query)
 {
-	ReleaseOCQuery(queries);
-	queries.resize(KRenderGlobal::NumFramesInFlight);
-	for (IKQueryPtr& query : queries)
-	{
-		KRenderGlobal::RenderDevice->CreateQuery(query);
-		query->Init(QT_OCCLUSION);
-	}
+	ReleaseOCQuery(query);
+	KRenderGlobal::RenderDevice->CreateQuery(query);
+	query->Init(QT_OCCLUSION);
 	return true;
 }
 
-bool KMeshManager::ReleaseOCQuery(std::vector<IKQueryPtr>& queries)
+bool KMeshManager::ReleaseOCQuery(IKQueryPtr& query)
 {
-	for (IKQueryPtr& query : queries)
+	if (query)
 	{
 		query->UnInit();
 		query = nullptr;
 	}
-	queries.clear();
 	return true;
 }

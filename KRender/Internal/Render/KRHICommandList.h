@@ -526,12 +526,10 @@ typedef std::function<void(IKSwapChain*, bool needResize, bool submitted)> SwapC
 RHICOMMAND_DEFINE(KSwapChainPresentCmd)
 {
 	IKSwapChain* swapChain;
-	IKFencePtr fence;
 	SwapChainPresentCallbackType callback;
 
-	KSwapChainPresentCmd(IKSwapChain* inSwapChain, IKFencePtr inFence, SwapChainPresentCallbackType inCallback)
+	KSwapChainPresentCmd(IKSwapChain* inSwapChain, SwapChainPresentCallbackType inCallback)
 		: swapChain(inSwapChain)
-		, fence(std::move(inFence))
 		, callback(inCallback)
 	{}
 	virtual void Execute(KRHICommandList& commandList) override;
@@ -664,7 +662,9 @@ class KRHICommandList : public KRHICommandListBase
 protected:
 	std::vector<IKCommandPoolPtr> m_ThreadCommandPools;
 	IKCommandBufferPtr m_CommandBuffer;
-	IKFencePtr m_PresentFence;
+	friend struct KQueueSubmitCmd;
+	friend struct KSwapChainPresentCmd;
+	bool m_SubmitFailed = false;
 	KRenderJobExecuteThreadPool* m_MultiThreadPool;
 	KRHICommandBasePtr m_CommandHead;
 	KRHICommandBasePtr* m_CommandNext;
@@ -692,7 +692,7 @@ protected:
 	}
 public:
 	// Sampler changes are ordered with draw/dispatch recording on the RHI thread.
-	// Each draw/dispatch allocates its own descriptor snapshot; no in-flight set is rewritten.
+	// Each draw/dispatch allocates its own descriptor snapshot; no pending set is rewritten.
 	void SetSampler(IKPipelinePtr pipeline, uint32_t binding, IKFrameBufferPtr image, IKSamplerPtr sampler);
 	void SetSampler(IKComputePipelinePtr pipeline, uint32_t binding, IKFrameBufferPtr image, IKSamplerPtr sampler);
 	KRHICommandList();
@@ -757,10 +757,6 @@ public:
 	void EndDrawStatsStage();
 
 	void QueueSubmit(IKQueuePtr queue, std::vector<KSemaphoreWaitInfo> waits, std::vector<IKSemaphorePtr> singals, IKFencePtr fence);
-
-	// Requests made while recording one window share its Present fence.
-	void SetPresentFence(IKFencePtr fence) { m_PresentFence = std::move(fence); }
-	IKFencePtr RegisterFrameCompletionFence();
 
 	void TickRenderDevice();
 

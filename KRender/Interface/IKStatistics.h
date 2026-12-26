@@ -42,7 +42,7 @@ struct KRenderDrawStageStatistics
 
 struct KRenderDrawStatistics
 {
-	uint32_t frameNumber = 0;
+	uint64_t frameNumber = 0;
 	bool valid = false;
 	KRenderStageStatistics total;
 	// Indexed by KDrawStatsStageId, including the Uncategorized row at index zero.

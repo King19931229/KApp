@@ -22,7 +22,7 @@ protected:
 		VkCommandPool pool = VK_NULL_HANDLE;
 		BufferUsage primary;
 		BufferUsage secondary;
-		uint32_t frameNum = 0;
+		uint64_t frameNum = 0;
 		bool occupied = false;
 	};
 	std::vector<PoolBlock> m_Blocks;
@@ -41,7 +41,7 @@ public:
 	virtual bool Init(QueueCategory queue, uint32_t index, CommmandBufferReset resetMode);
 	virtual bool UnInit();
 	virtual bool Reset();
-	void Release(uint32_t frameNum);
+	void RecycleFrameAllocations(uint64_t completedFrame);
 	virtual bool SetDebugName(const char* name);
 
 	virtual IKCommandBufferPtr Request(CommandBufferLevel level);
@@ -55,7 +55,7 @@ class KVulkanCommandBuffer : public KCommandBufferBase
 protected:
 	VkCommandBuffer m_CommandBuffer;
 	VkCommandPool m_ParentPool;
-	uint32_t m_FrameNum;
+	uint64_t m_FrameNum;
 	VkCommandBufferLevel m_CommandLevel;
 	QueueCategory m_QueueCategory = QUEUE_GRAPHICS;
 
@@ -112,7 +112,7 @@ public:
 
 	VkCommandBuffer GetVkHandle();
 	VkCommandPool GetVkPool() const { return m_ParentPool; }
-	uint32_t GetFrameNum() const { return m_FrameNum; }
+	uint64_t GetFrameNum() const { return m_FrameNum; }
 	inline VkCommandBufferLevel GetVkBufferLevel() { return m_CommandLevel; }
 	inline QueueCategory GetQueueCategory() const { return m_QueueCategory; }
 };

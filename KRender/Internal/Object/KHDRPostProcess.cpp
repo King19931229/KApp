@@ -60,7 +60,6 @@ void KHDRPostProcess::RetiredResources::UnInit()
 	SAFE_UNINIT(reducePipeline);
 	SAFE_UNINIT(reduceBuffer);
 	SAFE_UNINIT(toneMappedTarget);
-	fence.reset();
 }
 
 KHDRPostProcess::KHDRPostProcess() = default;
@@ -74,11 +73,11 @@ KHDRPostProcess::~KHDRPostProcess()
 	ASSERT_RESULT(m_Retired.empty());
 }
 
-void KHDRPostProcess::ReleaseRetired(bool all)
+void KHDRPostProcess::DestroyReadyRetiredResources(uint64_t completedFrame)
 {
 	for (auto it = m_Retired.begin(); it != m_Retired.end();)
 	{
-		if (all || !it->fence || it->fence->GetStatus() == IKFence::Status::Signaled)
+		if (it->lastUseFrame <= completedFrame)
 		{
 			it->UnInit();
 			it = m_Retired.erase(it);
@@ -288,7 +287,7 @@ bool KHDRPostProcess::EnsureAutoExposureResources(uint32_t groupCount, bool reti
 			if (retireOld)
 			{
 				RetiredResources retired;
-				retired.fence = m_LastFrameFence;
+				retired.lastUseFrame = m_LastUseFrame;
 				retired.reduceBuffer = std::move(m_ReduceBuffer);
 				m_Retired.push_back(std::move(retired));
 			}
@@ -358,7 +357,7 @@ bool KHDRPostProcess::EnsureRcasResources(bool retireOld)
 			if (m_ToneMappedTarget)
 			{
 				RetiredResources retired;
-				retired.fence = m_LastFrameFence;
+				retired.lastUseFrame = m_LastUseFrame;
 				retired.toneMappedTarget = std::move(m_ToneMappedTarget);
 				m_Retired.push_back(std::move(retired));
 			}
@@ -391,8 +390,8 @@ bool KHDRPostProcess::Init(uint32_t width, uint32_t height)
 
 bool KHDRPostProcess::UnInit()
 {
-	ReleaseRetired(true);
-	m_LastFrameFence.reset();
+	DestroyReadyRetiredResources(UINT64_MAX);
+	m_LastUseFrame = 0;
 
 	SAFE_UNINIT(m_RcasPipeline);
 	SAFE_UNINIT(m_ToneMapPipeline);
@@ -423,7 +422,7 @@ bool KHDRPostProcess::UnInit()
 
 bool KHDRPostProcess::Resize(uint32_t width, uint32_t height)
 {
-	ReleaseRetired();
+
 	if (!width || !height)
 	{
 		// Preserve existing ready state across minimize (0x0); matching KDepthOfField/TAA.
@@ -529,7 +528,7 @@ bool KHDRPostProcess::Resize(uint32_t width, uint32_t height)
 
 bool KHDRPostProcess::ApplySettings()
 {
-	ReleaseRetired();
+
 	if (!m_Ready || !m_Width || !m_Height)
 	{
 		return false;
@@ -641,8 +640,6 @@ bool KHDRPostProcess::Execute(KRHICommandList& commandList,
 	bool mainView,
 	bool debugBypass)
 {
-	ReleaseRetired();
-
 	if (mainView)
 	{
 		if (m_AutoExposureEnable && !m_PrevAutoExposureEnable)
@@ -675,6 +672,7 @@ bool KHDRPostProcess::Execute(KRHICommandList& commandList,
 		return false;
 	}
 
+	m_LastUseFrame = KRenderGlobal::CurrentFrameNum;
 	const uint32_t groupX = (m_Width + HDR_GROUP_X - 1) / HDR_GROUP_X;
 	const uint32_t groupY = (m_Height + HDR_GROUP_Y - 1) / HDR_GROUP_Y;
 	const PipelineStages readStages = PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER;

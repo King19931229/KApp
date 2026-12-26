@@ -13,8 +13,7 @@
 #include <algorithm>
 
 KVulkanSwapChain::KVulkanSwapChain()
-	: m_MaxFramesInFight(0)
-	, m_CurrentImageIndex(0)
+	: m_CurrentImageIndex(0)
 {
 	m_SwapChain = VK_NULL_HANDLE;
 
@@ -241,14 +240,15 @@ bool KVulkanSwapChain::CreateSwapChain()
 
 bool KVulkanSwapChain::CreateSyncObjects()
 {
-	KRenderGlobal::RenderDevice->CreateSemaphore(m_ImageAvailableSemaphore);
-	KRenderGlobal::RenderDevice->CreateSemaphore(m_RenderFinishedSemaphore);
-
-	m_ImageAvailableSemaphore->Init();
-	m_ImageAvailableSemaphore->SetDebugName("ImageAvailableSemaphore");
-	m_RenderFinishedSemaphore->Init();
-	m_RenderFinishedSemaphore->SetDebugName("RenderFinishedSemaphore");
-	return KVulkanFence::InitSlots(m_InFlightFences, "InFlightFence");
+	// Reacquiring an image and waiting on its acquire semaphore orders the next
+	// signal after the previous present wait for that image.
+	m_RenderFinished.resize(m_SwapChainImages.size());
+	for (auto& semaphore : m_RenderFinished)
+	{
+		if (!KRenderGlobal::RenderDevice->CreateSemaphore(semaphore) || !semaphore->Init()) return false;
+		semaphore->SetDebugName("RenderFinished");
+	}
+	return true;
 }
 
 bool KVulkanSwapChain::CreateFrameBuffers()
@@ -305,10 +305,15 @@ bool KVulkanSwapChain::CleanupSwapChain()
 
 bool KVulkanSwapChain::DestroySyncObjects()
 {
-	SAFE_UNINIT(m_ImageAvailableSemaphore);
-	SAFE_UNINIT(m_RenderFinishedSemaphore);
-	SAFE_UNINIT_CONTAINER(m_InFlightFences);
-	m_InFlightFences.clear();
+	m_ImageAvailable.reset();
+	for (auto& acquire : m_AcquireSemaphores)
+	{
+		SAFE_UNINIT(acquire.semaphore);
+	}
+	m_AcquireSemaphores.clear();
+	SAFE_UNINIT_CONTAINER(m_RenderFinished);
+	m_RenderFinished.clear();
+	SAFE_UNINIT(m_CompletionFence);
 	return true;
 }
 
@@ -338,8 +343,6 @@ bool KVulkanSwapChain::Init(IKRenderWindow* window)
 	ASSERT_RESULT(m_SwapChain == VK_NULL_HANDLE);
 	ASSERT_RESULT(KVulkanGlobal::deviceReady);
 
-	m_MaxFramesInFight = KRenderGlobal::NumFramesInFlight;
-
 	m_pWindow = window;
 
 	ASSERT_RESULT(CreateSurface());
@@ -359,24 +362,15 @@ bool KVulkanSwapChain::UnInit()
 	ASSERT_RESULT(DestroyFrameBuffers());
 	ASSERT_RESULT(CleanupSwapChain());
 	ASSERT_RESULT(DestroySyncObjects());
-	m_MaxFramesInFight = 0;
 	m_pWindow = nullptr;
-
-	m_PrePresentCallback.clear();
-	m_PostPresentCallback.clear();
-	m_SwapChainCallback.clear();
 
 	return true;
 }
 
 bool KVulkanSwapChain::Recreate()
 {
-	const auto payloads = KVulkanFence::GetFramePayloads(m_InFlightFences);
-	if (!Init(m_pWindow))
-	{
-		return false;
-	}
-	KVulkanFence::SetFramePayloads(m_InFlightFences, payloads);
+	if (!Init(m_pWindow)) return false;
+	for (auto* callback : m_SwapChainCallback) (*callback)(GetWidth(), GetHeight());
 	return true;
 }
 
@@ -385,24 +379,19 @@ IKRenderWindow* KVulkanSwapChain::GetWindow()
 	return m_pWindow;
 }
 
-uint32_t KVulkanSwapChain::GetFrameInFlight()
-{
-	return m_MaxFramesInFight;
-}
-
 IKSemaphorePtr KVulkanSwapChain::GetImageAvailableSemaphore()
 {
-	return m_ImageAvailableSemaphore;
+	return m_ImageAvailable;
 }
 
 IKSemaphorePtr KVulkanSwapChain::GetRenderFinishSemaphore()
 {
-	return m_RenderFinishedSemaphore;
+	return m_RenderFinished[m_CurrentImageIndex];
 }
 
-IKFencePtr KVulkanSwapChain::GetInFlightFence()
+IKFencePtr KVulkanSwapChain::TakeCompletionFence()
 {
-	return m_InFlightFences[KRenderGlobal::CurrentInFlightFrameIndex];
+	return std::move(m_CompletionFence);
 }
 
 IKRenderPassPtr KVulkanSwapChain::GetRenderPass(uint32_t chainIndex)
@@ -432,31 +421,35 @@ IKFrameBufferPtr KVulkanSwapChain::GetDepthStencilFrameBuffer(uint32_t chainInde
 	return nullptr;
 }
 
-bool KVulkanSwapChain::WaitForInFlightFrame(uint32_t& completedFrameNum)
-{
-	// 这个Wait保证Queue已经被执行完
-	auto* fence = static_cast<KVulkanFence*>(GetInFlightFence().get());
-	if (!fence->WaitForFrame(completedFrameNum)) return false;
-	static_cast<KVulkanRenderDevice*>(KRenderGlobal::RenderDevice)->ReleaseFrameResources(completedFrameNum);
-	return true;
-}
-
 SwapChainAcquireResult KVulkanSwapChain::AcquireNextImage(uint32_t& imageIndex)
 {
 	// 获取可用交换链Image索引 促发交换链Image可用信号量
-	VkSemaphore singalSemaphore = ((KVulkanSemaphore*)m_ImageAvailableSemaphore.get())->GetVkSemaphore();
-	uint32_t acquiredImageIndex = 0;
-	const VkResult vkResult = KVulkanGlobal::AcquireNextImage(m_SwapChain, singalSemaphore, &acquiredImageIndex);
+	// Core retains each submitted fence until its GPU wait on imageAvailable has finished.
+	auto available = std::find_if(m_AcquireSemaphores.begin(), m_AcquireSemaphores.end(),
+		[](const AcquireSemaphore& entry) { return entry.lastSubmission.expired(); });
+	if (available == m_AcquireSemaphores.end())
+	{
+		IKSemaphorePtr semaphore;
+		if (!KRenderGlobal::RenderDevice->CreateSemaphore(semaphore) || !semaphore->Init()) return SCAR_FAILED;
+		semaphore->SetDebugName("ImageAvailable");
+		m_AcquireSemaphores.push_back({ semaphore, {} });
+		available = m_AcquireSemaphores.end() - 1;
+	}
+	if (!KRenderGlobal::RenderDevice->CreateFence(m_CompletionFence) || !m_CompletionFence->Init(false))
+	{
+		SAFE_UNINIT(m_CompletionFence);
+		return SCAR_FAILED;
+	}
+	m_ImageAvailable = available->semaphore;
+	const VkSemaphore signal = static_cast<KVulkanSemaphore*>(m_ImageAvailable.get())->GetVkSemaphore();
+	const VkResult vkResult = KVulkanGlobal::AcquireNextImage(m_SwapChain, signal, &imageIndex);
 	if (vkResult == VK_SUCCESS || vkResult == VK_SUBOPTIMAL_KHR)
 	{
-		if (!KVulkanFence::ResetSlot(m_InFlightFences[KRenderGlobal::CurrentInFlightFrameIndex]))
-		{
-			return SCAR_FAILED;
-		}
-		imageIndex = acquiredImageIndex;
-		m_CurrentImageIndex = acquiredImageIndex;
+		available->lastSubmission = m_CompletionFence;
+		m_CurrentImageIndex = imageIndex;
 		return SCAR_SUCCESS;
 	}
+	SAFE_UNINIT(m_CompletionFence);
 	if (vkResult == VK_ERROR_OUT_OF_DATE_KHR)
 	{
 		return SCAR_OUT_OF_DATE;
@@ -469,13 +462,13 @@ void KVulkanSwapChain::PresentQueue(bool& needResize)
 {
 	for (KDevicePresentCallback* callback : m_PrePresentCallback)
 	{
-		(*callback)(m_CurrentImageIndex, KRenderGlobal::CurrentInFlightFrameIndex);
+		(*callback)(m_CurrentImageIndex, KRenderGlobal::CurrentFrameNum);
 	}
 
 	VkResult vkResult = VK_RESULT_MAX_ENUM;
 
 	// Present等待此信号量
-	VkSemaphore waitSemaphores[] = { ((KVulkanSemaphore*)m_RenderFinishedSemaphore.get())->GetVkSemaphore() };
+	VkSemaphore waitSemaphores[] = { ((KVulkanSemaphore*)GetRenderFinishSemaphore().get())->GetVkSemaphore() };
 
 	VkPresentInfoKHR presentInfo = {};
 	presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
@@ -506,7 +499,7 @@ void KVulkanSwapChain::PresentQueue(bool& needResize)
 
 	for (KDevicePresentCallback* callback : m_PostPresentCallback)
 	{
-		(*callback)(m_CurrentImageIndex, KRenderGlobal::CurrentInFlightFrameIndex);
+		(*callback)(m_CurrentImageIndex, KRenderGlobal::CurrentFrameNum);
 	}
 
 	assert(vkResult == VK_SUCCESS || vkResult == VK_ERROR_OUT_OF_DATE_KHR || vkResult == VK_SUBOPTIMAL_KHR);

@@ -592,10 +592,10 @@ void KScreenSpaceReflection::RetiredResources::UnInit()
 
 KScreenSpaceReflection::RetiredResources& KScreenSpaceReflection::Retirement()
 {
-	if (m_RetiredResources.empty() || m_RetiredResources.back().fence != m_LastUseFence)
+	if (m_RetiredResources.empty() || m_RetiredResources.back().lastUseFrame != m_LastUseFrame)
 	{
 		m_RetiredResources.emplace_back();
-		m_RetiredResources.back().fence = m_LastUseFence;
+		m_RetiredResources.back().lastUseFrame = m_LastUseFrame;
 	}
 	return m_RetiredResources.back();
 }
@@ -615,11 +615,11 @@ void KScreenSpaceReflection::Retire(IKStorageBufferPtr& value)
 	if (value) Retirement().buffers.push_back(std::move(value));
 }
 
-void KScreenSpaceReflection::ReleaseRetiredResources(bool all)
+void KScreenSpaceReflection::DestroyReadyRetiredResources(uint64_t completedFrame)
 {
 	for (auto it = m_RetiredResources.begin(); it != m_RetiredResources.end();)
 	{
-		if (all || !it->fence || it->fence->GetStatus() == IKFence::Status::Signaled)
+		if (it->lastUseFrame <= completedFrame)
 		{
 			it->UnInit();
 			it = m_RetiredResources.erase(it);
@@ -682,7 +682,7 @@ bool KScreenSpaceReflection::PrepareResources(bool active, bool runSSR, bool run
 		m_HistoryCamera = nullptr;
 		m_HistoryMode = REFLECTION_MODE_DISABLED;
 		m_DiagnosticsReadable = false;
-		ReleaseRetiredResources();
+
 		return true;
 	}
 	IKRenderDevice* device = KRenderGlobal::RenderDevice;
@@ -765,10 +765,10 @@ bool KScreenSpaceReflection::PrepareResources(bool active, bool runSSR, bool run
 	if (!InitializeComputePipelines(runSSR))
 	{
 		RetireWorkingResources();
-		ReleaseRetiredResources();
+
 		return false;
 	}
-	ReleaseRetiredResources();
+
 	return true;
 }
 
@@ -838,7 +838,7 @@ void KScreenSpaceReflection::DispatchRTBatches(KRHICommandList& commandList, con
 void KScreenSpaceReflection::DispatchClearCompose(KRHICommandList& commandList)
 {
 	if (m_ComposeCleared) return;
-	m_LastUseFence = commandList.RegisterFrameCompletionFence();
+	m_LastUseFrame = KRenderGlobal::CurrentFrameNum;
 	commandList.PipelineMemoryBarrier(PIPELINE_STAGE_FRAGMENT_SHADER, PIPELINE_STAGE_COMPUTE_SHADER);
 	commandList.Execute(m_ClearComposePipeline, DivRoundUp(m_FullWidth, REFLECTION_SCREEN_GROUP_SIZE), DivRoundUp(m_FullHeight, REFLECTION_SCREEN_GROUP_SIZE), 1u);
 	commandList.PipelineMemoryBarrier(PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_FRAGMENT_SHADER);
@@ -858,12 +858,12 @@ bool KScreenSpaceReflection::UnInit()
 	// Renderer shutdown and actual resize already run at the existing GPU-safe boundary.
 	m_DebugDrawer.UnInit();
 	RetireWorkingResources();
-	ReleaseRetiredResources(true);
+	DestroyReadyRetiredResources(UINT64_MAX);
 	SAFE_UNINIT(m_ClearComposePipeline);
 	SAFE_UNINIT(m_ComposeTarget);
 	m_SurfaceColorHistory = {};
 	m_BoundHistoryColor.reset();
-	m_LastUseFence.reset();
+	m_LastUseFrame = 0;
 	m_FullWidth = m_FullHeight = m_Width = m_Height = 0;
 	m_RTUnavailableFrames = 0;
 	m_RTInitializationFailed = false;
@@ -874,7 +874,7 @@ bool KScreenSpaceReflection::UnInit()
 
 bool KScreenSpaceReflection::Reload()
 {
-	FLUSH_INFLIGHT_RENDER_JOB();
+	FLUSH_PENDING_RENDER_JOB();
 	KRenderGlobal::ShaderManager.ClearSourceCache();
 	bool success = true;
 	auto reload = [&](IKComputePipelinePtr& pipeline)
@@ -922,8 +922,8 @@ bool KScreenSpaceReflection::Resize(uint32_t width, uint32_t height)
 	m_DiagnosticsReadable = false;
 	if (m_FullWidth == fullWidth && m_FullHeight == fullHeight && m_Width == rayWidth && m_Height == rayHeight) return true;
 	RetireWorkingResources();
-	ReleaseRetiredResources(true);
-	m_LastUseFence.reset();
+	DestroyReadyRetiredResources(UINT64_MAX);
+	m_LastUseFrame = 0;
 	m_Width = rayWidth; m_Height = rayHeight;
 	m_FullWidth = fullWidth; m_FullHeight = fullHeight;
 	KRenderDeviceProperties* properties = nullptr;
@@ -978,7 +978,7 @@ void KScreenSpaceReflection::RecordSurfaceColorHistory(const IKRenderScene* scen
 
 bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView, bool cameraOutdate)
 {
-	ReleaseRetiredResources();
+
 	m_DiagnosticsReadable = false;
 	if (!m_ClearComposePipeline)
 	{
@@ -1066,7 +1066,7 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 	if (active && needsPreparation)
 	{
 		// Resource initialization uses the backend's shared upload pool. Finish CPU
-		// recording before borrowing it; in-flight GPU work is still retired by fence.
+		// recording before borrowing it; old resources are retained until their last use completes.
 		commandList.Flush(RHICommandFlush::FlushRHIThread);
 		if (wantsRT) rtAvailable = queryRT();
 	}
@@ -1095,7 +1095,7 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 	}
 	const int32_t effectiveMode = requestedMode == REFLECTION_MODE_HYBRID && !rtAvailable ? REFLECTION_MODE_SSR : requestedMode;
 	const bool runRT = wantsRT && rtAvailable;
-	m_LastUseFence = commandList.RegisterFrameCompletionFence();
+	m_LastUseFrame = KRenderGlobal::CurrentFrameNum;
 
 	const uint32_t rayGroupsX = DivRoundUp(m_Width, REFLECTION_SCREEN_GROUP_SIZE);
 	const uint32_t rayGroupsY = DivRoundUp(m_Height, REFLECTION_SCREEN_GROUP_SIZE);
@@ -1106,7 +1106,7 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 	if (m_UseVNDF) raygenFlags |= REFLECTION_RAYGEN_FLAG_USE_VNDF;
 	if (m_EnableJitter) raygenFlags |= REFLECTION_RAYGEN_FLAG_ENABLE_JITTER;
 	const KReflectionFrameParams frame{
-		glm::uvec4(m_Width, m_Height, KRenderGlobal::CurrentFrameNum, raygenFlags),
+		glm::uvec4(m_Width, m_Height, static_cast<uint32_t>(KRenderGlobal::CurrentFrameNum), raygenFlags),
 		glm::vec4(0.0f, 1.0f, std::max(camera->GetFar(), 100.0f), 0.03f),
 		glm::vec4(1e-4f, std::max(camera->GetFar(), 100.0f), m_CollectDiagnostics ? 1.0f : 0.0f, 0.0f)
 	};
@@ -1242,7 +1242,7 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 		ReuseParamsGPU params;
 		params.sizes = glm::uvec4(m_FullWidth, m_FullHeight, m_Width, m_Height);
 		params.frameReuseFlags = glm::uvec4(
-			KRenderGlobal::CurrentFrameNum,
+			static_cast<uint32_t>(KRenderGlobal::CurrentFrameNum),
 			static_cast<uint32_t>(std::max(1, std::min(9, m_RayReuseCount))),
 			0u,
 			static_cast<uint32_t>(m_DebugView));

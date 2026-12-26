@@ -211,7 +211,7 @@ void KVolumetricFog::UpdateVoxel(KRHICommandList& commandList)
 	camera.SetNear(camera.GetNear() + std::max(0.1f, m_Start));
 	camera.SetFar(camera.GetNear() + m_Depth);
 
-	m_ObjectData.frameNum = KRenderGlobal::CurrentFrameNum;
+	m_ObjectData.frameNum = static_cast<uint32_t>(KRenderGlobal::CurrentFrameNum);
 
 	m_ObjectData.view = camera.GetViewMatrix();
 	m_ObjectData.proj = camera.GetProjectiveMatrix();

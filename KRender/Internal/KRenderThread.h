@@ -45,10 +45,8 @@ inline void EnqueueRenderCommand(Command command)
 class KFrameSync
 {
 protected:
-	IKGraphTaskEventRef m_Event[2];
-	uint32_t m_CurrentIdx;
+	IKGraphTaskEventRef m_PreviousRenderTask;
 public:
-	KFrameSync();
 	~KFrameSync();
 
 	void Sync();

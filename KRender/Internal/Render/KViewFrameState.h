@@ -11,7 +11,7 @@ struct KViewFrameState
 	bool taaActive = false;
 	bool historyValid = false;
 	bool resetHistory = true;
-	uint32_t frameNumber = 0;
+	uint64_t frameNumber = 0;
 	uint32_t sampleIndex = 0;
 };
 
@@ -45,7 +45,7 @@ public:
 
 	void Invalidate() { m_Valid = false; }
 
-	KViewFrameState Prepare(const KCamera& camera, const void* scene, uint32_t frameNumber,
+	KViewFrameState Prepare(const KCamera& camera, const void* scene, uint64_t frameNumber,
 		uint32_t width, uint32_t height, bool taaActive, uint64_t generation, bool cameraOutdate) const
 	{
 		KViewFrameState frame;
@@ -59,7 +59,7 @@ public:
 		c.PARAMETERS = glm::vec4(camera.GetNear(), camera.GetFar(), camera.GetFov(), camera.GetAspect());
 		c.RENDER_SIZE = glm::vec4(float(width), float(height), width ? 1.0f / width : 0.0f, height ? 1.0f / height : 0.0f);
 		bool valid = m_Valid && !cameraOutdate && m_Camera == &camera && m_Scene == scene &&
-			m_Generation == generation && uint32_t(frameNumber - m_Submitted.frameNumber) == 1 &&
+			m_Generation == generation && (frameNumber - m_Submitted.frameNumber) == 1 &&
 			m_Submitted.taaActive == frame.taaActive &&
 			m_Submitted.camera.RENDER_SIZE == c.RENDER_SIZE;
 		for (uint32_t col = 0; col < 4; ++col)

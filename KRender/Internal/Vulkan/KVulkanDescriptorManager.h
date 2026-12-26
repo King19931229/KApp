@@ -54,7 +54,7 @@ public:
 	KVulkanGraphicsDescriptorWriter& GetGraphicsWriter(KVulkanDescriptorTicket* ticket, uint32_t threadIndex);
 	std::vector<VkDescriptorSet> GetDescriptorSets(const KVulkanDescriptorTicket* ticket) const;
 	void Destroy(KVulkanDescriptorTicket* ticket);
-	void Release(uint32_t frameNum);
+	void RecycleFrameAllocations(uint64_t completedFrame);
 	void ReleaseCommandPool(VkCommandPool commandPool);
 	void SetDebugName(KVulkanDescriptorTicket* ticket, const char* name);
 	void UnInit();

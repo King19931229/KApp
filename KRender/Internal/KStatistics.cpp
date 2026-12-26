@@ -42,7 +42,7 @@ KDrawStatsStageId KStatistics::RegisterDrawStatsStage(const char* name)
 	return id;
 }
 
-void KStatistics::BeginDrawFrame(uint32_t frameNumber)
+void KStatistics::BeginDrawFrame(uint64_t frameNumber)
 {
 	std::lock_guard<std::mutex> lock(m_Mutex);
 	assert(!m_DrawFrameActive);

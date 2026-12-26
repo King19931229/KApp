@@ -41,6 +41,8 @@ struct IKRenderCore
 	// 获取主场景
 	virtual IKRenderScene* GetRenderScene() = 0;
 	virtual IKRenderer* GetRenderer() = 0;
+	// True only after all windows submitted for this frame have completed.
+	virtual bool IsRenderFrameFinished(uint64_t frameNum) const = 0;
 	virtual IKRenderWindow* GetMainWindow() = 0;
 	virtual IKRenderDevice* GetRenderDevice() = 0;
 
@@ -56,4 +58,4 @@ struct IKRenderCore
 };
 typedef std::unique_ptr<IKRenderCore> IKRenderCorePtr;
 
-EXPORT_DLL IKRenderCorePtr CreateRenderCore(); 
+EXPORT_DLL IKRenderCorePtr CreateRenderCore();

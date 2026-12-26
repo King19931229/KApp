@@ -334,8 +334,7 @@ bool KEngine::Wait()
 {
 	if (m_RenderCore)
 	{
-		m_RenderCore->Wait();
-		return true;
+		return m_RenderCore->Wait();
 	}
 	return false;
 }

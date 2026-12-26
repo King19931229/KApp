@@ -218,6 +218,7 @@ bool KVirtualTextureManager::UnInit()
 		pair.second->UnInit();
 	}
 	m_TextureMap.clear();
+	m_TileOffsetRecords.clear();
 	m_UsedTiles.clear();
 	m_PhysicalTiles.clear();
 	m_PendingMipContentUpdates.clear();
@@ -358,9 +359,9 @@ void KVirtualTextureManager::HandleFeedbackResult()
 	if (m_GPUProcessFeedback)
 	{
 		uint32_t* feedbackResultData = nullptr;
-		m_MergedFeedbackResultBuffer->Map((void**)&feedbackResultData, MA_READ_ONLY);
+		if (!m_MergedFeedbackResultBuffer->Map((void**)&feedbackResultData, MA_READ_ONLY)) return;
 
-		uint32_t dataCount = feedbackResultData[0];
+		const uint32_t dataCount = std::min(feedbackResultData[0], m_FeedbackTileCount);
 		if (dataCount > 0)
 		{
 			for (uint32_t i = 0; i < dataCount; ++i)
@@ -385,7 +386,7 @@ void KVirtualTextureManager::HandleFeedbackResult()
 				assert(virtualID != -1);
 				assert(count > 0);
 
-				if (virtualID < virtualIdMap.size())
+				if (virtualID < virtualIdMap.size() && virtualIdMap[virtualID].Get())
 				{
 					KVirtualTextureResourceRef resource = virtualIdMap[virtualID];
 
@@ -434,7 +435,7 @@ void KVirtualTextureManager::HandleFeedbackResult()
 				uint32_t mipLevel = (data >> 16) & 0xFF;
 				uint32_t virtualID = (data >> 24) & 0xFF;
 
-				if (virtualID < virtualIdMap.size())
+				if (virtualID < virtualIdMap.size() && virtualIdMap[virtualID].Get())
 				{
 					KVirtualTextureTile tile;
 					tile.x = pageX;
@@ -503,7 +504,7 @@ void KVirtualTextureManager::UpdateBuffer(KRHICommandList& commandList)
 
 		if (descriptionBuffer->GetBufferSize() < m_VirtualIDCounter * sizeof(glm::uvec4))
 		{
-			FLUSH_INFLIGHT_RENDER_JOB();
+			FLUSH_PENDING_RENDER_JOB();
 			uint32_t bufferSize = KMath::SmallestPowerOf2GreaterEqualThan(m_VirtualIDCounter) * sizeof(glm::uvec4);
 			descriptionBuffer->UnInit();
 			descriptionBuffer->InitMemory(bufferSize, nullptr);
@@ -517,7 +518,7 @@ void KVirtualTextureManager::UpdateBuffer(KRHICommandList& commandList)
 		IKStorageBufferPtr feedbackResultBuffer = m_FeedbackResultBuffer;
 		if (feedbackResultBuffer->GetBufferSize() < m_FeedbackTileCount * sizeof(uint32_t))
 		{
-			FLUSH_INFLIGHT_RENDER_JOB();
+			FLUSH_PENDING_RENDER_JOB();
 			uint32_t bufferSize = 4 * ((m_FeedbackTileCount + 3) / 4) * sizeof(uint32_t);
 			feedbackResultBuffer->UnInit();
 			feedbackResultBuffer->InitMemory(bufferSize, nullptr);
@@ -527,7 +528,7 @@ void KVirtualTextureManager::UpdateBuffer(KRHICommandList& commandList)
 		IKStorageBufferPtr mergedFeedbackResultBuffer = m_MergedFeedbackResultBuffer;
 		if (mergedFeedbackResultBuffer->GetBufferSize() < 2 * (1 + m_FeedbackTileCount) * sizeof(uint32_t))
 		{
-			FLUSH_INFLIGHT_RENDER_JOB();
+			FLUSH_PENDING_RENDER_JOB();
 			uint32_t bufferSize = 4 * ((2 * (m_FeedbackTileCount + 1) + 3) / 4) * sizeof(uint32_t);
 			mergedFeedbackResultBuffer->UnInit();
 			mergedFeedbackResultBuffer->InitMemory(bufferSize, nullptr);
@@ -621,13 +622,17 @@ void KVirtualTextureManager::DispatchFeedbackAnalyze(KRHICommandList& commandLis
 	commandList.Transition(m_PhysicalContentTarget->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
 }
 
+void KVirtualTextureManager::ReleaseCompletedSourceTextures(uint64_t completedFrame)
+{
+	m_PendingSourceTextures.erase(std::remove_if(m_PendingSourceTextures.begin(), m_PendingSourceTextures.end(),
+		[completedFrame](const PendingSourceTextures& pending) { return pending.lastUseFrame <= completedFrame; }),
+		m_PendingSourceTextures.end());
+}
+
 void KVirtualTextureManager::ProcessPhysicalUpdate(KRHICommandList& commandList)
 {
 	commandList.Transition(m_PhysicalContentTarget->GetFrameBuffer(), PIPELINE_STAGE_FRAGMENT_SHADER, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_COLOR_ATTACHMENT);
 
-	m_PendingSourceTextures.erase(std::remove_if(m_PendingSourceTextures.begin(), m_PendingSourceTextures.end(),
-		[](const PendingSourceTextures& pending) { return pending.fence->GetStatus() == IKFence::Status::Signaled; }),
-		m_PendingSourceTextures.end());
 	PendingSourceTextures* pending = nullptr;
 
 	KRenderCommand command;
@@ -656,10 +661,10 @@ void KVirtualTextureManager::ProcessPhysicalUpdate(KRHICommandList& commandList)
 				{
 					if (!pending)
 					{
-						auto fence = commandList.RegisterFrameCompletionFence();
-						if (m_PendingSourceTextures.empty() || m_PendingSourceTextures.back().fence != fence)
+						const uint64_t frame = KRenderGlobal::CurrentFrameNum;
+						if (m_PendingSourceTextures.empty() || m_PendingSourceTextures.back().lastUseFrame != frame)
 						{
-							m_PendingSourceTextures.push_back({ fence, {} });
+							m_PendingSourceTextures.push_back({ frame, {} });
 						}
 						pending = &m_PendingSourceTextures.back();
 					}
@@ -707,9 +712,10 @@ bool KVirtualTextureManager::InitFeedbackTarget(KRHICommandList& commandList)
 
 bool KVirtualTextureManager::Update(KRHICommandList& commandList, const std::vector<IKEntity*>& cullRes, const KMeshLODView& lodView)
 {
-	UpdateBuffer(commandList);
 	LRUSortTile();
-	HandleFeedbackResult();
+	// Decode the previous feedback before rebuilding its tile offsets or resizing the buffer.
+	if (!m_TileOffsetRecords.empty()) HandleFeedbackResult();
+	UpdateBuffer(commandList);
 	ProcessPhysicalUpdate(commandList);
 	FeedbackRender(commandList, cullRes, lodView);
 	DispatchFeedbackAnalyze(commandList);

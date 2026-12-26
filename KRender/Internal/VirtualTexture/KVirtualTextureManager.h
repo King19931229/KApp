@@ -11,7 +11,7 @@ struct KVirtualTexturePhysicalTilePayload
 {
 	KVirtualTextureTileNode* ownerNode = nullptr;
 	uint32_t pixelCount = 0;
-	uint32_t useFrameIndex = -1;
+	uint64_t useFrameIndex = -1;
 };
 
 struct KVirtualTexturePhysicalTile
@@ -73,7 +73,7 @@ protected:
 
 	struct PendingSourceTextures
 	{
-		IKFencePtr fence;
+		uint64_t lastUseFrame;
 		std::vector<KTextureRef> textures;
 	};
 	std::vector<PendingSourceTextures> m_PendingSourceTextures;
@@ -141,6 +141,7 @@ public:
 	KVirtualTextureManager();
 	~KVirtualTextureManager();
 
+	void ReleaseCompletedSourceTextures(uint64_t completedFrame);
 	bool Init(uint32_t tileSize, uint32_t tileNum, uint32_t paddingSize);
 	bool UnInit();
 

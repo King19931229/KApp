@@ -10,7 +10,6 @@ KVirtualGeometryStreamingManager::KVirtualGeometryStreamingManager()
 	, m_MaxRootPages(0)
 	, m_CurretRootPages(0)
 	, m_NumPages(0)
-	, m_DiscardRequestCounter(0)
 {
 }
 
@@ -73,22 +72,10 @@ void KVirtualGeometryStreamingManager::Init(uint32_t maxStreamingPages, uint32_t
 	m_UsedStreamingPageHead = nullptr;
 	m_UsedRootPageHead = nullptr;
 
-	uint32_t frameCount = KRenderGlobal::NumFramesInFlight;
-
-	m_StreamingRequestBuffers.resize(frameCount);
-	m_StreamingRequestClearPipelines.resize(frameCount);
-
-	for (size_t frameIndex = 0; frameIndex < frameCount; ++frameIndex)
-	{
-		KRenderGlobal::RenderDevice->CreateStorageBuffer(m_StreamingRequestBuffers[frameIndex]);
-		m_StreamingRequestBuffers[frameIndex]->SetDebugName((std::string(VIRTUAL_GEOMETRY_STREAMING_REQUEST) + "_" + std::to_string(frameIndex)).c_str());
-		m_StreamingRequestBuffers[frameIndex]->InitMemory(MAX_STREAMING_REQUEST * sizeof(KVirtualGeometryStreamingRequest), nullptr);
-		m_StreamingRequestBuffers[frameIndex]->InitDevice(false, true, true, true);
-
-		KRenderGlobal::RenderDevice->CreateComputePipeline(m_StreamingRequestClearPipelines[frameIndex]);
-		m_StreamingRequestClearPipelines[frameIndex]->BindStorageBuffer(BINDING_STREAMING_REQUEST, m_StreamingRequestBuffers[frameIndex], COMPUTE_RESOURCE_OUT, true);
-		m_StreamingRequestClearPipelines[frameIndex]->Init("virtualgeometry/streaming_request_clear.comp", KRenderGlobal::VirtualGeometryManager.GetDefaultBindingEnv(), KRenderGlobal::EnableAsyncShaderCompile);
-	}
+	m_StreamingRequestBuffer = AcquireRequestBatch().buffer;
+	KRenderGlobal::RenderDevice->CreateComputePipeline(m_StreamingRequestClearPipeline);
+	m_StreamingRequestClearPipeline->BindStorageBuffer(BINDING_STREAMING_REQUEST, m_StreamingRequestBuffer, COMPUTE_RESOURCE_OUT, true);
+	m_StreamingRequestClearPipeline->Init("virtualgeometry/streaming_request_clear.comp", KRenderGlobal::VirtualGeometryManager.GetDefaultBindingEnv(), KRenderGlobal::EnableAsyncShaderCompile);
 
 	KRenderGlobal::RenderDevice->CreateStorageBuffer(m_PageUploadBuffer);
 	m_PageUploadBuffer->SetDebugName(VIRTUAL_GEOMETRY_PAGE_UPLOAD);
@@ -124,8 +111,14 @@ void KVirtualGeometryStreamingManager::UnInit()
 {
 	SAFE_UNINIT(m_StreamingDataBuffer);
 	SAFE_UNINIT(m_PageDataBuffer);
-	SAFE_UNINIT_CONTAINER(m_StreamingRequestBuffers);
-	SAFE_UNINIT_CONTAINER(m_StreamingRequestClearPipelines);
+	SAFE_UNINIT(m_StreamingRequestClearPipeline);
+	m_StreamingRequestBuffer.reset();
+	for (auto& batch : m_RequestBatches)
+	{
+		SAFE_UNINIT(batch.buffer);
+	}
+	m_RequestBatches.clear();
+	m_CompletedRequests.clear();
 	SAFE_UNINIT(m_PageUploadPipeline);
 	SAFE_UNINIT(m_ClusterFixupUploadPipeline);
 	SAFE_UNINIT(m_HierarchyFixupUploadPipeline);
@@ -511,25 +504,49 @@ void KVirtualGeometryStreamingManager::ApplyStreamingUpdate(KRHICommandList& com
 	m_HierarchyFixupUpdates.clear();
 }
 
+KVirtualGeometryStreamingManager::RequestBatch& KVirtualGeometryStreamingManager::AcquireRequestBatch()
+{
+	for (auto& batch : m_RequestBatches)
+	{
+		if (batch.lastUseFrame == UINT64_MAX) return batch;
+	}
+
+	m_RequestBatches.emplace_back();
+	auto& buffer = m_RequestBatches.back().buffer;
+	KRenderGlobal::RenderDevice->CreateStorageBuffer(buffer);
+	buffer->SetDebugName(VIRTUAL_GEOMETRY_STREAMING_REQUEST);
+	buffer->InitMemory(MAX_STREAMING_REQUEST * sizeof(KVirtualGeometryStreamingRequest), nullptr);
+	buffer->InitDevice(false, true, true, true);
+	return m_RequestBatches.back();
+}
+
+void KVirtualGeometryStreamingManager::ReadCompletedStreamingRequests(uint64_t completedFrame)
+{
+	for (auto& batch : m_RequestBatches)
+	{
+		if (batch.lastUseFrame > completedFrame) continue;
+
+		void* data = nullptr;
+		if (!batch.discard && batch.buffer->Map(&data, MA_READ_ONLY))
+		{
+			const auto* requests = static_cast<const KVirtualGeometryStreamingRequest*>(data);
+			const uint32_t count = std::min<uint32_t>(requests[0].priority, MAX_STREAMING_REQUEST - 1);
+			m_CompletedRequests.insert(requests + 1, requests + 1 + count);
+			batch.buffer->UnMap();
+		}
+		batch.lastUseFrame = UINT64_MAX;
+		batch.discard = false;
+	}
+}
+
 void KVirtualGeometryStreamingManager::UpdateStreamingRequests(KRHICommandList& commandList)
 {
-	uint32_t currentFrame = KRenderGlobal::CurrentInFlightFrameIndex;
-
 	m_RequestedPages.clear();
-	if (m_DiscardRequestCounter == 0)
+	if (m_ResourcePages.empty()) return;
+	if (!m_CompletedRequests.empty())
 	{
-		static KVirtualGeometryStreamingRequest requests[MAX_STREAMING_REQUEST];
-		m_StreamingRequestBuffers[currentFrame]->Read(requests);
-
-		std::unordered_set<KVirtualGeometryStreamingRequest> uniqueStreamingRequests;
-		uint32_t numRequest = requests[0].priority;
-		for (uint32_t i = 0; i < numRequest; ++i)
-		{
-			uniqueStreamingRequests.insert(requests[i + 1]);
-		}
-
 		std::unordered_map<KVirtualGeometryStreamingPageDesc, uint32_t> pageRequestPrioritys;
-		for (const KVirtualGeometryStreamingRequest& streamingRequest : uniqueStreamingRequests)
+		for (const KVirtualGeometryStreamingRequest& streamingRequest : m_CompletedRequests)
 		{
 			for (uint32_t i = 0; i < streamingRequest.pageNum; ++i)
 			{
@@ -577,15 +594,16 @@ void KVirtualGeometryStreamingManager::UpdateStreamingRequests(KRHICommandList& 
 				m_RequestedPages.push_back(pageRequests[i].pageDesc);
 			}
 		}
-	}
-	else
-	{
-		--m_DiscardRequestCounter;
+		m_CompletedRequests.clear();
 	}
 
+	RequestBatch& batch = AcquireRequestBatch();
+	batch.lastUseFrame = KRenderGlobal::CurrentFrameNum;
+	m_StreamingRequestBuffer = batch.buffer;
+	m_StreamingRequestClearPipeline->BindStorageBuffer(BINDING_STREAMING_REQUEST, batch.buffer, COMPUTE_RESOURCE_OUT, true);
 	commandList.BeginDebugMarker("VirtualGeometry_StreamingRequestClear", glm::vec4(1.0f));
 	{
-		commandList.Execute(m_StreamingRequestClearPipelines[currentFrame], 1, 1, 1);
+		commandList.Execute(m_StreamingRequestClearPipeline, 1, 1, 1);
 	}
 	commandList.EndDebugMarker();
 }
@@ -725,15 +743,6 @@ bool KVirtualGeometryStreamingManager::Update(KRHICommandList& commandList)
 	return true;
 }
 
-IKStorageBufferPtr KVirtualGeometryStreamingManager::GetStreamingRequestPipeline(uint32_t frameIndex)
-{
-	if (frameIndex < m_StreamingRequestBuffers.size())
-	{
-		return m_StreamingRequestBuffers[frameIndex];
-	}
-	return nullptr;
-}
-
 IKStorageBufferPtr KVirtualGeometryStreamingManager::GetPageDataBuffer()
 {
 	return m_PageDataBuffer;
@@ -746,10 +755,7 @@ IKUniformBufferPtr KVirtualGeometryStreamingManager::GetStreamingDataBuffer()
 
 bool KVirtualGeometryStreamingManager::Reload()
 {
-	for (IKComputePipelinePtr pipeline : m_StreamingRequestClearPipelines)
-	{
-		pipeline->Reload();
-	}
+	m_StreamingRequestClearPipeline->Reload();
 	m_PageUploadPipeline->Reload();
 	m_ClusterFixupUploadPipeline->Reload();
 	m_HierarchyFixupUploadPipeline->Reload();
@@ -1132,6 +1138,11 @@ void KVirtualGeometryStreamingManager::RemoveGeometry(uint32_t resourceIndex)
 		m_ResourcePageClustersDatas.erase(m_ResourcePageClustersDatas.begin() + resourceIndex);
 		m_CurretRootPages -= numRootPage;
 
-		m_DiscardRequestCounter = KRenderGlobal::NumFramesInFlight;
+		// Removing a geometry renumbers resource indices in outstanding GPU requests.
+		m_CompletedRequests.clear();
+		for (auto& batch : m_RequestBatches)
+		{
+			if (batch.lastUseFrame != UINT64_MAX) batch.discard = true;
+		}
 	}
 }

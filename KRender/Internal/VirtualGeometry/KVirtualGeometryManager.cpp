@@ -106,7 +106,7 @@ bool KVirtualGeometryStorageBuffer::Append(uint64_t size, void* pData)
 
 	if (newBufferSize > m_Buffer->GetBufferSize())
 	{
-		FLUSH_INFLIGHT_RENDER_JOB();
+		FLUSH_PENDING_RENDER_JOB();
 
 		std::vector<unsigned char> bufferData;
 		if (m_Size > 0)
@@ -519,11 +519,6 @@ bool KVirtualGeometryManager::ExecutePost(KRHICommandList& commandList)
 		scene->ExecutePost(commandList);
 	}
 	return true;
-}
-
-IKStorageBufferPtr KVirtualGeometryManager::GetStreamingRequestPipeline(uint32_t frameIndex)
-{
-	return m_StreamingManager.GetStreamingRequestPipeline(frameIndex);
 }
 
 IKStorageBufferPtr KVirtualGeometryManager::GetPageDataBuffer()

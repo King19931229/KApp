@@ -31,16 +31,19 @@ protected:
 	VkPresentModeKHR m_PresentMode;
 	VkSurfaceFormatKHR m_SurfaceFormat;
 
-	uint32_t m_MaxFramesInFight;
 	uint32_t m_CurrentImageIndex;
 
 	std::vector<VkImage> m_SwapChainImages;
 	std::vector<VkImageView> m_SwapChainImageViews;
-	// 这个信号量是给获取交换链Image后促发用的
-	IKSemaphorePtr m_ImageAvailableSemaphore;
-	// 这个信号量是给完成交换链Image后促发用的
-	IKSemaphorePtr m_RenderFinishedSemaphore;
-	std::vector<IKFencePtr> m_InFlightFences;
+	struct AcquireSemaphore
+	{
+		IKSemaphorePtr semaphore;
+		std::weak_ptr<IKFence> lastSubmission;
+	};
+	std::vector<AcquireSemaphore> m_AcquireSemaphores;
+	IKSemaphorePtr m_ImageAvailable;
+	std::vector<IKSemaphorePtr> m_RenderFinished;
+	IKFencePtr m_CompletionFence;
 	SwapChainSupportDetails m_SwapChainSupportDetails;
 	std::vector<FrameBuffer> m_FrameBuffers;
 	std::vector<IKRenderPassPtr> m_RenderPasses;
@@ -74,14 +77,13 @@ public:
 	virtual bool UnInit();
 	bool Recreate();
 	virtual IKRenderWindow* GetWindow();
-	virtual uint32_t GetFrameInFlight();
 
 	virtual uint32_t GetWidth() { return m_Extend.width; }
 	virtual uint32_t GetHeight() { return m_Extend.height; }
 
 	virtual IKSemaphorePtr GetImageAvailableSemaphore();
 	virtual IKSemaphorePtr GetRenderFinishSemaphore();
-	virtual IKFencePtr GetInFlightFence();
+	virtual IKFencePtr TakeCompletionFence();
 
 	virtual IKRenderPassPtr GetRenderPass(uint32_t chainIndex);
 	virtual IKFrameBufferPtr GetColorFrameBuffer(uint32_t chainIndex);
@@ -95,7 +97,6 @@ public:
 	virtual bool RegisterSwapChainRecreateCallback(KSwapChainRecreateCallback* callback);
 	virtual bool UnRegisterSwapChainRecreateCallback(KSwapChainRecreateCallback* callback);
 
-	virtual bool WaitForInFlightFrame(uint32_t& completedFrameNum);
 	virtual SwapChainAcquireResult AcquireNextImage(uint32_t& imageIndex);
 	virtual void PresentQueue(bool& needResize);
 

@@ -4,12 +4,11 @@
 #include "Interface/IKRenderPass.h"
 #include "Interface/IKQueue.h"
 #include "Internal/KRenderGlobal.h"
-#include "Internal/Vulkan/KVulkanQueue.h"
-#include "Internal/Vulkan/KVulkanRenderDevice.h"
+#include "Interface/IKRenderDevice.h"
 
 KHeadlessSwapChain::~KHeadlessSwapChain()
 {
-	ASSERT_RESULT(m_Frames.empty());
+	ASSERT_RESULT(!m_RenderPass);
 }
 
 bool KHeadlessSwapChain::Init(IKRenderWindow* window)
@@ -24,35 +23,29 @@ bool KHeadlessSwapChain::Init(IKRenderWindow* window)
 	m_Width = (uint32_t)width;
 	m_Height = (uint32_t)height;
 	IKRenderDevice* device = KRenderGlobal::RenderDevice;
-	device->CreateQueue(m_Queue);
-	device->CreateSemaphore(m_ImageAvailable);
-	device->CreateSemaphore(m_RenderFinished);
-	if (!m_Queue->Init(QUEUE_GRAPHICS, 0) || !m_ImageAvailable->Init() ||
-		!m_RenderFinished->Init() || !KVulkanFence::InitSlots(m_InFlightFences, "HeadlessInFlightFence"))
+	if (!device->CreateQueue(m_Queue) || !m_Queue->Init(QUEUE_GRAPHICS, 0) ||
+		!device->CreateSemaphore(m_ImageAvailable) || !m_ImageAvailable->Init() ||
+		!device->CreateSemaphore(m_RenderFinished) || !m_RenderFinished->Init())
 	{
 		UnInit();
 		return false;
 	}
-	m_ImageAvailable->SetDebugName("HeadlessImageAvailable");
-	m_RenderFinished->SetDebugName("HeadlessRenderFinished");
-	m_Frames.resize(KRenderGlobal::NumFramesInFlight);
-	for (Frame& frame : m_Frames)
 	{
-		device->CreateRenderTarget(frame.color);
-		device->CreateRenderTarget(frame.depth);
-		device->CreateRenderPass(frame.renderPass);
-		if (!frame.color->InitFromColor(m_Width, m_Height, 1, 1, PF_R8G8B8A8_UNORM) ||
-			!frame.depth->InitFromDepthStencil(m_Width, m_Height, 1, true))
+		device->CreateRenderTarget(m_Color);
+		device->CreateRenderTarget(m_Depth);
+		device->CreateRenderPass(m_RenderPass);
+		if (!m_Color->InitFromColor(m_Width, m_Height, 1, 1, PF_R8G8B8A8_UNORM) ||
+			!m_Depth->InitFromDepthStencil(m_Width, m_Height, 1, true))
 		{
 			UnInit();
 			return false;
 		}
-		frame.renderPass->SetAsSwapChainPass(false);
-		frame.renderPass->SetColorAttachment(0, frame.color->GetFrameBuffer());
-		frame.renderPass->SetClearColor(0, { 0, 0, 0, 0 });
-		frame.renderPass->SetDepthStencilAttachment(frame.depth->GetFrameBuffer());
-		frame.renderPass->SetClearDepthStencil({ 1, 0 });
-		if (!frame.renderPass->Init())
+		m_RenderPass->SetAsSwapChainPass(false);
+		m_RenderPass->SetColorAttachment(0, m_Color->GetFrameBuffer());
+		m_RenderPass->SetClearColor(0, { 0, 0, 0, 0 });
+		m_RenderPass->SetDepthStencilAttachment(m_Depth->GetFrameBuffer());
+		m_RenderPass->SetClearDepthStencil({ 1, 0 });
+		if (!m_RenderPass->Init())
 		{
 			UnInit();
 			return false;
@@ -65,49 +58,28 @@ bool KHeadlessSwapChain::Init(IKRenderWindow* window)
 bool KHeadlessSwapChain::UnInit()
 {
 	if (m_Window) KRenderGlobal::RenderDevice->Wait();
-	for (Frame& frame : m_Frames)
-	{
-		if (frame.renderPass) frame.renderPass->UnInit();
-		if (frame.color) frame.color->UnInit();
-		if (frame.depth) frame.depth->UnInit();
-	}
-	m_Frames.clear();
-	SAFE_UNINIT_CONTAINER(m_InFlightFences);
-	m_InFlightFences.clear();
-	if (m_ImageAvailable) m_ImageAvailable->UnInit();
-	if (m_RenderFinished) m_RenderFinished->UnInit();
-	if (m_Queue) m_Queue->UnInit();
-	m_ImageAvailable = nullptr;
-	m_RenderFinished = nullptr;
-	m_Queue = nullptr;
+	SAFE_UNINIT(m_RenderPass);
+	SAFE_UNINIT(m_Color);
+	SAFE_UNINIT(m_Depth);
+	SAFE_UNINIT(m_CompletionFence);
+	SAFE_UNINIT(m_ImageAvailable);
+	SAFE_UNINIT(m_RenderFinished);
+	SAFE_UNINIT(m_Queue);
+	m_Submitted = false;
 	m_Window = nullptr;
-	m_Width = m_Height = m_CurrentImageIndex = 0;
+	m_Width = m_Height = 0;
 	// Device::RecreateSwapChain uses UnInit/Init on the same object.
 	return true;
 }
 
 bool KHeadlessSwapChain::Recreate()
 {
-	const auto payloads = KVulkanFence::GetFramePayloads(m_InFlightFences);
-	if (!Init(m_Window))
-	{
-		return false;
-	}
-	KVulkanFence::SetFramePayloads(m_InFlightFences, payloads);
-	return true;
+	return Init(m_Window);
 }
 
-IKFencePtr KHeadlessSwapChain::GetInFlightFence()
+IKFencePtr KHeadlessSwapChain::TakeCompletionFence()
 {
-	return m_InFlightFences[KRenderGlobal::CurrentInFlightFrameIndex];
-}
-
-bool KHeadlessSwapChain::WaitForInFlightFrame(uint32_t& completedFrameNum)
-{
-	auto* fence = static_cast<KVulkanFence*>(GetInFlightFence().get());
-	if (!fence->WaitForFrame(completedFrameNum)) return false;
-	static_cast<KVulkanRenderDevice*>(KRenderGlobal::RenderDevice)->ReleaseFrameResources(completedFrameNum);
-	return true;
+	return std::move(m_CompletionFence);
 }
 
 SwapChainAcquireResult KHeadlessSwapChain::AcquireNextImage(uint32_t& imageIndex)
@@ -115,39 +87,44 @@ SwapChainAcquireResult KHeadlessSwapChain::AcquireNextImage(uint32_t& imageIndex
 	uint32_t width = 0, height = 0;
 	if (!m_Window || !m_Window->GetSize(width, height)) return SCAR_FAILED;
 	if (width != m_Width || height != m_Height) return SCAR_OUT_OF_DATE;
-	const uint32_t slot = KRenderGlobal::CurrentInFlightFrameIndex;
-	std::vector<KSemaphoreWaitInfo> waits;
-	if (m_Frames[slot].submitted)
+	if (!KRenderGlobal::RenderDevice->CreateFence(m_CompletionFence) || !m_CompletionFence->Init(false))
 	{
-		// Consume the previous render's binary semaphore before signaling it again.
-		waits.push_back({ m_RenderFinished, PIPELINE_STAGE_ALL_COMMANDS });
+		SAFE_UNINIT(m_CompletionFence);
+		return SCAR_FAILED;
 	}
-	if (!m_Queue->Submit(nullptr, waits, { m_ImageAvailable }, nullptr) ||
-		!KVulkanFence::ResetSlot(m_InFlightFences[slot])) return SCAR_FAILED;
-	imageIndex = m_CurrentImageIndex = slot;
+
+	// Graphics queue 0 alternates acquire and render. Each wait consumes the
+	// previous signal before the same binary semaphore is signaled again.
+	std::vector<KSemaphoreWaitInfo> waits;
+	if (m_Submitted) waits.push_back({ m_RenderFinished, PIPELINE_STAGE_ALL_COMMANDS });
+	if (!m_Queue->Submit(nullptr, waits, { m_ImageAvailable }, nullptr))
+	{
+		SAFE_UNINIT(m_CompletionFence);
+		return SCAR_FAILED;
+	}
+	imageIndex = 0;
 	return SCAR_SUCCESS;
 }
 
 void KHeadlessSwapChain::PresentQueue(bool& needResize)
 {
-	const uint32_t slot = KRenderGlobal::CurrentInFlightFrameIndex;
-	for (auto callback : m_PrePresentCallbacks) (*callback)(m_CurrentImageIndex, slot);
-	m_Frames[slot].submitted = true;
+	for (auto callback : m_PrePresentCallbacks) (*callback)(0, KRenderGlobal::CurrentFrameNum);
+	m_Submitted = true;
 	needResize = false;
-	for (auto callback : m_PostPresentCallbacks) (*callback)(m_CurrentImageIndex, slot);
+	for (auto callback : m_PostPresentCallbacks) (*callback)(0, KRenderGlobal::CurrentFrameNum);
 }
 
 IKRenderPassPtr KHeadlessSwapChain::GetRenderPass(uint32_t chainIndex)
 {
-	return chainIndex < m_Frames.size() ? m_Frames[chainIndex].renderPass : nullptr;
+	return chainIndex == 0 ? m_RenderPass : nullptr;
 }
 
 IKFrameBufferPtr KHeadlessSwapChain::GetColorFrameBuffer(uint32_t chainIndex)
 {
-	return chainIndex < m_Frames.size() ? m_Frames[chainIndex].color->GetFrameBuffer() : nullptr;
+	return chainIndex == 0 && m_Color ? m_Color->GetFrameBuffer() : nullptr;
 }
 
 IKFrameBufferPtr KHeadlessSwapChain::GetDepthStencilFrameBuffer(uint32_t chainIndex)
 {
-	return chainIndex < m_Frames.size() ? m_Frames[chainIndex].depth->GetFrameBuffer() : nullptr;
+	return chainIndex == 0 && m_Depth ? m_Depth->GetFrameBuffer() : nullptr;
 }

@@ -469,8 +469,8 @@ bool KDepthOfField::Init(uint32_t width, uint32_t height, float ratio)
 bool KDepthOfField::UnInit()
 {
 	// 与既有 UnInit 契约相同，调用方已进入安全销毁边界。
-	ReleaseRetiredWorkingResources(true);
-	m_LastFrameFence.reset();
+	DestroyReadyRetiredResources(UINT64_MAX);
+	m_LastUseFrame = 0;
 	m_DebugDrawer.UnInit();
 
 	SAFE_UNINIT(m_AutoFocusPipeline);
@@ -557,7 +557,6 @@ void KDepthOfField::RetiredWorkingResources::UnInit()
 	computePipelines.clear();
 	for (auto& pipeline : pipelines)
 	{
-		// 本组独占 RenderPass 的最后使用 Fence 已完成，销毁 Handle 不应再等待整个设备。
 		if (pipeline)
 		{
 			pipeline->UnInit(true);
@@ -582,11 +581,11 @@ void KDepthOfField::RetiredWorkingResources::UnInit()
 	shaders.clear();
 }
 
-void KDepthOfField::ReleaseRetiredWorkingResources(bool all)
+void KDepthOfField::DestroyReadyRetiredResources(uint64_t completedFrame)
 {
 	for (auto it = m_RetiredWorkingResources.begin(); it != m_RetiredWorkingResources.end();)
 	{
-		if (all || !it->completionFence || it->completionFence->GetStatus() == IKFence::Status::Signaled)
+		if (it->lastUseFrame <= completedFrame)
 		{
 			it->UnInit();
 			it = m_RetiredWorkingResources.erase(it);
@@ -636,7 +635,6 @@ bool KDepthOfField::RebuildWorkingResources(uint32_t width, uint32_t height, uin
 			return false;
 		}
 		staged.targets.push_back(target);
-		// 初始布局转换放入正常帧命令，避开既有单次提交辅助函数中的 vkWaitForFences。
 		return target->InitFromColor(w, h, 1, 1, format, true);
 	};
 
@@ -820,8 +818,7 @@ bool KDepthOfField::RebuildWorkingResources(uint32_t width, uint32_t height, uin
 	if (retireCurrent && m_NearColor)
 	{
 		RetiredWorkingResources retired;
-		retired.completionFence = m_LastFrameFence;
-		// 旧描述符、Framebuffer、Image 和 Compute Pipeline 一起保留到最后使用 Fence 完成。
+		retired.lastUseFrame = m_LastUseFrame;
 		for (IKRenderTargetPtr* target : { &m_NearColor, &m_FarColor, &m_ComplexIntermediate[0],
 			&m_ComplexIntermediate[1], &m_ComplexIntermediate[2], &m_ComplexIntermediate[3], &m_HorizontalColorMean,
 			&m_NearTileCoC })
@@ -857,7 +854,7 @@ bool KDepthOfField::RebuildWorkingResources(uint32_t width, uint32_t height, uin
 		}
 
 		m_RetiredWorkingResources.push_back(std::move(retired));
-		ReleaseRetiredWorkingResources();
+
 	}
 	else
 	{
@@ -1019,7 +1016,7 @@ bool KDepthOfField::InitializeNearTile()
 		m_NearTileVerticalPipeline || m_PreprocessComputeTilePipeline)
 	{
 		RetiredWorkingResources retired;
-		retired.completionFence = m_LastFrameFence;
+		retired.lastUseFrame = m_LastUseFrame;
 		if (m_NearTileCoC)
 		{
 			retired.targets.push_back(std::move(m_NearTileCoC));
@@ -1042,7 +1039,7 @@ bool KDepthOfField::InitializeNearTile()
 		}
 		m_ComputePreprocessTileReady = false;
 		m_RetiredWorkingResources.push_back(std::move(retired));
-		ReleaseRetiredWorkingResources();
+
 	}
 
 	m_NearTileCoC = std::move(newTileCoC);
@@ -1117,10 +1114,10 @@ bool KDepthOfField::EnsureComputePreprocessPipeline(bool withTile)
 	if (targetPipeline)
 	{
 		RetiredWorkingResources retired;
-		retired.completionFence = m_LastFrameFence;
+		retired.lastUseFrame = m_LastUseFrame;
 		retired.computePipelines.push_back(std::move(targetPipeline));
 		m_RetiredWorkingResources.push_back(std::move(retired));
-		ReleaseRetiredWorkingResources();
+
 	}
 	targetPipeline = std::move(newPipeline);
 	targetReady = true;
@@ -1134,7 +1131,7 @@ bool KDepthOfField::ApplySettings()
 	{
 		return false;
 	}
-	ReleaseRetiredWorkingResources();
+
 	bool allSucceeded = true;
 
 	m_WorkingResolution = m_WorkingResolution == 1 ? 1 : 0;
@@ -1662,6 +1659,7 @@ bool KDepthOfField::Execute(KRHICommandList& commandList, Input sceneColor, Inpu
 	const auto colorInput = sceneColor.target->GetFrameBuffer();
 	const auto depthInput = stableDepth.target->GetFrameBuffer();
 	const auto sampler = KRenderGlobal::GBuffer.GetSampler();
+	m_LastUseFrame = KRenderGlobal::CurrentFrameNum;
 	commandList.SetSampler(m_PreprocessPipeline, SHADER_BINDING_TEXTURE0, depthInput, sampler);
 	commandList.SetSampler(m_PreprocessPipeline, SHADER_BINDING_TEXTURE1, colorInput, sampler);
 	commandList.SetSampler(m_CompositePipeline, SHADER_BINDING_TEXTURE0, colorInput, sampler);

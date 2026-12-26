@@ -24,32 +24,16 @@ void KRenderThread::ShutDown()
 	GetTaskGraphManager()->RequestThreadQuit(NamedThread::RENDER_THREAD);
 }
 
-KFrameSync::KFrameSync()
-	: m_CurrentIdx(0)
-{}
-
 KFrameSync::~KFrameSync()
 {
-	if (m_Event[0])
-	{
-		m_Event[0]->WaitForCompletion();
-	}
-	if (m_Event[1])
-	{
-		m_Event[1]->WaitForCompletion();
-	}
+	if (m_PreviousRenderTask) m_PreviousRenderTask->WaitForCompletion();
 }
 
 void KFrameSync::Sync()
 {
+	// Pace game-thread work against the previous render task, independently of GPU completion.
 	static const IKTaskWorkPtr marker = std::make_shared<KEmptyTaskWork>("Frame sync marker");
-	m_Event[m_CurrentIdx] = GetTaskGraphManager()->CreateAndDispatch(marker, NamedThread::RENDER_THREAD, {});
-
-	m_CurrentIdx = (m_CurrentIdx + 1) % 2;
-
-	if (m_Event[m_CurrentIdx])
-	{
-		m_Event[m_CurrentIdx]->WaitForCompletion();
-		m_Event[m_CurrentIdx].reset();
-	}
+	auto current = GetTaskGraphManager()->CreateAndDispatch(marker, NamedThread::RENDER_THREAD, {});
+	if (m_PreviousRenderTask) m_PreviousRenderTask->WaitForCompletion();
+	m_PreviousRenderTask = std::move(current);
 }

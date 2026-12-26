@@ -103,7 +103,8 @@ public:
 	bool HasPostOcclusionWork() const;
 	bool ExecutePost(KRHICommandList& commandList);
 
-	IKStorageBufferPtr GetStreamingRequestPipeline(uint32_t frameIndex);
+	IKStorageBufferPtr GetStreamingRequestBuffer() const { return m_StreamingManager.GetStreamingRequestBuffer(); }
+	void ReadCompletedStreamingRequests(uint64_t completedFrame) { m_StreamingManager.ReadCompletedStreamingRequests(completedFrame); }
 	IKStorageBufferPtr GetPageDataBuffer();
 	IKUniformBufferPtr GetStreamingDataBuffer();
 

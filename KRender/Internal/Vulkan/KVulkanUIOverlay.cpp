@@ -103,7 +103,7 @@ bool KVulkanUIOverlay::Draw(IKRenderPassPtr renderPass, KRHICommandList& command
 			if (vertexBytes && indexBytes)
 			{
 				auto& bufferManager = static_cast<KVulkanRenderDevice*>(KRenderGlobal::RenderDevice)->GetBufferManager();
-				const uint32_t frameNum = vulkanCommandBuffer->GetFrameNum();
+				const uint64_t frameNum = vulkanCommandBuffer->GetFrameNum();
 				KVulkanBuffer* vertexBuffer = bufferManager.RequestUpload(vertexTicket, vertexBytes, frameNum);
 				KVulkanBuffer* indexBuffer = bufferManager.RequestUpload(indexTicket, indexBytes, frameNum);
 				if (!vertexBuffer || !indexBuffer) return;

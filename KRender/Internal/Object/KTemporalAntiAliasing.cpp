@@ -23,11 +23,11 @@ void KTemporalAntiAliasing::Resources::UnInit()
 	depthFS.Release();
 }
 
-void KTemporalAntiAliasing::ReleaseRetired(bool all)
+void KTemporalAntiAliasing::DestroyReadyRetiredResources(uint64_t completedFrame)
 {
 	for (auto it = m_Retired.begin(); it != m_Retired.end();)
 	{
-		if (all || !it->fence || it->fence->GetStatus() == IKFence::Status::Signaled)
+		if (it->lastUseFrame <= completedFrame)
 		{
 			it->resources.UnInit();
 			it = m_Retired.erase(it);
@@ -52,8 +52,8 @@ bool KTemporalAntiAliasing::UnInit()
 {
 	// Renderer teardown is a completed-GPU boundary, like the other post effects.
 	m_Resources.UnInit();
-	ReleaseRetired(true);
-	m_LastFence.reset();
+	DestroyReadyRetiredResources(UINT64_MAX);
+	m_LastUseFrame = 0;
 	m_Width = m_Height = 0;
 	m_Ready = false;
 	InvalidateHistory();
@@ -92,7 +92,7 @@ bool KTemporalAntiAliasing::CreateResolvePipelines(IKComputePipelinePtr (&pipeli
 
 bool KTemporalAntiAliasing::ApplySettings()
 {
-	ReleaseRetired();
+
 	if (!m_Ready || m_DebugView <= TAA_DEBUG_FINAL || m_FullDiagnostics) return true;
 	Resources next;
 	KRenderGlobal::RenderDevice->CreateRenderTarget(next.diagnostics);
@@ -117,7 +117,7 @@ bool KTemporalAntiAliasing::ApplySettings()
 	old.debugDrawer = std::move(m_Resources.debugDrawer);
 	m_Resources.diagnostics = std::move(next.diagnostics);
 	m_Resources.debugDrawer = std::move(next.debugDrawer);
-	m_Retired.push_back({ std::move(old), m_LastFence });
+	m_Retired.push_back({ std::move(old), m_LastUseFrame });
 	m_FullDiagnostics = true;
 	m_DiagnosticsNeedInitialTransition = true;
 	return true;
@@ -134,7 +134,7 @@ void KTemporalAntiAliasing::DrawDiagnostics(IKRenderPassPtr pass, KRHICommandLis
 
 bool KTemporalAntiAliasing::Resize(uint32_t width, uint32_t height)
 {
-	ReleaseRetired();
+
 	if (!width || !height) { InvalidateHistory(); return false; }
 	if (m_Ready && width == m_Width && height == m_Height) { return true; }
 	Resources next;
@@ -203,7 +203,7 @@ bool KTemporalAntiAliasing::Resize(uint32_t width, uint32_t height)
 	if (fullDiagnostics && !next.debugDrawer.Init(next.diagnostics->GetFrameBuffer(), 0, 0, 1, 1, false))
 		return fail("Diagnostic display initialization failed");
 	if (m_Resources.color[0])
-		m_Retired.push_back({ std::move(m_Resources), m_LastFence });
+		m_Retired.push_back({ std::move(m_Resources), m_LastUseFrame });
 	m_Resources = std::move(next);
 	m_Width = width;
 	m_Height = height;
@@ -214,7 +214,7 @@ bool KTemporalAntiAliasing::Resize(uint32_t width, uint32_t height)
 	m_Ready = true;
 	m_Status = "Ready (main view, HDR, separate depth history)";
 	InvalidateHistory();
-	ReleaseRetired();
+
 	return true;
 }
 
@@ -242,8 +242,8 @@ bool KTemporalAntiAliasing::Reload()
 
 bool KTemporalAntiAliasing::Execute(KRHICommandList& commandList, const KViewFrameState& frame)
 {
-	ReleaseRetired();
 	if (!m_Ready || !frame.taaActive) { return false; }
+	m_LastUseFrame = KRenderGlobal::CurrentFrameNum;
 	const auto readStages = PIPELINE_STAGE_COMPUTE_SHADER | PIPELINE_STAGE_FRAGMENT_SHADER;
 	commandList.BeginDebugMarker("TAA", glm::vec4(0.3f, 0.7f, 1.0f, 1.0f));
 	if (m_NeedsInitialTransition)
@@ -300,13 +300,12 @@ bool KTemporalAntiAliasing::Execute(KRHICommandList& commandList, const KViewFra
 	return true;
 }
 
-void KTemporalAntiAliasing::CommitSubmittedFrame(const IKFencePtr& completionFence)
+void KTemporalAntiAliasing::CommitSubmittedFrame()
 {
 	if (m_Pending)
 	{
 		m_ReadIndex = m_OutputIndex;
 		m_HistoryValid = true;
-		m_LastFence = completionFence;
 		m_Pending = false;
 	}
 }

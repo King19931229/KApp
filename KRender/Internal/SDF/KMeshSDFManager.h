@@ -67,6 +67,7 @@ public:
 
 	// Executes pending brick batch uploads into GlobalBrickAtlas and updates Desc / Indirection SSBOs.
 	void FlushPendingUploads(KRHICommandList& commandList);
+	void DestroyReadyRetiredResources(uint64_t completedFrame);
 
 	uint64_t GetResourceRevision() const { return m_ResourceRevision; }
 	IKFrameBufferPtr GetAtlasImage() const { return m_BrickAtlas ? m_BrickAtlas->GetFrameBuffer() : nullptr; }
@@ -98,7 +99,7 @@ private:
 
 	struct RetiredBuffer
 	{
-		uint32_t submitFrame = 0;
+		uint64_t submitFrame = 0;
 		IKStorageBufferPtr buffer;
 	};
 
@@ -131,7 +132,7 @@ private:
 	std::unordered_map<const KMeshSDFData*, uint32_t> m_DataToIndex;
 
 	std::vector<PendingBrickUpload> m_PendingUploads;
-	std::vector<RetiredBuffer> m_InFlightRetired;
+	std::vector<RetiredBuffer> m_RetiredBuffers;
 
 	struct AsyncBakeJob
 	{

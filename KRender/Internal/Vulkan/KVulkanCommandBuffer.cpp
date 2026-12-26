@@ -28,7 +28,7 @@ class KVulkanPassTimer
 	};
 	VkQueryPool m_Pool = VK_NULL_HANDLE;
 	std::string m_Name;
-	uint32_t m_Frame = 0;
+	uint64_t m_Frame = 0;
 	uint32_t m_Count = 0;
 	std::vector<Marker> m_Markers;
 	std::vector<size_t> m_Stack;
@@ -70,7 +70,7 @@ public:
 		m_Stack.clear();
 	}
 
-	void Start(VkCommandBuffer cmd, uint32_t frame)
+	void Start(VkCommandBuffer cmd, uint64_t frame)
 	{
 		Collect();
 		m_Frame = frame;
@@ -220,7 +220,7 @@ bool KVulkanCommandPool::UnInit()
 
 IKCommandBufferPtr KVulkanCommandPool::Request(CommandBufferLevel level)
 {
-	const uint32_t frameNum = KRenderGlobal::CurrentFrameNum;
+	const uint64_t frameNum = KRenderGlobal::CurrentFrameNum;
 	PoolBlock* selected = nullptr;
 	PoolBlock* available = nullptr;
 	for (PoolBlock& block : m_Blocks)
@@ -317,12 +317,12 @@ bool KVulkanCommandPool::Reset()
 	return false;
 }
 
-void KVulkanCommandPool::Release(uint32_t frameNum)
+void KVulkanCommandPool::RecycleFrameAllocations(uint64_t completedFrame)
 {
 	for (size_t index = 0; index < m_Blocks.size(); ++index)
 	{
 		PoolBlock& block = m_Blocks[index];
-		if (block.occupied && block.frameNum == frameNum)
+		if (block.occupied && block.frameNum <= completedFrame)
 		{
 			if (KFrameProfile::Enabled())
 			{
@@ -1031,6 +1031,18 @@ bool KVulkanCommandBuffer::Blit(IKFrameBufferPtr src, IKFrameBufferPtr dest)
 	{
 		KVulkanFrameBuffer* srcBuffer = (KVulkanFrameBuffer*)src.get();
 		KVulkanFrameBuffer* destBuffer = (KVulkanFrameBuffer*)dest.get();
+
+		// Linear readback images need transfer support, not blit support.
+		if (dest->IsReadback() && !src->IsDepthStencil() && srcBuffer->GetForamt() == destBuffer->GetForamt() &&
+			src->GetWidth() == dest->GetWidth() && src->GetHeight() == dest->GetHeight() && src->GetDepth() == dest->GetDepth())
+		{
+			VkImageCopy copy = {};
+			copy.srcSubresource = copy.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+			copy.extent = { src->GetWidth(), src->GetHeight(), src->GetDepth() };
+			vkCmdCopyImage(commandBuffer, srcBuffer->GetImage(), srcBuffer->GetImageLayout(),
+				destBuffer->GetImage(), destBuffer->GetImageLayout(), 1, &copy);
+			return true;
+		}
 
 		VkImageBlit blit = {};
 

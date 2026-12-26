@@ -38,7 +38,7 @@ KVulkanBuffer& KVulkanBufferManager::Request(KVulkanBufferTicket* ticket, const 
 {
 	std::lock_guard<decltype(m_Lock)> lockGuard(m_Lock);
 	ASSERT_RESULT(ticket && !ticket->retired);
-	const uint32_t frameNum = KRenderGlobal::CurrentFrameNum;
+	const uint64_t frameNum = KRenderGlobal::CurrentFrameNum;
 	if (ticket->current.buffer)
 	{
 		for (auto& allocation : ticket->buffers)
@@ -75,7 +75,7 @@ KVulkanBuffer& KVulkanBufferManager::Request(KVulkanBufferTicket* ticket, const 
 	return available->buffer;
 }
 
-KVulkanBuffer* KVulkanBufferManager::RequestUpload(KVulkanBufferTicket* ticket, uint64_t size, uint32_t frameNum)
+KVulkanBuffer* KVulkanBufferManager::RequestUpload(KVulkanBufferTicket* ticket, uint64_t size, uint64_t frameNum)
 {
 	std::lock_guard<decltype(m_Lock)> lockGuard(m_Lock);
 	if (!ticket || ticket->retired || !size) return nullptr;
@@ -179,14 +179,14 @@ void KVulkanBufferManager::Destroy(KVulkanBufferTicket* ticket)
 	DestroyUnusedTickets();
 }
 
-void KVulkanBufferManager::Release(uint32_t frameNum)
+void KVulkanBufferManager::RecycleFrameAllocations(uint64_t completedFrame)
 {
 	std::lock_guard<decltype(m_Lock)> lockGuard(m_Lock);
 	for (auto& ticket : m_Tickets)
 	{
 		for (auto& allocation : ticket.buffers)
 		{
-			if (allocation.occupied && allocation.frameNum == frameNum)
+			if (allocation.occupied && allocation.frameNum <= completedFrame)
 			{
 				allocation.occupied = false;
 				if (!ticket.bufferSize && ticket.current.buffer == &allocation.buffer)

@@ -13,8 +13,6 @@ KRayTraceScene::KRayTraceScene()
 	, m_DebugClip(glm::mat4(1.0f))
 	, m_Width(1024)
 	, m_Height(1024)
-	, m_LastDirtyFrame(0)
-	, m_LastRecreateFrame(0)
 	, m_ImageScale(1.0f)
 	, m_DebugEnable(false)
 	, m_AutoUpdateImageSize(false)
@@ -348,7 +346,7 @@ void KRayTraceScene::UploadOpacityBuffer(KRHICommandList* commandList)
 	{
 		if (commandList)
 		{
-			FLUSH_INFLIGHT_RENDER_JOB();
+			FLUSH_PENDING_RENDER_JOB();
 		}
 		m_OpacityInstanceBuffer->UnInit();
 		m_OpacityInstanceBuffer->InitMemory(requiredBytes, nullptr);
@@ -387,7 +385,7 @@ void KRayTraceScene::UploadInstanceMappingBuffer(KRHICommandList* commandList)
 	{
 		if (commandList)
 		{
-			FLUSH_INFLIGHT_RENDER_JOB();
+			FLUSH_PENDING_RENDER_JOB();
 		}
 		m_InstanceMappingBuffer->UnInit();
 		m_InstanceMappingBuffer->InitMemory(requiredBytes, nullptr);
@@ -465,7 +463,6 @@ void KRayTraceScene::RecreateAS()
 {
 	if (m_bNeedRecreateAS)
 	{
-		m_LastRecreateFrame = KRenderGlobal::CurrentFrameNum;
 		m_bNeedRecreateAS = false;
 
 		UpdateAccelerationStructure();
@@ -594,7 +591,6 @@ void KRayTraceScene::OnSceneChanged(EntitySceneOp op, IKEntity* entity)
 
 	if (m_TopDown && bottomUpChanged)
 	{
-		m_LastDirtyFrame = KRenderGlobal::CurrentFrameNum;
 		m_bNeedRecreateAS = true;
 	}
 }
@@ -625,7 +621,6 @@ void KRayTraceScene::OnRenderComponentChanged(IKRenderComponent* renderComponent
 
 	if (m_TopDown && bottomUpChanged)
 	{
-		m_LastDirtyFrame = KRenderGlobal::CurrentFrameNum;
 		m_bNeedRecreateAS = true;
 	}
 }
@@ -829,7 +824,7 @@ bool KRayTraceScene::Execute(KRHICommandList& commandList)
 
 	if (m_bNeedRecreateAS)
 	{
-		FLUSH_INFLIGHT_RENDER_JOB();
+		FLUSH_PENDING_RENDER_JOB();
 		RecreateAS();
 	}
 	else if (m_TopDown)

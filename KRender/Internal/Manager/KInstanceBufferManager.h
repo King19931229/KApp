@@ -28,7 +28,7 @@ protected:
 
 	struct FrameInstanceBlock
 	{
-		uint32_t frameNum;
+		uint64_t frameNum;
 		bool occupied;
 		std::vector<InstanceBlock> blocks;
 		FrameInstanceBlock()
@@ -51,7 +51,7 @@ public:
 
 	bool Init(uint32_t vertexSize, uint32_t blockSize);
 	bool UnInit();
-	void Release(uint32_t frameNum);
+	void RecycleFrameAllocations(uint64_t completedFrame);
 
 	bool Alloc(uint32_t count, const void* data, std::vector<AllocResultBlock>& results);
 

@@ -17,6 +17,8 @@
 #include <unordered_set>
 #include <chrono>
 #include <atomic>
+#include <deque>
+#include <algorithm>
 
 #define STD_TIME_POINT_NOW() std::chrono::high_resolution_clock::now()
 #define STD_TIME_POINT_UNDEFINED() std::chrono::high_resolution_clock::time_point()
@@ -49,6 +51,13 @@ protected:
 
 	IKRenderWindow* m_MainWindow;
 	std::vector<IKRenderWindow*> m_SecordaryWindows;
+	struct PendingFrameFence
+	{
+		uint64_t frameNum = 0;
+		std::vector<IKFencePtr> fences;
+	};
+	std::deque<PendingFrameFence> m_PendingFrameFences;
+	std::atomic<uint64_t> m_CompletedRenderFrame{ UINT64_MAX };
 
 	typedef std::unordered_set<KRenderCoreInitCallback*> InitCallbackSet;
 	InitCallbackSet m_InitCallbacks;
@@ -92,6 +101,8 @@ protected:
 
 	void Update();
 	void Render();
+	void PollCompletedFrames();
+	void DrainPendingFrameFences();
 
 	// 为了敏捷开发插入的测试代码
 	void DebugCode();
@@ -123,6 +134,11 @@ public:
 
 	virtual IKRenderScene* GetRenderScene();
 	virtual IKRenderer* GetRenderer();
+	bool IsRenderFrameFinished(uint64_t frameNum) const override
+	{
+		const uint64_t completed = m_CompletedRenderFrame.load();
+		return completed != UINT64_MAX && frameNum <= completed;
+	}
 
 	virtual IKRenderWindow* GetMainWindow() { return m_MainWindow; }
 	virtual IKRenderDevice* GetRenderDevice() { return m_Device; }

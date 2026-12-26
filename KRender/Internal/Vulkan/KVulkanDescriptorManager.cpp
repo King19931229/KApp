@@ -157,14 +157,14 @@ void KVulkanDescriptorManager::Destroy(KVulkanDescriptorTicket* ticket)
 	ticket->retired = true;
 }
 
-void KVulkanDescriptorManager::Release(uint32_t frameNum)
+void KVulkanDescriptorManager::RecycleFrameAllocations(uint64_t completedFrame)
 {
 	std::lock_guard<decltype(m_Lock)> lockGuard(m_Lock);
 	for (KVulkanDescriptorTicket& ticket : m_Tickets)
 	{
 		for (uint32_t threadIndex : ticket.activeThreads)
 		{
-			ticket.threads[threadIndex]->pool.Release(frameNum);
+			ticket.threads[threadIndex]->pool.RecycleFrameAllocations(completedFrame);
 		}
 	}
 	DestroyUnusedTickets();

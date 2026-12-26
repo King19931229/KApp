@@ -385,7 +385,7 @@ bool KPostProcessManager::PopulateRenderCommand(KRenderCommand& command, IKPipel
 
 bool KPostProcessManager::Construct()
 {
-	FLUSH_INFLIGHT_RENDER_JOB();
+	FLUSH_PENDING_RENDER_JOB();
 
 	ClearDeletedPassConnection();
 

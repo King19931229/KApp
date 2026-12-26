@@ -9,6 +9,15 @@
 #include "KBase/Publish/KHash.h"
 #include "KBase/Publish/KNumerical.h"
 #include "KBase/Interface/IKLog.h"
+#include <chrono>
+
+static KSemaphoreWaitInfo ImageAvailableWait(IKSwapChain* swapChain)
+{
+	// Headless rendering shares both the color and depth attachments.
+	const PipelineStages stages = swapChain->GetWindow()->GetType() == RENDER_WINDOW_HEADLESS
+		? PIPELINE_STAGE_ALL_COMMANDS : PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT;
+	return { swapChain->GetImageAvailableSemaphore(), stages };
+}
 
 KMainPass::KMainPass(KRenderer& master)
 	: m_Master(master),
@@ -139,7 +148,7 @@ void KRenderer::GPUQueueMiscs::SetThreadNum(uint32_t threadNum)
 
 void KRenderer::SyncActiveGIMethod()
 {
-	FLUSH_INFLIGHT_RENDER_JOB();
+	FLUSH_PENDING_RENDER_JOB();
 
 	const KCamera* giCamera = m_MainCamera ? m_MainCamera : m_Camera;
 	const uint32_t width = std::max(1u, KRenderGlobal::GBuffer.GetWidth());
@@ -203,13 +212,13 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 
 	if (m_PrevEnableAsyncCompute != KRenderGlobal::EnableAsyncCompute)
 	{
-		FLUSH_INFLIGHT_RENDER_JOB();
+		FLUSH_PENDING_RENDER_JOB();
 		SwitchAsyncCompute(KRenderGlobal::EnableAsyncCompute);
 	}
 
 	if (m_PrevMultithreadCount != m_MultithreadCount)
 	{
-		FLUSH_INFLIGHT_RENDER_JOB();
+		FLUSH_PENDING_RENDER_JOB();
 		ResetThreadNum(m_MultithreadCount);
 	}
 
@@ -302,6 +311,7 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 			KRenderGlobal::VirtualGeometryManager.ExecutePost(m_RHICommandList);
 			KRenderGlobal::GBuffer.TransitionDepthStencil(m_RHICommandList, m_PreGraphics.queue, m_PreGraphics.queue, PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_EARLY_FRAGMENT_TESTS | PIPELINE_STAGE_LATE_FRAGMENT_TESTS, IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT);
 		}
+		m_RHICommandList.PipelineMemoryBarrier(PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_HOST);
 		KRenderGlobal::DeferredRenderer.PostBasePass(m_RHICommandList);
 
 		KRenderGlobal::GBuffer.TransitionGBuffer(m_RHICommandList, m_PreGraphics.queue, m_PreGraphics.queue, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
@@ -445,7 +455,6 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 				depth = { taa.GetDepth(), IMAGE_LAYOUT_SHADER_READ_ONLY, readStages };
 			}
 			KRenderGlobal::DepthOfField.Execute(m_RHICommandList, color, depth);
-			KRenderGlobal::DepthOfField.SetFrameCompletionFence(presentFence);
 			const bool hdrDebugBypass =
 				(KRenderGlobal::DeferredRenderer.GetDebugOption() != DRD_NONE) ||
 				(KRenderGlobal::DepthOfField.GetDebugView() != KDepthOfField::DV_FINAL);
@@ -454,7 +463,6 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 				m_ViewFrame,
 				mainView,
 				hdrDebugBypass);
-			KRenderGlobal::HDRPostProcess.SetFrameCompletionFence(presentFence);
 		}
 		KRenderGlobal::DeferredRenderer.PostProcessResult(m_RHICommandList,
 			hdrExecuted ? KRenderGlobal::HDRPostProcess.GetFinal() : KRenderGlobal::DepthOfField.GetFinal());
@@ -484,12 +492,12 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 	}
 	m_RHICommandList.EndRecord();
 
-	m_RHICommandList.QueueSubmit(m_PostGraphics.queue, { { m_Compute.finish, PIPELINE_STAGE_ALL_COMMANDS }, { m_SwapChain->GetImageAvailableSemaphore(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT } }, { m_SwapChain->GetRenderFinishSemaphore() }, presentFence);
+	m_RHICommandList.QueueSubmit(m_PostGraphics.queue, { { m_Compute.finish, PIPELINE_STAGE_ALL_COMMANDS }, ImageAvailableWait(m_SwapChain) }, { m_SwapChain->GetRenderFinishSemaphore() }, presentFence);
 	KRenderGlobal::Renderer.GetRHICommandList().Flush(RHICommandFlush::DispatchToRHIThread);
 	m_TemporalViews[window].Commit(m_ViewFrame, m_Camera, m_Scene,
 		KRenderGlobal::TemporalAntiAliasing.GetGeneration() + (m_Scene->GetTemporalHistoryRevision() << 32));
 	if (mainView && m_ViewFrame.taaActive)
-		KRenderGlobal::TemporalAntiAliasing.CommitSubmittedFrame(presentFence);
+		KRenderGlobal::TemporalAntiAliasing.CommitSubmittedFrame();
 
 	return true;
 }
@@ -689,7 +697,7 @@ bool KRenderer::ResetThreadNum(uint32_t threadNum)
 
 bool KRenderer::UnInit()
 {
-	FLUSH_INFLIGHT_RENDER_JOB();
+	FLUSH_PENDING_RENDER_JOB();
 
 	KRenderGlobal::DeferredRenderer.RemoveCallFunc(DRS_STAGE_MAIN_BASE_PASS, &m_BasePassMainCallFunc);
 	KRenderGlobal::DeferredRenderer.RemoveCallFunc(DRS_STAGE_POST_BASE_PASS, &m_BasePassPostCallFunc);
@@ -954,10 +962,24 @@ void KRenderer::OnSwapChainRecreate(uint32_t width, uint32_t height)
 	KRenderGlobal::VirtualTextureManager.Resize(width, height);
 }
 
-void KRenderer::ReleaseFrameResources(uint32_t frameNum)
+void KRenderer::OnGpuFrameCompleted(uint64_t completedFrame)
 {
-	KRenderGlobal::InstanceBufferManager.Release(frameNum);
-	KRenderGlobal::DynamicConstantBufferManager.Release(frameNum);
+	KRenderGlobal::RenderDevice->RecycleCompletedFrameResources(completedFrame);
+	KRenderGlobal::InstanceBufferManager.RecycleFrameAllocations(completedFrame);
+	KRenderGlobal::DynamicConstantBufferManager.RecycleFrameAllocations(completedFrame);
+	DestroyReadyRetiredResources(completedFrame);
+	KRenderGlobal::VirtualTextureManager.ReleaseCompletedSourceTextures(completedFrame);
+	KRenderGlobal::VirtualGeometryManager.ReadCompletedStreamingRequests(completedFrame);
+	KRenderGlobal::HiZOcclusion.ReadCompletedResults(completedFrame);
+}
+
+void KRenderer::DestroyReadyRetiredResources(uint64_t completedFrame)
+{
+	KRenderGlobal::MeshSDFManager.DestroyReadyRetiredResources(completedFrame);
+	KRenderGlobal::TemporalAntiAliasing.DestroyReadyRetiredResources(completedFrame);
+	KRenderGlobal::ScreenSpaceReflection.DestroyReadyRetiredResources(completedFrame);
+	KRenderGlobal::DepthOfField.DestroyReadyRetiredResources(completedFrame);
+	KRenderGlobal::HDRPostProcess.DestroyReadyRetiredResources(completedFrame);
 }
 
 bool KRenderer::Update()
@@ -967,7 +989,7 @@ bool KRenderer::Update()
 	KRenderGlobal::HDRPostProcess.ApplySettings();
 	if (m_PrevPeelingMethod != GetActiveDepthPeelingMethod())
 	{
-		FLUSH_INFLIGHT_RENDER_JOB();
+		FLUSH_PENDING_RENDER_JOB();
 		ResizePeelingResources(KRenderGlobal::GBuffer.GetWidth(), KRenderGlobal::GBuffer.GetHeight());
 	}
 	UpdateGlobal();
@@ -1017,7 +1039,7 @@ bool KRenderer::Execute(uint32_t chainImageIndex, const IKFencePtr& presentFence
 		m_RHICommandList.BeginRenderPass(m_SwapChain->GetRenderPass(chainImageIndex), SUBPASS_CONTENTS_INLINE);
 		m_RHICommandList.EndRenderPass();
 		m_RHICommandList.EndRecord();
-		m_RHICommandList.QueueSubmit(m_PostGraphics.queue, { { m_SwapChain->GetImageAvailableSemaphore(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT } }, { m_SwapChain->GetRenderFinishSemaphore() }, presentFence);
+		m_RHICommandList.QueueSubmit(m_PostGraphics.queue, { ImageAvailableWait(m_SwapChain) }, { m_SwapChain->GetRenderFinishSemaphore() }, presentFence);
 		m_RHICommandList.Flush(RHICommandFlush::DispatchToRHIThread);
 		rendered = true;
 	}

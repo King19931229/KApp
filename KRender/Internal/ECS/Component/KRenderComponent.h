@@ -17,8 +17,8 @@ protected:
 	glm::vec4 m_UtilityColor;
 
 	std::vector<KMaterialSubMeshPtr> m_MaterialSubMeshes;
-	std::vector<IKQueryPtr> m_OCQueries;
-	std::vector<IKQueryPtr> m_OCInstanceQueries;
+	IKQueryPtr m_OCQuery;
+	IKQueryPtr m_OCInstanceQuery;
 
 	std::vector<RenderComponentObserverFunc*> m_Callbacks;
 

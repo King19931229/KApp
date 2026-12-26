@@ -769,7 +769,7 @@ bool KGlobalSDFClipmap::EnsureStorageBuffer(
 	}
 
 	IKStorageBufferPtr newBuffer;
-	// Use persistent = false so KVulkanBufferManager ring-buffers per-frame host-visible uploads across in-flight frames.
+	// Use persistent = false so KVulkanBufferManager can recycle host-visible uploads after completion.
 	if (!KRenderGlobal::RenderDevice->CreateStorageBuffer(newBuffer) ||
 		!newBuffer->InitMemory(newCap * elemSize, nullptr) ||
 		!newBuffer->InitDevice(false, true, false))

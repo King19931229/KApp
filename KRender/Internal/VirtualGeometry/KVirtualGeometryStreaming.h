@@ -100,8 +100,16 @@ protected:
 	IKUniformBufferPtr m_StreamingDataBuffer;
 	IKStorageBufferPtr m_PageDataBuffer;
 
-	std::vector<IKStorageBufferPtr> m_StreamingRequestBuffers;
-	std::vector<IKComputePipelinePtr> m_StreamingRequestClearPipelines;
+	struct RequestBatch
+	{
+		IKStorageBufferPtr buffer;
+		uint64_t lastUseFrame = UINT64_MAX;
+		bool discard = false;
+	};
+	std::vector<RequestBatch> m_RequestBatches;
+	std::unordered_set<KVirtualGeometryStreamingRequest> m_CompletedRequests;
+	IKStorageBufferPtr m_StreamingRequestBuffer;
+	IKComputePipelinePtr m_StreamingRequestClearPipeline;
 	IKStorageBufferPtr m_PageUploadBuffer;
 	IKStorageBufferPtr m_ClusterFixupUploadBuffer;
 	IKStorageBufferPtr m_HierarchyFixupUploadBuffer;
@@ -124,7 +132,6 @@ protected:
 	uint32_t m_MaxRootPages;
 	uint32_t m_CurretRootPages;
 	uint32_t m_NumPages;
-	uint32_t m_DiscardRequestCounter;
 
 	std::unordered_map<KVirtualGeometryStreamingPageDesc, KVirtualGeometryActivePage*> m_CommitedPages;
 	std::unordered_map<KVirtualGeometryStreamingPageDesc, KVirtualGeometryActivePage*> m_CommitingPages;
@@ -142,6 +149,7 @@ protected:
 	bool GetPageLevel(const KVirtualGeometryStreamingPageDesc& pageDesc, uint32_t& minLevel, uint32_t& maxLevel);
 
 	void LRUSortPagesByRequests();
+	RequestBatch& AcquireRequestBatch();
 	void UpdateStreamingRequests(KRHICommandList& commandList);
 	void UpdateStreamingPages(KRHICommandList& commandList);
 	void ApplyStreamingUpdate(KRHICommandList& commandList);
@@ -165,7 +173,8 @@ public:
 	bool Reload();
 	bool Update(KRHICommandList& commandList);
 
-	IKStorageBufferPtr GetStreamingRequestPipeline(uint32_t frameIndex);
+	void ReadCompletedStreamingRequests(uint64_t completedFrame);
+	IKStorageBufferPtr GetStreamingRequestBuffer() const { return m_StreamingRequestBuffer; }
 	IKStorageBufferPtr GetPageDataBuffer();
 	IKUniformBufferPtr GetStreamingDataBuffer();
 

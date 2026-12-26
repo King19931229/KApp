@@ -41,7 +41,7 @@ namespace KFrameProfile
 		return enabled;
 	}
 
-	inline void Record(uint32_t frame, const char* domain, const std::string& name, size_t depth, double ms)
+	inline void Record(uint64_t frame, const char* domain, const std::string& name, size_t depth, double ms)
 	{
 		static std::mutex mutex;
 		std::lock_guard<std::mutex> lock(mutex);
@@ -58,10 +58,10 @@ namespace KFrameProfile
 	class Scope
 	{
 		const char* m_Name;
-		uint32_t m_Frame;
+		uint64_t m_Frame;
 		Clock::time_point m_Start;
 	public:
-		Scope(const char* name, uint32_t frame) : m_Name(Enabled() ? name : nullptr), m_Frame(frame)
+		Scope(const char* name, uint64_t frame) : m_Name(Enabled() ? name : nullptr), m_Frame(frame)
 		{
 			if (m_Name) m_Start = Clock::now();
 		}

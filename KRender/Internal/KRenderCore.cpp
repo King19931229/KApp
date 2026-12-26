@@ -200,18 +200,18 @@ bool KRenderCore::InitController()
 		{
 			if (key == INPUT_KEY_ENTER)
 			{
-				FLUSH_INFLIGHT_RENDER_JOB();
+				FLUSH_PENDING_RENDER_JOB();
 				KRenderGlobal::VirtualGeometryManager.Reload();
 			}
 			if (key == INPUT_KEY_SPACE)
 			{
-				FLUSH_INFLIGHT_RENDER_JOB();
+				FLUSH_PENDING_RENDER_JOB();
 				KRenderGlobal::VirtualTextureManager.Reload();
 				// KRenderGlobal::GPUScene.Reload();
 			}
 			if (key == INPUT_KEY_R)
 			{
-				FLUSH_INFLIGHT_RENDER_JOB();
+				FLUSH_PENDING_RENDER_JOB();
 				KRenderGlobal::PipelineManager.Reload();
 				KRenderGlobal::LightManager.Reload();
 				KRenderGlobal::CascadedShadowMap.InvalidateStatic();
@@ -312,7 +312,8 @@ bool KRenderCore::Init(IKRenderDevicePtr& device, IKRenderWindowPtr& window, KRe
 	{
 		if (!m_bInit)
 		{
-			KRenderGlobal::CurrentInFlightFrameIndex = 0;
+			m_PendingFrameFences.clear();
+			m_CompletedRenderFrame = UINT64_MAX;
 			KShaderMap::InitializePermuationMap();
 
 			m_Device = device.get();
@@ -347,6 +348,9 @@ bool KRenderCore::Init(IKRenderDevicePtr& device, IKRenderWindowPtr& window, KRe
 
 			m_DeviceUnInitCallback = [this]()
 			{
+				FLUSH_PENDING_RENDER_JOB();
+				DrainPendingFrameFences();
+
 				KRenderGlobal::Scene.UnInit();
 
 				UnInitController();
@@ -395,6 +399,11 @@ bool KRenderCore::UnInit()
 	{
 		if (m_bInit)
 		{
+			if (KRenderGlobal::RenderDevice)
+			{
+				FLUSH_PENDING_RENDER_JOB();
+				DrainPendingFrameFences();
+			}
 			KRenderGlobal::Renderer.RemoveCallback(m_MainWindow);
 			KRenderGlobal::Scene.UnInit();
 
@@ -481,6 +490,60 @@ void KRenderCore::Update()
 	m_GizmoContoller.SetEnable(enableCameraControl);
 }
 
+void KRenderCore::PollCompletedFrames()
+{
+	uint64_t completedFrame = UINT64_MAX;
+	while (!m_PendingFrameFences.empty())
+	{
+		const auto& pending = m_PendingFrameFences.front();
+		bool ready = true;
+		for (const auto& fence : pending.fences)
+		{
+			const auto status = fence ? fence->GetStatus() : IKFence::Status::Failed;
+			if (status == IKFence::Status::Signaled) continue;
+			if (status == IKFence::Status::Failed)
+			{
+				// Keep the whole submission alive until device idle. Never skip a failed frame.
+				KG_LOGE(LM_RENDER, "Render frame %llu completion fence failed", (unsigned long long)pending.frameNum);
+				m_bTickShouldEnd = true;
+			}
+			ready = false;
+			break;
+		}
+		if (!ready) break;
+
+		for (const auto& fence : pending.fences)
+		{
+			fence->UnInit();
+		}
+		completedFrame = pending.frameNum;
+		m_PendingFrameFences.pop_front();
+	}
+	if (completedFrame != UINT64_MAX)
+	{
+		KRenderGlobal::Renderer.OnGpuFrameCompleted(completedFrame);
+		m_CompletedRenderFrame = completedFrame;
+	}
+	else if (m_CompletedRenderFrame != UINT64_MAX)
+	{
+		// Resize/settings can retire an already finished resource after its notification.
+		KRenderGlobal::Renderer.DestroyReadyRetiredResources(m_CompletedRenderFrame.load());
+	}
+}
+
+void KRenderCore::DrainPendingFrameFences()
+{
+	PollCompletedFrames();
+	for (PendingFrameFence& pending : m_PendingFrameFences)
+	{
+		for (const IKFencePtr& fence : pending.fences)
+		{
+			if (fence) fence->UnInit();
+		}
+	}
+	m_PendingFrameFences.clear();
+}
+
 void KRenderCore::Render()
 {
 	auto& commandList = KRenderGlobal::Renderer.GetRHICommandList();
@@ -496,6 +559,29 @@ void KRenderCore::Render()
 	{
 		return;
 	}
+
+	const auto profileFrame = KRenderGlobal::CurrentFrameNum;
+	{
+		KFrameProfile::Scope profile("FenceAndDeviceRelease", profileFrame);
+		PollCompletedFrames();
+
+		// Bound CPU lead even when acquire never blocks (mailbox or headless).
+		constexpr size_t MAX_PENDING_FRAMES = 3;
+		if (!m_bTickShouldEnd && m_PendingFrameFences.size() >= MAX_PENDING_FRAMES)
+		{
+			for (const auto& fence : m_PendingFrameFences.front().fences)
+			{
+				if (!fence || !fence->Wait())
+				{
+					KG_LOGE(LM_RENDER, "Failed waiting for the oldest GPU submission");
+					m_bTickShouldEnd = true;
+					return;
+				}
+			}
+			PollCompletedFrames();
+		}
+	}
+	if (m_bTickShouldEnd) return;
 
 	IKSwapChain* mainSwapChain = m_MainWindow->GetSwapChain();
 	IKUIOverlay* uiOverlay = m_MainWindow->GetUIOverlay();
@@ -525,7 +611,7 @@ void KRenderCore::Render()
 	if (KRenderGlobal::InEditor && editorWidth && editorHeight &&
 		(editorWidth != m_EditorRenderWidth || editorHeight != m_EditorRenderHeight))
 	{
-		FLUSH_INFLIGHT_RENDER_JOB();
+		FLUSH_PENDING_RENDER_JOB();
 		if (m_EditorTexture) uiOverlay->UnregisterTexture(m_EditorTexture);
 		m_EditorTexture = 0;
 		m_EditorFramebuffer.reset();
@@ -534,18 +620,6 @@ void KRenderCore::Render()
 		m_EditorRenderHeight = editorHeight;
 	}
 
-	const auto profileFrame = KRenderGlobal::CurrentFrameNum;
-	uint32_t completedFrameNum = 0;
-	bool completed;
-	{
-		KFrameProfile::Scope profile("FenceAndDeviceRelease", profileFrame);
-		completed = mainSwapChain->WaitForInFlightFrame(completedFrameNum);
-	}
-	if (completed)
-	{
-		KFrameProfile::Scope profile("RendererRelease", profileFrame);
-		KRenderGlobal::Renderer.ReleaseFrameResources(completedFrameNum);
-	}
 	KFrameProfile::Scope renderProfile("AcquireAndBuild", profileFrame);
 
 	uint32_t chainImageIndex = 0;
@@ -556,6 +630,7 @@ void KRenderCore::Render()
 		if (acquireResult == SCAR_OUT_OF_DATE)
 		{
 			m_bSwapChainResized = m_Device->RecreateSwapChain(mainSwapChain);
+			if (!m_bSwapChainResized && !m_MainWindow->IsMinimized()) m_bTickShouldEnd = true;
 		}
 		else
 		{
@@ -564,8 +639,13 @@ void KRenderCore::Render()
 		return;
 	}
 
-	const IKFencePtr mainFence = mainSwapChain->GetInFlightFence();
-	commandList.SetPresentFence(mainFence);
+	const IKFencePtr mainFence = mainSwapChain->TakeCompletionFence();
+	if (!mainFence)
+	{
+		m_bTickShouldEnd = true;
+		return;
+	}
+	m_PendingFrameFences.push_back({ profileFrame, { mainFence } });
 	KRenderGlobal::Statistics.BeginDrawFrame(KRenderGlobal::CurrentFrameNum);
 	Update();
 
@@ -584,21 +664,12 @@ void KRenderCore::Render()
 					return;
 				}
 				m_bSwapChainResized = needResize;
-				++KRenderGlobal::CurrentFrameNum;
-				// Advance only after this frame's RHI commands have executed.
-				KRenderGlobal::CurrentInFlightFrameIndex = (KRenderGlobal::CurrentInFlightFrameIndex + 1) % KRenderGlobal::NumFramesInFlight;
 			});
 		}
 		else
 		{
-			commandList.SetPresentFence(nullptr);
 			m_bTickShouldEnd = true;
 		}
-	}
-
-	if (!m_SecordaryWindows.empty())
-	{
-		FLUSH_INFLIGHT_RENDER_JOB();
 	}
 
 	for (IKRenderWindow* window : m_SecordaryWindows)
@@ -607,25 +678,35 @@ void KRenderCore::Render()
 		{
 			break;
 		}
-		IKSwapChain* secordarySwapChain = window->GetSwapChain();
+		IKSwapChain* secondarySwapChain = window->GetSwapChain();
 		uint32_t width = 0, height = 0;
-		if (!secordarySwapChain || window->IsMinimized() || !window->GetSize(width, height) || !width || !height)
+		if (!secondarySwapChain || window->IsMinimized() || !window->GetSize(width, height) || !width || !height)
 		{
 			continue;
 		}
-		IKUIOverlay* secondaryUI = window->GetUIOverlay();
-		if (secordarySwapChain->WaitForInFlightFrame(completedFrameNum))
+		// Views share writable buffers within a logical frame. Only the preceding
+		// view must finish before these buffers can be overwritten.
+		commandList.Flush(RHICommandFlush::FlushRHIThread);
+		const auto& previousView = m_PendingFrameFences.back().fences.back();
+		if (m_bTickShouldEnd || !previousView || !previousView->Wait())
 		{
-			KRenderGlobal::Renderer.ReleaseFrameResources(completedFrameNum);
+			m_bTickShouldEnd = true;
+			break;
 		}
-		acquireResult = secordarySwapChain->AcquireNextImage(chainImageIndex);
+
+		IKUIOverlay* secondaryUI = window->GetUIOverlay();
+		acquireResult = secondarySwapChain->AcquireNextImage(chainImageIndex);
 		if (acquireResult != SCAR_SUCCESS)
 		{
 			if (acquireResult == SCAR_OUT_OF_DATE)
 			{
-				if (m_Device->RecreateSwapChain(secordarySwapChain) && secondaryUI)
+				if (!m_Device->RecreateSwapChain(secondarySwapChain))
 				{
-					secondaryUI->Resize(secordarySwapChain->GetWidth(), secordarySwapChain->GetHeight());
+					if (!window->IsMinimized()) m_bTickShouldEnd = true;
+				}
+				else if (secondaryUI)
+				{
+					secondaryUI->Resize(secondarySwapChain->GetWidth(), secondarySwapChain->GetHeight());
 				}
 			}
 			else
@@ -636,9 +717,14 @@ void KRenderCore::Render()
 			continue;
 		}
 
-		const IKFencePtr secondaryFence = secordarySwapChain->GetInFlightFence();
-		commandList.SetPresentFence(secondaryFence);
-		KRenderGlobal::Renderer.SetSwapChain(secordarySwapChain);
+		const IKFencePtr secondaryFence = secondarySwapChain->TakeCompletionFence();
+		if (!secondaryFence)
+		{
+			m_bTickShouldEnd = true;
+			break;
+		}
+		m_PendingFrameFences.back().fences.push_back(secondaryFence);
+		KRenderGlobal::Renderer.SetSwapChain(secondarySwapChain);
 		KRenderGlobal::Renderer.SetUIOverlay(secondaryUI);
 		if (secondaryUI)
 		{
@@ -648,14 +734,13 @@ void KRenderCore::Render()
 		KRenderGlobal::Renderer.Update();
 		if (!KRenderGlobal::Renderer.Execute(chainImageIndex, secondaryFence))
 		{
-			commandList.SetPresentFence(nullptr);
 			KG_LOGE(LM_RENDER, "Failed to render acquired secondary swapchain image");
 			m_bTickShouldEnd = true;
 			break;
 		}
 
 		bool resized = false;
-		commandList.Present(secordarySwapChain, [this, &resized](IKSwapChain*, bool needResize, bool submitted)
+		commandList.Present(secondarySwapChain, [this, &resized](IKSwapChain*, bool needResize, bool submitted)
 		{
 			resized = needResize;
 			if (!submitted)
@@ -663,16 +748,21 @@ void KRenderCore::Render()
 				m_bTickShouldEnd = true;
 			}
 		});
-		FLUSH_INFLIGHT_RENDER_JOB();
+		commandList.Flush(RHICommandFlush::FlushRHIThread);
 		if (resized && secondaryUI)
 		{
-			secondaryUI->Resize(secordarySwapChain->GetWidth(), secordarySwapChain->GetHeight());
+			secondaryUI->Resize(secondarySwapChain->GetWidth(), secondarySwapChain->GetHeight());
 		}
 	}
 	KRenderGlobal::Renderer.SetSwapChain(mainSwapChain);
 	KRenderGlobal::Renderer.SetUIOverlay(uiOverlay);
 	// Publish in submission order, after both the main and secondary windows.
-	commandList.AddLowLevelRenderJob([](IKCommandBufferPtr) { KRenderGlobal::Statistics.EndDrawFrame(); });
+	commandList.AddLowLevelRenderJob([](IKCommandBufferPtr)
+	{
+		KRenderGlobal::Statistics.EndDrawFrame();
+		// The acquired frame number is consumed even if a later window failed.
+		++KRenderGlobal::CurrentFrameNum;
+	});
 	commandList.Flush(RHICommandFlush::DispatchToRHIThread);
 }
 
@@ -731,9 +821,18 @@ bool KRenderCore::Wait()
 {
 	if (m_bInit)
 	{
+		bool completed = false;
+		ENQUEUE_RENDER_COMMAND(KRenderCore_Wait)([this, &completed]()
+		{
+			KRenderGlobal::Renderer.GetRHICommandList().Flush(RHICommandFlush::FlushRHIThread);
+			if (m_Device && m_Device->Wait())
+			{
+				PollCompletedFrames();
+				completed = m_PendingFrameFences.empty();
+			}
+		});
 		FLUSH_RENDER_COMMAND();
-		FLUSH_INFLIGHT_RENDER_JOB();
-		return true;
+		return completed;
 	}
 	return false;
 }
@@ -800,7 +899,7 @@ bool KRenderCore::UnRegisterSecordaryWindow(IKRenderWindowPtr& window)
 			auto it = std::find(m_SecordaryWindows.begin(), m_SecordaryWindows.end(), window.get());
 			if (it != m_SecordaryWindows.end())
 			{
-				FLUSH_INFLIGHT_RENDER_JOB();
+				FLUSH_PENDING_RENDER_JOB();
 				KRenderGlobal::Renderer.RemoveCallback(window.get());
 				m_SecordaryWindows.erase(it);
 				window->DestroyUISwapChain();

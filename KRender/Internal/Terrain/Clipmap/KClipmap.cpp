@@ -1139,7 +1139,7 @@ void KClipmap::Update(const KCamera* camera)
 		m_ClipLevels[level]->UpdateHeightData();
 	}, (uint32_t)m_LevelCount);
 
-	FLUSH_INFLIGHT_RENDER_JOB();
+	FLUSH_PENDING_RENDER_JOB();
 	for (int32_t level = 0; level < m_LevelCount; ++level)
 	{
 		m_ClipLevels[level]->UpdateTexture();
