@@ -16,7 +16,7 @@ namespace
 	static_assert(REFLECTION_SAMPLE_SIZE == 16, "Reflection packed stride mismatch");
 	constexpr uint32_t RT_INTERSECTION_SIZE = sizeof(PackedRTIntersection);
 	static_assert(RT_INTERSECTION_SIZE == 24, "Reflection packed stride mismatch");
-	constexpr uint32_t RT_BATCH_CAPACITY = 262144;
+	constexpr uint32_t RT_BATCH_CAPACITY = 1048576;
 
 	constexpr uint32_t REFLECTION_RAYGEN_FLAG_USE_VNDF = (1u << 0u);
 	constexpr uint32_t REFLECTION_RAYGEN_FLAG_ENABLE_JITTER = (1u << 1u);
@@ -129,8 +129,8 @@ KScreenSpaceReflection::KScreenSpaceReflection()
 	, m_FullHeight(0)
 	, m_Width(0)
 	, m_Height(0)
-	, m_RayReuseCount(1)
-	, m_AtrousLevel(0)
+	, m_RayReuseCount(5)
+	, m_AtrousLevel(3)
 	, m_Mode(REFLECTION_MODE_HYBRID)
 	, m_DebugView(REFLECTION_DEBUG_NONE)
 	, m_RTShadeQuality(RT_SHADE_QUALITY_1BOUNCE_GI)
@@ -321,19 +321,18 @@ bool KScreenSpaceReflection::InitializeComputePipelines(bool runSSR)
 	if (!initBlitPipe(m_BlitToComposePipeline, m_ComposeTarget, "Reflection_BlitCompose")) return false;
 	if (m_WriteVariance && !initBlitPipe(m_BlitToBlur0Pipeline, GetBlurTarget(0), "Reflection_BlitBlur0")) return false;
 
-	// 7. 5x5 Gaussian SVGF A-trous Denoiser & Final Compose (reusing ssr_atrous.frag + kernal.h)
+	// 7. 3x3 Contact-Hardened SVGF A-Trous Denoiser & Final Compose (reads 1:1 half-res HistoryNormalDepth & Variance.ra)
 	auto initAtrousPipe = [&](IKComputePipelinePtr& pipe, IKRenderTargetPtr inputTarget, IKRenderTargetPtr outputTarget, const std::string& name)
 	{
 		if (pipe) return true;
 		KRenderGlobal::RenderDevice->CreateComputePipeline(pipe);
 		pipe->BindUniformBuffer(0, cameraBuffer);
-		pipe->BindSampler(1, KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0)->GetFrameBuffer(), gbSampler, true);
+		pipe->BindStorageImage(1, m_HistoryNormalDepthTarget->GetFrameBuffer(), PF_UNKNOWN, COMPUTE_RESOURCE_IN, 0, true);
 		pipe->BindStorageImage(2, inputTarget->GetFrameBuffer(), PF_UNKNOWN, COMPUTE_RESOURCE_IN, 0, true);
 		pipe->BindStorageImage(3, m_VarianceTarget->GetFrameBuffer(), PF_UNKNOWN, COMPUTE_RESOURCE_IN, 0, true);
 		pipe->BindStorageImage(4, m_ResolvedHitInfoTarget->GetFrameBuffer(), PF_UNKNOWN, COMPUTE_RESOURCE_IN, 0, true);
 		pipe->BindStorageImage(5, outputTarget->GetFrameBuffer(), PF_UNKNOWN, COMPUTE_RESOURCE_OUT, 0, true);
 		pipe->BindDynamicUniformBuffer(6);
-		pipe->BindSampler(7, KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET3)->GetFrameBuffer(), gbSampler, true);
 		if (!pipe->Init("reflection/reflection_atrous.comp", hitInfoEnv, asyncCompile)) return false;
 		pipe->SetDebugName(name.c_str());
 		return true;
@@ -1115,15 +1114,17 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 	uint32_t raygenFlags = 0u;
 	if (m_UseVNDF) raygenFlags |= REFLECTION_RAYGEN_FLAG_USE_VNDF;
 	if (m_EnableJitter) raygenFlags |= REFLECTION_RAYGEN_FLAG_ENABLE_JITTER;
+	const float fadeStartRoughness = m_ForceMirror ? 1.0f : 0.56f;
+	const float maxTraceRoughness = m_ForceMirror ? 1.01f : 0.72f;
 	const KReflectionFrameParams frame{
 		glm::uvec4(m_Width, m_Height, static_cast<uint32_t>(KRenderGlobal::CurrentFrameNum), raygenFlags),
-		glm::vec4(0.0f, 1.0f, std::max(camera->GetFar(), 100.0f), 0.03f),
+		glm::vec4(fadeStartRoughness, maxTraceRoughness, std::max(camera->GetFar(), 100.0f), 0.03f),
 		glm::vec4(1e-4f, std::max(camera->GetFar(), 100.0f), m_CollectDiagnostics ? 1.0f : 0.0f, 0.0f)
 	};
 
 	commandList.BeginDebugMarker("HybridReflection", glm::vec4(0.2f, 0.8f, 1.0f, 1.0f));
 
-	commandList.PipelineMemoryBarrier(PIPELINE_STAGE_ALL_COMMANDS, PIPELINE_STAGE_COMPUTE_SHADER);
+	commandList.PipelineMemoryBarrier(PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_COMPUTE_SHADER);
 
 	// =========================================================================
 	// 1. Ray Generation
@@ -1155,7 +1156,7 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 
 		const uint32_t maxHiZMip = (KRenderGlobal::HiZBuffer.GetNumMips() > 0) ? (KRenderGlobal::HiZBuffer.GetNumMips() - 1u) : 0u;
 		const float mostDetailMip = 0.0f;
-		const float maxSteps = 48.0f;
+		const float maxSteps = runRT ? 28.0f : 48.0f;
 
 		params.sizeMipFlags = glm::uvec4(m_Width, m_Height, maxHiZMip, ssrFlags);
 		params.traceParams = glm::vec4(m_DepthThickness, 0.0f, maxSteps, mostDetailMip);

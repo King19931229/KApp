@@ -492,6 +492,7 @@ namespace
 	{
 		AP_NONE = 0,
 		AP_GI_ALCHEMY_LAB,
+		AP_REFLECTION_ALCHEMY_LAB,
 		AP_GTA3_CITY_LIGHTS,
 		AP_GTA3_CHAOS_ALCHEMY,
 		AP_EMISSIVE_ROOM,
@@ -517,6 +518,7 @@ namespace
 	const AlchemyPresetInfo AlchemyPresets[AlchemyPresetCount] =
 	{
 		{ AP_GI_ALCHEMY_LAB,           "",                                     "GI Alchemy / Master Regression Lab (6-Bay Torture Arena)" },
+		{ AP_REFLECTION_ALCHEMY_LAB,   "",                                     "Reflection Alchemy / RTR & Hybrid Lab (5-Bay Torture Arena)" },
 		{ AP_GTA3_CITY_LIGHTS,         "GTA3/LibertyCity.glb",                 "GTA3 / Liberty City — Living City Lights & Neon (Full Map)" },
 		{ AP_GTA3_CHAOS_ALCHEMY,       "GTA3/LibertyCity.glb",                 "GTA3 / Chaos Alchemy Stress Lab (24 Wild Lights + 12 Emissives + 8 Movers)" },
 		{ AP_EMISSIVE_ROOM,            "LightingAlchemy/EmissiveRoom.gltf",    "Lighting Alchemy / Emissive Room (Zero-Light HDR GI)" },
@@ -625,6 +627,15 @@ namespace
 			camera->SetPerspective(glm::radians(50.0f), camera->GetAspect(), 0.25f, 1200.0f);
 			camera->SetViewMatrix(glm::lookAt(eye, target, glm::vec3(0.0f, 1.0f, 0.0f)));
 			renderCore.GetCameraController()->SetSpeed(0.35f);
+			return;
+		}
+		else if (preset == AP_REFLECTION_ALCHEMY_LAB)
+		{
+			eye = glm::vec3(0.0f, 16.5f, 34.0f);
+			target = glm::vec3(0.0f, 3.0f, -14.0f);
+			camera->SetPerspective(glm::radians(50.0f), camera->GetAspect(), 0.5f, 3000.0f);
+			camera->SetViewMatrix(glm::lookAt(eye, target, glm::vec3(0.0f, 1.0f, 0.0f)));
+			renderCore.GetCameraController()->SetSpeed(0.6f);
 			return;
 		}
 		else if (preset == AP_GTA3_CITY_LIGHTS || preset == AP_GTA3_CHAOS_ALCHEMY)
@@ -2304,11 +2315,213 @@ namespace
 		return true;
 	}
 
+	// =========================================================================
+	// Reflection Alchemy Lab (5-Bay RTR & Hybrid Denoise Torture Arena)
+	// =========================================================================
+	constexpr int ReflectionAlchemyLandmarkCount = 5;
+	const GIAlchemyLandmark ReflectionAlchemyLandmarks[ReflectionAlchemyLandmarkCount] =
+	{
+		{ "1. Neon Floor + Mover", {   0.0f, 16.5f, 34.0f }, {   0.0f,  3.0f, -14.0f } },
+		{ "2. Roughness Ramp",     { 240.0f, 16.0f, 38.0f }, { 240.0f,  5.0f, -15.0f } },
+		{ "3. Contact Hardening",  { 480.0f, 12.0f, 26.0f }, { 480.0f,  6.0f, -10.0f } },
+		{ "4. Moving Anti-Ghost",  { 720.0f, 14.0f, 26.0f }, { 720.0f,  4.0f, -14.0f } },
+		{ "5. Off-Screen RTR",     { 960.0f, 13.0f, 16.0f }, { 960.0f, 12.0f, -18.0f } },
+	};
+
+	struct ReflectionAlchemyController
+	{
+		IKEngine* engine = nullptr;
+		float simTime = 0.0f;
+		float dollyTime = 0.0f;
+		int activeBay = 0;
+		std::atomic<bool> animate{ true };
+		std::atomic<bool> sweepBlackout{ false };
+		std::atomic<bool> autoDolly{ false };
+		std::atomic<float> dollySpeed{ 2.5f };
+		std::atomic<int> pendingTeleport{ -1 };
+		IKEntityPtr bgMover;
+		IKEntityPtr sweepNeon;
+		IKEntityPtr sweepLight;
+
+		void Tick(float dt)
+		{
+			if (!engine) return;
+			const int tp = pendingTeleport.exchange(-1);
+			if (tp >= 0 && tp < ReflectionAlchemyLandmarkCount)
+			{
+				activeBay = tp;
+				dollyTime = 0.0f;
+				if (KCamera* cam = engine->GetRenderCore()->GetCamera())
+				{
+					cam->SetViewMatrix(glm::lookAt(
+						ReflectionAlchemyLandmarks[tp].eye,
+						ReflectionAlchemyLandmarks[tp].target,
+						glm::vec3(0.0f, 1.0f, 0.0f)));
+				}
+			}
+			if (autoDolly.load())
+			{
+				dollyTime += std::min(dt, 0.05f) * std::max(0.2f, dollySpeed.load());
+				if (KCamera* cam = engine->GetRenderCore()->GetCamera())
+				{
+					const int bayIdx = std::max(0, std::min(ReflectionAlchemyLandmarkCount - 1, activeBay));
+					const auto& lm = ReflectionAlchemyLandmarks[bayIdx];
+					const glm::vec3 fwd = glm::normalize(glm::vec3(lm.target.x - lm.eye.x, 0.0f, lm.target.z - lm.eye.z));
+					const float offset = std::sin(dollyTime) * 16.0f;
+					cam->SetViewMatrix(glm::lookAt(
+						lm.eye + fwd * offset,
+						lm.target,
+						glm::vec3(0.0f, 1.0f, 0.0f)));
+				}
+			}
+			if (animate.load())
+			{
+				simTime += std::min(dt, 0.05f);
+			}
+			if (bgMover)
+			{
+				IKTransformComponent* tf = nullptr;
+				if (bgMover->GetComponent(CT_TRANSFORM, &tf) && tf)
+				{
+					tf->SetFinal(glm::translate(glm::mat4(1.0f),
+						{ std::sin(simTime * 2.2f) * 18.0f, 6.0f + std::cos(simTime * 2.8f) * 3.0f, -70.0f }));
+				}
+			}
+			const bool blk = sweepBlackout.load();
+			const float sx = 720.0f + std::sin(simTime * 2.6f) * 18.0f;
+			if (sweepNeon)
+			{
+				IKTransformComponent* tf = nullptr;
+				if (sweepNeon->GetComponent(CT_TRANSFORM, &tf) && tf)
+				{
+					tf->SetFinal(glm::translate(glm::mat4(1.0f), { sx, blk ? -200.0f : 10.0f, -20.0f }));
+				}
+			}
+			if (sweepLight)
+			{
+				IKTransformComponent* tf = nullptr;
+				IKLightComponent* lc = nullptr;
+				if (sweepLight->GetComponent(CT_TRANSFORM, &tf) && tf)
+				{
+					tf->SetPosition({ sx, 12.0f, -15.0f });
+				}
+				if (sweepLight->GetComponent(CT_LIGHT, &lc) && lc)
+				{
+					lc->SetEnabled(!blk);
+					lc->SetIntensity(blk ? 0.0f : 180.0f);
+				}
+			}
+		}
+	};
+
+	std::mutex g_ReflectionAlchemyMutex;
+	std::weak_ptr<ReflectionAlchemyController> g_ActiveReflectionAlchemy;
+
+	bool LoadReflectionAlchemyLabPreset(IKEngine& engine)
+	{
+		KRenderApplication::SetSceneLightingPreset(false);
+		IKScene& scene = *engine.GetScene();
+		auto ctrl = std::make_shared<ReflectionAlchemyController>();
+		ctrl->engine = &engine;
+
+		auto spawnPt = [&](const std::string& name, const glm::vec3& pos, const glm::vec3& col, float inten, float range) -> IKEntityPtr
+		{
+			KLightDesc d;
+			d.type = LT_POINT;
+			d.color = col;
+			d.intensity = inten;
+			d.range = range;
+			return SpawnGTA3Light(scene, name, d, pos, pos + glm::vec3(0.0f, -1.0f, 0.0f));
+		};
+
+		// Bay 1 (x = 0): Glossy Neon Floor + Active Background Mover
+		SpawnGTA3Box(scene, "R1_FloorDiel",   { -18.0f,  0.0f,   0.0f }, { 18.0f, 1.0f, 40.0f }, { 0.30f, 0.30f, 0.32f }, { 0,0,0 }, 0.0f, 0.14f, true, 0.0f);
+		SpawnGTA3Box(scene, "R1_FloorMetal",  {  18.0f,  0.0f,   0.0f }, { 18.0f, 1.0f, 40.0f }, { 0.72f, 0.72f, 0.76f }, { 0,0,0 }, 0.0f, 0.14f, true, 0.90f);
+		SpawnGTA3Box(scene, "R1_BackWall",    {   0.0f, 18.0f, -34.0f }, { 38.0f, 18.0f, 1.0f }, { 0.42f, 0.42f, 0.44f }, { 0,0,0 }, 0.0f, 0.85f, true, 0.0f);
+		SpawnGTA3Box(scene, "R1_LeftWall",    { -37.0f, 18.0f,   0.0f }, {  1.0f, 18.0f, 40.0f }, { 0.38f, 0.38f, 0.40f }, { 0,0,0 }, 0.0f, 0.85f, true, 0.0f);
+		SpawnGTA3Box(scene, "R1_RightWall",   {  37.0f, 18.0f,   0.0f }, {  1.0f, 18.0f, 40.0f }, { 0.38f, 0.38f, 0.40f }, { 0,0,0 }, 0.0f, 0.85f, true, 0.0f);
+		SpawnGTA3Box(scene, "R1_NeonCyan",    { -16.0f, 14.0f, -32.0f }, {  1.2f, 10.0f, 0.8f }, { 0.10f, 0.95f, 1.00f }, {  1.8f, 19.0f, 22.0f }, 0.0f, 0.2f, true, 0.0f);
+		SpawnGTA3Box(scene, "R1_NeonMagenta", {   0.0f, 14.0f, -32.0f }, {  9.5f,  1.2f, 0.8f }, { 1.00f, 0.12f, 0.75f }, { 22.0f,  2.2f, 16.0f }, 0.0f, 0.2f, true, 0.0f);
+		SpawnGTA3Box(scene, "R1_NeonAmber",   {  16.0f, 14.0f, -32.0f }, {  1.2f, 10.0f, 0.8f }, { 1.00f, 0.72f, 0.18f }, { 22.0f, 15.0f,  3.5f }, 0.0f, 0.2f, true, 0.0f);
+		spawnPt("R1_Fill", { 0.0f, 26.0f, -10.0f }, { 0.95f, 0.96f, 1.0f }, 140.0f, 80.0f);
+		ctrl->bgMover = SpawnGTA3Box(scene, "R1_BgMover", { 0.0f, 6.0f, -70.0f }, { 3.0f, 3.0f, 3.0f }, { 0.85f, 0.35f, 0.20f }, { 0,0,0 }, 0.0f, 0.4f, false, 0.0f);
+
+		// Bay 2 (x = 240): 6-Band Roughness Ramp (0.04 -> 0.70, Dielectric + Metal)
+		const float roughs[6] = { 0.04f, 0.10f, 0.20f, 0.35f, 0.50f, 0.70f };
+		for (int i = 0; i < 6; ++i)
+		{
+			const float px = 210.0f + i * 12.0f;
+			SpawnGTA3Box(scene, "R2_Diel_" + std::to_string(i),  { px, 0.0f,  10.0f }, { 6.0f, 1.0f, 14.0f }, { 0.28f, 0.28f, 0.30f }, { 0,0,0 }, 0.0f, roughs[i], true, 0.0f);
+			SpawnGTA3Box(scene, "R2_Metal_" + std::to_string(i), { px, 0.0f, -16.0f }, { 6.0f, 1.0f, 12.0f }, { 0.76f, 0.76f, 0.80f }, { 0,0,0 }, 0.0f, roughs[i], true, 0.95f);
+		}
+		SpawnGTA3Box(scene, "R2_BackWall", { 240.0f, 20.0f, -32.0f }, { 42.0f, 20.0f, 1.0f }, { 0.22f, 0.24f, 0.28f }, { 0,0,0 }, 0.0f, 0.85f, true, 0.0f);
+		SpawnGTA3Box(scene, "R2_StripTop", { 240.0f, 22.0f, -30.5f }, { 36.0f,  1.4f, 0.8f }, { 0.15f, 0.92f, 1.00f }, {  3.0f, 18.0f, 22.0f }, 0.0f, 0.2f, true, 0.0f);
+		SpawnGTA3Box(scene, "R2_StripMid", { 240.0f, 13.0f, -30.5f }, { 36.0f,  1.4f, 0.8f }, { 1.00f, 0.18f, 0.68f }, { 20.0f,  3.0f, 14.0f }, 0.0f, 0.2f, true, 0.0f);
+		SpawnGTA3Box(scene, "R2_StripBot", { 240.0f,  5.0f, -30.5f }, { 36.0f,  1.0f, 0.8f }, { 1.00f, 0.78f, 0.18f }, { 18.0f, 14.0f,  3.0f }, 0.0f, 0.2f, true, 0.0f);
+		spawnPt("R2_Fill", { 240.0f, 28.0f, 0.0f }, { 1.0f, 0.98f, 0.95f }, 120.0f, 90.0f);
+
+		// Bay 3 (x = 480): Contact Hardening & Silhouette Sharpness
+		SpawnGTA3Box(scene, "R3_Floor",    { 480.0f,  0.0f,   0.0f }, { 36.0f,  1.0f, 36.0f }, { 0.35f, 0.36f, 0.38f }, { 0,0,0 }, 0.0f, 0.18f, true, 0.80f);
+		SpawnGTA3Box(scene, "R3_BackWall", { 480.0f, 18.0f, -34.0f }, { 36.0f, 18.0f,  1.0f }, { 0.25f, 0.26f, 0.28f }, { 0,0,0 }, 0.0f, 0.85f, true, 0.0f);
+		SpawnGTA3Box(scene, "R3_PillarL",  { 466.0f, 13.0f, -10.0f }, {  2.2f, 12.0f,  2.2f }, { 0.95f, 0.18f, 0.15f }, { 10.0f,  1.5f, 1.2f }, 0.0f, 0.25f, true, 0.0f);
+		SpawnGTA3Box(scene, "R3_PillarC",  { 480.0f, 13.0f, -10.0f }, {  2.2f, 12.0f,  2.2f }, { 0.15f, 0.95f, 0.30f }, {  1.5f, 11.0f, 2.5f }, 0.0f, 0.25f, true, 0.0f);
+		SpawnGTA3Box(scene, "R3_PillarR",  { 494.0f, 13.0f, -10.0f }, {  2.2f, 12.0f,  2.2f }, { 1.00f, 0.72f, 0.12f }, { 12.0f,  8.5f, 1.2f }, 0.0f, 0.25f, true, 0.0f);
+		SpawnGTA3Box(scene, "R3_ForeBlk",  { 474.0f,  4.5f,   8.0f }, {  3.5f,  3.5f,  1.5f }, { 0.14f, 0.15f, 0.18f }, { 0,0,0 }, 0.0f, 0.75f, true, 0.0f);
+		spawnPt("R3_Fill", { 480.0f, 24.0f, 6.0f }, { 1.0f, 0.98f, 0.95f }, 160.0f, 80.0f);
+
+		// Bay 4 (x = 720): Fast Sweeping Neon & Instant Blackout Anti-Ghosting
+		SpawnGTA3Box(scene, "R4_Floor",     { 720.0f,  0.0f,   0.0f }, { 36.0f,  1.0f, 36.0f }, { 0.55f, 0.55f, 0.58f }, { 0,0,0 }, 0.0f, 0.14f, true, 0.85f);
+		SpawnGTA3Box(scene, "R4_BackWall",  { 720.0f, 18.0f, -34.0f }, { 36.0f, 18.0f,  1.0f }, { 0.12f, 0.12f, 0.14f }, { 0,0,0 }, 0.0f, 0.85f, true, 0.0f);
+		SpawnGTA3Box(scene, "R4_Ceiling",   { 720.0f, 32.0f,   0.0f }, { 36.0f,  1.0f, 36.0f }, { 0.12f, 0.12f, 0.14f }, { 0,0,0 }, 0.0f, 0.85f, true, 0.0f);
+		SpawnGTA3Box(scene, "R4_LeftWall",  { 685.0f, 16.0f,   0.0f }, {  1.0f, 16.0f, 36.0f }, { 0.12f, 0.12f, 0.14f }, { 0,0,0 }, 0.0f, 0.85f, true, 0.0f);
+		SpawnGTA3Box(scene, "R4_RightWall", { 755.0f, 16.0f,   0.0f }, {  1.0f, 16.0f, 36.0f }, { 0.12f, 0.12f, 0.14f }, { 0,0,0 }, 0.0f, 0.85f, true, 0.0f);
+		ctrl->sweepNeon  = SpawnGTA3Box(scene, "R4_SweepNeon", { 720.0f, 10.0f, -20.0f }, { 2.5f, 7.5f, 1.2f }, { 1.0f, 0.15f, 0.75f }, { 24.0f, 2.5f, 18.0f }, 0.0f, 0.2f, false, 0.0f);
+		ctrl->sweepLight = spawnPt("R4_SweepLight", { 720.0f, 12.0f, -15.0f }, { 1.0f, 0.25f, 0.80f }, 180.0f, 65.0f);
+
+		// Bay 5 (x = 960): Off-Screen Behind-Camera RTR Corridor
+		SpawnGTA3Box(scene, "R5_FrontReflector", { 960.0f, 14.0f, -18.0f }, { 32.0f, 14.0f,  1.0f }, { 0.80f, 0.82f, 0.85f }, { 0,0,0 }, 0.0f, 0.12f, true, 0.92f);
+		SpawnGTA3Box(scene, "R5_Floor",          { 960.0f,  0.0f,   4.0f }, { 34.0f,  1.0f, 34.0f }, { 0.35f, 0.36f, 0.38f }, { 0,0,0 }, 0.0f, 0.22f, true, 0.60f);
+		SpawnGTA3Box(scene, "R5_BehindWall",     { 960.0f, 14.0f,  44.0f }, { 34.0f, 14.0f,  1.0f }, { 0.25f, 0.25f, 0.28f }, { 0,0,0 }, 0.0f, 0.85f, true, 0.0f);
+		SpawnGTA3Box(scene, "R5_BehindCyan",     { 946.0f, 14.0f,  42.0f }, {  3.5f,  9.0f,  1.0f }, { 0.10f, 0.95f, 1.00f }, {  2.0f, 18.0f, 22.0f }, 0.0f, 0.2f, true, 0.0f);
+		SpawnGTA3Box(scene, "R5_BehindGold",     { 960.0f, 14.0f,  42.0f }, {  3.5f,  9.0f,  1.0f }, { 1.00f, 0.78f, 0.12f }, { 22.0f, 16.0f,  2.5f }, 0.0f, 0.2f, true, 0.0f);
+		SpawnGTA3Box(scene, "R5_BehindRed",      { 974.0f, 14.0f,  42.0f }, {  3.5f,  9.0f,  1.0f }, { 1.00f, 0.12f, 0.22f }, { 22.0f,  2.0f,  3.5f }, 0.0f, 0.2f, true, 0.0f);
+		spawnPt("R5_Fill", { 960.0f, 20.0f, 12.0f }, { 0.95f, 0.96f, 1.0f }, 120.0f, 80.0f);
+
+		IKEntityPtr tickEntity = KECS::EntityManager->CreateEntity();
+		IKUserComponent* userComp = nullptr;
+		if (tickEntity && tickEntity->RegisterComponent(CT_USER, &userComp))
+		{
+			tickEntity->SetName("ReflectionAlchemyLab_Controller");
+			userComp->SetTick([ctrl](float dt) { ctrl->Tick(dt); });
+			scene.Add(tickEntity);
+		}
+		else
+		{
+			ReleaseSceneEntity(tickEntity);
+		}
+		{
+			std::lock_guard<std::mutex> lock(g_ReflectionAlchemyMutex);
+			g_ActiveReflectionAlchemy = ctrl;
+		}
+
+		KAABBBox bound;
+		GetSceneBound(scene, bound);
+		FrameAlchemyPreset(*engine.GetRenderCore(), AP_REFLECTION_ALCHEMY_LAB, bound, 1.0f);
+		engine.Wait();
+		KRenderApplication::SetAtmosphereTimeOfDay(22.0f, 185.0f, true);
+		KRenderApplication::RefreshSceneGIAndLights();
+		return true;
+	}
+
 	bool LoadAlchemyPresetScene(IKEngine& engine, const ExampleSceneAsset& asset)
 	{
 		if (asset.alchemyPreset == AP_GI_ALCHEMY_LAB)
 		{
 			return LoadGIAlchemyLabPreset(engine);
+		}
+		if (asset.alchemyPreset == AP_REFLECTION_ALCHEMY_LAB)
+		{
+			return LoadReflectionAlchemyLabPreset(engine);
 		}
 		if (asset.alchemyPreset == AP_GTA3_CITY_LIGHTS || asset.alchemyPreset == AP_GTA3_CHAOS_ALCHEMY)
 		{
@@ -2457,6 +2670,10 @@ namespace
 				{
 					std::lock_guard<std::mutex> lock(g_GIAlchemyLabMutex);
 					g_ActiveGIAlchemyLab.reset();
+				}
+				{
+					std::lock_guard<std::mutex> lock(g_ReflectionAlchemyMutex);
+					g_ActiveReflectionAlchemy.reset();
 				}
 				UnloadScene(*m_Engine.GetScene());
 				m_Engine.GetRenderCore()->CollectUnusedResources();
@@ -2665,6 +2882,43 @@ namespace
 								if (ImGui::SmallButton(GIAlchemyLandmarks[li].name))
 								{
 									labCtrl->pendingTeleport.store(li);
+								}
+							}
+						}
+					}
+					{
+						std::shared_ptr<ReflectionAlchemyController> reflCtrl;
+						{
+							std::lock_guard<std::mutex> lock(g_ReflectionAlchemyMutex);
+							reflCtrl = g_ActiveReflectionAlchemy.lock();
+						}
+						if (reflCtrl)
+						{
+							ImGui::Separator();
+							ImGui::TextColored(ImVec4(0.30f, 0.85f, 1.0f, 1.0f), "Reflection Alchemy Lab (5 Bays)");
+							bool anim = reflCtrl->animate.load();
+							if (ImGui::Checkbox("Animate Mover & Sweep Neon", &anim))
+								reflCtrl->animate.store(anim);
+							bool blk = reflCtrl->sweepBlackout.load();
+							if (ImGui::Checkbox("Bay 4 Instant Blackout", &blk))
+								reflCtrl->sweepBlackout.store(blk);
+							bool dolly = reflCtrl->autoDolly.load();
+							if (ImGui::Checkbox("Fast Dolly In/Out (Camera)", &dolly))
+								reflCtrl->autoDolly.store(dolly);
+							if (dolly)
+							{
+								float dSpd = reflCtrl->dollySpeed.load();
+								ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Dolly Speed").x - 10.0f);
+								if (ImGui::SliderFloat("Dolly Speed", &dSpd, 0.5f, 6.0f, "%.1fx"))
+									reflCtrl->dollySpeed.store(dSpd);
+							}
+							ImGui::TextDisabled("Teleport Reflection Bay:");
+							for (int li = 0; li < ReflectionAlchemyLandmarkCount; ++li)
+							{
+								if ((li % 2) == 1) ImGui::SameLine();
+								if (ImGui::SmallButton(ReflectionAlchemyLandmarks[li].name))
+								{
+									reflCtrl->pendingTeleport.store(li);
 								}
 							}
 						}

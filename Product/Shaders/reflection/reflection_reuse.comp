@@ -138,11 +138,19 @@ void main()
 	}
 
 	float minRoughness = max(reuseParams.frame.roughnessParams.w, 0.03);
+	float fadeStartRoughness = reuseParams.frame.roughnessParams.x;
+	float maxRoughness = reuseParams.frame.roughnessParams.y;
 	float roughness = ReflectionRoughness(DecodeRoughness(texelFetch(GBuffer3, gbPixel, 0)), minRoughness);
+	uint debugView = reuseParams.frameReuseFlags.w;
+	if (debugView == REFLECTION_DEBUG_NONE && roughness >= maxRoughness)
+	{
+		imageStore(OutResolvedColor, fullCoord, vec4(0.0));
+		imageStore(OutResolvedHitInfo, fullCoord, EncodeResolvedHitT(0.0));
+		return;
+	}
 
 	ivec2 baseRayCoord = clamp(ivec2(fullUV * vec2(rayW, rayH)), ivec2(0), ivec2(int(rayW) - 1, int(rayH) - 1));
 	uint baseRayIndex = uint(baseRayCoord.y) * rayW + uint(baseRayCoord.x);
-	uint debugView = reuseParams.frameReuseFlags.w;
 
 	if (debugView != REFLECTION_DEBUG_NONE)
 	{
@@ -178,15 +186,19 @@ void main()
 	{
 		reuseCount = 1u;
 	}
+	else if (roughness > 0.24)
+	{
+		reuseCount = min(reuseCount, 4u);
+	}
 	float maxSampleWeight = max(reuseParams.roughnessParams.w, 1.0);
 
-	// Low-discrepancy rotation angle per pixel/frame (matches ssr_reuse.frag rotated pattern).
-	uint pixelHash = uint(fullCoord.y) * fullW + uint(fullCoord.x);
-	uint patternIdx = (frameNum + pixelHash) % 3u;
-	float ign = fract(52.9829189 * fract(dot(vec2(fullCoord) + vec2(float(frameNum & 63u) * 5.588238), vec2(0.06711056, 0.00583715))));
-	float angle = 2.0 * PI * ign;
+	// Stratified blue-noise rotation angle per pixel/frame (no diagonal phase correlation).
+	uint patternIdx = (frameNum + uint(fullCoord.x * 3 + fullCoord.y * 5)) % 3u;
+	vec2 reuseRnd = SpatiotemporalLowDiscrepancy(fullCoord, frameNum + 13u);
+	float angle = 2.0 * PI * reuseRnd.x;
 	float cs = cos(angle);
 	float sn = sin(angle);
+	float radiusScale = mix(0.95, 1.45, smoothstep(0.05, 0.35, roughness));
 
 	vec3 sumLi = vec3(0.0);
 	float sumWeight = 0.0;
@@ -211,8 +223,10 @@ void main()
 		if (i > 0u)
 		{
 			vec2 rotOff = vec2(cs * float(rawOffset.x) - sn * float(rawOffset.y),
-			                   sn * float(rawOffset.x) + cs * float(rawOffset.y));
-			sampleRayCoord = baseRayCoord + ivec2(round(rotOff));
+			                   sn * float(rawOffset.x) + cs * float(rawOffset.y)) * radiusScale;
+			ivec2 iOff = ivec2(round(rotOff));
+			if (iOff == ivec2(0)) iOff = rawOffset;
+			sampleRayCoord = baseRayCoord + iOff;
 		}
 
 		if (sampleRayCoord.x < 0 || sampleRayCoord.y < 0 ||
@@ -229,16 +243,18 @@ void main()
 			continue;
 		}
 
-		ReflectionRay r = DecodeSourceReflectionRay(Rays[sampleRayIndex], sampleRayIndex, reuseParams.frame);
+		ReflectionRay r = DecodeReflectionRay(Rays[sampleRayIndex], reuseParams.frame.rayRange.xy);
 		if ((r.flags & REFLECTION_RAY_FLAG_VALID) == 0u || r.pdf <= 1e-5 || isnan(r.pdf) || isinf(r.pdf))
 		{
 			continue;
 		}
 
 		float similarity = 1.0;
+		vec3 srcWorldPos = curWorldPos;
 		if (i > 0u)
 		{
-			ivec2 srcGbPixel = ReflectionSourcePixel(r.pixelIndex);
+			vec2 srcUV = (vec2(sampleRayCoord) + vec2(0.5)) / vec2(rayW, rayH);
+			ivec2 srcGbPixel = clamp(ivec2(srcUV * vec2(gbSize)), ivec2(0), gbSize - ivec2(1));
 			vec4 srcG0 = texelFetch(GBuffer0, srcGbPixel, 0);
 			float srcDepth = DecodeDepth(srcG0);
 			float srcNLenSq = dot(srcG0.xyz, srcG0.xyz);
@@ -252,12 +268,13 @@ void main()
 			float normalSim = pow(clamp(normalSigma * dot(curNormal, srcNormal), 0.0, 1.0), normalSigmaExp);
 			float depthDelta = abs(srcDepth - curDepth) / max(curDepth * 0.05, 1e-3);
 			float depthSim = exp(-depthDelta * depthDelta);
-			float roughSim = exp(-abs(srcRoughness - roughness) * 8.0);
+			float roughSim = exp(-abs(srcRoughness - roughness) * 14.0);
 			similarity = normalSim * depthSim * roughSim;
 			if (similarity <= 1e-4)
 			{
 				continue;
 			}
+			srcWorldPos = DecodePosition(srcG0, (vec2(srcGbPixel) + vec2(0.5)) / vec2(gbSize));
 		}
 
 		PackedReflectionSample packedSample = Samples[sampleRayIndex];
@@ -279,9 +296,19 @@ void main()
 		bool isSurface = (sampleState == REFLECTION_STATE_SURFACE_HIT);
 		if (isSurface)
 		{
-			s.hitPosition = ReconstructReflectionSamplePosition(s, r, sampleRayIndex, reuseParams.frame);
 			if (UnpackReflectionBackend(s.state) == REFLECTION_BACKEND_SSR)
-				s.hitT = ReconstructReflectionSSRHitT(s.hitPosition, r, sampleRayIndex, reuseParams.frame);
+			{
+				ivec2 hzSize = textureSize(HiZMin, 0);
+				ivec2 hitPx = clamp(ivec2(s.hitUV * vec2(hzSize)), ivec2(0), hzSize - ivec2(1));
+				float hitRawD = texelFetch(HiZMin, hitPx, 0).r;
+				vec4 hitW = camera.viewInv * camera.projInv * vec4(s.hitUV * 2.0 - vec2(1.0), hitRawD, 1.0);
+				s.hitPosition = hitW.xyz / hitW.w;
+				s.hitT = length(s.hitPosition - srcWorldPos);
+			}
+			else
+			{
+				s.hitPosition = srcWorldPos + ReflectionTraceDirection(r) * s.hitT;
+			}
 			vec3 toHit = s.hitPosition - curWorldPos;
 			float distSq = dot(toHit, toHit);
 			if (distSq <= 1e-8 || isnan(distSq) || isinf(distSq))
@@ -359,8 +386,13 @@ void main()
 		}
 	}
 
-	float finalCoverage = resolvedConfidence;
-	float representativeHitT = (sumHitTWeight > 1e-6 && sumHitTWeight >= 0.5 * sumWeight)
+	float roughFade = (maxRoughness > fadeStartRoughness + 1e-4)
+		? (1.0 - smoothstep(fadeStartRoughness, maxRoughness, roughness))
+		: 1.0;
+	float finalCoverage = resolvedConfidence * roughFade;
+	// Preserve finite surface hitT whenever any reused ray hits scene geometry so planar virtual reprojection
+	// stays anchored to reflected emitters instead of flipping to infinity across glossy penumbras.
+	float representativeHitT = (sumHitTWeight > 1e-6)
 		? (sumHitT / sumHitTWeight)
 		: 0.0;
 

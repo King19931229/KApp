@@ -17,6 +17,7 @@ KRayTraceScene::KRayTraceScene()
 	, m_DebugEnable(false)
 	, m_AutoUpdateImageSize(false)
 	, m_bNeedRecreateAS(false)
+	, m_bTransformDirty(false)
 	, m_GPUSceneRevision(0)
 	, m_MappingRevision(0)
 	, m_OpacityRevision(0)
@@ -216,7 +217,7 @@ void KRayTraceScene::BuildBottomASListAndMappings(std::vector<IKAccelerationStru
 	const bool gpuSceneActive = KRenderGlobal::GPUScene.IsActiveForScene(m_Scene);
 	for (uint32_t customIndex = 0; customIndex < static_cast<uint32_t>(m_OrderedHandles.size()); ++customIndex)
 	{
-		const BottomASEntry& entry = m_BottomASMap.at(m_OrderedHandles[customIndex]);
+		BottomASEntry& entry = m_BottomASMap.at(m_OrderedHandles[customIndex]);
 		IKAccelerationStructure::BottomASTransformTuple tuple = entry.tuple;
 		tuple.customIndex = customIndex;
 
@@ -226,6 +227,7 @@ void KRayTraceScene::BuildBottomASListAndMappings(std::vector<IKAccelerationStru
 		float alphaCutoff = 0.5f;
 		InspectMaterialOpacity(entry.material, alphaMasked, alphaBlend, baseColorAlpha, alphaCutoff);
 		tuple.opaque = (!alphaMasked && !alphaBlend);
+		entry.tuple.opaque = tuple.opaque;
 		if (tuple.mask == 0x04u)
 		{
 			m_HasTranslucentInstances = true;
@@ -444,6 +446,34 @@ void KRayTraceScene::UpdateAccelerationStructure()
 	UploadOpacityBuffer(nullptr);
 }
 
+void KRayTraceScene::UpdateTransformsOnly()
+{
+	std::vector<IKAccelerationStructure::BottomASTransformTuple> bottomASs;
+	bottomASs.reserve(m_OrderedHandles.size());
+	m_TranslucentWorldBound.SetNull();
+	for (uint32_t customIndex = 0; customIndex < static_cast<uint32_t>(m_OrderedHandles.size()); ++customIndex)
+	{
+		auto it = m_BottomASMap.find(m_OrderedHandles[customIndex]);
+		if (it == m_BottomASMap.end()) continue;
+		const BottomASEntry& entry = it->second;
+		IKAccelerationStructure::BottomASTransformTuple tuple = entry.tuple;
+		tuple.customIndex = customIndex;
+		if (tuple.mask == 0x04u && entry.subMesh && entry.subMesh->GetBound().IsDefault())
+		{
+			KAABBBox worldBound = entry.subMesh->GetBound().Transform(tuple.transform);
+			if (worldBound.IsDefault())
+			{
+				constexpr float kPad = 0.01f;
+				KAABBBox padded;
+				padded.InitFromMinMax(worldBound.GetMin() - glm::vec3(kPad), worldBound.GetMax() + glm::vec3(kPad));
+				m_TranslucentWorldBound = m_TranslucentWorldBound.Merge(padded);
+			}
+		}
+		bottomASs.push_back(std::move(tuple));
+	}
+	ASSERT_RESULT(m_TopDown->UpdateTopDown(bottomASs));
+}
+
 void KRayTraceScene::CreateAccelerationStructure()
 {
 	std::vector<IKAccelerationStructure::BottomASTransformTuple> bottomASs;
@@ -575,7 +605,10 @@ void KRayTraceScene::OnSceneChanged(EntitySceneOp op, IKEntity* entity)
 				{
 					TransformBottomLevelAS(handle, transform);
 				}
-				bottomUpChanged = true;
+				if (m_TopDown)
+				{
+					m_bTransformDirty = true;
+				}
 			}
 		}
 	}
@@ -668,6 +701,7 @@ bool KRayTraceScene::Init(IKRenderScene* scene, const KCamera* camera)
 		}
 
 		m_bNeedRecreateAS = false;
+		m_bTransformDirty = false;
 
 		return true;
 	}
@@ -736,6 +770,8 @@ bool KRayTraceScene::UnInit()
 	m_GPUSceneRevision = 0;
 	m_MappingRevision = 0;
 	m_OpacityRevision = 0;
+	m_bNeedRecreateAS = false;
+	m_bTransformDirty = false;
 
 	return true;
 }
@@ -868,8 +904,16 @@ bool KRayTraceScene::Execute(KRHICommandList& commandList)
 	{
 		FLUSH_PENDING_RENDER_JOB();
 		RecreateAS();
+		m_bTransformDirty = false;
 	}
-	else if (m_TopDown)
+	else if (m_bTransformDirty && m_TopDown && !m_OrderedHandles.empty())
+	{
+		FLUSH_PENDING_RENDER_JOB();
+		UpdateTransformsOnly();
+		m_bTransformDirty = false;
+	}
+
+	if (m_TopDown)
 	{
 		const bool gpuSceneActive = KRenderGlobal::GPUScene.IsActiveForScene(m_Scene);
 		const uint64_t currentGPUSceneRev = gpuSceneActive ? KRenderGlobal::GPUScene.GetSnapshotRevision() : 0;

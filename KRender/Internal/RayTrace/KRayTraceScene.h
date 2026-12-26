@@ -56,6 +56,7 @@ protected:
 	bool m_DebugEnable;
 	bool m_AutoUpdateImageSize;
 	bool m_bNeedRecreateAS;
+	bool m_bTransformDirty;
 
 	IKAccelerationStructurePtr m_TopDown;
 	KHandleRetriever<uint32_t> m_Handles;
@@ -123,6 +124,7 @@ protected:
 	void CreateAccelerationStructure();
 	void DestroyAccelerationStructure();
 	void UpdateAccelerationStructure();
+	void UpdateTransformsOnly();
 
 	void RecreateAS();
 public:

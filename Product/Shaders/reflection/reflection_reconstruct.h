@@ -3,19 +3,35 @@
 
 #include "shading/gbuffer.h"
 
-// Spatiotemporal low-discrepancy R2 sequence with Interleaved Gradient Noise Cranley-Patterson shift.
-// Far cleaner spatial distribution and faster temporal convergence than raw white noise.
+// Spatiotemporal 4x4 Bayer-stratified blue-noise QMC with 256-frame golden-ratio R2 progression.
+// Eliminates diagonal phase striping of raw IGN while concentrating spatial error into high frequencies.
 vec2 SpatiotemporalLowDiscrepancy(ivec2 pixel, uint frameNum)
 {
-	// Interleaved Gradient Noise (Jimenez 2014) provides high-frequency blue-like spatial distribution.
-	vec2 p = vec2(pixel);
-	float ign0 = fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
-	float ign1 = fract(52.9829189 * fract(dot(vec2(-p.y, p.x) + vec2(17.0, 31.0), vec2(0.06711056, 0.00583715))));
+	const float kBayer16[16] = float[16](
+		 0.0 / 16.0,  8.0 / 16.0,  2.0 / 16.0, 10.0 / 16.0,
+		12.0 / 16.0,  4.0 / 16.0, 14.0 / 16.0,  6.0 / 16.0,
+		 3.0 / 16.0, 11.0 / 16.0,  1.0 / 16.0,  9.0 / 16.0,
+		15.0 / 16.0,  7.0 / 16.0, 13.0 / 16.0,  5.0 / 16.0
+	);
+	int bx = pixel.x & 3;
+	int by = pixel.y & 3;
+	float b0 = kBayer16[(by << 2) | bx];
+	float b1 = kBayer16[(((by ^ 2) & 3) << 2) | ((bx ^ 1) & 3)];
 
-	// R2 quasirandom golden-ratio temporal offset (repeats cleanly over 64 frames).
-	float f = float(frameNum & 63u);
+	// Hash-decorrelated [0,1) per-tile Cranley-Patterson shift preserves exact 4x4 Bayer stratification
+	// inside each 4x4 tile while eliminating both 4x4 grid repetition and diagonal phase ripples.
+	uvec2 tile = uvec2(pixel >> 2);
+	uint h = tile.x * 1664525u + tile.y * 1013904223u;
+	h ^= h >> 16u;
+	h *= 2246822519u;
+	h ^= h >> 13u;
+	uint h2 = h * 3266489917u;
+	h2 ^= h2 >> 16u;
+	vec2 tileShift = vec2(float(h & 0xFFFFu), float(h2 & 0xFFFFu)) * (1.0 / 65536.0);
+
+	float f = float(frameNum & 255u);
 	const vec2 r2Alpha = vec2(0.7548776662, 0.5698402910);
-	return fract(vec2(ign0, ign1) + r2Alpha * f);
+	return fract(vec2(b0, b1) + tileShift + r2Alpha * f);
 }
 
 vec3 DecodeWorldPosFromDepth(ivec2 px, ivec2 depthSize, out float rawDepth)

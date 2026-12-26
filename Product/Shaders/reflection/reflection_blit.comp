@@ -4,6 +4,7 @@ layout(local_size_x = REFLECTION_SCREEN_GROUP_SIZE, local_size_y = REFLECTION_SC
 
 #include "reflection/reflection_common.h"
 #include "numerical.h"
+#include "taa/common.h"
 
 // Compute 7x7 outlier firefly clamp with shared-memory tile cache and geometry/mirror guards.
 
@@ -22,9 +23,9 @@ layout(std140, binding = 7) uniform BlitParams
 
 layout(binding = 8) uniform sampler2D GBuffer3;
 
-// 8x8 tile + 3-pixel apron on each side = 14x14 = 196 texels loaded by 64 threads (~3 loads/thread).
-shared vec4 s_TileColor[14][14];
-shared vec4 s_TileGeom[14][14];
+// 8x8 tile + 2-pixel apron on each side = 12x12 = 144 texels loaded by 64 threads (~2.25 loads/thread).
+shared vec4 s_TileColor[12][12];
+shared vec4 s_TileGeom[12][12];
 
 const float kMaxHalfMoment = 65504.0;
 
@@ -33,13 +34,13 @@ void main()
 	ivec2 fullSize = ivec2(int(blitParams.sizeAndFlags.x), int(blitParams.sizeAndFlags.y));
 	ivec2 gbSize = textureSize(GBuffer0, 0);
 	vec2 invFullSize = vec2(1.0) / vec2(fullSize);
-	ivec2 groupOrigin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(3);
+	ivec2 groupOrigin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(2);
 
 	uint localIdx = gl_LocalInvocationIndex;
-	for (uint idx = localIdx; idx < 196u; idx += 64u)
+	for (uint idx = localIdx; idx < 144u; idx += 64u)
 	{
-		uint ty = idx / 14u;
-		uint tx = idx - ty * 14u;
+		uint ty = idx / 12u;
+		uint tx = idx - ty * 12u;
 		ivec2 loadCoord = clamp(groupOrigin + ivec2(int(tx), int(ty)), ivec2(0), fullSize - ivec2(1));
 		s_TileColor[ty][tx] = imageLoad(InFinalColor, loadCoord);
 		vec2 loadUV = (vec2(loadCoord) + vec2(0.5)) * invFullSize;
@@ -54,12 +55,21 @@ void main()
 	}
 
 	ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
-	ivec2 localCenter = ivec2(gl_LocalInvocationID.xy) + ivec2(3);
+	ivec2 localCenter = ivec2(gl_LocalInvocationID.xy) + ivec2(2);
 
 	vec4 rawVal = s_TileColor[localCenter.y][localCenter.x];
 	if (any(isnan(rawVal)) || any(isinf(rawVal)))
 	{
 		rawVal = vec4(0.0);
+	}
+	vec4 g0 = s_TileGeom[localCenter.y][localCenter.x];
+	if (rawVal.a <= 1e-4)
+	{
+		imageStore(OutHistoryColor, coord, vec4(0.0));
+		imageStore(OutHistoryMoments, coord, vec4(0.0));
+		imageStore(OutHistoryNormalDepth, coord, g0);
+		imageStore(OutAtrousSeed, coord, vec4(0.0));
+		return;
 	}
 	vec4 finalVal = rawVal;
 	vec4 moments = imageLoad(InFinalMoments, coord);
@@ -71,12 +81,11 @@ void main()
 
 	vec2 uv = (vec2(coord) + vec2(0.5)) * invFullSize;
 	ivec2 gbPixel = clamp(ivec2(uv * vec2(gbSize)), ivec2(0), gbSize - ivec2(1));
-	vec4 g0 = s_TileGeom[localCenter.y][localCenter.x];
 	float curDepth = g0.w;
 	float curNLenSq = dot(g0.xyz, g0.xyz);
 	float roughness = ReflectionRoughness(texelFetch(GBuffer3, gbPixel, 0).y, 0.03);
 
-	if (blitParams.sizeAndFlags.z != 0u && finalVal.a > 1e-4 &&
+	if (blitParams.sizeAndFlags.z != 0u &&
 		curDepth < 0.9999 && curNLenSq > 1e-6)
 	{
 		vec3 curN = g0.xyz * inversesqrt(curNLenSq);
@@ -96,9 +105,9 @@ void main()
 		vec3 mean = vec3(0.0);
 		vec3 sqMean = vec3(0.0);
 		float validCount = 0.0;
-		for (int dy = -3; dy <= 3; ++dy)
+		for (int dy = -2; dy <= 2; ++dy)
 		{
-			for (int dx = -3; dx <= 3; ++dx)
+			for (int dx = -2; dx <= 2; ++dx)
 			{
 				vec4 v = s_TileColor[localCenter.y + dy][localCenter.x + dx];
 				if (v.a <= 1e-4 || any(isnan(v.rgb)) || any(isinf(v.rgb)))
@@ -117,9 +126,9 @@ void main()
 				{
 					continue;
 				}
-				vec3 c = max(v.rgb, vec3(0.0));
+				vec3 c = TaaTonemap(max(v.rgb, vec3(0.0)));
 				mean += c;
-				sqMean += min(c * c, vec3(kMaxHalfMoment));
+				sqMean += c * c;
 				validCount += 1.0;
 			}
 		}
@@ -129,12 +138,18 @@ void main()
 			mean *= invN;
 			sqMean *= invN;
 			vec3 localStd = sqrt(max(vec3(0.0), sqMean - mean * mean));
-			// Smoothly transition outlier sigma from crisp mirror/glossy highlights to rough VNDF denoising; never clamp alpha.
-			float roughBlend = smoothstep(0.04, 0.20, roughness);
-			float outSigma = mix(2.5, 1.25, roughBlend);
-			float histSigma = mix(3.0, 1.75, roughBlend);
-			finalVal.rgb = clamp(finalVal.rgb, max(mean - outSigma * localStd, vec3(0.0)), mean + outSigma * localStd);
-			rawVal.rgb = clamp(rawVal.rgb, max(mean - histSigma * localStd, vec3(0.0)), mean + histSigma * localStd);
+			// Perceptual tonemapped outlier clamp: vaporizes isolated L=20 HDR fireflies in dark halos
+			// across glossy & rough reflectors (r >= 0.06) while keeping pure mirrors and solid HDR neon intact.
+			float roughBlend = smoothstep(0.04, 0.12, roughness);
+			float lowHist = (roughness > 0.05) ? (1.0 - smoothstep(1.0 / 255.0, 12.0 / 255.0, tsppNorm)) : 0.0;
+			float outSigma = mix(2.2, 1.15, max(roughBlend, 0.80 * lowHist));
+			float histSigma = mix(2.8, 1.55, max(roughBlend, 0.70 * lowHist));
+			vec3 finalTm = TaaTonemap(max(finalVal.rgb, vec3(0.0)));
+			vec3 rawTm   = TaaTonemap(max(rawVal.rgb, vec3(0.0)));
+			vec3 clampedFinalTm = clamp(finalTm, max(mean - outSigma * localStd, vec3(0.0)), min(mean + outSigma * localStd, vec3(0.9999)));
+			vec3 clampedRawTm   = clamp(rawTm,   max(mean - histSigma * localStd, vec3(0.0)), min(mean + histSigma * localStd, vec3(0.9999)));
+			finalVal.rgb = min(TaaInvTonemap(clampedFinalTm), vec3(kMaxHalfMoment));
+			rawVal.rgb   = min(TaaInvTonemap(clampedRawTm), vec3(kMaxHalfMoment));
 		}
 	}
 

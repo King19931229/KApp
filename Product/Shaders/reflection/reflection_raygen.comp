@@ -145,7 +145,13 @@ void main()
 	vec3 worldPos = ReflectionDepthPosition(gbPixel, depthPixel, g0, rawDepth, hasPreciseDepth);
 
 	float minRoughness = max(raygenParams.frame.roughnessParams.w, 0.03);
+	float maxRoughness = raygenParams.frame.roughnessParams.y;
 	float roughness = ReflectionRoughness(DecodeRoughness(texelFetch(GBuffer3, gbPixel, 0)), minRoughness);
+	if (roughness >= maxRoughness)
+	{
+		StoreEmptyRayAndSample(rayIndex, REFLECTION_STATE_INVALID_RAY);
+		return;
+	}
 
 	vec3 cameraPos = (camera.viewInv * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
 	vec3 toCam = cameraPos - worldPos;
@@ -179,10 +185,14 @@ void main()
 	}
 	else if ((flags & REFLECTION_RAYGEN_FLAG_USE_VNDF) != 0u)
 	{
-		vec4 vndf = SampleGGXVNDF(sampleXi, N_s, V, roughness);
+		// Gentle 4% VNDF grazing-singularity trim (energy-preserving via PDF normalization) suppresses
+		// extreme grazing-angle Monte Carlo outliers without biasing glossy lobes.
+		float vndfTrim = mix(1.0, 0.96, smoothstep(0.08, 0.45, roughness));
+		vec2 vndfXi = vec2(sampleXi.x * vndfTrim, sampleXi.y);
+		vec4 vndf = SampleGGXVNDF(vndfXi, N_s, V, roughness);
 		vec3 H = vndf.xyz;
 		L = normalize(reflect(-V, H));
-		pdfL = vndf.w;
+		pdfL = vndf.w / vndfTrim;
 	}
 	else
 	{
