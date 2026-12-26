@@ -90,8 +90,13 @@ void main()
 		return;
 	}
 
-	// ao combine
-	ao *= texture(aoMask, screenCoord).r;
+	bool sdfgiOwnsSky = (global.miscs[2] != 0u);
+	// Ray-traced SDFGI already computes full hemisphere geometric occlusion (Stage A HiZ + Stage B GlobalSDF):
+	// avoid physically invalid RTAO double-occlusion & RTAO grain on SDFGI (preserve artist materialAO only).
+	if (!sdfgiOwnsSky)
+	{
+		ao *= texture(aoMask, screenCoord).r;
+	}
 
 	vec4 cameraPos = camera.viewInv * vec4(0.0, 0.0, 0.0, 1.0);
 
@@ -112,7 +117,6 @@ void main()
 	vec3 prefilteredColor = textureLod(specularIrradiance, CUBEMAP_UVW(R), roughness * MAX_REFLECTION_LOD).rgb;   
 	vec4 ssr = texture(ssrMask, screenCoord);
 	vec4 giSample = texture(giMask, screenCoord);
-	bool sdfgiOwnsSky = (global.miscs[2] != 0u);
 	float skyVis = sdfgiOwnsSky ? clamp(giSample.a, 0.0, 1.0) : 1.0;
 	// Physically consistent specular environment: sky cubemap weighted by ray-traced skyVis,
 	// plus local scene diffuse-bounce radiance for occluded rough surfaces (zero hardcoded floor).

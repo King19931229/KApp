@@ -103,7 +103,7 @@ namespace
 		{ KRenderImGui::PANEL_SKY,              "Sky",               "Sky & Atmosphere",          KRenderImGui::CAT_LIGHTING, "sky skybox cubemap equirect panorama hdri sixface atmosphere sun time of day tod sunset night stars moon aerial perspective ibl" },
 		{ KRenderImGui::PANEL_CSM,              "CSM",               "Cascaded Shadow Map (CSM)", KRenderImGui::CAT_LIGHTING, "csm cascade shadow map depth bias slope fix scene texel minimize draw" },
 		{ KRenderImGui::PANEL_VOLUMETRIC_FOG,   "VolumetricFog",     "Volumetric Fog",            KRenderImGui::CAT_LIGHTING, "fog volumetric atmosphere start depth anisotropy density scattering" },
-		{ KRenderImGui::PANEL_GLOBAL_SDF,       "GlobalSDF",         "Global SDF",                KRenderImGui::CAT_GI,       "sdf global clipmap mesh flood seed iteration slice trace brick bake rebuild" },
+		{ KRenderImGui::PANEL_GLOBAL_SDF,       "GlobalSDF",         "Global SDF",                KRenderImGui::CAT_GI,       "sdf global clipmap preset quality precision leak resolution voxel level range extent mesh flood seed iteration slice trace brick bake rebuild" },
 		{ KRenderImGui::PANEL_SDF_GI,           "SDFGI",             "SDF GI",                    KRenderImGui::CAT_GI,       "sdfgi radiance clipmap gi trace atrous inject stride ibl sky temporal bias" },
 		{ KRenderImGui::PANEL_CLIPMAP_GI,       "ClipmapGI",         "Clipmap VCT GI",            KRenderImGui::CAT_GI,       "clipmap vct voxel gi wireframe bias debug update voxelize light" },
 		{ KRenderImGui::PANEL_SVO_GI,           "SVOGI",             "SVO GI",                    KRenderImGui::CAT_GI,       "svo octree sparse voxel gi raytest wireframe light" },
@@ -1870,6 +1870,166 @@ void KRenderImGui::DrawPanelContents(PanelId id)
 
 		ImGui::BeginDisabled(!enabled);
 		const bool isFlood = (sdf.GetBuildMode() == KGlobalSDFBuildMode::GBufferFlood);
+
+		ImGui::SeparatorText("Clipmap Quality & Range");
+		{
+			static KGlobalSDFClipmapConfig s_DraftCfg;
+			static uint64_t s_SyncedRev = UINT64_MAX;
+			static bool s_DraftInit = false;
+			const KGlobalSDFClipmapConfig activeCfg = sdf.GetConfig();
+			const uint64_t curRev = sdf.GetSDFResourceRevision();
+			if (!s_DraftInit || s_SyncedRev != curRev)
+			{
+				s_DraftCfg = activeCfg;
+				s_SyncedRev = curRev;
+				s_DraftInit = true;
+			}
+
+			const bool structuralDirty =
+				(s_DraftCfg.dimension != activeCfg.dimension) ||
+				(s_DraftCfg.levelCount != activeCfg.levelCount) ||
+				(s_DraftCfg.radDivisor != activeCfg.radDivisor) ||
+				(std::abs(s_DraftCfg.truncationVoxels - activeCfg.truncationVoxels) > 1e-2f);
+
+			if (BeginPropertyGrid("SDFClipmapPresetGrid"))
+			{
+				const char* presetNames[] = {
+					"Performance (64^3 x 4)",
+					"Balanced (128^3 x 4)",
+					"High Precision (128^3 x 6)",
+					"Ultra Precision (256^3 x 4)",
+					"Extreme Anti-Leak (256^3 x 5)",
+					"Custom"
+				};
+				BeginPropertyRow("Quality Preset", "Presets scale clipmap resolution, level count, and L0 voxel density to eliminate thin-wall GI light leaking.");
+				const KGlobalSDFClipmapPreset matchedPreset = KGlobalSDFClipmap::MatchPreset(s_DraftCfg);
+				int presetIdx = static_cast<int>(matchedPreset);
+				if (ImGui::Combo("##sdf_preset", &presetIdx, presetNames, static_cast<int>(KGlobalSDFClipmapPreset::Count)))
+				{
+					if (presetIdx >= 0 && presetIdx < static_cast<int>(KGlobalSDFClipmapPreset::Custom))
+					{
+						const auto chosen = static_cast<KGlobalSDFClipmapPreset>(presetIdx);
+						s_DraftCfg = KGlobalSDFClipmap::GetPresetConfig(chosen);
+						s_DraftCfg.baseVoxelSize = activeCfg.baseVoxelSize;
+						sdf.RequestPreset(chosen);
+					}
+				}
+
+				BeginPropertyRow("Voxel Resolution", "3D clipmap texel resolution per cascade level (higher = sharper walls & wider L0 span).");
+				const char* dimNames[] = { "64^3", "128^3", "256^3" };
+				int dimIdx = (s_DraftCfg.dimension <= 64u) ? 0 : ((s_DraftCfg.dimension <= 128u) ? 1 : 2);
+				if (ImGui::Combo("##sdf_dim", &dimIdx, dimNames, 3))
+				{
+					s_DraftCfg.dimension = (dimIdx == 0) ? 64u : ((dimIdx == 1) ? 128u : 256u);
+					if (s_DraftCfg.dimension / s_DraftCfg.radDivisor < 8u)
+					{
+						s_DraftCfg.radDivisor = 2u;
+					}
+				}
+
+				BeginPropertyRow("Clipmap Levels", "Number of nested 2x cascades (more levels extend max range without coarsening L0).");
+				int levels = static_cast<int>(s_DraftCfg.levelCount);
+				if (ImGui::SliderInt("##sdf_levels", &levels, 2, static_cast<int>(KGlobalSDFClipmap::MAX_LEVELS)))
+				{
+					s_DraftCfg.levelCount = static_cast<uint32_t>(levels);
+				}
+
+				BeginPropertyRow("Radiance Cache", "Directional 6-face radiance resolution relative to SDF voxel grid.");
+				const char* radDivNames[] = { "1/2 SDF (Sharp Bounce)", "1/4 SDF (Lean VRAM)" };
+				int radDivIdx = (s_DraftCfg.radDivisor >= 4u) ? 1 : 0;
+				if (ImGui::Combo("##sdf_rad_div", &radDivIdx, radDivNames, 2))
+				{
+					s_DraftCfg.radDivisor = (radDivIdx == 1) ? 4u : 2u;
+				}
+
+				BeginPropertyRow("Truncation (vox)", "Signed distance narrow-band clamp in voxels.");
+				ImGui::SliderFloat("##sdf_trunc", &s_DraftCfg.truncationVoxels, 2.0f, 12.0f, "%.1f");
+				EndPropertyGrid();
+			}
+
+			bool rangeChanged = false;
+			if (PropertyCheckbox("Auto-Fit Scene Bounds", &s_DraftCfg.autoAdaptToScene, "Automatically adapt L0 voxel size to scene AABB, scaled by Precision Scale."))
+			{
+				if (!s_DraftCfg.autoAdaptToScene)
+				{
+					s_DraftCfg.baseVoxelSize = sdf.GetGrid().GetBaseVoxelSize();
+				}
+				rangeChanged = true;
+			}
+
+			if (BeginPropertyGrid("SDFRangeGrid"))
+			{
+				if (s_DraftCfg.autoAdaptToScene)
+				{
+					BeginPropertyRow("Precision Scale", "Multiplier on auto-fit L0 voxel size. Lower values (e.g. 0.25x-0.50x) tighten walls and stop light leaks.");
+					if (ImGui::SliderFloat("##sdf_auto_scale", &s_DraftCfg.autoVoxelScale, 0.10f, 2.00f, "%.2fx"))
+					{
+						rangeChanged = true;
+					}
+				}
+				else
+				{
+					const float levelMult = static_cast<float>(1u << (std::max(1u, s_DraftCfg.levelCount) - 1u));
+					const float dimF = static_cast<float>(s_DraftCfg.dimension);
+					BeginPropertyRow("L0 Voxel Size", "Finest cascade world voxel size (smaller = tighter thin-wall occlusion).");
+					if (ImGui::SliderFloat("##sdf_base_vox", &s_DraftCfg.baseVoxelSize, 0.02f, 20.0f, "%.3f", ImGuiSliderFlags_Logarithmic))
+					{
+						rangeChanged = true;
+					}
+
+					float totalRange = s_DraftCfg.baseVoxelSize * dimF * levelMult;
+					const float minRange = 0.02f * dimF * levelMult;
+					const float maxRange = 20.0f * dimF * levelMult;
+					BeginPropertyRow("Max Clipmap Range", "Total world span covered by the coarsest cascade level (linked to L0 Voxel Size).");
+					if (ImGui::SliderFloat("##sdf_total_range", &totalRange, minRange, maxRange, "%.1f", ImGuiSliderFlags_Logarithmic))
+					{
+						s_DraftCfg.baseVoxelSize = std::max(0.02f, std::min(20.0f, totalRange / std::max(1.0f, dimF * levelMult)));
+						rangeChanged = true;
+					}
+				}
+				EndPropertyGrid();
+			}
+
+			if (rangeChanged && !structuralDirty)
+			{
+				sdf.RequestConfig(s_DraftCfg);
+			}
+
+			const float previewBaseVox = s_DraftCfg.autoAdaptToScene
+				? sdf.GetAutoFitBaseVoxelSize(s_DraftCfg.autoVoxelScale)
+				: s_DraftCfg.baseVoxelSize;
+			const float previewL0Extent = previewBaseVox * static_cast<float>(s_DraftCfg.dimension);
+			const float previewMaxRange = previewL0Extent * static_cast<float>(1u << (std::max(1u, s_DraftCfg.levelCount) - 1u));
+			const uint32_t previewRadDim = std::max(8u, std::min(128u, s_DraftCfg.dimension / s_DraftCfg.radDivisor));
+			uint64_t estSDF = 0, estRad = 0, estScratch = 0;
+			KGlobalSDFClipmap::EstimateGPUMemoryBytes(s_DraftCfg, isFlood, estSDF, estRad, estScratch);
+			const double estTotalMiB = static_cast<double>(estSDF + estRad + estScratch) / (1024.0 * 1024.0);
+
+			if (structuralDirty)
+			{
+				ImGui::TextColored(ImVec4(1.0f, 0.85f, 0.25f, 1.0f),
+					"Pending: %u^3 x %u | Rad %u^3 x 6 | Est %.1f MiB",
+					s_DraftCfg.dimension, s_DraftCfg.levelCount, previewRadDim, estTotalMiB);
+				ImGui::TextDisabled("Target L0 Vox: %.3f | L0 Span: %.1f | Max Range: %.1f",
+					previewBaseVox, previewL0Extent, previewMaxRange);
+				if (ImGui::Button("Apply & Rebuild Clipmap"))
+				{
+					sdf.RequestConfig(s_DraftCfg);
+				}
+				ImGui::SameLine();
+				if (ImGui::Button("Reset"))
+				{
+					s_DraftCfg = activeCfg;
+				}
+			}
+			else
+			{
+				ImGui::TextDisabled("Est VRAM: %.1f MiB | L0 Vox: %.3f | Range: %.1f",
+					estTotalMiB, previewBaseVox, previewMaxRange);
+			}
+		}
+
+		ImGui::SeparatorText("Backend");
 		if (BeginPropertyGrid("SDFBackendGrid"))
 		{
 			const char* buildModeNames[] = {
@@ -2005,10 +2165,22 @@ void KRenderImGui::DrawPanelContents(PanelId id)
 			}
 			ImGui::Text("Active Instances: %u", sdf.GetActiveInstanceCount());
 		}
-		ImGui::Text("Clipmap: %u^3 x %u (%.2f MiB)",
+		const auto& sdfgi = KRenderGlobal::SDFGI;
+		ImGui::Text("Preset: %s | Rad: %u^3 x 6",
+			KGlobalSDFClipmap::GetPresetName(sdf.GetPreset()),
+			sdfgi.GetRadDimension());
+		ImGui::Text("Clipmap: %u^3 x %u | L0 Vox: %.3f",
 			sdf.GetGrid().GetDimension(),
 			sdf.GetGrid().GetLevelCount(),
-			static_cast<double>(sdf.GetTotalGPUMemoryBytes()) / (1024.0 * 1024.0));
+			sdf.GetGrid().GetBaseVoxelSize());
+		ImGui::Text("Span: L0 %.1f | Max Range %.1f",
+			sdf.GetLevel0WorldExtent(),
+			sdf.GetMaxWorldRange());
+		const double sdfMiB = static_cast<double>(sdf.GetTotalGPUMemoryBytes()) / (1024.0 * 1024.0);
+		const double radMiB = static_cast<double>(sdfgi.GetRadianceGPUMemoryBytes()) / (1024.0 * 1024.0);
+		const double scrMiB = static_cast<double>(sdfgi.GetScratchGPUMemoryBytes()) / (1024.0 * 1024.0);
+		ImGui::Text("VRAM: SDF %.1f + Rad %.1f + Scr %.1f = %.1f MiB",
+			sdfMiB, radMiB, scrMiB, sdfMiB + radMiB + scrMiB);
 		ImGui::Text("Last Dirty: %u boxes, %llu voxels",
 			sdf.GetLastFrameDirtyRegions(),
 			static_cast<unsigned long long>(sdf.GetLastFrameDirtyVoxels()));
@@ -2123,6 +2295,11 @@ void KRenderImGui::DrawPanelContents(PanelId id)
 			EndPropertyGrid();
 		}
 
+		bool enableReSTIR = sdfgi.GetEnableReSTIR();
+		if (PropertyCheckbox("ReSTIR GI (1-Ray)", &enableReSTIR, "1-ray Temporal+Spatial Reservoir Resampling with live 6-face RadianceCache refresh & SDF visibility validation."))
+		{
+			sdfgi.SetEnableReSTIR(enableReSTIR);
+		}
 		bool bounceIBL = sdfgi.GetBounceDiffuseIBL();
 		if (PropertyCheckbox("Bounce Diffuse IBL", &bounceIBL, "Include sky/IBL diffuse irradiance in secondary bounce."))
 		{

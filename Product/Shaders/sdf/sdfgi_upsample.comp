@@ -1,13 +1,13 @@
 #include "sdf/sdfgi_common.h"
 
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+// 16x8 = 128 threads (4 Ampere warps) maximizes warp scheduler occupancy on 8.29M 4K pixels while
+// keeping the cooperative LDS low-res tile compact (<= 10x6 = 60 entries = 2.8 KB LDS).
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
 
 layout(binding = 0) uniform sampler2D DenoisedIrradiance;
-layout(binding = 1) uniform sampler2D RawTraceInput;
 layout(binding = 2) uniform sampler2D HalfNormalDepth;
 layout(binding = 3) uniform sampler2D GBuffer0;
 layout(binding = 4) uniform sampler2D GBuffer2;
-layout(binding = 5) uniform sampler3D RadianceVolumes[SDFGI_CLIPMAP_LEVEL_COUNT];
 
 layout(std140, binding = 6) uniform SDFGIUniformUBO
 {
@@ -15,7 +15,6 @@ layout(std140, binding = 6) uniform SDFGIUniformUBO
 } sdfgi;
 
 layout(binding = 7, rgba16f) uniform writeonly image2D FinalGIMask;
-layout(binding = 8, rgba8) uniform writeonly image2D DebugOutput;
 
 layout(std140, binding = 9) uniform CameraInfo
 {
@@ -23,42 +22,15 @@ layout(std140, binding = 9) uniform CameraInfo
 } camera;
 
 layout(binding = 10) uniform sampler2D CurrSkyVisInput;
+layout(binding = 11) uniform sampler2D CurrSHDirInput;
 
-#include "shading/gbuffer.h"
-
-// Cooperative LDS tile cache for 8x8 upsample workgroups:
-// At 4K (traceScale=4), all 64 threads share <= 4x4=16 low-res trace texels (eliminates 75-94% of texture & viewPos ALU!).
-const int UPSAMPLE_LDS_MAX_DIM = 6;
-shared vec4 s_HalfND[UPSAMPLE_LDS_MAX_DIM * UPSAMPLE_LDS_MAX_DIM];
-shared vec4 s_Denoised[UPSAMPLE_LDS_MAX_DIM * UPSAMPLE_LDS_MAX_DIM];
-shared vec3 s_TapViewPos[UPSAMPLE_LDS_MAX_DIM * UPSAMPLE_LDS_MAX_DIM];
-
-vec4 FetchSliceTexel(uint level, ivec3 texelCoord)
-{
-	if (level == 0u) return texelFetch(RadianceVolumes[0], texelCoord, 0);
-#if SDFGI_CLIPMAP_LEVEL_COUNT > 1
-	if (level == 1u) return texelFetch(RadianceVolumes[1], texelCoord, 0);
-#endif
-#if SDFGI_CLIPMAP_LEVEL_COUNT > 2
-	if (level == 2u) return texelFetch(RadianceVolumes[2], texelCoord, 0);
-#endif
-#if SDFGI_CLIPMAP_LEVEL_COUNT > 3
-	if (level == 3u) return texelFetch(RadianceVolumes[3], texelCoord, 0);
-#endif
-#if SDFGI_CLIPMAP_LEVEL_COUNT > 4
-	if (level == 4u) return texelFetch(RadianceVolumes[4], texelCoord, 0);
-#endif
-#if SDFGI_CLIPMAP_LEVEL_COUNT > 5
-	if (level == 5u) return texelFetch(RadianceVolumes[5], texelCoord, 0);
-#endif
-#if SDFGI_CLIPMAP_LEVEL_COUNT > 6
-	if (level == 6u) return texelFetch(RadianceVolumes[6], texelCoord, 0);
-#endif
-#if SDFGI_CLIPMAP_LEVEL_COUNT > 7
-	if (level == 7u) return texelFetch(RadianceVolumes[7], texelCoord, 0);
-#endif
-	return vec4(0.0);
-}
+// TraceScale is always 2, 3, or 4 -> for 16x8 WG, tileExtent is at most 10x6 (scale=2), 7x5 (scale=3), or 6x4 (scale=4).
+const int UPSAMPLE_LDS_MAX_X = 10;
+const int UPSAMPLE_LDS_MAX_Y = 6;
+shared vec4 s_HalfND[UPSAMPLE_LDS_MAX_X * UPSAMPLE_LDS_MAX_Y];
+shared vec4 s_Denoised[UPSAMPLE_LDS_MAX_X * UPSAMPLE_LDS_MAX_Y];
+shared vec3 s_TapViewPos[UPSAMPLE_LDS_MAX_X * UPSAMPLE_LDS_MAX_Y];
+shared vec3 s_SHDir[UPSAMPLE_LDS_MAX_X * UPSAMPLE_LDS_MAX_Y];
 
 void main()
 {
@@ -74,39 +46,38 @@ void main()
 	float depthRange = camFar - camNear;
 	vec2 projScale = vec2(camera.projInv[0][0], camera.projInv[1][1]);
 	vec2 projJitter = vec2(camera.proj[2][0], camera.proj[2][1]);
-	bool readSkyFromTex = (sdfgi.denoiseConfig.w < 0.0); // negative depthSigma signals 0-pass (read CurrSkyVisInput)
+	bool readSkyFromTex = (sdfgi.denoiseConfig.w < 0.0);
+	bool useDirectionalSH = ((sdfgi.debugAndSlice.w & 8u) != 0u);
 
-	// Preload low-res HalfNormalDepth, DenoisedIrradiance (+ SkyVis), and viewPos into LDS once per workgroup!
-	ivec2 wgMinFull = ivec2(gl_WorkGroupID.xy) * 8;
-	ivec2 wgMaxFull = min(wgMinFull + ivec2(7), fullSize - ivec2(1));
+	// Cooperative LDS preload (sanitizes finite irradiance & L1 SH direction once per low-res tap!).
+	ivec2 wgMinFull = ivec2(gl_WorkGroupID.xy) * ivec2(16, 8);
+	ivec2 wgMaxFull = min(wgMinFull + ivec2(15, 7), fullSize - ivec2(1));
 	ivec2 minTap = clamp(ivec2(floor((vec2(wgMinFull) - vec2(centerOff)) / vec2(traceScale))), ivec2(0), halfSize - ivec2(1));
 	ivec2 maxTap = clamp(ivec2(floor((vec2(wgMaxFull) - vec2(centerOff)) / vec2(traceScale))) + ivec2(1), ivec2(0), halfSize - ivec2(1));
-	ivec2 tileExtent = maxTap - minTap + ivec2(1);
-	bool useLDS = (tileExtent.x <= UPSAMPLE_LDS_MAX_DIM && tileExtent.y <= UPSAMPLE_LDS_MAX_DIM);
-	if (useLDS)
+	ivec2 tileExtent = min(maxTap - minTap + ivec2(1), ivec2(UPSAMPLE_LDS_MAX_X, UPSAMPLE_LDS_MAX_Y));
+	int tileCount = tileExtent.x * tileExtent.y;
+	int tid = int(gl_LocalInvocationIndex);
+	if (tid < tileCount)
 	{
-		int tileCount = tileExtent.x * tileExtent.y;
-		int tid = int(gl_LocalInvocationIndex);
-		if (tid < tileCount)
-		{
-			int lx = tid % tileExtent.x;
-			int ly = tid / tileExtent.x;
-			ivec2 tap = minTap + ivec2(lx, ly);
-			vec4 hND = texelFetch(HalfNormalDepth, tap, 0);
-			vec4 tapVal = texelFetch(DenoisedIrradiance, tap, 0);
-			float sv = readSkyFromTex
-				? clamp(texelFetch(CurrSkyVisInput, tap, 0).r, 0.0, 1.0)
-				: clamp(tapVal.a, 0.0, 1.0);
-			ivec2 tapFullPx = min(tap * traceScale + centerOff, fullSize - ivec2(1));
-			vec2 tapUV = (vec2(tapFullPx) + 0.5) * invFullSize;
-			float tapViewZ = max(camNear + hND.w * depthRange, 0.1);
-			vec3 tapViewPos = vec3(((2.0 * tapUV - 1.0) + projJitter) * projScale * tapViewZ, -tapViewZ);
-			s_HalfND[tid] = hND;
-			s_Denoised[tid] = vec4(max(tapVal.rgb, vec3(0.0)), sv);
-			s_TapViewPos[tid] = tapViewPos;
-		}
-		barrier();
+		int ly = tid / tileExtent.x;
+		int lx = tid - ly * tileExtent.x;
+		ivec2 tap = min(minTap + ivec2(lx, ly), halfSize - ivec2(1));
+		vec4 hND = texelFetch(HalfNormalDepth, tap, 0);
+		vec4 tapVal = texelFetch(DenoisedIrradiance, tap, 0);
+		float sv = readSkyFromTex
+			? clamp(texelFetch(CurrSkyVisInput, tap, 0).r, 0.0, 1.0)
+			: clamp(tapVal.a, 0.0, 1.0);
+		vec3 cleanIrr = SDFGI_IsFinite3(tapVal.rgb) ? max(tapVal.rgb, vec3(0.0)) : vec3(0.0);
+		ivec2 tapFullPx = min(tap * traceScale + centerOff, fullSize - ivec2(1));
+		vec2 tapUV = (vec2(tapFullPx) + 0.5) * invFullSize;
+		float tapViewZ = max(camNear + hND.w * depthRange, 0.1);
+		vec3 tapViewPos = vec3(((2.0 * tapUV - 1.0) + projJitter) * projScale * tapViewZ, -tapViewZ);
+		s_HalfND[tid] = hND;
+		s_Denoised[tid] = vec4(cleanIrr, sv);
+		s_TapViewPos[tid] = tapViewPos;
+		s_SHDir[tid] = useDirectionalSH ? (texelFetch(CurrSHDirInput, tap, 0).xyz * 2.0 - 1.0) : vec3(0.0);
 	}
+	barrier();
 
 	if (any(greaterThanEqual(fullPx, fullSize)))
 	{
@@ -116,189 +87,101 @@ void main()
 	vec4 gb0 = texelFetch(GBuffer0, fullPx, 0);
 	float fullDepth = gb0.w;
 	vec3 fullN = gb0.xyz;
-	bool validSurface = (fullDepth >= 0.0 && fullDepth < 0.9999) &&
-		SDFGI_IsFinite3(fullN) && (dot(fullN, fullN) > 1e-6);
-
-	vec3 denoisedIrr = vec3(0.0);
-	float denoisedSkyVis = 1.0;
-	vec3 indirectDiffuse = vec3(0.0);
-	ivec2 nearestHalf = clamp((fullPx - centerOff + (traceScale >> 1)) / traceScale, ivec2(0), halfSize - ivec2(1));
-
-	if (validSurface)
+	if (!(fullDepth >= 0.0 && fullDepth < 0.9999) || dot(fullN, fullN) < 1e-6)
 	{
-		fullN = normalize(fullN);
-		vec3 albedo = clamp(texelFetch(GBuffer2, fullPx, 0).rgb, vec3(0.0), vec3(1.0));
-		float giIntensity = max(sdfgi.traceConfig.z, 0.0);
+		imageStore(FinalGIMask, fullPx, vec4(0.0, 0.0, 0.0, 1.0));
+		return;
+	}
 
-		vec2 fullUV = (vec2(fullPx) + 0.5) * invFullSize;
-		float fullViewZ = max(camNear + fullDepth * depthRange, 0.1);
-		vec3 fullViewPos = vec3(((2.0 * fullUV - 1.0) + projJitter) * projScale * fullViewZ, -fullViewZ);
-		vec3 fullViewN = normalize(mat3(camera.view) * fullN);
-		float planeScale = max(fullViewZ * 0.025, 0.04);
-		float negInvPlaneScaleLog2 = -1.44269504 / planeScale;
+	vec3 albedo = clamp(texelFetch(GBuffer2, fullPx, 0).rgb, vec3(0.0), vec3(1.0));
+	float giIntensity = max(sdfgi.traceConfig.z, 0.0);
 
-		vec2 halfPos = (vec2(fullPx) - vec2(centerOff)) / vec2(traceScale);
-		ivec2 baseHalf = ivec2(floor(halfPos));
-		vec2 frac = clamp(halfPos - vec2(baseHalf), vec2(0.0), vec2(1.0));
+	vec2 fullUV = (vec2(fullPx) + 0.5) * invFullSize;
+	float fullViewZ = max(camNear + fullDepth * depthRange, 0.1);
+	vec3 fullViewPos = vec3(((2.0 * fullUV - 1.0) + projJitter) * projScale * fullViewZ, -fullViewZ);
+	// GBuffer0 normal is unit and camera.view is orthonormal -> skip redundant 8.29M rsqrts!
+	vec3 fullViewN = mat3(camera.view) * fullN;
+	float invPlane4 = 0.25 / max(fullViewZ * 0.025, 0.04);
 
-		vec3 sumIrr = vec3(0.0);
-		float sumSky = 0.0;
-		float sumW = 0.0;
+	vec2 halfPos = (vec2(fullPx) - vec2(centerOff)) / vec2(traceScale);
+	ivec2 baseHalf = ivec2(floor(halfPos));
+	vec2 frac = clamp(halfPos - vec2(baseHalf), vec2(0.0), vec2(1.0));
 
-		for (int dy = 0; dy <= 1; ++dy)
+	vec3 sumIrr = vec3(0.0);
+	float sumSky = 0.0;
+	vec3 sumSHDir = vec3(0.0);
+	vec3 sumMacroN = vec3(0.0);
+	float sumW = 0.0;
+
+	for (int dy = 0; dy <= 1; ++dy)
+	{
+		float wy = (dy == 0) ? (1.0 - frac.y) : frac.y;
+		int lcy = clamp(baseHalf.y + dy - minTap.y, 0, tileExtent.y - 1);
+		int rowBase = lcy * tileExtent.x;
+		for (int dx = 0; dx <= 1; ++dx)
 		{
-			float wy = (dy == 0) ? (1.0 - frac.y) : frac.y;
-			for (int dx = 0; dx <= 1; ++dx)
+			int lcx = clamp(baseHalf.x + dx - minTap.x, 0, tileExtent.x - 1);
+			int lidx = rowBase + lcx;
+			vec4 hND = s_HalfND[lidx];
+			if (hND.w >= 0.9999)
 			{
-				ivec2 tap = clamp(baseHalf + ivec2(dx, dy), ivec2(0), halfSize - ivec2(1));
-				vec4 hND;
-				vec4 tapIrrSky;
-				vec3 tapViewPos;
-				if (useLDS)
-				{
-					ivec2 lc = clamp(tap - minTap, ivec2(0), tileExtent - ivec2(1));
-					int lidx = lc.y * tileExtent.x + lc.x;
-					hND = s_HalfND[lidx];
-					tapIrrSky = s_Denoised[lidx];
-					tapViewPos = s_TapViewPos[lidx];
-				}
-				else
-				{
-					hND = texelFetch(HalfNormalDepth, tap, 0);
-					vec4 tapVal = texelFetch(DenoisedIrradiance, tap, 0);
-					float sv = readSkyFromTex
-						? clamp(texelFetch(CurrSkyVisInput, tap, 0).r, 0.0, 1.0)
-						: clamp(tapVal.a, 0.0, 1.0);
-					tapIrrSky = vec4(max(tapVal.rgb, vec3(0.0)), sv);
-					ivec2 tapFullPx = min(tap * traceScale + centerOff, fullSize - ivec2(1));
-					vec2 tapUV = (vec2(tapFullPx) + 0.5) * invFullSize;
-					float tapViewZ = max(camNear + hND.w * depthRange, 0.1);
-					tapViewPos = vec3(((2.0 * tapUV - 1.0) + projJitter) * projScale * tapViewZ, -tapViewZ);
-				}
-				if (hND.w >= 0.9999)
-				{
-					continue;
-				}
-				float nDot = max(dot(fullN, hND.xyz), 0.0);
-				// Fast exact nDot^32 via 5 squarings (0 transcendental ops across 8.3M 4K pixels!).
-				float wN = nDot * nDot;
-				wN *= wN;
-				wN *= wN;
-				wN *= wN;
-				wN *= wN;
-				float planeDist = abs(dot(tapViewPos - fullViewPos, fullViewN));
-				float wZ = exp2(planeDist * negInvPlaneScaleLog2);
-				float wB = wy * ((dx == 0) ? (1.0 - frac.x) : frac.x);
-				float w = max(wB, 0.01) * wN * wZ;
-
-				vec3 irr = tapIrrSky.rgb;
-				if (SDFGI_IsFinite3(irr))
-				{
-					sumIrr += irr * w;
-					sumSky += tapIrrSky.a * w;
-					sumW += w;
-				}
+				continue;
 			}
-		}
+			float nDot = max(dot(fullN, hND.xyz), 0.0);
+			float wN = nDot * nDot;
+			wN *= wN;
+			wN *= wN;
+			wN *= wN;
 
-		if (sumW > 1e-5)
-		{
-			denoisedIrr = sumIrr / sumW;
-			denoisedSkyVis = clamp(sumSky / sumW, 0.0, 1.0);
-		}
-		else if (useLDS)
-		{
-			ivec2 lc = clamp(nearestHalf - minTap, ivec2(0), tileExtent - ivec2(1));
-			vec4 fb = s_Denoised[lc.y * tileExtent.x + lc.x];
-			denoisedIrr = fb.rgb;
-			denoisedSkyVis = fb.a;
-		}
-		else
-		{
-			vec4 fb = texelFetch(DenoisedIrradiance, nearestHalf, 0);
-			denoisedIrr = max(fb.rgb, vec3(0.0));
-			denoisedSkyVis = readSkyFromTex
-				? clamp(texelFetch(CurrSkyVisInput, nearestHalf, 0).r, 0.0, 1.0)
-				: clamp(fb.a, 0.0, 1.0);
-		}
+			// Pure FP32 FMA rational quartic (zero SFU exp2 on 33.2M taps/frame, sharp cutoff at 4x planeScale!).
+			float planeDist = abs(dot(s_TapViewPos[lidx] - fullViewPos, fullViewN));
+			float t = max(1.0 - planeDist * invPlane4, 0.0);
+			float wZ = t * t;
+			wZ *= wZ;
 
-		indirectDiffuse = denoisedIrr * albedo * giIntensity;
-		if (!SDFGI_IsFinite3(indirectDiffuse))
-		{
-			indirectDiffuse = vec3(0.0);
+			float wB = wy * ((dx == 0) ? (1.0 - frac.x) : frac.x);
+			float w = max(wB, 0.01) * wN * wZ;
+			vec4 tapIrrSky = s_Denoised[lidx];
+			sumIrr += tapIrrSky.rgb * w;
+			sumSky += tapIrrSky.a * w;
+			if (useDirectionalSH)
+			{
+				sumSHDir += s_SHDir[lidx] * w;
+				sumMacroN += hND.xyz * w;
+			}
+			sumW += w;
 		}
 	}
 
-	imageStore(FinalGIMask, fullPx, vec4(max(indirectDiffuse, vec3(0.0)), validSurface ? denoisedSkyVis : 1.0));
-
-	uint debugView = sdfgi.debugAndSlice.x;
-	if (debugView != SDFGI_DEBUG_OFF)
+	vec3 denoisedIrr;
+	float denoisedSkyVis;
+	if (sumW > 1e-5)
 	{
-		vec3 dbg = vec3(0.0);
-		if (debugView == SDFGI_DEBUG_INDIRECT_DIFFUSE)
+		float invW = 1.0 / sumW;
+		denoisedIrr = sumIrr * invW;
+		denoisedSkyVis = clamp(sumSky * invW, 0.0, 1.0);
+		if (useDirectionalSH)
 		{
-			dbg = SDFGI_ToneMapDebug(indirectDiffuse);
+			// Physically energy-conserving Ramamoorthi-Hanrahan L1 SH full-res normal-map shading:
+			// Exact 1.000 on flat surfaces (fullN == macroN); brings out crisp 3D relief on bricks, stone & carvings!
+			vec3 shDir = sumSHDir * invW;
+			float macroLenSq = dot(sumMacroN, sumMacroN);
+			vec3 macroN = (macroLenSq > 1e-8) ? (sumMacroN * inversesqrt(macroLenSq)) : fullN;
+			float eFull = 1.0 + 0.6666667 * dot(shDir, fullN);
+			float eMacro = 1.0 + 0.6666667 * dot(shDir, macroN);
+			float dirMod = clamp(eFull / max(eMacro, 0.35), 0.45, 1.65);
+			denoisedIrr *= dirMod;
 		}
-		else if (debugView == SDFGI_DEBUG_DENOISED_IRRADIANCE)
-		{
-			dbg = SDFGI_ToneMapDebug(denoisedIrr);
-		}
-		else if (debugView == SDFGI_DEBUG_RAW_TRACE)
-		{
-			vec3 rawIrr = max(texelFetch(RawTraceInput, nearestHalf, 0).rgb, vec3(0.0));
-			dbg = validSurface ? SDFGI_ToneMapDebug(rawIrr) : vec3(0.02);
-		}
-		else if (debugView == SDFGI_DEBUG_CACHE_MISS)
-		{
-			// Visualize denoised macro sky visibility (0 = dark occluded interior, 1 = open sky)
-			dbg = validSurface ? vec3(denoisedSkyVis) : vec3(0.02);
-		}
-		else if (debugView == SDFGI_DEBUG_RADIANCE_SLICE || debugView == SDFGI_DEBUG_VALID_SLICE)
-		{
-			uint levelCount = min(sdfgi.gridAndFrame.y, uint(SDFGI_CLIPMAP_LEVEL_COUNT));
-			uint sliceLevel = min(sdfgi.debugAndSlice.y, levelCount - 1u);
-			uint sliceAxis = min(sdfgi.debugAndSlice.z, 2u);
-			int radDim = int(sdfgi.gridAndFrame.x);
-			ivec3 radLogicalMin = sdfgi.logicalMinAndDim[sliceLevel].xyz >> 1;
-
-			vec2 uv = (vec2(fullPx) + 0.5) / vec2(fullSize);
-			int u = clamp(int(floor(uv.x * float(radDim))), 0, radDim - 1);
-			int v = clamp(int(floor(uv.y * float(radDim))), 0, radDim - 1);
-			int w = clamp(int(floor(clamp(sdfgi.slicePosAndMaxDist.x, 0.0, 0.9999) * float(radDim))), 0, radDim - 1);
-
-			ivec3 localCoord = (sliceAxis == 0u) ? ivec3(w, v, u)
-				: ((sliceAxis == 1u) ? ivec3(u, w, v) : ivec3(u, v, w));
-			ivec3 physCoord = SDFGI_PositiveMod(radLogicalMin + localCoord, radDim);
-
-			// Combine all 6 directional faces for slice overview
-			vec3 avgRGB = vec3(0.0);
-			float validFaces = 0.0;
-			for (int f = 0; f < int(SDFGI_RADIANCE_FACES); ++f)
-			{
-				vec4 rad = FetchSliceTexel(sliceLevel, ivec3(physCoord.x, physCoord.y, f * radDim + physCoord.z));
-				if (rad.a > 0.5)
-				{
-					avgRGB += rad.rgb;
-					validFaces += 1.0;
-				}
-			}
-			if (debugView == SDFGI_DEBUG_RADIANCE_SLICE)
-			{
-				dbg = (validFaces > 0.0) ? SDFGI_ToneMapDebug((avgRGB / validFaces) * 4.0) : vec3(0.03, 0.04, 0.07);
-			}
-			else
-			{
-				if (validFaces > 0.0)
-				{
-					float luma = SDFGI_Luminance(avgRGB / validFaces);
-					dbg = (luma > 1e-4) ? vec3(0.15, 0.90, 0.35) : vec3(0.08, 0.35, 0.50);
-				}
-				else
-				{
-					dbg = vec3(0.04, 0.05, 0.10);
-				}
-			}
-		}
-		imageStore(DebugOutput, fullPx, vec4(clamp(dbg, 0.0, 1.0), 1.0));
 	}
+	else
+	{
+		ivec2 nearestHalf = clamp((fullPx - centerOff + (traceScale >> 1)) / traceScale, ivec2(0), halfSize - ivec2(1));
+		ivec2 lc = clamp(nearestHalf - minTap, ivec2(0), tileExtent - ivec2(1));
+		vec4 fb = s_Denoised[lc.y * tileExtent.x + lc.x];
+		denoisedIrr = fb.rgb;
+		denoisedSkyVis = fb.a;
+	}
+
+	vec3 indirectDiffuse = denoisedIrr * (albedo * giIntensity);
+	imageStore(FinalGIMask, fullPx, vec4(max(indirectDiffuse, vec3(0.0)), denoisedSkyVis));
 }

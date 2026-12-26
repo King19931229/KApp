@@ -1,0 +1,130 @@
+#include "sdf/sdfgi_common.h"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D FinalGIMaskInput;
+layout(binding = 1) uniform sampler2D DenoisedIrradiance;
+layout(binding = 2) uniform sampler2D RawTraceInput;
+layout(binding = 3) uniform sampler2D GBuffer0;
+layout(binding = 4) uniform sampler3D RadianceVolumes[SDFGI_CLIPMAP_LEVEL_COUNT];
+
+layout(std140, binding = 5) uniform SDFGIUniformUBO
+{
+	SDFGI_UNIFORM_FIELDS
+} sdfgi;
+
+layout(binding = 6, rgba8) uniform writeonly image2D DebugOutput;
+
+vec4 FetchSliceTexel(uint level, ivec3 texelCoord)
+{
+	if (level == 0u) return texelFetch(RadianceVolumes[0], texelCoord, 0);
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 1
+	if (level == 1u) return texelFetch(RadianceVolumes[1], texelCoord, 0);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 2
+	if (level == 2u) return texelFetch(RadianceVolumes[2], texelCoord, 0);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 3
+	if (level == 3u) return texelFetch(RadianceVolumes[3], texelCoord, 0);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 4
+	if (level == 4u) return texelFetch(RadianceVolumes[4], texelCoord, 0);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 5
+	if (level == 5u) return texelFetch(RadianceVolumes[5], texelCoord, 0);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 6
+	if (level == 6u) return texelFetch(RadianceVolumes[6], texelCoord, 0);
+#endif
+#if SDFGI_CLIPMAP_LEVEL_COUNT > 7
+	if (level == 7u) return texelFetch(RadianceVolumes[7], texelCoord, 0);
+#endif
+	return vec4(0.0);
+}
+
+void main()
+{
+	ivec2 fullPx = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 fullSize = ivec2(sdfgi.screenAndHalfSize.xy);
+	if (any(greaterThanEqual(fullPx, fullSize)))
+	{
+		return;
+	}
+
+	uint debugView = sdfgi.debugAndSlice.x;
+	ivec2 halfSize = ivec2(sdfgi.screenAndHalfSize.zw);
+	ivec2 traceScale = max((fullSize + halfSize - ivec2(1)) / max(halfSize, ivec2(1)), ivec2(1));
+	ivec2 centerOff = traceScale >> 1;
+	ivec2 nearestHalf = clamp((fullPx - centerOff + (traceScale >> 1)) / traceScale, ivec2(0), halfSize - ivec2(1));
+
+	vec4 gb0 = texelFetch(GBuffer0, fullPx, 0);
+	bool validSurface = (gb0.w >= 0.0 && gb0.w < 0.9999) && dot(gb0.xyz, gb0.xyz) > 1e-6;
+	vec4 finalGI = texelFetch(FinalGIMaskInput, fullPx, 0);
+
+	vec3 dbg = vec3(0.0);
+	if (debugView == SDFGI_DEBUG_INDIRECT_DIFFUSE)
+	{
+		dbg = SDFGI_ToneMapDebug(max(finalGI.rgb, vec3(0.0)));
+	}
+	else if (debugView == SDFGI_DEBUG_DENOISED_IRRADIANCE)
+	{
+		vec3 irr = max(texelFetch(DenoisedIrradiance, nearestHalf, 0).rgb, vec3(0.0));
+		dbg = validSurface ? SDFGI_ToneMapDebug(irr) : vec3(0.02);
+	}
+	else if (debugView == SDFGI_DEBUG_RAW_TRACE)
+	{
+		vec3 rawIrr = max(texelFetch(RawTraceInput, nearestHalf, 0).rgb, vec3(0.0));
+		dbg = validSurface ? SDFGI_ToneMapDebug(rawIrr) : vec3(0.02);
+	}
+	else if (debugView == SDFGI_DEBUG_CACHE_MISS)
+	{
+		dbg = validSurface ? vec3(clamp(finalGI.a, 0.0, 1.0)) : vec3(0.02);
+	}
+	else if (debugView == SDFGI_DEBUG_RADIANCE_SLICE || debugView == SDFGI_DEBUG_VALID_SLICE)
+	{
+		uint levelCount = min(sdfgi.gridAndFrame.y, uint(SDFGI_CLIPMAP_LEVEL_COUNT));
+		uint sliceLevel = min(sdfgi.debugAndSlice.y, levelCount - 1u);
+		uint sliceAxis = min(sdfgi.debugAndSlice.z, 2u);
+		int radDim = int(sdfgi.gridAndFrame.x);
+		int sdfDim = max(sdfgi.logicalMinAndDim[sliceLevel].w, 1);
+		ivec3 radLogicalMin = sdfgi.logicalMinAndDim[sliceLevel].xyz >> SDFGI_RadShift(sdfDim, radDim);
+
+		vec2 uv = (vec2(fullPx) + 0.5) / vec2(fullSize);
+		int u = clamp(int(floor(uv.x * float(radDim))), 0, radDim - 1);
+		int v = clamp(int(floor(uv.y * float(radDim))), 0, radDim - 1);
+		int w = clamp(int(floor(clamp(sdfgi.slicePosAndMaxDist.x, 0.0, 0.9999) * float(radDim))), 0, radDim - 1);
+
+		ivec3 localCoord = (sliceAxis == 0u) ? ivec3(w, v, u)
+			: ((sliceAxis == 1u) ? ivec3(u, w, v) : ivec3(u, v, w));
+		ivec3 physCoord = SDFGI_PositiveMod(radLogicalMin + localCoord, radDim);
+
+		vec3 avgRGB = vec3(0.0);
+		float validFaces = 0.0;
+		for (int f = 0; f < int(SDFGI_RADIANCE_FACES); ++f)
+		{
+			vec4 rad = FetchSliceTexel(sliceLevel, ivec3(physCoord.x, physCoord.y, f * radDim + physCoord.z));
+			if (rad.a > 0.5)
+			{
+				avgRGB += rad.rgb;
+				validFaces += 1.0;
+			}
+		}
+		if (debugView == SDFGI_DEBUG_RADIANCE_SLICE)
+		{
+			dbg = (validFaces > 0.0) ? SDFGI_ToneMapDebug((avgRGB / validFaces) * 4.0) : vec3(0.03, 0.04, 0.07);
+		}
+		else
+		{
+			if (validFaces > 0.0)
+			{
+				float luma = SDFGI_Luminance(avgRGB / validFaces);
+				dbg = (luma > 1e-4) ? vec3(0.15, 0.90, 0.35) : vec3(0.08, 0.35, 0.50);
+			}
+			else
+			{
+				dbg = vec3(0.04, 0.05, 0.10);
+			}
+		}
+	}
+	imageStore(DebugOutput, fullPx, vec4(clamp(dbg, 0.0, 1.0), 1.0));
+}

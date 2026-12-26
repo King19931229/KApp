@@ -19,6 +19,28 @@ enum class KGlobalSDFBuildMode : uint32_t
 	GBufferFlood = 1
 };
 
+enum class KGlobalSDFClipmapPreset : uint32_t
+{
+	Performance = 0, // 64^3 x 4,  rad 32^3,  1.50x auto voxel scale (~14 MiB)
+	Balanced = 1,    // 128^3 x 4, rad 64^3,  1.00x auto voxel scale (~130 MiB) [Default]
+	High = 2,        // 128^3 x 6, rad 64^3,  0.50x auto voxel scale (~186 MiB)
+	Ultra = 3,       // 256^3 x 4, rad 64^3,  0.35x auto voxel scale (~578 MiB)
+	Extreme = 4,     // 256^3 x 5, rad 128^3, 0.25x auto voxel scale (~1.36 GiB)
+	Custom = 5,
+	Count = 6
+};
+
+struct KGlobalSDFClipmapConfig
+{
+	uint32_t dimension = 128u;     // 64, 128, or 256 (power of 2)
+	uint32_t levelCount = 4u;      // 2..MAX_LEVELS (8)
+	uint32_t radDivisor = 2u;      // 2 (1/2 SDF) or 4 (1/4 SDF)
+	float baseVoxelSize = 10.0f;   // Manual L0 voxel size when autoAdaptToScene == false
+	float truncationVoxels = 6.0f; // Narrow-band truncation distance in voxels (2..12)
+	bool autoAdaptToScene = true;  // Auto-scale L0 voxel size from scene bounds
+	float autoVoxelScale = 1.0f;   // Multiplier on auto-fit L0 voxel size (smaller = finer anti-leak)
+};
+
 struct KSDFloodConfig
 {
 	uint32_t iterations = 2u;
@@ -87,6 +109,28 @@ public:
 	void InvalidateFloodHistory();
 	bool SetBaseVoxelSize(float baseVoxelSize);
 	void AdaptBaseVoxelSizeToScene();
+
+	// Presets & runtime reconfiguration (applied safely at frame boundary in KRenderer::Render)
+	static KGlobalSDFClipmapConfig GetPresetConfig(KGlobalSDFClipmapPreset preset);
+	static const char* GetPresetName(KGlobalSDFClipmapPreset preset);
+	static KGlobalSDFClipmapConfig SanitizeConfig(const KGlobalSDFClipmapConfig& cfg);
+	static KGlobalSDFClipmapPreset MatchPreset(const KGlobalSDFClipmapConfig& cfg);
+	static void EstimateGPUMemoryBytes(
+		const KGlobalSDFClipmapConfig& cfg,
+		bool isFloodMode,
+		uint64_t& outSDFBytes,
+		uint64_t& outRadBytes,
+		uint64_t& outScratchBytes);
+
+	const KGlobalSDFClipmapConfig& GetConfig() const { return m_Config; }
+	KGlobalSDFClipmapPreset GetPreset() const { return m_Preset; }
+	float GetAutoFitBaseVoxelSize(float scaleOverride = -1.0f) const;
+	float GetLevel0WorldExtent() const;
+	float GetMaxWorldRange() const;
+	void RequestPreset(KGlobalSDFClipmapPreset preset);
+	void RequestConfig(const KGlobalSDFClipmapConfig& cfg);
+	bool HasPendingConfig() const { return m_HasPendingConfig; }
+	bool ApplyPendingConfig(bool& outRebuiltResources);
 
 	bool IsReady() const { return m_Initialized; }
 	bool HasFloodResources() const { return m_FloodResourcesReady; }
@@ -256,4 +300,9 @@ private:
 	float m_TraceHitEpsScale = 0.25f;
 	float m_TraceStepScale = 0.9f;
 	float m_TraceMinStepScale = 0.25f;
+
+	KGlobalSDFClipmapConfig m_Config;
+	KGlobalSDFClipmapPreset m_Preset = KGlobalSDFClipmapPreset::Balanced;
+	KGlobalSDFClipmapConfig m_PendingConfig;
+	bool m_HasPendingConfig = false;
 };

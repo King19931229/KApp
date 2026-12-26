@@ -42,6 +42,26 @@ namespace KRenderApplication
 			KGlobalSDFBuildMode::GBufferFlood : KGlobalSDFBuildMode::MeshSDF);
 	}
 
+	namespace
+	{
+		struct SavedAtmosphereState
+		{
+			bool overridden = false;
+			ESkyMode skyMode = SKY_MODE_SKYBOX;
+			bool useTimeOfDay = true;
+			bool autoTimeOfDay = false;
+			float latitudeDeg = 35.0f;
+			float sunAzimuthDeg = 135.0f;
+			float timeOfDayHours = 10.5f;
+			bool drivePrimarySun = true;
+			bool driveSunColor = true;
+			bool realtimeIBLUpdate = true;
+			float directSunIntensity = 3.0f;
+			float skyLuminanceScale = 8.0f;
+		};
+		SavedAtmosphereState s_SavedAtmosphere;
+	}
+
 	void SetSceneLightingPreset(bool disableDefaultSunAndSkyIBL)
 	{
 		struct SavedState
@@ -53,6 +73,9 @@ namespace KRenderApplication
 			bool enableClusteredCulling = true;
 			bool bounceDiffuseIBL = true;
 			float skyIntensity = 0.0f;
+			bool atmoDrivePrimarySun = true;
+			float atmoDirectSunIntensity = 3.0f;
+			float atmoSkyLuminanceScale = 8.0f;
 		};
 		static SavedState s_Saved;
 
@@ -69,22 +92,50 @@ namespace KRenderApplication
 					s_Saved.enableClusteredCulling = KRenderGlobal::LightManager.GetEnableClusteredCulling();
 					s_Saved.bounceDiffuseIBL = KRenderGlobal::SDFGI.GetBounceDiffuseIBL();
 					s_Saved.skyIntensity = KRenderGlobal::SDFGI.GetSkyIntensity();
+					s_Saved.atmoDrivePrimarySun = KRenderGlobal::SkyAtmosphere.GetDrivePrimarySun();
+					s_Saved.atmoDirectSunIntensity = KRenderGlobal::SkyAtmosphere.GetDirectSunIntensity();
+					s_Saved.atmoSkyLuminanceScale = KRenderGlobal::SkyAtmosphere.GetSkyLuminanceScale();
 				}
+				KRenderGlobal::SkyAtmosphere.SetDrivePrimarySun(false);
+				KRenderGlobal::SkyAtmosphere.SetDirectSunIntensity(0.0f);
+				KRenderGlobal::SkyAtmosphere.SetSkyLuminanceScale(0.0f);
 				KRenderGlobal::LightManager.SetDefaultSunIntensity(0.0f);
 				KRenderGlobal::LightManager.SetEnableLocalShadows(true);
 				KRenderGlobal::LightManager.SetEnableClusteredCulling(true);
 				KRenderGlobal::SDFGI.GetSkyIntensity() = 0.0f;
 				KRenderGlobal::SDFGI.SetBounceDiffuseIBL(false);
 			}
-			else if (s_Saved.overridden)
+			else
 			{
-				KRenderGlobal::LightManager.SetDefaultSunColor(s_Saved.defaultSunColor);
-				KRenderGlobal::LightManager.SetDefaultSunIntensity(s_Saved.defaultSunIntensity);
-				KRenderGlobal::LightManager.SetEnableLocalShadows(s_Saved.enableLocalShadows);
-				KRenderGlobal::LightManager.SetEnableClusteredCulling(s_Saved.enableClusteredCulling);
-				KRenderGlobal::SDFGI.SetBounceDiffuseIBL(s_Saved.bounceDiffuseIBL);
-				KRenderGlobal::SDFGI.GetSkyIntensity() = s_Saved.skyIntensity;
-				s_Saved.overridden = false;
+				if (s_Saved.overridden)
+				{
+					KRenderGlobal::SkyAtmosphere.SetDrivePrimarySun(s_Saved.atmoDrivePrimarySun);
+					KRenderGlobal::SkyAtmosphere.SetDirectSunIntensity(s_Saved.atmoDirectSunIntensity);
+					KRenderGlobal::SkyAtmosphere.SetSkyLuminanceScale(s_Saved.atmoSkyLuminanceScale);
+					KRenderGlobal::LightManager.SetDefaultSunColor(s_Saved.defaultSunColor);
+					KRenderGlobal::LightManager.SetDefaultSunIntensity(s_Saved.defaultSunIntensity);
+					KRenderGlobal::LightManager.SetEnableLocalShadows(s_Saved.enableLocalShadows);
+					KRenderGlobal::LightManager.SetEnableClusteredCulling(s_Saved.enableClusteredCulling);
+					KRenderGlobal::SDFGI.SetBounceDiffuseIBL(s_Saved.bounceDiffuseIBL);
+					KRenderGlobal::SDFGI.GetSkyIntensity() = s_Saved.skyIntensity;
+					s_Saved.overridden = false;
+				}
+				if (s_SavedAtmosphere.overridden)
+				{
+					auto& atmo = KRenderGlobal::SkyAtmosphere;
+					atmo.SetUseTimeOfDay(s_SavedAtmosphere.useTimeOfDay);
+					atmo.SetAutoTimeOfDay(s_SavedAtmosphere.autoTimeOfDay);
+					atmo.SetLatitudeDeg(s_SavedAtmosphere.latitudeDeg);
+					atmo.SetSunAzimuthDeg(s_SavedAtmosphere.sunAzimuthDeg);
+					atmo.SetTimeOfDayHours(s_SavedAtmosphere.timeOfDayHours);
+					atmo.SetDrivePrimarySun(s_SavedAtmosphere.drivePrimarySun);
+					atmo.SetDriveSunColor(s_SavedAtmosphere.driveSunColor);
+					atmo.SetRealtimeIBLUpdate(s_SavedAtmosphere.realtimeIBLUpdate);
+					atmo.SetDirectSunIntensity(s_SavedAtmosphere.directSunIntensity);
+					atmo.SetSkyLuminanceScale(s_SavedAtmosphere.skyLuminanceScale);
+					KRenderGlobal::SkyBox.SetSkyMode(s_SavedAtmosphere.skyMode);
+					s_SavedAtmosphere.overridden = false;
+				}
 			}
 		});
 		FLUSH_RENDER_COMMAND();
@@ -108,6 +159,47 @@ namespace KRenderApplication
 			}
 			KRenderGlobal::LightManager.InvalidateLocalShadows();
 			KRenderGlobal::LightManager.MarkDirty(true);
+		});
+		FLUSH_RENDER_COMMAND();
+	}
+
+	void SetAtmosphereTimeOfDay(float timeOfDayHours, float azimuthDeg, bool enableSDFGI)
+	{
+		ENQUEUE_RENDER_COMMAND(SetAtmosphereTimeOfDay)([timeOfDayHours, azimuthDeg, enableSDFGI]()
+		{
+			auto& atmo = KRenderGlobal::SkyAtmosphere;
+			if (!s_SavedAtmosphere.overridden)
+			{
+				s_SavedAtmosphere.overridden = true;
+				s_SavedAtmosphere.skyMode = KRenderGlobal::SkyBox.GetSkyMode();
+				s_SavedAtmosphere.useTimeOfDay = atmo.GetUseTimeOfDay();
+				s_SavedAtmosphere.autoTimeOfDay = atmo.GetAutoTimeOfDay();
+				s_SavedAtmosphere.latitudeDeg = atmo.GetLatitudeDeg();
+				s_SavedAtmosphere.sunAzimuthDeg = atmo.GetSunAzimuthDeg();
+				s_SavedAtmosphere.timeOfDayHours = atmo.GetTimeOfDayHours();
+				s_SavedAtmosphere.drivePrimarySun = atmo.GetDrivePrimarySun();
+				s_SavedAtmosphere.driveSunColor = atmo.GetDriveSunColor();
+				s_SavedAtmosphere.realtimeIBLUpdate = atmo.GetRealtimeIBLUpdate();
+				s_SavedAtmosphere.directSunIntensity = atmo.GetDirectSunIntensity();
+				s_SavedAtmosphere.skyLuminanceScale = atmo.GetSkyLuminanceScale();
+			}
+			KRenderGlobal::SkyBox.SetSkyMode(SKY_MODE_ATMOSPHERE);
+			atmo.SetUseTimeOfDay(true);
+			atmo.SetAutoTimeOfDay(false);
+			atmo.SetLatitudeDeg(35.0f);
+			atmo.SetSunAzimuthDeg(azimuthDeg);
+			atmo.SetTimeOfDayHours(timeOfDayHours);
+			atmo.SetDrivePrimarySun(true);
+			atmo.SetDriveSunColor(true);
+			atmo.SetRealtimeIBLUpdate(true);
+			atmo.SetDirectSunIntensity(12.0f);
+			atmo.SetSkyLuminanceScale(10.0f);
+			if (enableSDFGI)
+			{
+				KRenderGlobal::GIMethod = KRenderGlobal::SDF_GI;
+				KRenderGlobal::GlobalSDFClipmap.GetEnable() = true;
+				KRenderGlobal::SDFGI.GetEnable() = true;
+			}
 		});
 		FLUSH_RENDER_COMMAND();
 	}

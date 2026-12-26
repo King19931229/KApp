@@ -21,21 +21,24 @@ layout(std140, binding = 6) uniform SDFGIUniformUBO
 layout(binding = 7, rgba16f) uniform writeonly image2D HistoryOutput;
 layout(binding = 8) uniform sampler2D PrevSkyVisInput;
 layout(binding = 9, r16f) uniform writeonly image2D SkyVisOutput;
+layout(binding = 10) uniform sampler2D RawSHDirInput;
+layout(binding = 11) uniform sampler2D PrevSHDirInput;
+layout(binding = 12, rgba8) uniform writeonly image2D CurrSHDirOutput;
 
-// 10x10 cooperative LDS tile cache eliminates 8/9ths of CurrNormalDepth & RawTraceInput fetches in 3x3 moments!
-shared vec4 s_CurrND[10][10];
-shared vec4 s_RawTrace[10][10];
+// 12x12 cooperative LDS tile cache supports full 5x5 (50-100 ray) coplanar moments in L1 shared memory!
+shared vec4 s_CurrND[12][12];
+shared vec4 s_RawTrace[12][12];
 
 void main()
 {
 	ivec2 halfPx = ivec2(gl_GlobalInvocationID.xy);
 	ivec2 halfSize = ivec2(sdfgi.screenAndHalfSize.zw);
 
-	ivec2 tileOrigin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(1);
-	for (int idx = int(gl_LocalInvocationIndex); idx < 100; idx += 64)
+	ivec2 tileOrigin = ivec2(gl_WorkGroupID.xy) * 8 - ivec2(2);
+	for (int idx = int(gl_LocalInvocationIndex); idx < 144; idx += 64)
 	{
-		int ly = idx / 10;
-		int lx = idx - ly * 10;
+		int ly = idx / 12;
+		int lx = idx - ly * 12;
 		ivec2 sp = clamp(tileOrigin + ivec2(lx, ly), ivec2(0), halfSize - ivec2(1));
 		s_CurrND[ly][lx] = texelFetch(CurrNormalDepth, sp, 0);
 		s_RawTrace[ly][lx] = texelFetch(RawTraceInput, sp, 0);
@@ -47,7 +50,7 @@ void main()
 		return;
 	}
 
-	ivec2 localCenter = ivec2(gl_LocalInvocationID.xy) + ivec2(1);
+	ivec2 localCenter = ivec2(gl_LocalInvocationID.xy) + ivec2(2);
 	vec4 currND = s_CurrND[localCenter.y][localCenter.x];
 	float currDepth = currND.w;
 	vec3 currN = currND.xyz;
@@ -55,6 +58,10 @@ void main()
 	{
 		imageStore(HistoryOutput, halfPx, vec4(0.0));
 		imageStore(SkyVisOutput, halfPx, vec4(1.0, 0.0, 0.0, 0.0));
+		if ((sdfgi.debugAndSlice.w & 8u) != 0u)
+		{
+			imageStore(CurrSHDirOutput, halfPx, vec4(0.5, 0.5, 0.5, 0.0));
+		}
 		return;
 	}
 
@@ -66,85 +73,126 @@ void main()
 	float historyMaxFrames = max(sdfgi.denoiseConfig.y, 1.0);
 	bool historyEnabled = ((sdfgi.debugAndSlice.w & 1u) != 0u) && (temporalAlpha < 0.999);
 
-	// 3x3 bilateral neighborhood moments from LDS: soft firefly suppression + variance clamping + instant disocclusion prefilter.
-	vec3 m1 = vec3(0.0);
-	vec3 m2 = vec3(0.0);
-	float skyM1 = 0.0;
-	float skyM2 = 0.0;
-	float weightSum = 0.0;
+	// Dual 3x3 (tight local pre-stabilizer) + full 25-tap 5x5 (50-100 ray flicker-immune variance clamp & reactivity) from LDS!
+	vec3 m1_3 = vec3(0.0), m2_3 = vec3(0.0);
+	float wSum3 = 0.0;
+	vec3 m1_5 = vec3(0.0), m2_5 = vec3(0.0);
+	float skyM1 = 0.0, skyM2 = 0.0;
+	float wSum5 = 0.0;
 	float neighborLumaMax = 0.0;
 	float neighborLumaSum = 0.0;
 	float neighborCount = 0.0;
 
-	for (int dy = -1; dy <= 1; ++dy)
+	for (int dy = -2; dy <= 2; ++dy)
 	{
-		for (int dx = -1; dx <= 1; ++dx)
+		for (int dx = -2; dx <= 2; ++dx)
 		{
 			ivec2 lp = localCenter + ivec2(dx, dy);
 			vec4 nND = s_CurrND[lp.y][lp.x];
 			float agreement = dot(nND.xyz, currN);
-			if (nND.w >= 0.9999 || agreement < 0.78)
+			if (nND.w >= 0.9999 || agreement < 0.72)
 			{
 				continue;
 			}
 			float dz = abs(nND.w - currDepth) / max(currDepth, 1e-4);
-			if (dz > 0.08)
+			if (dz > 0.07)
 			{
 				continue;
 			}
 			vec4 s = s_RawTrace[lp.y][lp.x];
 			vec3 c = max(s.rgb, vec3(0.0));
 			float sv = clamp(s.a, 0.0, 1.0);
-			float w = smoothstep(0.78, 0.96, agreement) * (1.0 - smoothstep(0.01, 0.08, dz));
+			bool in3x3 = (abs(dx) <= 1 && abs(dy) <= 1);
+			float geomW = smoothstep(0.72, 0.92, agreement) * (1.0 - smoothstep(0.01, 0.07, dz));
+			float w = geomW * (in3x3 ? 1.0 : 0.45);
 			w = max(w, (dx == 0 && dy == 0) ? 1.0 : 0.0);
-			m1 += c * w;
-			m2 += c * c * w;
+
+			m1_5 += c * w;
+			m2_5 += c * c * w;
 			skyM1 += sv * w;
 			skyM2 += sv * sv * w;
-			weightSum += w;
-			if (!(dx == 0 && dy == 0))
+			wSum5 += w;
+
+			if (in3x3)
 			{
-				float nl = SDFGI_Luminance(c);
-				neighborLumaMax = max(neighborLumaMax, nl);
-				neighborLumaSum += nl;
-				neighborCount += 1.0;
+				float w3 = max(geomW, (dx == 0 && dy == 0) ? 1.0 : 0.0);
+				m1_3 += c * w3;
+				m2_3 += c * c * w3;
+				wSum3 += w3;
+				if (!(dx == 0 && dy == 0))
+				{
+					float nl = SDFGI_Luminance(c);
+					neighborLumaMax = max(neighborLumaMax, nl);
+					neighborLumaSum += nl;
+					neighborCount += 1.0;
+				}
 			}
 		}
 	}
 
-	vec3 mean = (weightSum > 1e-5) ? (m1 / weightSum) : currColor;
-	vec3 variance = (weightSum > 1e-5) ? max(m2 / weightSum - mean * mean, vec3(0.0)) : vec3(0.0);
+	vec3 mean3 = (wSum3 > 1e-5) ? (m1_3 / wSum3) : currColor;
+	vec3 std3 = (wSum3 > 1e-5) ? sqrt(max(m2_3 / wSum3 - mean3 * mean3, vec3(0.0))) : vec3(0.0);
+	vec3 mean = (wSum5 > 1e-5) ? (m1_5 / wSum5) : currColor;
+	vec3 variance = (wSum5 > 1e-5) ? max(m2_5 / wSum5 - mean * mean, vec3(0.0)) : vec3(0.0);
 	vec3 stddev = sqrt(variance);
-	float skyMean = (weightSum > 1e-5) ? (skyM1 / weightSum) : currSkyVis;
-	float skyStd = (weightSum > 1e-5) ? sqrt(max(skyM2 / weightSum - skyMean * skyMean, 0.0)) : 0.0;
+	float skyMean = (wSum5 > 1e-5) ? (skyM1 / wSum5) : currSkyVis;
+	float skyStd = (wSum5 > 1e-5) ? sqrt(max(skyM2 / wSum5 - skyMean * skyMean, 0.0)) : 0.0;
 
 	// HDR-preserving outlier guard: suppresses pathological grazing spikes without crushing real neon/emissive hits at night!
 	if (neighborCount >= 3.0)
 	{
 		float currLuma = SDFGI_Luminance(currColor);
-		float maxAllowed = max(neighborLumaMax * 6.0, (neighborLumaSum / neighborCount) * 12.0 + 4.0);
+		float maxAllowed = max(neighborLumaMax * 5.0, (neighborLumaSum / neighborCount) * 10.0 + 3.0);
 		if (currLuma > maxAllowed && currLuma > 1e-4)
 		{
 			currColor *= (maxAllowed / currLuma);
 		}
 	}
 
+	// Energy-preserving coplanar variance pre-stabilization: smooths high-variance Monte Carlo sparkle strictly
+	// within same-normal/same-depth coplanar neighborhoods before entering the temporal EMA (zero edge bleeding!).
+	bool restirActive = ((sdfgi.debugAndSlice.w & 8u) != 0u);
+	if (wSum5 > 4.0)
+	{
+		float relStd5Pre = length(stddev) / max(length(mean), 0.04);
+		float maxStabW = restirActive ? 0.78 : 0.85;
+		float stabW5 = clamp((relStd5Pre - 0.08) * 1.15, 0.0, maxStabW);
+		// Blend toward tight 3x3 mean on low-variance detail, and toward 5x5 coplanar mean on high-variance regions!
+		vec3 coplanarRef = mix(mean3, mean, smoothstep(0.18, 0.55, relStd5Pre));
+		currColor = mix(currColor, coplanarRef, stabW5);
+	}
+	else if (wSum3 > 1.5)
+	{
+		float relStd3 = length(std3) / max(length(mean3), 0.04);
+		float maxStabW3 = restirActive ? 0.65 : 0.72;
+		float stabW = clamp((relStd3 - 0.08) * 1.05, 0.0, maxStabW3);
+		currColor = mix(currColor, mean3, stabW);
+	}
+
+	vec3 currSHDir = restirActive ? (texelFetch(RawSHDirInput, halfPx, 0).xyz * 2.0 - 1.0) : vec3(0.0);
 	if (!historyEnabled)
 	{
 		imageStore(HistoryOutput, halfPx, vec4(currColor, 1.0));
 		imageStore(SkyVisOutput, halfPx, vec4(currSkyVis, 0.0, 0.0, 0.0));
+		if (restirActive)
+		{
+			imageStore(CurrSHDirOutput, halfPx, vec4(currSHDir * 0.5 + 0.5, 1.0));
+		}
 		return;
 	}
 
-	// Scale variance-clamp confidence interval by sqrt(4 / rayCount) so 2-ray stratified 4K tracing
-	// has zero asymmetric clipping darkening bias on bright narrow neon/emissive hits while keeping instant reactivity!
+	// Scale 5x5 variance-clamp confidence interval by ray count + coplanar sample support:
+	// On thin window sills/ledges/mullions (wSum5 < 4), sample stddev collapses toward 0 — flooring
+	// uncertainty by single-pixel Monte Carlo spread prevents destroying temporal history on every window frame!
 	float rayCountF = max(sdfgi.traceConfig.x, 1.0);
-	float sigmaScale = (rayCountF <= 2.5) ? 2.85 : 2.0;
-	float chromaTol = (rayCountF <= 2.5) ? 2.25 : 1.65;
-	vec3 clampMin = max(mean - stddev * sigmaScale - mean * 0.08, vec3(0.0));
-	vec3 clampMax = mean + stddev * sigmaScale + mean * 0.10 + vec3(0.005);
-	float skyClampMin = clamp(skyMean - skyStd * (sigmaScale + 0.5) - 0.05, 0.0, 1.0);
-	float skyClampMax = clamp(skyMean + skyStd * (sigmaScale + 0.5) + 0.05, 0.0, 1.0);
+	float sampleSupport = smoothstep(2.5, 9.0, wSum5);
+	float sigmaScale = (rayCountF <= 2.5) ? 3.25 : 2.50;
+	float chromaTol = (rayCountF <= 2.5) ? 2.65 : 2.05;
+	vec3 effStd = max(stddev, mean * ((1.25 / sqrt(rayCountF)) * (1.0 - sampleSupport)));
+	vec3 clampMin = max(mean - effStd * sigmaScale - mean * 0.10, vec3(0.0));
+	vec3 clampMax = mean + effStd * sigmaScale + mean * 0.14 + vec3(0.008);
+	float skyClampMin = clamp(skyMean - skyStd * (sigmaScale + 0.5) - 0.05 - 0.35 * (1.0 - sampleSupport), 0.0, 1.0);
+	float skyClampMax = clamp(skyMean + skyStd * (sigmaScale + 0.5) + 0.05 + 0.35 * (1.0 - sampleSupport), 0.0, 1.0);
 
 	ivec2 fullSize = ivec2(sdfgi.screenAndHalfSize.xy);
 	ivec2 traceScale = max((fullSize + halfSize - ivec2(1)) / max(halfSize, ivec2(1)), ivec2(1));
@@ -153,7 +201,9 @@ void main()
 	vec4 gb1 = texelFetch(GBuffer1, fullPx, 0);
 
 	vec2 currUV = (vec2(fullPx) + 0.5) / vec2(fullSize);
-	vec2 motion = (gb1.w > 1.5) ? gb1.xy : vec2(0.0);
+	// Strip TAA Halton sub-pixel jitter delta (matching taa/resolve.comp) so stationary cameras lock exactly onto previous texels!
+	vec2 rawMotion = (gb1.w > 1.5) ? gb1.xy : vec2(0.0);
+	vec2 motion = (gb1.w > 1.5) ? (rawMotion + camera.jitterUV.xy - camera.jitterUV.zw) : vec2(0.0);
 	vec2 prevUV = currUV + motion;
 	float expectedPrevDepth = (gb1.w > 1.5) ? gb1.z : currDepth;
 
@@ -164,8 +214,10 @@ void main()
 
 	vec3 histColor = currColor;
 	float histSkyVis = currSkyVis;
+	vec3 histSHDir = currSHDir;
 	float histLen = 0.0;
 	float lightingReactivity = 0.0;
+	bool isSuddenBlackout = false;
 
 	if (validPrev)
 	{
@@ -175,6 +227,7 @@ void main()
 
 		vec3 sumHist = vec3(0.0);
 		float sumSky = 0.0;
+		vec3 sumSHDir = vec3(0.0);
 		float sumLen = 0.0;
 		float sumW = 0.0;
 
@@ -208,6 +261,10 @@ void main()
 				float w = wy * ((dx == 0) ? (1.0 - frac.x) : frac.x);
 				sumHist += h.rgb * w;
 				sumSky += sv * w;
+				if (restirActive)
+				{
+					sumSHDir += (texelFetch(PrevSHDirInput, tapPx, 0).xyz * 2.0 - 1.0) * w;
+				}
 				sumLen += h.a * w;
 				sumW += w;
 			}
@@ -215,40 +272,71 @@ void main()
 
 		if (sumW > 1e-4)
 		{
+			if (restirActive)
+			{
+				histSHDir = sumSHDir / sumW;
+			}
 			vec3 rawHist = sumHist / sumW;
-			histColor = clamp(rawHist, clampMin, clampMax);
-			histSkyVis = clamp(sumSky / sumW, skyClampMin, skyClampMax);
+			vec3 rawHistStdFloor = max(effStd, rawHist * ((1.25 / sqrt(rayCountF)) * (1.0 - sampleSupport)));
+			vec3 dynClampMin = max(mean - rawHistStdFloor * sigmaScale - mean * 0.10, vec3(0.0));
+			vec3 dynClampMax = mean + rawHistStdFloor * sigmaScale + mean * 0.14 + vec3(0.008);
+			vec3 clampedHist = clamp(rawHist, dynClampMin, dynClampMax);
+			histSkyVis = mix(sumSky / sumW, clamp(sumSky / sumW, skyClampMin, skyClampMax), sampleSupport);
 			histLen = sumLen / sumW;
 
-			// Lighting-disocclusion & chromaticity-shift reactivity:
-			// Detects both brightness jumps (moving spotlights / strobes / blackouts) and pure RGB hue shifts
-			// (color-cycling neon) against the 3x3 coplanar neighborhood, boosting temporal blend directly
-			// (via 1/histLen space) so dynamic GI converges in 1-2 frames while static scenes keep full 16-frame stability!
-			float normScale = max(length(mean) + length(stddev), 0.08);
-			float clampDelta = length(rawHist - histColor) / normScale;
-			float chromaDelta = max(length(rawHist - mean) - length(stddev) * chromaTol - 0.04, 0.0) / normScale;
-			float reactSignal = max(clampDelta, chromaDelta);
-			if (reactSignal > 0.08)
+			// Confidence-gated 5x5 lighting-disocclusion & chromaticity-shift reactivity:
+			// Never resets temporal history on thin 1-3px window ledges (sampleSupport ~ 0), and never
+			// clips static converged history when reactSignal is inside the static noise deadzone!
+			float meanLen = length(mean);
+			float stdLen = length(rawHistStdFloor);
+			float normScale = max(meanLen + stdLen, 0.12);
+			float clampDelta = length(rawHist - clampedHist) / normScale;
+			float chromaDelta = max(length(rawHist - mean) - stdLen * chromaTol - 0.08, 0.0) / normScale;
+			float reactSignal = max(clampDelta, chromaDelta) * sampleSupport;
+			isSuddenBlackout = (sampleSupport > 0.45 && meanLen < 0.005 && stdLen < 0.005 && length(rawHist) > 0.20);
+			if (isSuddenBlackout)
 			{
-				lightingReactivity = clamp((reactSignal - 0.08) * 1.15, 0.0, 0.92);
+				histColor = clampedHist;
+				lightingReactivity = 0.95;
+			}
+			else if (reactSignal > 0.45)
+			{
+				histColor = mix(rawHist, clampedHist, sampleSupport);
+				lightingReactivity = clamp((reactSignal - 0.45) * 0.85, 0.0, 0.55);
+			}
+			else
+			{
+				// Inside static lighting band: keep converged history unclamped for zero flicker!
+				histColor = rawHist;
 			}
 		}
 	}
 
-	float newHistLen = min(histLen + 1.0, historyMaxFrames);
-	float blend = max(temporalAlpha, 1.0 / newHistLen);
+	// On converged static lighting (lightingReactivity == 0), smoothly ramp ALL static surfaces to 64-frame EMA
+	// (steadyAlpha = 0.015) so flat shadowed concrete, dark stone, and neon walls become silk-smooth to the naked eye!
+	// Any light movement, toggle, or blackout immediately sets lightingReactivity > 0 and wakes blend up to 0.55..0.95.
+	float calmFactor = 0.0;
+	if (lightingReactivity <= 0.0 && histLen >= 5.0)
+	{
+		calmFactor = smoothstep(5.0, 14.0, histLen);
+	}
+	float effectiveMaxHist = mix(historyMaxFrames, max(historyMaxFrames, 64.0), calmFactor);
+	float newHistLen = min(histLen + 1.0, effectiveMaxHist);
+	float steadyAlpha = mix(temporalAlpha, min(temporalAlpha, 0.015), calmFactor);
+	float blend = max(steadyAlpha, 1.0 / max(newHistLen, 1.0));
 	if (lightingReactivity > 0.0)
 	{
-		blend = mix(blend, 0.92, lightingReactivity);
+		float maxReactBlend = isSuddenBlackout ? 0.95 : 0.55;
+		blend = mix(blend, maxReactBlend, lightingReactivity);
 		newHistLen = min(newHistLen, 1.0 / max(blend, 1e-3));
 	}
 
-	// Smooth newly disoccluded pixels during camera motion so revealed walls never flash noisy for several frames.
-	if (newHistLen < 4.0)
+	// Smooth newly disoccluded & fast-moving-light pixels strictly within coplanar 5x5 support (zero edge leak!).
+	if (newHistLen < 6.0 && !isSuddenBlackout)
 	{
-		float prefilterW = 1.0 - smoothstep(1.0, 4.0, newHistLen);
-		currColor = mix(currColor, mean, 0.55 * prefilterW);
-		currSkyVis = mix(currSkyVis, skyMean, 0.55 * prefilterW);
+		float prefilterW = 1.0 - smoothstep(1.0, 6.0, newHistLen);
+		currColor = mix(currColor, mean, 0.72 * prefilterW * sampleSupport);
+		currSkyVis = mix(currSkyVis, skyMean, 0.65 * prefilterW * sampleSupport);
 	}
 
 	vec3 outColor = mix(histColor, currColor, blend);
@@ -260,4 +348,12 @@ void main()
 	}
 	imageStore(HistoryOutput, halfPx, vec4(max(outColor, vec3(0.0)), newHistLen));
 	imageStore(SkyVisOutput, halfPx, vec4(clamp(outSkyVis, 0.0, 1.0), 0.0, 0.0, 0.0));
+	if (restirActive)
+	{
+		vec3 outSHDir = mix(histSHDir, currSHDir, blend);
+		float shLen = length(outSHDir);
+		if (shLen > 1.0) outSHDir /= shLen;
+		if (!SDFGI_IsFinite3(outSHDir)) outSHDir = vec3(0.0);
+		imageStore(CurrSHDirOutput, halfPx, vec4(outSHDir * 0.5 + 0.5, 1.0));
+	}
 }

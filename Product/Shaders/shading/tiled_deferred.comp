@@ -485,8 +485,10 @@ void main()
 	vec4 gb3 = texelFetch(gbuffer3, pixel, 0);
 	vec4 gb4 = texelFetch(gbuffer4, pixel, 0);
 
+	bool sdfgiOwnsSky = (global.miscs[2] != 0u);
 	vec3 albedo = DecodeBaseColor(gb2);
-	float ao = DecodeAO(gb2) * textureLod(aoMask, screenUV, 0.0).r;
+	// Ray-traced SDFGI already computes full hemisphere geometric occlusion: preserve materialAO without noisy RTAO double-occlusion.
+	float ao = sdfgiOwnsSky ? DecodeAO(gb2) : (DecodeAO(gb2) * textureLod(aoMask, screenUV, 0.0).r);
 	float metallic = DecodeMetal(gb3);
 	float roughness = DecodeRoughness(gb3);
 	vec3 emissive = DecodeEmissive(gb4);
@@ -503,7 +505,6 @@ void main()
 	float MAX_REFLECTION_LOD = global.sunLightDirAndMaxPBRLod.w;
 	vec3 irradiance = TextureCubeFixedLod(diffuseIrradiance, CUBEMAP_UVW(N), 0.0).rgb;
 	vec4 giSample = textureLod(giMask, screenUV, 0.0);
-	bool sdfgiOwnsSky = (global.miscs[2] != 0u);
 	float skyVis = sdfgiOwnsSky ? clamp(giSample.a, 0.0, 1.0) : 1.0;
 	float iblDiffScale = sdfgiOwnsSky ? 0.0 : IBL_FACTOR;
 

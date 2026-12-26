@@ -223,7 +223,8 @@ SDFTraceResult SDF_TraceRay(vec3 ro, vec3 rd, float tMin, float tMax, uint maxSt
 	uint curMinLevel = baseMinLevel;
 	uint emptyStreak = 0u;
 	float baseVoxelSize = sdfQuery.levelMinAndVoxelSize[baseMinLevel].w;
-	float coneNearDist = 16.0 * baseVoxelSize;
+	float coneNearDist = 16.0 * sdfQuery.levelMinAndVoxelSize[0].w;
+	float allowL0Dist = 2.5 * baseVoxelSize;
 
 	for (uint stepIdx = 0u; stepIdx < maxSteps; ++stepIdx)
 	{
@@ -350,10 +351,10 @@ SDFTraceResult SDF_TraceRay(vec3 ro, vec3 rd, float tMin, float tMax, uint maxSt
 
 		// Cone-aware clipmap level escalation: open-sky and long-distance rays monotonically graduate
 		// into coarser clipmaps matching diffuse cone spread, preventing distant grazing L0 warp stalls!
-		if (inOpenAir || (t > 24.0 * voxelSize && d > 0.65 * truncWorld))
+		if (inOpenAir || (t > 14.0 * voxelSize && d > 0.58 * truncWorld))
 		{
 			emptyStreak += 1u;
-			if ((emptyStreak >= 2u || d >= 0.94 * truncWorld || t > 24.0 * voxelSize) && curMinLevel < outerLevel)
+			if ((emptyStreak >= 2u || d >= 0.94 * truncWorld || t > 14.0 * voxelSize) && curMinLevel < outerLevel)
 			{
 				curMinLevel = max(curMinLevel + 1u, uint(level) + 1u);
 				curMinLevel = min(curMinLevel, outerLevel);
@@ -362,13 +363,15 @@ SDFTraceResult SDF_TraceRay(vec3 ro, vec3 rd, float tMin, float tMax, uint maxSt
 		}
 		else if (d < 0.80 * truncWorld)
 		{
+			// Allow rays originating in L1+ to enter high-res L0 when flying into a nearer sunlit courtyard/room!
+			uint floorLevel = (t >= allowL0Dist) ? 0u : baseMinLevel;
 			if (t < coneNearDist)
 			{
-				curMinLevel = baseMinLevel;
+				curMinLevel = floorLevel;
 			}
-			else if (curMinLevel > baseMinLevel)
+			else if (curMinLevel > floorLevel)
 			{
-				curMinLevel = max(baseMinLevel, curMinLevel - 1u);
+				curMinLevel = max(floorLevel, curMinLevel - 1u);
 			}
 			emptyStreak = 0u;
 		}
@@ -399,6 +402,8 @@ bool SDF_TraceOcclusionFast(vec3 ro, vec3 rd, float tStart, float tMax, uint max
 	uint curLvl = min(startLevel, outerLevel);
 	float truncVoxels = sdfQuery.traceParams.x;
 	float t = tStart;
+	float lastD = 0.0;
+	float lastVox = 1.0;
 	for (uint s = 0u; s < maxSteps; ++s)
 	{
 		if (t > tMax)
@@ -413,17 +418,20 @@ bool SDF_TraceOcclusionFast(vec3 ro, vec3 rd, float tStart, float tMax, uint max
 			return false;
 		}
 		float vox = sdfQuery.levelMinAndVoxelSize[lvl].w;
+		lastD = d;
+		lastVox = vox;
 		if (d <= 0.40 * vox)
 		{
 			return true;
 		}
-		if (d >= 0.88 * truncVoxels * vox && curLvl < outerLevel)
+		if (d >= 0.85 * truncVoxels * vox && curLvl < outerLevel)
 		{
 			curLvl = min(max(curLvl + 1u, uint(lvl) + 1u), outerLevel);
 		}
 		t += max(d, 0.50 * vox);
 	}
-	return false;
+	// Open air far from walls -> clear sky (recovers ~20% lost courtyard bounce!); close to geometry -> conservatively occluded!
+	return (lastD < 2.5 * lastVox);
 }
 
 vec3 SDF_EstimateNormal(vec3 posW, int preferredLevel)

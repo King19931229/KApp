@@ -55,6 +55,11 @@ ivec3 SDFGI_PositiveMod(ivec3 logicalCoord, int dim)
 		SDFGI_PositiveModScalar(logicalCoord.z, dim));
 }
 
+int SDFGI_RadShift(int sdfDim, int radDim)
+{
+	return max(findMSB(max(sdfDim, 1)) - findMSB(max(radDim, 1)), 0);
+}
+
 bool SDFGI_IsFinite3(vec3 v)
 {
 	return !any(isnan(v)) && !any(isinf(v));
@@ -96,14 +101,33 @@ uint SDFGI_WangHash(uint x)
 	return x;
 }
 
+// Spatially-interleaved blue-noise-like scalar (Jimenez 2014 IGN + golden-ratio temporal rotation).
+float SDFGI_IGN(vec2 pixel, uint frameIndex)
+{
+	vec2 p = pixel + float(frameIndex & 255u) * vec2(5.588238, 5.588238);
+	return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
+}
+
+// 4x4 spatially-stratified Bayer/R2 blue-noise QMC sequence:
+// Every 4x4 trace-pixel neighborhood tiles [0,1)^2 into 16 disjoint strata on every frame, pushing Monte Carlo
+// variance out of low-frequency 4..16px clouds into Nyquist 1..2px where spatial filters annihilate it!
 vec2 SDFGI_BlueNoiseish2D(uvec2 pixel, uint frameIndex, uint sampleIdx)
 {
-	uint h0 = SDFGI_WangHash(pixel.x * 1973u + pixel.y * 9277u + 26699u);
-	uint h1 = SDFGI_WangHash(h0 ^ 0x9e3779b9u);
-	vec2 base = vec2(float(h0 & 0x00FFFFFFu), float(h1 & 0x00FFFFFFu)) * (1.0 / 16777216.0);
-	float n = float((frameIndex & 0x3FFu) * 13u + sampleIdx + 1u);
+	// 4x4 Bayer permutation (0..15) separates adjacent pixels maximally across both axes.
+	uint bx = pixel.x & 3u;
+	uint by = pixel.y & 3u;
+	uint bayer =
+		(((bx ^ by) & 1u) << 3u) | ((by & 1u) << 2u) |
+		((((bx ^ by) >> 1u) & 1u) << 1u) | ((by >> 1u) & 1u);
+	// De-correlate 4x4 tile phase gently with IGN so no 4-pixel periodic pattern can ever form.
+	float tileJitter = SDFGI_IGN(vec2(pixel >> 2u), 0u);
+	vec2 strataBase = vec2(
+		(float(bayer & 3u) + 0.5) * 0.25,
+		(float(bayer >> 2u) + 0.5) * 0.25);
+	// True consecutive R2 quasi-Monte-Carlo progression across frames + samples.
+	float n = float((frameIndex & 0x3FFu) * 4u + sampleIdx + 1u);
 	const vec2 r2 = vec2(0.7548776662, 0.5698402910);
-	return fract(base + fract(r2 * n));
+	return fract(strataBase + vec2(tileJitter, fract(tileJitter * 1.61803399)) * 0.25 + fract(r2 * n));
 }
 
 vec3 SDFGI_ToneMapDebug(vec3 hdr)

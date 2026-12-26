@@ -227,6 +227,20 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 		SyncActiveGIMethod();
 	}
 
+	if (mainView && KRenderGlobal::GlobalSDFClipmap.HasPendingConfig())
+	{
+		FLUSH_PENDING_RENDER_JOB();
+		if (KRenderGlobal::RenderDevice)
+		{
+			KRenderGlobal::RenderDevice->Wait();
+		}
+		bool rebuiltResources = false;
+		if (KRenderGlobal::GlobalSDFClipmap.ApplyPendingConfig(rebuiltResources) && rebuiltResources)
+		{
+			KRenderGlobal::SDFGI.ReconfigureFromClipmap();
+		}
+	}
+
 	m_RHICommandList.SetImmediate(KRenderGlobal::EnableRHIImmediate);
 	m_RHICommandList.TickRenderDevice();
 

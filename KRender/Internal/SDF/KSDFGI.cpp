@@ -5,6 +5,8 @@
 #include "KBase/Publish/KMath.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <cstring>
 #include <string>
 
 namespace
@@ -43,14 +45,16 @@ namespace
 	};
 	static_assert(sizeof(SDFGIAtrousParamsGPU) == 32, "SDFGIAtrousParamsGPU mismatch");
 
-	int32_t FloorDiv2(int32_t v)
+	int32_t FloorDivPow2(int32_t v, uint32_t shift)
 	{
-		return (v >= 0) ? (v >> 1) : -((-v + 1) >> 1);
+		const int32_t mask = (1 << shift) - 1;
+		return (v >= 0) ? (v >> shift) : -((-v + mask) >> shift);
 	}
 
-	int32_t CeilDiv2(int32_t v)
+	int32_t CeilDivPow2(int32_t v, uint32_t shift)
 	{
-		return (v >= 0) ? ((v + 1) >> 1) : -((-v) >> 1);
+		const int32_t mask = (1 << shift) - 1;
+		return (v >= 0) ? ((v + mask) >> shift) : -((-v) >> shift);
 	}
 
 	bool InitTraceBounds(IKComputePipelinePtr& pipeline, const KShaderCompileEnvironment& env,
@@ -91,16 +95,43 @@ bool KSDFGI::Init(KGlobalSDFClipmap* sdfClipmap, uint32_t width, uint32_t height
 		return false;
 	}
 
+	if (!m_EnvChecked)
+	{
+		m_EnvChecked = true;
+#ifdef _WIN32
+		char* envBuf = nullptr;
+		size_t envLen = 0;
+		if (_dupenv_s(&envBuf, &envLen, "KAPP_SDFGI_RESTIR") == 0 && envBuf)
+		{
+			m_EnableReSTIR = (std::strcmp(envBuf, "0") != 0);
+			std::free(envBuf);
+		}
+#else
+		if (const char* envReSTIR = std::getenv("KAPP_SDFGI_RESTIR"))
+		{
+			m_EnableReSTIR = (std::strcmp(envReSTIR, "0") != 0);
+		}
+#endif
+	}
+
 	m_SDFClipmap = sdfClipmap;
 	const KClipmapGrid& grid = m_SDFClipmap->GetGrid();
 	m_Dimension = grid.GetDimension();
-	m_RadDimension = std::max(4u, m_Dimension / 2u);
+	const uint32_t radDivisor = (m_SDFClipmap->GetConfig().radDivisor >= 4u) ? 4u : 2u;
+	m_RadDimension = std::max(8u, std::min(128u, m_Dimension / radDivisor));
+	const uint32_t ratio = std::max(1u, m_Dimension / std::max(m_RadDimension, 1u));
+	m_RadShift = 0u;
+	while ((1u << (m_RadShift + 1u)) <= ratio)
+	{
+		++m_RadShift;
+	}
 	m_LevelCount = grid.GetLevelCount();
 	if (m_Dimension == 0 || m_LevelCount == 0 || m_LevelCount > KClipmapGrid::MAX_LEVELS)
 	{
 		UnInit();
 		return false;
 	}
+	m_SliceLevel = std::min(m_SliceLevel, m_LevelCount - 1u);
 
 	// XY toroidal repeat + Z clamp-to-edge so 6 directional faces stacked along Z never bleed across faces.
 	KSamplerDescription radSamplerDesc;
@@ -200,7 +231,6 @@ bool KSDFGI::Init(KGlobalSDFClipmap* sdfClipmap, uint32_t width, uint32_t height
 	{
 		ok = ok &&
 			device->CreateComputePipeline(m_InjectPipelines[i]) &&
-			device->CreateComputePipeline(m_TracePipelines[0][i]) &&
 			device->CreateComputePipeline(m_TemporalPipelines[i]) &&
 			device->CreateComputePipeline(m_AtrousFromHistoryPipelines[i]) &&
 			device->CreateComputePipeline(m_AtrousPingPipelines[i]) &&
@@ -267,41 +297,7 @@ bool KSDFGI::Init(KGlobalSDFClipmap* sdfClipmap, uint32_t width, uint32_t height
 	m_RadianceMipPipeline->BindUniformBuffer(1, m_UniformBuffer);
 	m_RadianceMipPipeline->BindDynamicUniformBuffer(2);
 
-	// 4. Trace pipelines (slot 0)
-	std::vector<IKFrameBufferPtr> sdfVolumes = m_SDFClipmap->GetSDFVolumesSlot(0u);
-	std::vector<IKSamplerPtr> sdfSamplers(m_LevelCount, m_SDFClipmap->GetVolumeSampler());
-	if (!InitTraceBounds(m_TraceBoundsPipelines[0], env, sdfVolumes, sdfSamplers,
-		m_SDFClipmap->GetQueryUniformBuffer(), m_UniformBuffer, m_ResolveDispatchArgsBuffer))
-	{
-		UnInit();
-		return false;
-	}
-
-	IKFrameBufferPtr specSkyFB = KRenderGlobal::CubeMap.GetSpecularIrradiance()
-		? KRenderGlobal::CubeMap.GetSpecularIrradiance()->GetFrameBuffer()
-		: KRenderGlobal::CubeMap.GetDiffuseIrradiance()->GetFrameBuffer();
-	IKSamplerPtr specSkySampler = KRenderGlobal::CubeMap.GetSpecularIrradianceSampler()
-		? KRenderGlobal::CubeMap.GetSpecularIrradianceSampler()
-		: KRenderGlobal::CubeMap.GetDiffuseIrradianceSampler();
-
-	for (uint32_t curr = 0; curr < 2; ++curr)
-	{
-		m_TracePipelines[0][curr]->BindSamplers(0, sdfVolumes, sdfSamplers, false);
-		m_TracePipelines[0][curr]->BindUniformBuffer(1, m_SDFClipmap->GetQueryUniformBuffer());
-		m_TracePipelines[0][curr]->BindSamplers(2, radImages, radSamplers, false);
-		m_TracePipelines[0][curr]->BindUniformBuffer(3, m_UniformBuffer);
-		m_TracePipelines[0][curr]->BindSampler(5, specSkyFB, specSkySampler, false);
-		m_TracePipelines[0][curr]->BindUniformBuffer(6, cameraUBO);
-		m_TracePipelines[0][curr]->BindStorageBuffer(9, m_ResolveDispatchArgsBuffer, COMPUTE_RESOURCE_IN, false);
-		m_TracePipelines[0][curr]->BindStorageBuffer(16, KRenderGlobal::LightManager.GetLightDataBuffer(), COMPUTE_RESOURCE_IN, true);
-		m_TracePipelines[0][curr]->BindStorageBuffer(17, KRenderGlobal::LightManager.GetShadowAtlasDataBuffer(), COMPUTE_RESOURCE_IN, true);
-		m_TracePipelines[0][curr]->BindSampler(18, KRenderGlobal::LightManager.GetShadowAtlasTarget()->GetFrameBuffer(),
-			KRenderGlobal::LightManager.GetShadowAtlasSampler(), false);
-		m_TracePipelines[0][curr]->BindStorageBuffer(19, KRenderGlobal::LightManager.GetClusterLightGridBuffer(), COMPUTE_RESOURCE_IN, false);
-		m_TracePipelines[0][curr]->BindStorageBuffer(20, KRenderGlobal::LightManager.GetClusterLightIndicesBuffer(), COMPUTE_RESOURCE_IN, false);
-	}
-
-	// 5. Temporal, A-Trous & Upsample static UBO bindings
+	// 4. Temporal, A-Trous & Upsample static UBO bindings (Trace & ReSTIR Spatial built via RebuildSDFTracePipelines)
 	for (uint32_t i = 0; i < 2; ++i)
 	{
 		m_TemporalPipelines[i]->BindUniformBuffer(5, cameraUBO);
@@ -314,12 +310,10 @@ bool KSDFGI::Init(KGlobalSDFClipmap* sdfClipmap, uint32_t width, uint32_t height
 		m_AtrousPongPipelines[i]->BindDynamicUniformBuffer(2);
 		m_AtrousPongPipelines[i]->BindUniformBuffer(5, cameraUBO);
 
-		m_UpsampleFromHistoryPipelines[i]->BindSamplers(5, radImages, radSamplers, false);
 		m_UpsampleFromHistoryPipelines[i]->BindUniformBuffer(6, m_UniformBuffer);
 		m_UpsampleFromHistoryPipelines[i]->BindUniformBuffer(9, cameraUBO);
 		for (uint32_t aSlot = 0; aSlot < 2; ++aSlot)
 		{
-			m_UpsampleFromAtrousPipelines[aSlot][i]->BindSamplers(5, radImages, radSamplers, false);
 			m_UpsampleFromAtrousPipelines[aSlot][i]->BindUniformBuffer(6, m_UniformBuffer);
 			m_UpsampleFromAtrousPipelines[aSlot][i]->BindUniformBuffer(9, cameraUBO);
 		}
@@ -347,7 +341,6 @@ bool KSDFGI::Init(KGlobalSDFClipmap* sdfClipmap, uint32_t width, uint32_t height
 	for (uint32_t i = 0; i < 2; ++i)
 	{
 		if (!m_InjectPipelines[i]->Init("sdf/sdfgi_inject.comp", env, false) ||
-			!m_TracePipelines[0][i]->Init("sdf/sdfgi_trace.comp", env, false) ||
 			!m_TemporalPipelines[i]->Init("sdf/sdfgi_temporal.comp", env, false) ||
 			!m_AtrousFromHistoryPipelines[i]->Init("sdf/sdfgi_atrous.comp", env, false) ||
 			!m_AtrousPingPipelines[i]->Init("sdf/sdfgi_atrous.comp", env, false) ||
@@ -360,7 +353,6 @@ bool KSDFGI::Init(KGlobalSDFClipmap* sdfClipmap, uint32_t width, uint32_t height
 			return false;
 		}
 		m_InjectPipelines[i]->SetDebugName(("SDFGI_Inject_" + std::to_string(i)).c_str());
-		m_TracePipelines[0][i]->SetDebugName(("SDFGI_Trace_S0_" + std::to_string(i)).c_str());
 		m_TemporalPipelines[i]->SetDebugName(("SDFGI_Temporal_" + std::to_string(i)).c_str());
 		m_AtrousFromHistoryPipelines[i]->SetDebugName(("SDFGI_AtrousHist_" + std::to_string(i)).c_str());
 		m_AtrousPingPipelines[i]->SetDebugName(("SDFGI_AtrousPing_" + std::to_string(i)).c_str());
@@ -370,15 +362,17 @@ bool KSDFGI::Init(KGlobalSDFClipmap* sdfClipmap, uint32_t width, uint32_t height
 		m_UpsampleFromAtrousPipelines[1][i]->SetDebugName(("SDFGI_UpsampleA1_" + std::to_string(i)).c_str());
 	}
 
-	m_BoundSDFResourceRevision = m_SDFClipmap->GetSDFResourceRevision();
-	if (m_SDFClipmap->HasFloodResources())
+	if (!RebuildSDFTracePipelines(0u))
 	{
-		if (!EnsureTraceSlot1Pipelines())
-		{
-			UnInit();
-			return false;
-		}
+		UnInit();
+		return false;
 	}
+	if (m_SDFClipmap->HasFloodResources() && !RebuildSDFTracePipelines(1u))
+	{
+		UnInit();
+		return false;
+	}
+	m_BoundSDFResourceRevision = m_SDFClipmap->GetSDFResourceRevision();
 
 	m_NeedFullRadianceClear = true;
 	m_HistoryValid = false;
@@ -392,15 +386,19 @@ bool KSDFGI::Init(KGlobalSDFClipmap* sdfClipmap, uint32_t width, uint32_t height
 	return true;
 }
 
-bool KSDFGI::EnsureTraceSlot1Pipelines()
+bool KSDFGI::RebuildSDFTracePipelines(uint32_t sdfSlot)
 {
-	if (!m_SDFClipmap || !m_SDFClipmap->HasFloodResources() || !KRenderGlobal::RenderDevice)
+	if (sdfSlot >= 2u || !m_SDFClipmap || !KRenderGlobal::RenderDevice)
 	{
 		return false;
 	}
-	if (!m_RawTraceTarget || !m_NormalDepthTargets[0] || !m_NormalDepthTargets[1] ||
-		!m_HistoryTargets[0] || !m_HistoryTargets[1] ||
-		!m_BoundGBuffer0 || !m_BoundGBuffer2 || !m_BoundGBuffer3 || !m_BoundGBuffer4 ||
+	if (sdfSlot == 1u && !m_SDFClipmap->HasFloodResources())
+	{
+		return false;
+	}
+	if (!m_RawTraceTarget || !m_RawSHDirTarget || !m_NormalDepthTargets[0] || !m_NormalDepthTargets[1] ||
+		!m_HistoryTargets[0] || !m_HistoryTargets[1] || !m_ReSTIRBuffers[0] || !m_ReSTIRBuffers[1] ||
+		!m_BoundGBuffer0 || !m_BoundGBuffer1 || !m_BoundGBuffer2 || !m_BoundGBuffer3 || !m_BoundGBuffer4 ||
 		!m_BoundShadowMask || !m_BoundHiZMinBuffer || !m_BoundHiZSampler ||
 		!KRenderGlobal::LightManager.IsInitialized() ||
 		!KRenderGlobal::LightManager.GetLightDataBuffer() ||
@@ -413,8 +411,8 @@ bool KSDFGI::EnsureTraceSlot1Pipelines()
 		return false;
 	}
 
-	std::vector<IKFrameBufferPtr> sdfSlot1 = m_SDFClipmap->GetSDFVolumesSlot(1u);
-	if (sdfSlot1.size() != m_LevelCount)
+	std::vector<IKFrameBufferPtr> sdfVolumes = m_SDFClipmap->GetSDFVolumesSlot(sdfSlot);
+	if (sdfVolumes.size() != m_LevelCount)
 	{
 		return false;
 	}
@@ -434,6 +432,7 @@ bool KSDFGI::EnsureTraceSlot1Pipelines()
 	IKFrameBufferPtr rawFB = m_RawTraceTarget->GetFrameBuffer();
 	IKSamplerPtr gbClosest = KRenderGlobal::GBuffer.GetClosestSampler();
 	IKSamplerPtr ptSampler = *m_ScreenPointSampler;
+	IKUniformBufferPtr cameraUBO = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_CAMERA);
 	IKFrameBufferPtr specSkyFB = KRenderGlobal::CubeMap.GetSpecularIrradiance()
 		? KRenderGlobal::CubeMap.GetSpecularIrradiance()->GetFrameBuffer()
 		: KRenderGlobal::CubeMap.GetDiffuseIrradiance()->GetFrameBuffer();
@@ -441,52 +440,168 @@ bool KSDFGI::EnsureTraceSlot1Pipelines()
 		? KRenderGlobal::CubeMap.GetSpecularIrradianceSampler()
 		: KRenderGlobal::CubeMap.GetDiffuseIrradianceSampler();
 
-	if (!InitTraceBounds(m_TraceBoundsPipelines[1], env, sdfSlot1, sdfSamplers,
+	if (!InitTraceBounds(m_TraceBoundsPipelines[sdfSlot], env, sdfVolumes, sdfSamplers,
 		m_SDFClipmap->GetQueryUniformBuffer(), m_UniformBuffer, m_ResolveDispatchArgsBuffer))
 	{
 		return false;
 	}
 
+	const std::string slotTag = "S" + std::to_string(sdfSlot) + "_";
 	for (uint32_t curr = 0; curr < 2; ++curr)
 	{
 		const uint32_t prev = 1u - curr;
-		SAFE_UNINIT(m_TracePipelines[1][curr]);
-		if (!KRenderGlobal::RenderDevice->CreateComputePipeline(m_TracePipelines[1][curr]))
+		SAFE_UNINIT(m_TracePipelines[sdfSlot][curr]);
+		if (!KRenderGlobal::RenderDevice->CreateComputePipeline(m_TracePipelines[sdfSlot][curr]))
 		{
 			return false;
 		}
-		m_TracePipelines[1][curr]->BindSamplers(0, sdfSlot1, sdfSamplers, false);
-		m_TracePipelines[1][curr]->BindUniformBuffer(1, m_SDFClipmap->GetQueryUniformBuffer());
-		m_TracePipelines[1][curr]->BindSamplers(2, radImages, radSamplers, false);
-		m_TracePipelines[1][curr]->BindUniformBuffer(3, m_UniformBuffer);
-		m_TracePipelines[1][curr]->BindSampler(4, m_BoundGBuffer0, gbClosest, true);
-		m_TracePipelines[1][curr]->BindSampler(5, specSkyFB, specSkySampler, false);
-		m_TracePipelines[1][curr]->BindUniformBuffer(6, KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_CAMERA));
-		m_TracePipelines[1][curr]->BindStorageImage(7, rawFB, PF_R16G16B16A16_FLOAT, COMPUTE_RESOURCE_OUT, 0, true);
-		m_TracePipelines[1][curr]->BindStorageImage(8, m_NormalDepthTargets[curr]->GetFrameBuffer(), PF_R16G16B16A16_FLOAT, COMPUTE_RESOURCE_OUT, 0, true);
-		m_TracePipelines[1][curr]->BindStorageBuffer(9, m_ResolveDispatchArgsBuffer, COMPUTE_RESOURCE_IN, false);
-		m_TracePipelines[1][curr]->BindSampler(10, m_BoundHiZMinBuffer, m_BoundHiZSampler, true);
-		m_TracePipelines[1][curr]->BindSampler(11, m_BoundGBuffer2, gbClosest, true);
-		m_TracePipelines[1][curr]->BindSampler(12, m_BoundGBuffer3, gbClosest, true);
-		m_TracePipelines[1][curr]->BindSampler(13, m_BoundGBuffer4, gbClosest, true);
-		m_TracePipelines[1][curr]->BindSampler(14, m_BoundShadowMask, gbClosest, true);
-		m_TracePipelines[1][curr]->BindSampler(15, m_HistoryTargets[prev]->GetFrameBuffer(), ptSampler, true);
-		m_TracePipelines[1][curr]->BindStorageBuffer(16, KRenderGlobal::LightManager.GetLightDataBuffer(), COMPUTE_RESOURCE_IN, true);
-		m_TracePipelines[1][curr]->BindStorageBuffer(17, KRenderGlobal::LightManager.GetShadowAtlasDataBuffer(), COMPUTE_RESOURCE_IN, true);
-		m_TracePipelines[1][curr]->BindSampler(18, KRenderGlobal::LightManager.GetShadowAtlasTarget()->GetFrameBuffer(),
+		auto& tp = m_TracePipelines[sdfSlot][curr];
+		tp->BindSamplers(0, sdfVolumes, sdfSamplers, false);
+		tp->BindUniformBuffer(1, m_SDFClipmap->GetQueryUniformBuffer());
+		tp->BindSamplers(2, radImages, radSamplers, false);
+		tp->BindUniformBuffer(3, m_UniformBuffer);
+		tp->BindSampler(4, m_BoundGBuffer0, gbClosest, true);
+		tp->BindSampler(5, specSkyFB, specSkySampler, false);
+		tp->BindUniformBuffer(6, cameraUBO);
+		tp->BindStorageImage(7, rawFB, PF_R16G16B16A16_FLOAT, COMPUTE_RESOURCE_OUT, 0, true);
+		tp->BindStorageImage(8, m_NormalDepthTargets[curr]->GetFrameBuffer(), PF_R16G16B16A16_FLOAT, COMPUTE_RESOURCE_OUT, 0, true);
+		tp->BindStorageBuffer(9, m_ResolveDispatchArgsBuffer, COMPUTE_RESOURCE_IN, false);
+		tp->BindSampler(10, m_BoundHiZMinBuffer, m_BoundHiZSampler, true);
+		tp->BindSampler(11, m_BoundGBuffer2, gbClosest, true);
+		tp->BindSampler(12, m_BoundGBuffer3, gbClosest, true);
+		tp->BindSampler(13, m_BoundGBuffer4, gbClosest, true);
+		tp->BindSampler(14, m_BoundShadowMask, gbClosest, true);
+		tp->BindSampler(15, m_HistoryTargets[prev]->GetFrameBuffer(), ptSampler, true);
+		tp->BindStorageBuffer(16, KRenderGlobal::LightManager.GetLightDataBuffer(), COMPUTE_RESOURCE_IN, true);
+		tp->BindStorageBuffer(17, KRenderGlobal::LightManager.GetShadowAtlasDataBuffer(), COMPUTE_RESOURCE_IN, true);
+		tp->BindSampler(18, KRenderGlobal::LightManager.GetShadowAtlasTarget()->GetFrameBuffer(),
 			KRenderGlobal::LightManager.GetShadowAtlasSampler(), false);
-		m_TracePipelines[1][curr]->BindStorageBuffer(19, KRenderGlobal::LightManager.GetClusterLightGridBuffer(), COMPUTE_RESOURCE_IN, false);
-		m_TracePipelines[1][curr]->BindStorageBuffer(20, KRenderGlobal::LightManager.GetClusterLightIndicesBuffer(), COMPUTE_RESOURCE_IN, false);
-		if (!m_TracePipelines[1][curr]->Init("sdf/sdfgi_trace.comp", env, false))
+		tp->BindStorageBuffer(19, KRenderGlobal::LightManager.GetClusterLightGridBuffer(), COMPUTE_RESOURCE_IN, false);
+		tp->BindStorageBuffer(20, KRenderGlobal::LightManager.GetClusterLightIndicesBuffer(), COMPUTE_RESOURCE_IN, false);
+		tp->BindStorageBuffer(21, m_ReSTIRBuffers[curr], COMPUTE_RESOURCE_OUT, true);
+		tp->BindStorageBuffer(22, m_ReSTIRBuffers[prev], COMPUTE_RESOURCE_IN, true);
+		tp->BindSampler(23, m_NormalDepthTargets[prev]->GetFrameBuffer(), ptSampler, true);
+		tp->BindSampler(24, m_BoundGBuffer1, gbClosest, true);
+		if (!tp->Init("sdf/sdfgi_trace.comp", env, false))
 		{
-			SAFE_UNINIT(m_TracePipelines[1][0]);
-			SAFE_UNINIT(m_TracePipelines[1][1]);
+			SAFE_UNINIT(m_TracePipelines[sdfSlot][0]);
+			SAFE_UNINIT(m_TracePipelines[sdfSlot][1]);
 			return false;
 		}
-		m_TracePipelines[1][curr]->SetDebugName(("SDFGI_Trace_S1_" + std::to_string(curr)).c_str());
+		tp->SetDebugName(("SDFGI_Trace_" + slotTag + std::to_string(curr)).c_str());
+
+		SAFE_UNINIT(m_ReSTIRSpatialPipelines[sdfSlot][curr]);
+		if (!KRenderGlobal::RenderDevice->CreateComputePipeline(m_ReSTIRSpatialPipelines[sdfSlot][curr]))
+		{
+			return false;
+		}
+		auto& sp = m_ReSTIRSpatialPipelines[sdfSlot][curr];
+		sp->BindSamplers(0, sdfVolumes, sdfSamplers, false);
+		sp->BindUniformBuffer(1, m_SDFClipmap->GetQueryUniformBuffer());
+		sp->BindStorageBuffer(2, m_ReSTIRBuffers[curr], COMPUTE_RESOURCE_IN, true);
+		sp->BindSampler(3, m_NormalDepthTargets[curr]->GetFrameBuffer(), ptSampler, true);
+		sp->BindUniformBuffer(4, cameraUBO);
+		sp->BindUniformBuffer(5, m_UniformBuffer);
+		sp->BindStorageImage(6, rawFB, PF_R16G16B16A16_FLOAT, COMPUTE_RESOURCE_OUT, 0, true);
+		sp->BindStorageImage(7, m_RawSHDirTarget->GetFrameBuffer(), PF_R8G8B8A8_UNORM, COMPUTE_RESOURCE_OUT, 0, true);
+		if (!sp->Init("sdf/sdfgi_restir_spatial.comp", env, false))
+		{
+			SAFE_UNINIT(m_ReSTIRSpatialPipelines[sdfSlot][0]);
+			SAFE_UNINIT(m_ReSTIRSpatialPipelines[sdfSlot][1]);
+			return false;
+		}
+		sp->SetDebugName(("SDFGI_ReSTIR_Spatial_" + slotTag + std::to_string(curr)).c_str());
 	}
-	m_BoundSDFResourceRevision = m_SDFClipmap->GetSDFResourceRevision();
 	return true;
+}
+
+bool KSDFGI::EnsureDebugResources()
+{
+	if (m_DebugTarget && m_DebugFromHistoryPipelines[0])
+	{
+		return true;
+	}
+	if (!KRenderGlobal::RenderDevice || !m_FinalMask || !m_RawTraceTarget || !m_BoundGBuffer0 ||
+		!m_HistoryTargets[0] || !m_HistoryTargets[1] || !m_AtrousTargets[0] || !m_AtrousTargets[1])
+	{
+		return false;
+	}
+	auto* device = KRenderGlobal::RenderDevice;
+	if (!m_DebugTarget)
+	{
+		if (!device->CreateRenderTarget(m_DebugTarget) ||
+			!m_DebugTarget->InitFromStorage(m_FullWidth, m_FullHeight, 1, PF_R8G8B8A8_UNORM))
+		{
+			SAFE_UNINIT(m_DebugTarget);
+			return false;
+		}
+		m_DebugTarget->GetFrameBuffer()->SetDebugName("SDFGI_DebugTarget");
+		m_DebugDrawer.UnInit();
+		m_DebugDrawer.Init(m_DebugTarget->GetFrameBuffer(), 0.0f, 0.0f, 1.0f, 1.0f, false);
+	}
+
+	KShaderCompileEnvironment env;
+	env.enableSourceDebug = false;
+	env.macros.push_back({ "SDF_CLIPMAP_LEVEL_COUNT", std::to_string(m_LevelCount) });
+	env.macros.push_back({ "SDFGI_CLIPMAP_LEVEL_COUNT", std::to_string(m_LevelCount) });
+
+	std::vector<IKFrameBufferPtr> radImages(m_LevelCount);
+	std::vector<IKSamplerPtr> radSamplers(m_LevelCount, *m_RadianceSampler);
+	for (uint32_t l = 0; l < m_LevelCount; ++l)
+	{
+		radImages[l] = m_RadianceVolumes[l]->GetFrameBuffer();
+	}
+	IKSamplerPtr ptSampler = *m_ScreenPointSampler;
+	IKSamplerPtr gbClosest = KRenderGlobal::GBuffer.GetClosestSampler();
+	IKFrameBufferPtr finalFB = m_FinalMask->GetFrameBuffer();
+	IKFrameBufferPtr rawFB = m_RawTraceTarget->GetFrameBuffer();
+	IKFrameBufferPtr debugFB = m_DebugTarget->GetFrameBuffer();
+
+	auto InitDebugPipe = [&](IKComputePipelinePtr& pipe, IKFrameBufferPtr denoisedFB, const std::string& name) -> bool
+	{
+		SAFE_UNINIT(pipe);
+		if (!device->CreateComputePipeline(pipe))
+		{
+			return false;
+		}
+		pipe->BindSampler(0, finalFB, ptSampler, true);
+		pipe->BindSampler(1, denoisedFB, ptSampler, true);
+		pipe->BindSampler(2, rawFB, ptSampler, true);
+		pipe->BindSampler(3, m_BoundGBuffer0, gbClosest, true);
+		pipe->BindSamplers(4, radImages, radSamplers, false);
+		pipe->BindUniformBuffer(5, m_UniformBuffer);
+		pipe->BindStorageImage(6, debugFB, PF_R8G8B8A8_UNORM, COMPUTE_RESOURCE_OUT, 0, true);
+		if (!pipe->Init("sdf/sdfgi_debug.comp", env, false))
+		{
+			SAFE_UNINIT(pipe);
+			return false;
+		}
+		pipe->SetDebugName(name.c_str());
+		return true;
+	};
+
+	for (uint32_t curr = 0; curr < 2; ++curr)
+	{
+		if (!InitDebugPipe(m_DebugFromHistoryPipelines[curr], m_HistoryTargets[curr]->GetFrameBuffer(), "SDFGI_DebugHist_" + std::to_string(curr)) ||
+			!InitDebugPipe(m_DebugFromAtrousPipelines[0][curr], m_AtrousTargets[0]->GetFrameBuffer(), "SDFGI_DebugA0_" + std::to_string(curr)) ||
+			!InitDebugPipe(m_DebugFromAtrousPipelines[1][curr], m_AtrousTargets[1]->GetFrameBuffer(), "SDFGI_DebugA1_" + std::to_string(curr)))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+bool KSDFGI::ReconfigureFromClipmap()
+{
+	if (!m_SDFClipmap || !m_SDFClipmap->IsReady())
+	{
+		return false;
+	}
+	KGlobalSDFClipmap* clipmap = m_SDFClipmap;
+	const uint32_t w = std::max(1u, m_FullWidth);
+	const uint32_t h = std::max(1u, m_FullHeight);
+	return Init(clipmap, w, h);
 }
 
 void KSDFGI::UnInit()
@@ -503,6 +618,8 @@ void KSDFGI::UnInit()
 		SAFE_UNINIT(m_InjectPipelines[i]);
 		SAFE_UNINIT(m_TracePipelines[0][i]);
 		SAFE_UNINIT(m_TracePipelines[1][i]);
+		SAFE_UNINIT(m_ReSTIRSpatialPipelines[0][i]);
+		SAFE_UNINIT(m_ReSTIRSpatialPipelines[1][i]);
 		SAFE_UNINIT(m_TemporalPipelines[i]);
 		SAFE_UNINIT(m_AtrousFromHistoryPipelines[i]);
 		SAFE_UNINIT(m_AtrousPingPipelines[i]);
@@ -510,14 +627,23 @@ void KSDFGI::UnInit()
 		SAFE_UNINIT(m_UpsampleFromHistoryPipelines[i]);
 		SAFE_UNINIT(m_UpsampleFromAtrousPipelines[0][i]);
 		SAFE_UNINIT(m_UpsampleFromAtrousPipelines[1][i]);
+		SAFE_UNINIT(m_DebugFromHistoryPipelines[i]);
+		SAFE_UNINIT(m_DebugFromAtrousPipelines[0][i]);
+		SAFE_UNINIT(m_DebugFromAtrousPipelines[1][i]);
 	}
 	m_BoundSDFResourceRevision = 0;
 
 	SAFE_UNINIT(m_RawTraceTarget);
+	SAFE_UNINIT(m_RawSHDirTarget);
+	for (auto& buf : m_ReSTIRBuffers)
+	{
+		SAFE_UNINIT(buf);
+	}
 	for (uint32_t i = 0; i < 2; ++i)
 	{
 		SAFE_UNINIT(m_HistoryTargets[i]);
 		SAFE_UNINIT(m_SkyVisTargets[i]);
+		SAFE_UNINIT(m_SHDirTargets[i]);
 		SAFE_UNINIT(m_NormalDepthTargets[i]);
 		SAFE_UNINIT(m_AtrousTargets[i]);
 	}
@@ -591,11 +717,23 @@ bool KSDFGI::RecreateScreenTargets(uint32_t width, uint32_t height)
 	m_HalfHeight = std::max(1u, (m_FullHeight + m_TraceScale - 1u) / m_TraceScale);
 
 	m_DebugDrawer.UnInit();
+	for (uint32_t i = 0; i < 2; ++i)
+	{
+		SAFE_UNINIT(m_DebugFromHistoryPipelines[i]);
+		SAFE_UNINIT(m_DebugFromAtrousPipelines[0][i]);
+		SAFE_UNINIT(m_DebugFromAtrousPipelines[1][i]);
+	}
 	SAFE_UNINIT(m_RawTraceTarget);
+	SAFE_UNINIT(m_RawSHDirTarget);
+	for (auto& buf : m_ReSTIRBuffers)
+	{
+		SAFE_UNINIT(buf);
+	}
 	for (uint32_t i = 0; i < 2; ++i)
 	{
 		SAFE_UNINIT(m_HistoryTargets[i]);
 		SAFE_UNINIT(m_SkyVisTargets[i]);
+		SAFE_UNINIT(m_SHDirTargets[i]);
 		SAFE_UNINIT(m_NormalDepthTargets[i]);
 		SAFE_UNINIT(m_AtrousTargets[i]);
 	}
@@ -604,11 +742,28 @@ bool KSDFGI::RecreateScreenTargets(uint32_t width, uint32_t height)
 
 	auto* device = KRenderGlobal::RenderDevice;
 	if (!device->CreateRenderTarget(m_RawTraceTarget) ||
-		!m_RawTraceTarget->InitFromStorage(m_HalfWidth, m_HalfHeight, 1, PF_R16G16B16A16_FLOAT))
+		!m_RawTraceTarget->InitFromStorage(m_HalfWidth, m_HalfHeight, 1, PF_R16G16B16A16_FLOAT) ||
+		!device->CreateRenderTarget(m_RawSHDirTarget) ||
+		!m_RawSHDirTarget->InitFromStorage(m_HalfWidth, m_HalfHeight, 1, PF_R8G8B8A8_UNORM))
 	{
 		return false;
 	}
 	m_RawTraceTarget->GetFrameBuffer()->SetDebugName("SDFGI_RawTrace");
+	m_RawSHDirTarget->GetFrameBuffer()->SetDebugName("SDFGI_RawSHDir");
+
+	const size_t restirBytes = size_t(m_HalfWidth) * size_t(m_HalfHeight) * 32u;
+	std::vector<uint8_t> restirZeros(restirBytes, 0u);
+	static const char* kReSTIRNames[2] = { "SDFGI_ReSTIR_Res0", "SDFGI_ReSTIR_Res1" };
+	for (uint32_t i = 0; i < 2; ++i)
+	{
+		if (!device->CreateStorageBuffer(m_ReSTIRBuffers[i]) ||
+			!m_ReSTIRBuffers[i]->InitMemory(restirBytes, restirZeros.data()) ||
+			!m_ReSTIRBuffers[i]->InitDevice(false, false, true))
+		{
+			return false;
+		}
+		m_ReSTIRBuffers[i]->SetDebugName(kReSTIRNames[i]);
+	}
 
 	for (uint32_t i = 0; i < 2; ++i)
 	{
@@ -616,6 +771,8 @@ bool KSDFGI::RecreateScreenTargets(uint32_t width, uint32_t height)
 			!m_HistoryTargets[i]->InitFromStorage(m_HalfWidth, m_HalfHeight, 1, PF_R16G16B16A16_FLOAT) ||
 			!device->CreateRenderTarget(m_SkyVisTargets[i]) ||
 			!m_SkyVisTargets[i]->InitFromStorage(m_HalfWidth, m_HalfHeight, 1, PF_R16_FLOAT) ||
+			!device->CreateRenderTarget(m_SHDirTargets[i]) ||
+			!m_SHDirTargets[i]->InitFromStorage(m_HalfWidth, m_HalfHeight, 1, PF_R8G8B8A8_UNORM) ||
 			!device->CreateRenderTarget(m_NormalDepthTargets[i]) ||
 			!m_NormalDepthTargets[i]->InitFromStorage(m_HalfWidth, m_HalfHeight, 1, PF_R16G16B16A16_FLOAT) ||
 			!device->CreateRenderTarget(m_AtrousTargets[i]) ||
@@ -625,20 +782,17 @@ bool KSDFGI::RecreateScreenTargets(uint32_t width, uint32_t height)
 		}
 		m_HistoryTargets[i]->GetFrameBuffer()->SetDebugName(("SDFGI_History_" + std::to_string(i)).c_str());
 		m_SkyVisTargets[i]->GetFrameBuffer()->SetDebugName(("SDFGI_SkyVis_" + std::to_string(i)).c_str());
+		m_SHDirTargets[i]->GetFrameBuffer()->SetDebugName(("SDFGI_SHDir_" + std::to_string(i)).c_str());
 		m_NormalDepthTargets[i]->GetFrameBuffer()->SetDebugName(("SDFGI_NormalDepth_" + std::to_string(i)).c_str());
 		m_AtrousTargets[i]->GetFrameBuffer()->SetDebugName(("SDFGI_Atrous_" + std::to_string(i)).c_str());
 	}
 
 	if (!device->CreateRenderTarget(m_FinalMask) ||
-		!m_FinalMask->InitFromStorage(m_FullWidth, m_FullHeight, 1, PF_R16G16B16A16_FLOAT) ||
-		!device->CreateRenderTarget(m_DebugTarget) ||
-		!m_DebugTarget->InitFromStorage(m_FullWidth, m_FullHeight, 1, PF_R8G8B8A8_UNORM))
+		!m_FinalMask->InitFromStorage(m_FullWidth, m_FullHeight, 1, PF_R16G16B16A16_FLOAT))
 	{
 		return false;
 	}
 	m_FinalMask->GetFrameBuffer()->SetDebugName("SDFGI_FinalMask");
-	m_DebugTarget->GetFrameBuffer()->SetDebugName("SDFGI_DebugTarget");
-	m_DebugDrawer.Init(m_DebugTarget->GetFrameBuffer(), 0.0f, 0.0f, 1.0f, 1.0f, false);
 
 	m_HistoryValid = false;
 	m_HistorySlot = 0;
@@ -674,8 +828,9 @@ bool KSDFGI::BindScreenTargetsToPipelines()
 
 	const bool dynamic = true;
 	IKFrameBufferPtr rawFB = m_RawTraceTarget->GetFrameBuffer();
+	IKFrameBufferPtr rawSHDirFB = m_RawSHDirTarget->GetFrameBuffer();
 	IKFrameBufferPtr finalFB = m_FinalMask->GetFrameBuffer();
-	IKFrameBufferPtr debugFB = m_DebugTarget->GetFrameBuffer();
+	IKFrameBufferPtr debugFB = m_DebugTarget ? m_DebugTarget->GetFrameBuffer() : nullptr;
 
 	for (uint32_t curr = 0; curr < 2; ++curr)
 	{
@@ -684,6 +839,8 @@ bool KSDFGI::BindScreenTargetsToPipelines()
 		IKFrameBufferPtr prevHist = m_HistoryTargets[prev]->GetFrameBuffer();
 		IKFrameBufferPtr currSkyVis = m_SkyVisTargets[curr]->GetFrameBuffer();
 		IKFrameBufferPtr prevSkyVis = m_SkyVisTargets[prev]->GetFrameBuffer();
+		IKFrameBufferPtr currSHDir = m_SHDirTargets[curr]->GetFrameBuffer();
+		IKFrameBufferPtr prevSHDir = m_SHDirTargets[prev]->GetFrameBuffer();
 		IKFrameBufferPtr currND = m_NormalDepthTargets[curr]->GetFrameBuffer();
 		IKFrameBufferPtr prevND = m_NormalDepthTargets[prev]->GetFrameBuffer();
 		IKFrameBufferPtr atrous0 = m_AtrousTargets[0]->GetFrameBuffer();
@@ -709,6 +866,17 @@ bool KSDFGI::BindScreenTargetsToPipelines()
 				m_TracePipelines[sdfSlot][curr]->BindSampler(13, gb4, gbClosest, dynamic);
 				m_TracePipelines[sdfSlot][curr]->BindSampler(14, effectiveShadowMask, gbClosest, dynamic);
 				m_TracePipelines[sdfSlot][curr]->BindSampler(15, prevHist, ptSampler, dynamic);
+				m_TracePipelines[sdfSlot][curr]->BindStorageBuffer(21, m_ReSTIRBuffers[curr], COMPUTE_RESOURCE_OUT, dynamic);
+				m_TracePipelines[sdfSlot][curr]->BindStorageBuffer(22, m_ReSTIRBuffers[prev], COMPUTE_RESOURCE_IN, dynamic);
+				m_TracePipelines[sdfSlot][curr]->BindSampler(23, prevND, ptSampler, dynamic);
+				m_TracePipelines[sdfSlot][curr]->BindSampler(24, gb1, gbClosest, dynamic);
+			}
+			if (m_ReSTIRSpatialPipelines[sdfSlot][curr])
+			{
+				m_ReSTIRSpatialPipelines[sdfSlot][curr]->BindStorageBuffer(2, m_ReSTIRBuffers[curr], COMPUTE_RESOURCE_IN, dynamic);
+				m_ReSTIRSpatialPipelines[sdfSlot][curr]->BindSampler(3, currND, ptSampler, dynamic);
+				m_ReSTIRSpatialPipelines[sdfSlot][curr]->BindStorageImage(6, rawFB, PF_R16G16B16A16_FLOAT, COMPUTE_RESOURCE_OUT, 0, dynamic);
+				m_ReSTIRSpatialPipelines[sdfSlot][curr]->BindStorageImage(7, rawSHDirFB, PF_R8G8B8A8_UNORM, COMPUTE_RESOURCE_OUT, 0, dynamic);
 			}
 		}
 
@@ -720,6 +888,9 @@ bool KSDFGI::BindScreenTargetsToPipelines()
 		m_TemporalPipelines[curr]->BindStorageImage(7, currHist, PF_R16G16B16A16_FLOAT, COMPUTE_RESOURCE_OUT, 0, dynamic);
 		m_TemporalPipelines[curr]->BindSampler(8, prevSkyVis, ptSampler, dynamic);
 		m_TemporalPipelines[curr]->BindStorageImage(9, currSkyVis, PF_R16_FLOAT, COMPUTE_RESOURCE_OUT, 0, dynamic);
+		m_TemporalPipelines[curr]->BindSampler(10, rawSHDirFB, ptSampler, dynamic);
+		m_TemporalPipelines[curr]->BindSampler(11, prevSHDir, ptSampler, dynamic);
+		m_TemporalPipelines[curr]->BindStorageImage(12, currSHDir, PF_R8G8B8A8_UNORM, COMPUTE_RESOURCE_OUT, 0, dynamic);
 
 		m_AtrousFromHistoryPipelines[curr]->BindSampler(0, currHist, ptSampler, dynamic);
 		m_AtrousFromHistoryPipelines[curr]->BindSampler(1, currND, ptSampler, dynamic);
@@ -739,17 +910,32 @@ bool KSDFGI::BindScreenTargetsToPipelines()
 		auto BindUpsample = [&](IKComputePipelinePtr& pipe, IKFrameBufferPtr denoisedFB)
 		{
 			pipe->BindSampler(0, denoisedFB, ptSampler, dynamic);
-			pipe->BindSampler(1, rawFB, ptSampler, dynamic);
 			pipe->BindSampler(2, currND, ptSampler, dynamic);
 			pipe->BindSampler(3, gb0, gbClosest, dynamic);
 			pipe->BindSampler(4, gb2, gbClosest, dynamic);
 			pipe->BindStorageImage(7, finalFB, PF_R16G16B16A16_FLOAT, COMPUTE_RESOURCE_OUT, 0, dynamic);
-			pipe->BindStorageImage(8, debugFB, PF_R8G8B8A8_UNORM, COMPUTE_RESOURCE_OUT, 0, dynamic);
 			pipe->BindSampler(10, currSkyVis, ptSampler, dynamic);
+			pipe->BindSampler(11, currSHDir, ptSampler, dynamic);
 		};
 		BindUpsample(m_UpsampleFromHistoryPipelines[curr], currHist);
 		BindUpsample(m_UpsampleFromAtrousPipelines[0][curr], atrous0);
 		BindUpsample(m_UpsampleFromAtrousPipelines[1][curr], atrous1);
+
+		if (debugFB)
+		{
+			auto BindDebug = [&](IKComputePipelinePtr& pipe, IKFrameBufferPtr denoisedFB)
+			{
+				if (!pipe) return;
+				pipe->BindSampler(0, finalFB, ptSampler, dynamic);
+				pipe->BindSampler(1, denoisedFB, ptSampler, dynamic);
+				pipe->BindSampler(2, rawFB, ptSampler, dynamic);
+				pipe->BindSampler(3, gb0, gbClosest, dynamic);
+				pipe->BindStorageImage(6, debugFB, PF_R8G8B8A8_UNORM, COMPUTE_RESOURCE_OUT, 0, dynamic);
+			};
+			BindDebug(m_DebugFromHistoryPipelines[curr], currHist);
+			BindDebug(m_DebugFromAtrousPipelines[0][curr], atrous0);
+			BindDebug(m_DebugFromAtrousPipelines[1][curr], atrous1);
+		}
 	}
 
 	m_BoundGBuffer0 = gb0;
@@ -827,9 +1013,13 @@ void KSDFGI::UpdateUniformBuffer(KRHICommandList& commandList, const glm::vec3& 
 		ubo.logicalMinAndDim[i] = glm::ivec4(lvl.logicalBounds.min, static_cast<int32_t>(lvl.dimension));
 	}
 	ubo.floodCenter = glm::vec4(m_SDFClipmap->GetFloodCenter(), static_cast<float>(m_Dimension));
-	const uint32_t effectiveRays = (m_TraceScale >= 4u)
-		? std::max(1u, (m_RaysPerPixel + 1u) >> 1u)
-		: ((m_TraceScale == 3u && m_RaysPerPixel == 4u) ? 3u : std::max(1u, std::min(16u, m_RaysPerPixel)));
+	// Consistent 2x ray reduction with ReSTIR GI across resolutions: 2 antithetic candidate rays at 1080p (vs 4),
+	// and 1 candidate ray at 4K (vs 2) to stay well under the 2.00 ms 4K hardware budget.
+	const uint32_t effectiveRays = m_EnableReSTIR
+		? ((m_TraceScale >= 4u) ? 1u : std::max(1u, std::min(8u, (m_RaysPerPixel + 1u) >> 1u)))
+		: ((m_TraceScale >= 4u)
+			? std::max(1u, (m_RaysPerPixel + 1u) >> 1u)
+			: ((m_TraceScale == 3u && m_RaysPerPixel == 4u) ? 3u : std::max(1u, std::min(16u, m_RaysPerPixel))));
 	const uint32_t effectiveMaxSteps = (m_TraceScale >= 4u)
 		? std::min(std::max(8u, m_MaxTraceSteps), 28u)
 		: std::max(8u, m_MaxTraceSteps);
@@ -847,7 +1037,7 @@ void KSDFGI::UpdateUniformBuffer(KRHICommandList& commandList, const glm::vec3& 
 		m_AtrousNormalSigma,
 		(atrousPasses == 0u) ? -std::max(std::abs(m_AtrousDepthSigma), 1e-4f) : std::abs(m_AtrousDepthSigma));
 	ubo.sunDirAndRadAlpha = glm::vec4(sunDirToLight, m_RadianceTemporalAlpha);
-	const uint32_t frameFlags = (m_HistoryValid ? 1u : 0u) | (hasShadowMask ? 2u : 0u) | (allowMultiBounce ? 4u : 0u);
+	const uint32_t frameFlags = (m_HistoryValid ? 1u : 0u) | (hasShadowMask ? 2u : 0u) | (allowMultiBounce ? 4u : 0u) | (m_EnableReSTIR ? 8u : 0u);
 	ubo.debugAndSlice = glm::uvec4(
 		m_DebugView,
 		std::min(m_SliceLevel, m_LevelCount - 1u),
@@ -869,11 +1059,20 @@ void KSDFGI::DispatchInvalidate(KRHICommandList& commandList, uint32_t level, co
 		return;
 	}
 	const KClipmapLevelState& lvl = m_SDFClipmap->GetGrid().GetLevel(level);
-	const glm::ivec3 radLvlMin(FloorDiv2(lvl.logicalBounds.min.x), FloorDiv2(lvl.logicalBounds.min.y), FloorDiv2(lvl.logicalBounds.min.z));
+	const glm::ivec3 radLvlMin(
+		FloorDivPow2(lvl.logicalBounds.min.x, m_RadShift),
+		FloorDivPow2(lvl.logicalBounds.min.y, m_RadShift),
+		FloorDivPow2(lvl.logicalBounds.min.z, m_RadShift));
 	const KClipmapIntBox radLvlBounds(radLvlMin, radLvlMin + glm::ivec3(static_cast<int32_t>(m_RadDimension)));
 
-	const glm::ivec3 radMin(FloorDiv2(sdfLogicalBox.min.x), FloorDiv2(sdfLogicalBox.min.y), FloorDiv2(sdfLogicalBox.min.z));
-	const glm::ivec3 radMax(CeilDiv2(sdfLogicalBox.max.x), CeilDiv2(sdfLogicalBox.max.y), CeilDiv2(sdfLogicalBox.max.z));
+	const glm::ivec3 radMin(
+		FloorDivPow2(sdfLogicalBox.min.x, m_RadShift),
+		FloorDivPow2(sdfLogicalBox.min.y, m_RadShift),
+		FloorDivPow2(sdfLogicalBox.min.z, m_RadShift));
+	const glm::ivec3 radMax(
+		CeilDivPow2(sdfLogicalBox.max.x, m_RadShift),
+		CeilDivPow2(sdfLogicalBox.max.y, m_RadShift),
+		CeilDivPow2(sdfLogicalBox.max.z, m_RadShift));
 	const KClipmapIntBox radBox = KClipmapIntBox(radMin, radMax).Intersect(radLvlBounds);
 	if (radBox.IsEmpty())
 	{
@@ -942,11 +1141,15 @@ void KSDFGI::Execute(KRHICommandList& commandList, const KCamera* camera, uint64
 		}
 	}
 
-	if (m_SDFClipmap->HasFloodResources() &&
-		(!m_TraceBoundsPipelines[1] || !m_TracePipelines[1][0] || m_BoundSDFResourceRevision != m_SDFClipmap->GetSDFResourceRevision()))
+	const uint64_t sdfRev = m_SDFClipmap->GetSDFResourceRevision();
+	const bool revChanged = (m_BoundSDFResourceRevision != sdfRev);
+	const bool needSlot1 = m_SDFClipmap->HasFloodResources() && (!m_TraceBoundsPipelines[1] || !m_TracePipelines[1][0]);
+	if (revChanged || needSlot1)
 	{
 		commandList.Flush(RHICommandFlush::FlushRHIThread);
-		if (!EnsureTraceSlot1Pipelines()) return;
+		if (revChanged && !RebuildSDFTracePipelines(0u)) return;
+		if (m_SDFClipmap->HasFloodResources() && !RebuildSDFTracePipelines(1u)) return;
+		m_BoundSDFResourceRevision = sdfRev;
 	}
 
 	if (m_LastExecutedFrameNum == UINT64_MAX ||
@@ -1048,8 +1251,10 @@ void KSDFGI::Execute(KRHICommandList& commandList, const KCamera* camera, uint64
 	}
 	else if (adaptiveBoostActive)
 	{
-		frameRadAlpha = std::max(frameRadAlpha, (localLightCount > 0u || hasDynamicEntities) ? 0.90f : 0.70f);
-		frameMipAlpha = (localLightCount > 0u || hasDynamicEntities) ? 0.92f : 0.65f;
+		// Keep global radiance EMA smooth (0.28-0.35) when lights/movers animate so distant car headlights
+		// never cause strided-injection phase strobing on static neon signs; fast decay is handled per-voxel in Resolve!
+		frameRadAlpha = std::max(frameRadAlpha, (localLightCount > 0u || hasDynamicEntities) ? 0.28f : 0.38f);
+		frameMipAlpha = (localLightCount > 0u || hasDynamicEntities) ? 0.38f : 0.40f;
 		--m_AdaptiveRadBoostFrames;
 	}
 
@@ -1061,14 +1266,18 @@ void KSDFGI::Execute(KRHICommandList& commandList, const KCamera* camera, uint64
 	const uint32_t currSlot = m_HistorySlot;
 	const uint32_t halfGX = KMath::DivideAndRoundUp(m_HalfWidth, 8u);
 	const uint32_t halfGY = KMath::DivideAndRoundUp(m_HalfHeight, 8u);
+	const uint32_t upsampleGX = KMath::DivideAndRoundUp(m_FullWidth, 16u);
+	const uint32_t upsampleGY = KMath::DivideAndRoundUp(m_FullHeight, 8u);
 	const uint32_t fullGX = KMath::DivideAndRoundUp(m_FullWidth, 8u);
 	const uint32_t fullGY = KMath::DivideAndRoundUp(m_FullHeight, 8u);
 
 	commandList.BeginDebugMarker("SDFGI", glm::vec4(0.95f, 0.55f, 0.15f, 1.0f));
 
-	// Stage 1: Directional Radiance Cache Invalidation (scroll slices + dynamic entity AABBs + full clear)
+	// Stage 1: Directional Radiance Cache Invalidation + ResetArgs (share one barrier!)
+	uint32_t scrolledLevelMask = 0u;
 	{
 		commandList.BeginDebugMarker("SDFGI_Invalidate", glm::vec4(0.9f, 0.25f, 0.25f, 1.0f));
+		commandList.Execute(m_ResetArgsPipeline, 1u, 1u, 1u);
 		if (m_NeedFullRadianceClear)
 		{
 			for (uint32_t level = 0; level < m_LevelCount; ++level)
@@ -1082,6 +1291,10 @@ void KSDFGI::Execute(KRHICommandList& commandList, const KCamera* camera, uint64
 			for (const auto& rec : m_SDFClipmap->GetLastFrameScrollDirtyBoxes())
 			{
 				DispatchInvalidate(commandList, rec.level, rec.logicalBox);
+				if (rec.level < 32u)
+				{
+					scrolledLevelMask |= (1u << rec.level);
+				}
 			}
 			for (const KAABBBox& entityBox : m_SDFClipmap->GetLastFrameEntityDirtyBoxes())
 			{
@@ -1097,33 +1310,31 @@ void KSDFGI::Execute(KRHICommandList& commandList, const KCamera* camera, uint64
 			}
 		}
 		m_LastSDFUpdateSequence = sdfSeq;
-		if (m_LastFrameInvalidatedBoxes > 0)
-		{
-			commandList.PipelineMemoryBarrier(PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_COMPUTE_SHADER);
-		}
+		commandList.PipelineMemoryBarrier(PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_COMPUTE_SHADER);
 		commandList.EndDebugMarker();
 	}
 
 	// Stage 2: 6-Face Directional Multi-Bounce Screen Injection + Active-Voxel Resolve
 	{
 		commandList.BeginDebugMarker("SDFGI_InjectResolve", glm::vec4(0.95f, 0.75f, 0.20f, 1.0f));
-		commandList.Execute(m_ResetArgsPipeline, 1u, 1u, 1u);
-		commandList.PipelineMemoryBarrier(PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_COMPUTE_SHADER);
 
 		const uint32_t baseStride = std::min(4u, std::max(m_TraceScale, std::max(1u, m_InjectStride)));
 		const uint32_t maxDynamicStride = (m_TraceScale >= 4u) ? (adaptiveBoostActive ? 4u : 8u) : (adaptiveBoostActive ? 2u : 4u);
 		const uint32_t clearL0Stride = (m_TraceScale >= 4u) ? 2u : 1u;
-		const bool steadyHighRes = (m_TraceScale >= 4u) && !isFullClearFrame && !adaptiveBoostActive && (m_LastFrameInvalidatedBoxes == 0u);
+		// At 4K (m_TraceScale >= 4), always inject L0 every frame while time-slicing coarse L1-L3 (plus any level that actually scrolled).
+		// Small moving-entity AABB invalidations do NOT force all 4 coarse levels to re-inject simultaneously!
+		const bool sliceCoarse4K = (m_TraceScale >= 4u) && !isFullClearFrame;
 		const uint32_t activeCoarseLevel = (m_LevelCount > 1u) ? (1u + (m_FrameIndex % (m_LevelCount - 1u))) : 0u;
 		for (uint32_t level = 0; level < m_LevelCount; ++level)
 		{
-			if (steadyHighRes && level > 0u && level != activeCoarseLevel)
+			const bool levelScrolled = (level < 32u) && ((scrolledLevelMask & (1u << level)) != 0u);
+			if (sliceCoarse4K && level > 0u && level != activeCoarseLevel && !levelScrolled)
 			{
 				continue;
 			}
 			const uint32_t levelStride = isFullClearFrame
 				? ((level == 0u) ? clearL0Stride : std::min(baseStride, clearL0Stride << level))
-				: ((steadyHighRes && level > 0u) ? 8u : std::min(maxDynamicStride, baseStride << level));
+				: ((sliceCoarse4K && level > 0u) ? 8u : std::min(maxDynamicStride, baseStride << level));
 			const uint32_t phase = (levelStride > 1u) ? (m_FrameIndex % (levelStride * levelStride)) : 0u;
 			const uint32_t injectGX = KMath::DivideAndRoundUp(KMath::DivideAndRoundUp(m_FullWidth, levelStride), 8u);
 			const uint32_t injectGY = KMath::DivideAndRoundUp(KMath::DivideAndRoundUp(m_FullHeight, levelStride), 8u);
@@ -1166,7 +1377,7 @@ void KSDFGI::Execute(KRHICommandList& commandList, const KCamera* camera, uint64
 		commandList.BeginDebugMarker("SDFGI_RadianceMip", glm::vec4(0.90f, 0.65f, 0.15f, 1.0f));
 		const uint32_t halfRadDim = std::max(1u, (m_RadDimension >> 1u) + 1u);
 		const uint32_t mipGroups = KMath::DivideAndRoundUp(halfRadDim, 4u);
-		const bool steadyMipSlice = (m_TraceScale >= 4u) && !isFullClearFrame && !adaptiveBoostActive && (m_LastFrameInvalidatedBoxes == 0u);
+		const bool steadyMipSlice = (m_TraceScale >= 4u) && !isFullClearFrame;
 		const uint32_t activeMipDst = 1u + (m_FrameIndex % (m_LevelCount - 1u));
 		for (uint32_t dstLevel = 1u; dstLevel < m_LevelCount; ++dstLevel)
 		{
@@ -1189,10 +1400,10 @@ void KSDFGI::Execute(KRHICommandList& commandList, const KCamera* camera, uint64
 		commandList.EndDebugMarker();
 	}
 
-	// Stage 3: Half-res Hybrid Screen-Space Contact + Global SDF Diffuse & Sky Trace
+	// Stage 3: Half-res Hybrid Screen-Space Contact + Global SDF Diffuse & Sky Trace (+ Optional 1-Ray ReSTIR GI)
+	const uint32_t sdfSlot = (m_SDFClipmap->GetActiveSDFSlot() == 1u && m_TracePipelines[1][currSlot]) ? 1u : 0u;
 	{
 		commandList.BeginDebugMarker("SDFGI_Trace", glm::vec4(0.25f, 0.85f, 0.45f, 1.0f));
-		const uint32_t sdfSlot = (m_SDFClipmap->GetActiveSDFSlot() == 1u && m_TracePipelines[1][currSlot]) ? 1u : 0u;
 		if (m_SkyIntensity <= 0.0f)
 		{
 			const uint32_t groups = KMath::DivideAndRoundUp(m_Dimension, 8u);
@@ -1200,6 +1411,14 @@ void KSDFGI::Execute(KRHICommandList& commandList, const KCamera* camera, uint64
 			commandList.PipelineMemoryBarrier(PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_COMPUTE_SHADER);
 		}
 		commandList.Execute(m_TracePipelines[sdfSlot][currSlot], halfGX, halfGY, 1u);
+		commandList.PipelineMemoryBarrier(PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_COMPUTE_SHADER);
+		commandList.EndDebugMarker();
+	}
+
+	if (m_EnableReSTIR && m_ReSTIRSpatialPipelines[sdfSlot][currSlot])
+	{
+		commandList.BeginDebugMarker("SDFGI_ReSTIR_Spatial", glm::vec4(0.15f, 0.80f, 0.88f, 1.0f));
+		commandList.Execute(m_ReSTIRSpatialPipelines[sdfSlot][currSlot], halfGX, halfGY, 1u);
 		commandList.PipelineMemoryBarrier(PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_COMPUTE_SHADER);
 		commandList.EndDebugMarker();
 	}
@@ -1213,7 +1432,7 @@ void KSDFGI::Execute(KRHICommandList& commandList, const KCamera* camera, uint64
 	}
 
 	// Stage 5: Plane-Distance Edge-Stopping A-Trous Spatial Filter (co-filters rgb + skyVis).
-	// Full 4 passes cost ~0.24ms at 4K and give 15x15 trace-pixel support for silky-smooth neon & sun GI.
+	// ReSTIR spatial MIS already covers a 9x9 trace-pixel disk, so 3 passes (step=1,2,4) preserve crisp contact GI & save 1 pass!
 	const uint32_t atrousPasses = std::min(m_AtrousPasses, 4u);
 	uint32_t finalAtrousSlot = 0u;
 	if (atrousPasses > 0u)
@@ -1251,15 +1470,35 @@ void KSDFGI::Execute(KRHICommandList& commandList, const KCamera* camera, uint64
 		commandList.EndDebugMarker();
 	}
 
-	// Stage 6: Full-res Plane-Distance Joint-Bilateral Upsample + Albedo Re-modulation + Macro SkyVis Output
+	// Stage 6: Full-res Plane-Distance Joint-Bilateral Upsample (16x8 WG, pure hot-path!) + Albedo Re-modulation
 	{
 		commandList.BeginDebugMarker("SDFGI_Upsample", glm::vec4(0.95f, 0.35f, 0.70f, 1.0f));
 		IKComputePipelinePtr& upsamplePipe = (atrousPasses == 0u)
 			? m_UpsampleFromHistoryPipelines[currSlot]
 			: m_UpsampleFromAtrousPipelines[finalAtrousSlot][currSlot];
-		commandList.Execute(upsamplePipe, fullGX, fullGY, 1u);
+		commandList.Execute(upsamplePipe, upsampleGX, upsampleGY, 1u);
 		commandList.PipelineMemoryBarrier(PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER);
 		commandList.EndDebugMarker();
+	}
+
+	// Stage 6b: Optional Debug View Pass (lazy-allocated & dispatched ONLY when m_DebugView != DV_OFF!)
+	if (m_DebugView != DV_OFF)
+	{
+		if (!m_DebugTarget || !m_DebugFromHistoryPipelines[currSlot])
+		{
+			commandList.Flush(RHICommandFlush::FlushRHIThread);
+			EnsureDebugResources();
+		}
+		IKComputePipelinePtr& debugPipe = (atrousPasses == 0u)
+			? m_DebugFromHistoryPipelines[currSlot]
+			: m_DebugFromAtrousPipelines[finalAtrousSlot][currSlot];
+		if (debugPipe)
+		{
+			commandList.BeginDebugMarker("SDFGI_Debug", glm::vec4(0.85f, 0.85f, 0.25f, 1.0f));
+			commandList.Execute(debugPipe, fullGX, fullGY, 1u);
+			commandList.PipelineMemoryBarrier(PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_FRAGMENT_SHADER);
+			commandList.EndDebugMarker();
+		}
 	}
 
 	commandList.EndDebugMarker();
@@ -1271,6 +1510,6 @@ void KSDFGI::Execute(KRHICommandList& commandList, const KCamera* camera, uint64
 
 bool KSDFGI::DebugRender(IKRenderPassPtr renderPass, KRHICommandList& commandList)
 {
-	m_DebugDrawer.GetEnable() = IsActive() && (m_DebugView != DV_OFF);
+	m_DebugDrawer.GetEnable() = IsActive() && (m_DebugView != DV_OFF) && (m_DebugTarget != nullptr);
 	return m_DebugDrawer.Render(renderPass, commandList);
 }

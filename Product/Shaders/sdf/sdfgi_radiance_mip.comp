@@ -87,9 +87,10 @@ void main()
 		return;
 	}
 
-	ivec3 srcMin = sdfgi.logicalMinAndDim[srcLevel].xyz >> 1;
+	int radShift = SDFGI_RadShift(max(sdfgi.logicalMinAndDim[srcLevel].w, 1), radDim);
+	ivec3 srcMin = sdfgi.logicalMinAndDim[srcLevel].xyz >> radShift;
 	ivec3 srcMax = srcMin + ivec3(radDim);
-	ivec3 dstMin = sdfgi.logicalMinAndDim[dstLevel].xyz >> 1;
+	ivec3 dstMin = sdfgi.logicalMinAndDim[dstLevel].xyz >> radShift;
 	ivec3 dstMax = dstMin + ivec3(radDim);
 
 	// Directly map only the (radDim/2)^3 dst voxels covered by srcLevel (8x fewer threads, 6 faces parallel in Z!).

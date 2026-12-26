@@ -235,7 +235,11 @@ bool KGlobalSDFClipmap::Init(
 	m_TraceDebugPipeline[0]->SetDebugName("GlobalSDF_TraceDebug_Slot0");
 
 	m_ReadSDFIndex = 0u;
-	m_SDFResourceRevision = 1u;
+	++m_SDFResourceRevision;
+	if (m_SDFResourceRevision == 0u)
+	{
+		m_SDFResourceRevision = 1u;
+	}
 	m_FloodHistoryValid.fill(false);
 	m_FloodHistoryReady = false;
 	m_FloodResourcesReady = false;
@@ -244,6 +248,14 @@ bool KGlobalSDFClipmap::Init(
 	{
 		m_BuildMode = KGlobalSDFBuildMode::MeshSDF;
 	}
+
+	m_Config.dimension = dimension;
+	m_Config.levelCount = levelCount;
+	m_Config.baseVoxelSize = baseVoxelSize;
+	m_Config.truncationVoxels = m_TruncationVoxels;
+	m_Config = SanitizeConfig(m_Config);
+	m_Preset = MatchPreset(m_Config);
+	m_SliceLevel = std::min(m_SliceLevel, levelCount - 1u);
 
 	m_Scene->RegisterEntityObserver(&m_OnSceneChangedFunc);
 	std::vector<IKEntity*> existingEntities;
@@ -308,7 +320,7 @@ void KGlobalSDFClipmap::UnInit()
 	m_LastFrameDirtyRegions = 0;
 	m_LastFrameDirtyVoxels = 0;
 	m_ReadSDFIndex = 0u;
-	m_SDFResourceRevision = 0u;
+	++m_SDFResourceRevision;
 	m_FloodHistoryValid.fill(false);
 	m_FloodHistoryReady = false;
 	m_FloodResourcesReady = false;
@@ -687,6 +699,7 @@ bool KGlobalSDFClipmap::SetBaseVoxelSize(float baseVoxelSize)
 	}
 	if (std::abs(baseVoxelSize - m_Grid.GetBaseVoxelSize()) <= 1e-3f)
 	{
+		m_Config.baseVoxelSize = m_Grid.GetBaseVoxelSize();
 		return true;
 	}
 	const uint32_t dim = m_Grid.GetDimension();
@@ -696,6 +709,7 @@ bool KGlobalSDFClipmap::SetBaseVoxelSize(float baseVoxelSize)
 	{
 		return false;
 	}
+	m_Config.baseVoxelSize = m_Grid.GetBaseVoxelSize();
 	m_NeedFullRebuild = true;
 	InvalidateFloodHistory();
 	KRenderGlobal::SDFGI.RequestFullRadianceClear();
@@ -703,27 +717,330 @@ bool KGlobalSDFClipmap::SetBaseVoxelSize(float baseVoxelSize)
 	return true;
 }
 
-void KGlobalSDFClipmap::AdaptBaseVoxelSizeToScene()
+float KGlobalSDFClipmap::GetAutoFitBaseVoxelSize(float scaleOverride) const
 {
-	if (!m_Initialized || !m_Scene)
+	const float scale = (scaleOverride > 0.0f && std::isfinite(scaleOverride)) ? scaleOverride : m_Config.autoVoxelScale;
+	if (!m_Scene)
 	{
-		return;
+		return std::max(0.02f, std::min(20.0f, m_Config.baseVoxelSize));
 	}
 	KAABBBox sceneBox;
 	m_Scene->GetSceneObjectBound(sceneBox);
 	if (sceneBox.IsNull())
 	{
-		return;
+		return std::max(0.02f, std::min(20.0f, m_Config.baseVoxelSize));
 	}
 	const glm::vec3 ext = sceneBox.GetExtend();
 	const float maxExt = std::max(ext.x, std::max(ext.y, ext.z));
 	if (!std::isfinite(maxExt) || maxExt <= 1e-3f)
 	{
+		return std::max(0.02f, std::min(20.0f, m_Config.baseVoxelSize));
+	}
+	// Scale L0 voxel size proportionally to scene extent, modulated by precision preset autoVoxelScale.
+	const float rawBase = (maxExt / 140.0f) * std::max(0.10f, std::min(4.0f, scale));
+	return std::max(0.02f, std::min(10.0f, rawBase));
+}
+
+void KGlobalSDFClipmap::AdaptBaseVoxelSizeToScene()
+{
+	if (!m_Initialized || !m_Scene || !m_Config.autoAdaptToScene)
+	{
 		return;
 	}
-	// Scale L0 voxel size proportionally to scene extent so both meter-scale rooms and large city maps keep sharp detail.
-	const float targetBase = std::max(0.05f, std::min(10.0f, maxExt / 140.0f));
+	const float targetBase = GetAutoFitBaseVoxelSize();
 	SetBaseVoxelSize(targetBase);
+}
+
+KGlobalSDFClipmapConfig KGlobalSDFClipmap::GetPresetConfig(KGlobalSDFClipmapPreset preset)
+{
+	KGlobalSDFClipmapConfig cfg;
+	switch (preset)
+	{
+	case KGlobalSDFClipmapPreset::Performance:
+		cfg.dimension = 64u;
+		cfg.levelCount = 4u;
+		cfg.radDivisor = 2u;
+		cfg.truncationVoxels = 6.0f;
+		cfg.autoAdaptToScene = true;
+		cfg.autoVoxelScale = 1.50f;
+		break;
+	case KGlobalSDFClipmapPreset::Balanced:
+		cfg.dimension = 128u;
+		cfg.levelCount = 4u;
+		cfg.radDivisor = 2u;
+		cfg.truncationVoxels = 6.0f;
+		cfg.autoAdaptToScene = true;
+		cfg.autoVoxelScale = 1.00f;
+		break;
+	case KGlobalSDFClipmapPreset::High:
+		cfg.dimension = 128u;
+		cfg.levelCount = 6u;
+		cfg.radDivisor = 2u;
+		cfg.truncationVoxels = 6.0f;
+		cfg.autoAdaptToScene = true;
+		cfg.autoVoxelScale = 0.50f;
+		break;
+	case KGlobalSDFClipmapPreset::Ultra:
+		cfg.dimension = 256u;
+		cfg.levelCount = 4u;
+		cfg.radDivisor = 4u;
+		cfg.truncationVoxels = 6.0f;
+		cfg.autoAdaptToScene = true;
+		cfg.autoVoxelScale = 0.35f;
+		break;
+	case KGlobalSDFClipmapPreset::Extreme:
+		cfg.dimension = 256u;
+		cfg.levelCount = 5u;
+		cfg.radDivisor = 2u;
+		cfg.truncationVoxels = 6.0f;
+		cfg.autoAdaptToScene = true;
+		cfg.autoVoxelScale = 0.25f;
+		break;
+	default:
+		break;
+	}
+	return cfg;
+}
+
+const char* KGlobalSDFClipmap::GetPresetName(KGlobalSDFClipmapPreset preset)
+{
+	switch (preset)
+	{
+	case KGlobalSDFClipmapPreset::Performance: return "Performance (64^3 x 4)";
+	case KGlobalSDFClipmapPreset::Balanced:    return "Balanced (128^3 x 4)";
+	case KGlobalSDFClipmapPreset::High:        return "High Precision (128^3 x 6)";
+	case KGlobalSDFClipmapPreset::Ultra:       return "Ultra Precision (256^3 x 4)";
+	case KGlobalSDFClipmapPreset::Extreme:     return "Extreme Anti-Leak (256^3 x 5)";
+	default:                                   return "Custom";
+	}
+}
+
+KGlobalSDFClipmapConfig KGlobalSDFClipmap::SanitizeConfig(const KGlobalSDFClipmapConfig& cfg)
+{
+	KGlobalSDFClipmapConfig out = cfg;
+	if (out.dimension <= 64u)
+	{
+		out.dimension = 64u;
+	}
+	else if (out.dimension <= 128u)
+	{
+		out.dimension = 128u;
+	}
+	else
+	{
+		out.dimension = 256u;
+	}
+	out.levelCount = std::max(2u, std::min(MAX_LEVELS, out.levelCount));
+	out.radDivisor = (out.radDivisor >= 4u) ? 4u : 2u;
+	if (out.dimension / out.radDivisor < 8u)
+	{
+		out.radDivisor = 2u;
+	}
+	if (!std::isfinite(out.baseVoxelSize) || out.baseVoxelSize < 0.02f)
+	{
+		out.baseVoxelSize = 0.02f;
+	}
+	else if (out.baseVoxelSize > 50.0f)
+	{
+		out.baseVoxelSize = 50.0f;
+	}
+	if (!std::isfinite(out.truncationVoxels))
+	{
+		out.truncationVoxels = 6.0f;
+	}
+	out.truncationVoxels = std::max(2.0f, std::min(12.0f, out.truncationVoxels));
+	if (!std::isfinite(out.autoVoxelScale))
+	{
+		out.autoVoxelScale = 1.0f;
+	}
+	out.autoVoxelScale = std::max(0.10f, std::min(2.00f, out.autoVoxelScale));
+	return out;
+}
+
+KGlobalSDFClipmapPreset KGlobalSDFClipmap::MatchPreset(const KGlobalSDFClipmapConfig& cfg)
+{
+	const KGlobalSDFClipmapConfig s = SanitizeConfig(cfg);
+	for (uint32_t i = 0; i < static_cast<uint32_t>(KGlobalSDFClipmapPreset::Custom); ++i)
+	{
+		const auto preset = static_cast<KGlobalSDFClipmapPreset>(i);
+		const KGlobalSDFClipmapConfig p = GetPresetConfig(preset);
+		if (s.dimension == p.dimension &&
+			s.levelCount == p.levelCount &&
+			s.radDivisor == p.radDivisor &&
+			s.autoAdaptToScene == p.autoAdaptToScene &&
+			std::abs(s.truncationVoxels - p.truncationVoxels) <= 1e-2f &&
+			(!s.autoAdaptToScene || std::abs(s.autoVoxelScale - p.autoVoxelScale) <= 1e-2f))
+		{
+			return preset;
+		}
+	}
+	return KGlobalSDFClipmapPreset::Custom;
+}
+
+void KGlobalSDFClipmap::EstimateGPUMemoryBytes(
+	const KGlobalSDFClipmapConfig& cfg,
+	bool isFloodMode,
+	uint64_t& outSDFBytes,
+	uint64_t& outRadBytes,
+	uint64_t& outScratchBytes)
+{
+	const KGlobalSDFClipmapConfig s = SanitizeConfig(cfg);
+	const uint64_t sdfVoxelsPerLevel = uint64_t(s.dimension) * s.dimension * s.dimension;
+	const uint64_t bytesPerSDFVoxel = isFloodMode
+		? (sizeof(uint16_t) * 2u + sizeof(uint32_t))
+		: sizeof(uint16_t);
+	outSDFBytes = uint64_t(s.levelCount) * sdfVoxelsPerLevel * bytesPerSDFVoxel;
+
+	const uint32_t radDim = std::max(8u, std::min(128u, s.dimension / s.radDivisor));
+	const uint64_t radVoxelFaces = uint64_t(radDim) * radDim * radDim * 6u;
+	outRadBytes = uint64_t(s.levelCount) * radVoxelFaces * (sizeof(uint16_t) * 4u);
+	outScratchBytes = radVoxelFaces * (sizeof(glm::uvec4) + sizeof(uint32_t)) +
+		sizeof(glm::uvec4) * 3u * MAX_LEVELS;
+}
+
+float KGlobalSDFClipmap::GetLevel0WorldExtent() const
+{
+	if (!m_Grid.IsValid())
+	{
+		return 0.0f;
+	}
+	return m_Grid.GetLevel(0).GetWorldExtent();
+}
+
+float KGlobalSDFClipmap::GetMaxWorldRange() const
+{
+	if (!m_Grid.IsValid() || m_Grid.GetLevelCount() == 0u)
+	{
+		return 0.0f;
+	}
+	return m_Grid.GetLevel(m_Grid.GetLevelCount() - 1u).GetWorldExtent();
+}
+
+void KGlobalSDFClipmap::RequestPreset(KGlobalSDFClipmapPreset preset)
+{
+	if (preset >= KGlobalSDFClipmapPreset::Custom)
+	{
+		return;
+	}
+	KGlobalSDFClipmapConfig target = GetPresetConfig(preset);
+	target.baseVoxelSize = m_Config.baseVoxelSize;
+	RequestConfig(target);
+}
+
+void KGlobalSDFClipmap::RequestConfig(const KGlobalSDFClipmapConfig& cfg)
+{
+	m_PendingConfig = SanitizeConfig(cfg);
+	m_HasPendingConfig = true;
+}
+
+bool KGlobalSDFClipmap::ApplyPendingConfig(bool& outRebuiltResources)
+{
+	outRebuiltResources = false;
+	if (!m_HasPendingConfig)
+	{
+		return false;
+	}
+	m_HasPendingConfig = false;
+	if (!m_Initialized || !m_Scene || !m_Camera)
+	{
+		return false;
+	}
+
+	const KGlobalSDFClipmapConfig target = SanitizeConfig(m_PendingConfig);
+	const bool structuralChanged =
+		(target.dimension != m_Grid.GetDimension()) ||
+		(target.levelCount != m_Grid.GetLevelCount()) ||
+		(target.radDivisor != m_Config.radDivisor) ||
+		(std::abs(target.truncationVoxels - m_TruncationVoxels) > 1e-3f);
+
+	if (!structuralChanged)
+	{
+		m_Config = target;
+		m_Preset = MatchPreset(m_Config);
+		if (m_Config.autoAdaptToScene)
+		{
+			AdaptBaseVoxelSizeToScene();
+		}
+		else
+		{
+			SetBaseVoxelSize(m_Config.baseVoxelSize);
+		}
+		return true;
+	}
+
+	IKRenderScene* savedScene = m_Scene;
+	const KCamera* savedCamera = m_Camera;
+	const uint32_t savedWidth = m_ViewportWidth;
+	const uint32_t savedHeight = m_ViewportHeight;
+	const KGlobalSDFBuildMode savedBuildMode = m_BuildMode;
+	const KSDFloodConfig savedFloodConfig = m_FloodConfig;
+	const bool savedEnable = m_Enable;
+	const uint32_t savedDebugView = m_DebugView;
+	const uint32_t savedSliceLevel = m_SliceLevel;
+	const uint32_t savedSliceAxis = m_SliceAxis;
+	const float savedSlicePosition = m_SlicePosition;
+	const uint32_t savedTraceMaxSteps = m_TraceMaxSteps;
+	const float savedTraceHitEpsScale = m_TraceHitEpsScale;
+	const float savedTraceStepScale = m_TraceStepScale;
+	const float savedTraceMinStepScale = m_TraceMinStepScale;
+
+	const float initialBaseVoxel = target.autoAdaptToScene
+		? GetAutoFitBaseVoxelSize(target.autoVoxelScale)
+		: target.baseVoxelSize;
+	// Snap clipmap scrolling to 2 * radDivisor SDF voxels so directional radiance mipmaps stay exact on level boundaries.
+	const uint32_t minUpdateChange = std::max(4u, target.radDivisor * 2u);
+
+	m_Config = target;
+	bool ok = Init(
+		savedScene,
+		savedCamera,
+		savedWidth,
+		savedHeight,
+		target.dimension,
+		target.levelCount,
+		initialBaseVoxel,
+		minUpdateChange,
+		target.truncationVoxels);
+
+	if (!ok)
+	{
+		const KGlobalSDFClipmapConfig fallback = GetPresetConfig(KGlobalSDFClipmapPreset::Balanced);
+		m_Config = fallback;
+		ok = Init(
+			savedScene,
+			savedCamera,
+			savedWidth,
+			savedHeight,
+			fallback.dimension,
+			fallback.levelCount,
+			initialBaseVoxel,
+			4u,
+			fallback.truncationVoxels);
+		if (!ok)
+		{
+			return false;
+		}
+	}
+
+	m_BuildMode = savedBuildMode;
+	if (m_BuildMode == KGlobalSDFBuildMode::GBufferFlood && !IsFloodSupported())
+	{
+		m_BuildMode = KGlobalSDFBuildMode::MeshSDF;
+	}
+	m_FloodConfig = savedFloodConfig;
+	m_Enable = savedEnable;
+	m_DebugView = savedDebugView;
+	m_SliceLevel = std::min(savedSliceLevel, m_Grid.GetLevelCount() - 1u);
+	m_SliceAxis = savedSliceAxis;
+	m_SlicePosition = savedSlicePosition;
+	m_TraceMaxSteps = savedTraceMaxSteps;
+	m_TraceHitEpsScale = savedTraceHitEpsScale;
+	m_TraceStepScale = savedTraceStepScale;
+	m_TraceMinStepScale = savedTraceMinStepScale;
+	m_Config.baseVoxelSize = m_Grid.GetBaseVoxelSize();
+	m_Preset = MatchPreset(m_Config);
+	outRebuiltResources = true;
+	return true;
 }
 
 IKFrameBufferPtr KGlobalSDFClipmap::GetSDFVolumeSlot(uint32_t slot, uint32_t level) const

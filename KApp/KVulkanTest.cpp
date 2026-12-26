@@ -27,6 +27,9 @@
 #include <atomic>
 #include <cctype>
 #include <cmath>
+#include <cstring>
+#include <memory>
+#include <mutex>
 #include <random>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -488,6 +491,9 @@ namespace
 	enum AlchemyPreset
 	{
 		AP_NONE = 0,
+		AP_GI_ALCHEMY_LAB,
+		AP_GTA3_CITY_LIGHTS,
+		AP_GTA3_CHAOS_ALCHEMY,
 		AP_EMISSIVE_ROOM,
 		AP_MULTI_LIGHT_COMBO,
 		AP_POINT_RGB_SHADOWS,
@@ -507,9 +513,12 @@ namespace
 		const char* label;
 	};
 
-	constexpr int AlchemyPresetCount = 10;
+	constexpr int AlchemyPresetCount = 14;
 	const AlchemyPresetInfo AlchemyPresets[AlchemyPresetCount] =
 	{
+		{ AP_GI_ALCHEMY_LAB,           "",                                     "GI Alchemy / Master Regression Lab (6-Bay Torture Arena)" },
+		{ AP_GTA3_CITY_LIGHTS,         "GTA3/LibertyCity.glb",                 "GTA3 / Liberty City — Living City Lights & Neon (Full Map)" },
+		{ AP_GTA3_CHAOS_ALCHEMY,       "GTA3/LibertyCity.glb",                 "GTA3 / Chaos Alchemy Stress Lab (24 Wild Lights + 12 Emissives + 8 Movers)" },
 		{ AP_EMISSIVE_ROOM,            "LightingAlchemy/EmissiveRoom.gltf",    "Lighting Alchemy / Emissive Room (Zero-Light HDR GI)" },
 		{ AP_MULTI_LIGHT_COMBO,        "LightingAlchemy/AlchemyRoom.gltf",     "Lighting Alchemy / Multi-Light Combo (Point + Spot + Area)" },
 		{ AP_POINT_RGB_SHADOWS,        "LightingAlchemy/AlchemyRoom.gltf",     "Lighting Alchemy / 3 RGB Point Lights + Cube Shadows" },
@@ -608,6 +617,24 @@ namespace
 			target = glm::vec3(0.0f, 1.38f, -0.20f);
 			fovDeg = 48.0f;
 			moveSpeed = 0.03f;
+		}
+		else if (preset == AP_GI_ALCHEMY_LAB)
+		{
+			eye = glm::vec3(16.0f, 4.2f, -42.0f);
+			target = glm::vec3(-62.2f, 4.2f, -42.0f);
+			camera->SetPerspective(glm::radians(50.0f), camera->GetAspect(), 0.25f, 1200.0f);
+			camera->SetViewMatrix(glm::lookAt(eye, target, glm::vec3(0.0f, 1.0f, 0.0f)));
+			renderCore.GetCameraController()->SetSpeed(0.35f);
+			return;
+		}
+		else if (preset == AP_GTA3_CITY_LIGHTS || preset == AP_GTA3_CHAOS_ALCHEMY)
+		{
+			eye = glm::vec3(640.0f, -375.0f, -310.0f);
+			target = glm::vec3(180.0f, -430.0f, 340.0f);
+			camera->SetPerspective(glm::radians(45.0f), camera->GetAspect(), 2.0f, 30000.0f);
+			camera->SetViewMatrix(glm::lookAt(eye, target, glm::vec3(0.0f, 1.0f, 0.0f)));
+			renderCore.GetCameraController()->SetSpeed(3.5f);
+			return;
 		}
 		else if (preset == AP_THIN_WALL_LEAK_TEST)
 		{
@@ -768,9 +795,13 @@ namespace
 					CollectExampleScenes(fullPath, "", resourceDirectory, scenes);
 			}
 		}
-		if (resources)
+		for (int i = 0; i < AlchemyPresetCount; ++i)
 		{
-			for (int i = 0; i < AlchemyPresetCount; ++i)
+			if (!AlchemyPresets[i].relativePath || AlchemyPresets[i].relativePath[0] == '\0')
+			{
+				scenes.push_back({ AlchemyPresets[i].label, "", AlchemyPresets[i].preset });
+			}
+			else if (resources)
 			{
 				const std::string resPath = std::string(ExampleSceneDirectory) + "/" + AlchemyPresets[i].relativePath;
 				if (resources->IsFileExist(resPath))
@@ -1128,8 +1159,1162 @@ namespace
 		}
 	}
 
+	// =========================================================================
+	// GTA3 Interactive Dynamic Scenes:
+	//   1) AP_GTA3_CITY_LIGHTS   — Living City Lights & Neon across all 7 Liberty City districts
+	//   2) AP_GTA3_CHAOS_ALCHEMY — Extreme Chaos Alchemy Stress Lab (24 wild lights + 12 emissives + 8 movers)
+	// =========================================================================
+	struct GTA3Landmark
+	{
+		const char* name;
+		glm::vec3 eye;
+		glm::vec3 target;
+	};
+
+	constexpr int GTA3LandmarkCount = 8;
+	const GTA3Landmark GTA3Landmarks[GTA3LandmarkCount] =
+	{
+		{ "Flatiron Canyon",   {  640.0f, -375.0f,  -310.0f }, {  180.0f, -430.0f,   340.0f } },
+		{ "Bridge Underpass",  { -450.0f, -380.0f,   250.0f }, { -450.0f, -435.0f,  1050.0f } },
+		{ "Belleville Park",   { -750.0f, -390.0f,  -150.0f }, { -250.0f, -455.0f,   520.0f } },
+		{ "Chinatown",         { 2200.0f, -380.0f,  -200.0f }, { 2850.0f, -460.0f,   380.0f } },
+		{ "Callahan Bridge",   {-2200.0f, -330.0f,   200.0f }, {-1450.0f, -415.0f,   650.0f } },
+		{ "Liberty Stadium",   {-1180.0f, -260.0f, -1120.0f }, { -860.0f, -535.0f,  -780.0f } },
+		{ "Midtown Skyline",   { -260.0f, -340.0f,   760.0f }, { -180.0f, -420.0f,  1350.0f } },
+		{ "City Overview",     {-1200.0f,  350.0f, -1200.0f }, {  200.0f, -450.0f,   400.0f } },
+	};
+
+	glm::vec3 GTA3HueToRGB(float h)
+	{
+		h = std::fmod(h + 10.0f, 1.0f) * 6.0f;
+		const float x = 1.0f - std::abs(std::fmod(h, 2.0f) - 1.0f);
+		if (h < 1.0f) return { 1.0f, x, 0.05f };
+		if (h < 2.0f) return { x, 1.0f, 0.05f };
+		if (h < 3.0f) return { 0.05f, 1.0f, x };
+		if (h < 4.0f) return { 0.05f, x, 1.0f };
+		if (h < 5.0f) return { x, 0.05f, 1.0f };
+		return { 1.0f, 0.05f, x };
+	}
+
+	KMeshRawData MakeGTA3BoxMesh(const glm::vec3& halfExt, const glm::vec3& baseColor, const glm::vec3& emissive, float roughness = 0.75f, float metallic = 0.0f)
+	{
+		struct Vtx { glm::vec3 pos; glm::vec3 nrm; glm::vec2 uv; };
+		std::vector<Vtx> verts;
+		std::vector<uint32_t> indices;
+		auto addFace = [&](glm::vec3 n, glm::vec3 u, glm::vec3 v)
+		{
+			const uint32_t base = static_cast<uint32_t>(verts.size());
+			const glm::vec3 c = n * halfExt;
+			const glm::vec3 du = u * halfExt;
+			const glm::vec3 dv = v * halfExt;
+			verts.push_back({ c - du - dv, n, { 0.0f, 0.0f } });
+			verts.push_back({ c + du - dv, n, { 1.0f, 0.0f } });
+			verts.push_back({ c + du + dv, n, { 1.0f, 1.0f } });
+			verts.push_back({ c - du + dv, n, { 0.0f, 1.0f } });
+			indices.push_back(base + 0); indices.push_back(base + 1); indices.push_back(base + 2);
+			indices.push_back(base + 0); indices.push_back(base + 2); indices.push_back(base + 3);
+		};
+		addFace({  0,  0,  1 }, {  1,  0,  0 }, { 0,  1,  0 });
+		addFace({  0,  0, -1 }, { -1,  0,  0 }, { 0,  1,  0 });
+		addFace({  1,  0,  0 }, {  0,  0, -1 }, { 0,  1,  0 });
+		addFace({ -1,  0,  0 }, {  0,  0,  1 }, { 0,  1,  0 });
+		addFace({  0,  1,  0 }, {  1,  0,  0 }, { 0,  0, -1 });
+		addFace({  0, -1,  0 }, {  1,  0,  0 }, { 0,  0,  1 });
+
+		KMeshRawData raw;
+		raw.components.push_back({ AVC_POSITION_3F, AVC_NORMAL_3F, AVC_UV_2F });
+		raw.verticesDatas.resize(1);
+		raw.verticesDatas[0].resize(verts.size() * sizeof(Vtx));
+		std::memcpy(raw.verticesDatas[0].data(), verts.data(), verts.size() * sizeof(Vtx));
+		raw.vertexCount = static_cast<uint32_t>(verts.size());
+		raw.indicesData.resize(indices.size() * sizeof(uint32_t));
+		std::memcpy(raw.indicesData.data(), indices.data(), indices.size() * sizeof(uint32_t));
+		raw.indexCount = static_cast<uint32_t>(indices.size());
+		raw.index16Bit = false;
+		for (int k = 0; k < 3; ++k) { raw.extend.min[k] = -halfExt[k]; raw.extend.max[k] = halfExt[k]; }
+
+		KMeshRawData::ModelPart part;
+		part.vertexBase = 0;
+		part.vertexCount = raw.vertexCount;
+		part.indexBase = 0;
+		part.indexCount = raw.indexCount;
+		part.material.metalWorkFlow = true;
+		part.material.baseColorFactor = glm::vec4(baseColor, 1.0f);
+		part.material.emissiveFactor = glm::vec4(emissive, 1.0f);
+		part.material.metallicFactor = metallic;
+		part.material.roughnessFactor = roughness;
+		raw.parts.push_back(part);
+		return raw;
+	}
+
+	IKEntityPtr SpawnGTA3Box(IKScene& scene, const std::string& label, const glm::vec3& pos,
+		const glm::vec3& halfExt, const glm::vec3& baseColor, const glm::vec3& emissive,
+		float yawRad = 0.0f, float roughness = 0.75f, bool isStatic = true, float metallic = 0.0f)
+	{
+		IKEntityPtr e = KECS::EntityManager->CreateEntity();
+		IKTransformComponent* tf = nullptr;
+		IKRenderComponent* rc = nullptr;
+		if (e && e->RegisterComponent(CT_TRANSFORM, &tf) && e->RegisterComponent(CT_RENDER, &rc))
+		{
+			KMeshRawData raw = MakeGTA3BoxMesh(halfExt, baseColor, emissive, roughness, metallic);
+			if (rc->InitAsUserData(raw, label, false))
+			{
+				e->SetName(label);
+				tf->SetStatic(isStatic);
+				tf->SetFinal(glm::translate(glm::mat4(1.0f), pos) * glm::rotate(glm::mat4(1.0f), yawRad, glm::vec3(0.0f, 1.0f, 0.0f)));
+				if (scene.Add(e))
+				{
+					return e;
+				}
+			}
+		}
+		ReleaseSceneEntity(e);
+		return nullptr;
+	}
+
+	IKEntityPtr SpawnGTA3Light(IKScene& scene, const std::string& name, const KLightDesc& desc,
+		const glm::vec3& pos, const glm::vec3& lookTarget)
+	{
+		IKEntityPtr e = KECS::EntityManager->CreateEntity();
+		IKTransformComponent* tf = nullptr;
+		IKLightComponent* lc = nullptr;
+		if (e && e->RegisterComponent(CT_TRANSFORM, &tf) && e->RegisterComponent(CT_LIGHT, &lc))
+		{
+			e->SetName(name);
+			tf->SetStatic(false);
+			tf->SetPosition(pos);
+			tf->SetRotateMatrix(MakeLightRotationFromForward(lookTarget - pos));
+			lc->SetDesc(desc);
+			if (scene.Add(e))
+			{
+				return e;
+			}
+		}
+		ReleaseSceneEntity(e);
+		return nullptr;
+	}
+
+	void SetGTA3EntityPose(const IKEntityPtr& e, const glm::vec3& pos, float yawRad = 0.0f, float pitchRad = 0.0f, float scale = 1.0f)
+	{
+		IKTransformComponent* tf = nullptr;
+		if (e && e->GetComponent(CT_TRANSFORM, &tf) && tf)
+		{
+			const glm::mat4 m = glm::translate(glm::mat4(1.0f), pos)
+				* glm::rotate(glm::mat4(1.0f), yawRad, glm::vec3(0.0f, 1.0f, 0.0f))
+				* glm::rotate(glm::mat4(1.0f), pitchRad, glm::vec3(1.0f, 0.0f, 0.0f))
+				* glm::scale(glm::mat4(1.0f), glm::vec3(scale));
+			tf->SetFinal(m);
+		}
+	}
+
+	void SetGTA3LightPose(const IKEntityPtr& e, const glm::vec3& pos, const glm::vec3& lookTarget,
+		const glm::vec3* color, float intensity, bool enabled)
+	{
+		if (!e) return;
+		IKTransformComponent* tf = nullptr;
+		if (e->GetComponent(CT_TRANSFORM, &tf) && tf)
+		{
+			tf->SetPosition(pos);
+			tf->SetRotateMatrix(MakeLightRotationFromForward(lookTarget - pos));
+		}
+		IKLightComponent* lc = nullptr;
+		if (e->GetComponent(CT_LIGHT, &lc) && lc)
+		{
+			lc->SetEnabled(enabled);
+			if (color) lc->SetColor(*color);
+			if (intensity >= 0.0f) lc->SetIntensity(intensity);
+		}
+	}
+
+	struct GTA3DynamicController
+	{
+		AlchemyPreset preset = AP_NONE;
+		IKEngine* engine = nullptr;
+		float simTime = 0.0f;
+
+		// UI -> Game thread atomic controls
+		std::atomic<bool> animate{ true };
+		std::atomic<float> speed{ 1.0f };
+		std::atomic<bool> localLightsEnabled{ true };
+		std::atomic<bool> emissivesEnabled{ true };
+		std::atomic<int> pendingTeleport{ -1 };
+		std::atomic<int> pendingToDPreset{ -1 }; // 0=Night, 1=Sunset, 2=Dawn, 3=Midday
+
+		bool lastLocalLightsEnabled = true;
+		bool lastEmissivesEnabled = true;
+
+		// Static / toggleable emissives with rest transforms (hidden at y=-9000 during blackout)
+		struct RestEntity { IKEntityPtr entity; glm::vec3 pos; float yaw; };
+		std::vector<RestEntity> staticEmissives;
+		std::vector<IKEntityPtr> allLights;
+
+		// City Lights cruisers
+		struct Cruiser
+		{
+			IKEntityPtr body;
+			IKEntityPtr headlight;
+			glm::vec3 startPos;
+			glm::vec3 endPos;
+			float phaseOffset;
+			float speedFactor;
+			float altitude;
+		};
+		std::vector<Cruiser> cruisers;
+		IKEntityPtr policeRed;
+		IKEntityPtr policeBlue;
+
+		// Chaos Alchemy dynamic pools
+		std::vector<IKEntityPtr> chaosEmissives;
+		std::vector<IKEntityPtr> chaosBlockers;
+		std::vector<IKEntityPtr> chaosSpots;
+		std::vector<IKEntityPtr> chaosPoints;
+		std::vector<IKEntityPtr> chaosAreas;
+		std::vector<IKEntityPtr> chaosStrobes;
+
+		void ApplyVisibilityToggles(bool lightsOn, bool emOn)
+		{
+			if (lightsOn != lastLocalLightsEnabled)
+			{
+				lastLocalLightsEnabled = lightsOn;
+				for (const auto& l : allLights)
+				{
+					IKLightComponent* lc = nullptr;
+					if (l && l->GetComponent(CT_LIGHT, &lc) && lc)
+					{
+						lc->SetEnabled(lightsOn);
+					}
+				}
+			}
+			if (emOn != lastEmissivesEnabled)
+			{
+				lastEmissivesEnabled = emOn;
+				for (const auto& re : staticEmissives)
+				{
+					SetGTA3EntityPose(re.entity, emOn ? re.pos : glm::vec3(0.0f, -9000.0f, 0.0f), re.yaw);
+				}
+				if (!emOn)
+				{
+					for (const auto& c : cruisers) SetGTA3EntityPose(c.body, glm::vec3(0.0f, -9000.0f, 0.0f));
+					for (const auto& e : chaosEmissives) SetGTA3EntityPose(e, glm::vec3(0.0f, -9000.0f, 0.0f));
+				}
+			}
+		}
+
+		void Tick(float dt)
+		{
+			if (!engine) return;
+
+			const int tp = pendingTeleport.exchange(-1);
+			if (tp >= 0 && tp < GTA3LandmarkCount)
+			{
+				KCamera* cam = engine->GetRenderCore()->GetCamera();
+				if (cam)
+				{
+					cam->SetPerspective(glm::radians(45.0f), cam->GetAspect(), 2.0f, 30000.0f);
+					cam->SetViewMatrix(glm::lookAt(GTA3Landmarks[tp].eye, GTA3Landmarks[tp].target, glm::vec3(0.0f, 1.0f, 0.0f)));
+				}
+			}
+
+			const int todIdx = pendingToDPreset.exchange(-1);
+			if (todIdx >= 0)
+			{
+				const float hours[4] = { 22.50f, 17.25f, 6.25f, 11.07f };
+				const float azim[4] = { 185.0f, 265.0f, 95.0f, 185.0f };
+				KRenderApplication::SetAtmosphereTimeOfDay(hours[todIdx & 3], azim[todIdx & 3], true);
+			}
+
+			const bool lightsOn = localLightsEnabled.load();
+			const bool emOn = emissivesEnabled.load();
+			ApplyVisibilityToggles(lightsOn, emOn);
+
+			const float clampedDt = std::min(std::max(dt, 0.0f), 0.05f);
+			if (animate.load())
+			{
+				simTime += clampedDt * std::max(0.0f, speed.load());
+			}
+
+			if (preset == AP_GTA3_CITY_LIGHTS)
+			{
+				for (const auto& c : cruisers)
+				{
+					const float u = std::fmod(c.phaseOffset + simTime * c.speedFactor, 1.0f);
+					const glm::vec3 dir = SafeNormalizeVec3(c.endPos - c.startPos, glm::vec3(0.0f, 0.0f, 1.0f));
+					const float yaw = std::atan2(dir.x, dir.z);
+					const glm::vec3 p = glm::mix(c.startPos, c.endPos, u) + glm::vec3(0.0f, c.altitude, 0.0f);
+					if (emOn) SetGTA3EntityPose(c.body, p, yaw);
+					if (c.headlight)
+					{
+						SetGTA3LightPose(c.headlight, p + dir * 10.0f + glm::vec3(0.0f, 2.0f, 0.0f),
+							p + dir * 140.0f - glm::vec3(0.0f, 12.0f, 0.0f), nullptr, -1.0f, lightsOn);
+					}
+				}
+				// Sweeping Flatiron police patrol beacons
+				const float sweep = simTime * 2.4f;
+				const glm::vec3 patrolPos(555.0f, -462.0f, 150.0f + 130.0f * std::sin(sweep * 0.35f));
+				SetGTA3LightPose(policeRed, patrolPos, patrolPos + glm::vec3(std::cos(sweep) * 100.0f, -10.0f, std::sin(sweep) * 100.0f),
+					nullptr, -1.0f, lightsOn);
+				SetGTA3LightPose(policeBlue, patrolPos, patrolPos + glm::vec3(-std::cos(sweep) * 100.0f, -10.0f, -std::sin(sweep) * 100.0f),
+					nullptr, -1.0f, lightsOn);
+			}
+			else if (preset == AP_GTA3_CHAOS_ALCHEMY)
+			{
+				const glm::vec3 roadA(556.0f, -487.0f, -34.0f);
+				const glm::vec3 roadB(555.0f, -487.0f, 368.0f);
+				const glm::vec3 roadDir = SafeNormalizeVec3(roadB - roadA, glm::vec3(0, 0, 1));
+				const glm::vec3 roadRight = SafeNormalizeVec3(glm::cross(roadDir, glm::vec3(0, 1, 0)), glm::vec3(1, 0, 0));
+				const glm::vec3 pWallLeft(518.0f, -400.0f, -45.0f);
+				const glm::vec3 pWallMid(526.0f, -386.0f, -191.0f);
+				const glm::vec3 pWallRight(532.0f, -372.0f, -265.0f);
+				const glm::vec3 pFlatiron(425.0f, -390.0f, 195.0f);
+				const glm::vec3 nWall(0.98f, 0.0f, -0.17f);
+				const glm::vec3 canyonCenter = glm::mix(roadA, roadB, 0.40f) + glm::vec3(0.0f, 75.0f, 0.0f);
+				const float t = simTime * 3.8f;
+				const int stepIdx = static_cast<int>(simTime * 18.0f);
+
+				if (emOn && chaosEmissives.size() >= 12)
+				{
+					for (int i = 0; i < 6; ++i)
+					{
+						const float fi = float(i);
+						const float u = std::fmod(0.05f + 0.17f * fi + simTime * (0.45f + 0.12f * (i % 3)), 1.0f);
+						const float lat = std::sin(t * (1.7f + 0.4f * fi) + fi * 1.9f) * 34.0f;
+						const float alt = 14.0f + 52.0f * (0.5f + 0.5f * std::cos(t * (1.3f + 0.3f * fi) + fi * 2.1f));
+						const glm::vec3 p = glm::mix(roadA, roadB, u) + roadRight * lat + glm::vec3(0.0f, alt, 0.0f);
+						SetGTA3EntityPose(chaosEmissives[i], p, t * (2.5f + fi), t * (1.4f - 0.3f * fi), 1.0f);
+					}
+					const glm::vec3 anchors[4] = {
+						pWallLeft + nWall * 14.0f, pWallMid + nWall * 16.0f,
+						pWallRight + nWall * 14.0f, pFlatiron + glm::vec3(20.0f, 0.0f, -15.0f)
+					};
+					for (int i = 0; i < 4; ++i)
+					{
+						const float ang = t * (2.2f + 0.5f * i) + float(i) * 1.57f;
+						const glm::vec3 off(std::cos(ang) * 28.0f, std::sin(ang * 1.6f) * 42.0f, std::sin(ang) * 28.0f);
+						const float sc = ((i >= 2) && ((stepIdx / 5 + i) % 3 == 0)) ? 0.001f : 1.0f;
+						SetGTA3EntityPose(chaosEmissives[6 + i], anchors[i] + off, ang * 2.0f, std::sin(ang) * 0.8f, sc);
+					}
+					for (int i = 0; i < 2; ++i)
+					{
+						const float ph = t * (2.8f + float(i)) + float(i) * 3.14f;
+						const glm::vec3 base = (i == 0) ? pWallMid : pWallRight;
+						const glm::vec3 p = base + nWall * (10.0f + 10.0f * std::sin(ph * 1.5f))
+							+ glm::vec3(0.0f, std::sin(ph) * 65.0f, std::cos(ph * 0.7f) * 30.0f);
+						SetGTA3EntityPose(chaosEmissives[10 + i], p, 0.15f + 0.6f * std::cos(ph), std::sin(ph * 1.3f) * 0.5f, 1.0f);
+					}
+				}
+				if (chaosBlockers.size() >= 8)
+				{
+					for (int i = 0; i < 4; ++i)
+					{
+						const float u = std::fmod(0.95f - (0.24f * i + simTime * 0.35f) + 20.0f, 1.0f);
+						const float lat = std::cos(t * 1.5f + float(i) * 1.6f) * 24.0f;
+						const glm::vec3 p = glm::mix(roadA, roadB, u) + roadRight * lat + glm::vec3(0.0f, 11.0f, 0.0f);
+						SetGTA3EntityPose(chaosBlockers[i], p, 0.45f + 0.25f * std::sin(t + i));
+					}
+					for (int i = 0; i < 4; ++i)
+					{
+						const float ang = t * (1.8f + 0.3f * i) + float(i) * 1.57f;
+						const glm::vec3 p = glm::mix(pWallLeft, pWallRight, 0.5f + 0.45f * std::sin(ang))
+							+ nWall * (32.0f + 16.0f * std::cos(ang * 1.3f))
+							+ glm::vec3(0.0f, -20.0f + 40.0f * std::cos(ang), 0.0f);
+						SetGTA3EntityPose(chaosBlockers[4 + i], p, ang);
+					}
+				}
+				if (lightsOn)
+				{
+					for (size_t i = 0; i < chaosSpots.size(); ++i)
+					{
+						const float fi = float(i);
+						const float a = t * (2.6f + 0.4f * fi) + fi * 0.8f;
+						const glm::vec3 lp = glm::mix(roadA, roadB, 0.15f + 0.70f * (0.5f + 0.5f * std::sin(a * 0.6f + fi)))
+							+ roadRight * (std::cos(a) * 30.0f) + glm::vec3(0.0f, 22.0f + 35.0f * (i % 2), 0.0f);
+						const glm::vec3 dir(std::cos(a * 1.9f), -0.25f + 0.55f * std::sin(a * 1.3f), std::sin(a * 1.9f));
+						const glm::vec3 col = GTA3HueToRGB(simTime * 0.55f + fi * 0.125f);
+						const bool on = ((stepIdx + int(i) * 3) % 7) != 0;
+						SetGTA3LightPose(chaosSpots[i], lp, lp + dir * 150.0f, &col, 52000.0f, on);
+					}
+					for (size_t i = 0; i < chaosPoints.size(); ++i)
+					{
+						const float fi = float(i);
+						const float a = t * (2.0f + 0.35f * fi) + fi * 1.1f;
+						const glm::vec3 lp = (i < 6)
+							? (canyonCenter + glm::vec3(std::cos(a) * 95.0f, std::sin(a * 1.4f) * 65.0f, std::sin(a * 0.85f) * 165.0f))
+							: (glm::vec3(640.0f, -420.0f, -380.0f) + glm::vec3(std::cos(a) * 110.0f, std::sin(a) * 35.0f, std::sin(a * 0.7f) * 40.0f));
+						const glm::vec3 col = GTA3HueToRGB(simTime * 0.70f + fi * 0.17f);
+						SetGTA3LightPose(chaosPoints[i], lp, canyonCenter, &col, 24000.0f, true);
+					}
+					for (size_t i = 0; i < chaosAreas.size(); ++i)
+					{
+						const float a = t * (2.4f + 0.4f * float(i)) + float(i) * 1.57f;
+						const glm::vec3 p = glm::mix(pWallLeft, pWallRight, 0.5f + 0.46f * std::sin(a))
+							+ nWall * (18.0f + 8.0f * std::cos(a))
+							+ glm::vec3(0.0f, std::cos(a * 1.5f) * 55.0f, 0.0f);
+						const glm::vec3 col = GTA3HueToRGB(simTime * 0.80f + float(i) * 0.25f);
+						SetGTA3LightPose(chaosAreas[i], p, p + nWall * 40.0f, &col, 2.8f, true);
+					}
+					for (size_t i = 0; i < chaosStrobes.size(); ++i)
+					{
+						const bool flashOn = ((stepIdx + int(i) * 2) % 6) < 3;
+						const float u = std::fmod(0.1f + 0.25f * float(i) + simTime * 0.55f, 1.0f);
+						const glm::vec3 lp = glm::mix(roadA, roadB, u) + glm::vec3(0.0f, 35.0f + 25.0f * (i % 2), 0.0f);
+						const glm::vec3 col = (i % 2 == 0) ? glm::vec3(1.0f, 0.10f, 0.08f) : glm::vec3(0.06f, 0.48f, 1.0f);
+						SetGTA3LightPose(chaosStrobes[i], lp, lp - glm::vec3(0, 1, 0), &col, 42000.0f, flashOn);
+					}
+				}
+			}
+		}
+	};
+
+	std::mutex g_GTA3ControllerMutex;
+	std::weak_ptr<GTA3DynamicController> g_ActiveGTA3Controller;
+
+	void PopulateGTA3CityLights(IKScene& scene, GTA3DynamicController& ctrl)
+	{
+		auto addNeon = [&](const std::string& name, const glm::vec3& pos, const glm::vec3& halfExt,
+			const glm::vec3& col, float emScale, float yaw = 0.0f)
+		{
+			if (IKEntityPtr e = SpawnGTA3Box(scene, name, pos, halfExt, col, col * emScale, yaw, 0.28f, true))
+			{
+				ctrl.staticEmissives.push_back({ e, pos, yaw });
+			}
+		};
+		auto addPoint = [&](const std::string& name, const glm::vec3& pos, const glm::vec3& col, float inten, float range)
+		{
+			KLightDesc d;
+			d.type = LT_POINT;
+			d.color = col;
+			d.intensity = inten;
+			d.range = range;
+			if (IKEntityPtr e = SpawnGTA3Light(scene, name, d, pos, pos - glm::vec3(0, 1, 0))) ctrl.allLights.push_back(e);
+		};
+		auto addSpot = [&](const std::string& name, const glm::vec3& pos, const glm::vec3& tgt, const glm::vec3& col,
+			float inten, float range, float innerDeg, float outerDeg, bool castShadow = false)
+		{
+			KLightDesc d;
+			d.type = LT_SPOT;
+			d.color = col;
+			d.intensity = inten;
+			d.range = range;
+			d.innerConeAngle = innerDeg;
+			d.outerConeAngle = outerDeg;
+			d.castShadow = castShadow;
+			if (IKEntityPtr e = SpawnGTA3Light(scene, name, d, pos, tgt)) ctrl.allLights.push_back(e);
+		};
+		auto addArea = [&](const std::string& name, const glm::vec3& pos, const glm::vec3& tgt, const glm::vec3& col,
+			float inten, float range, float w, float h, bool twoSided = true)
+		{
+			KLightDesc d;
+			d.type = LT_RECT_AREA;
+			d.color = col;
+			d.intensity = inten;
+			d.range = range;
+			d.areaWidth = w;
+			d.areaHeight = h;
+			d.twoSided = twoSided;
+			if (IKEntityPtr e = SpawnGTA3Light(scene, name, d, pos, tgt)) ctrl.allLights.push_back(e);
+		};
+		auto addCruiser = [&](const std::string& name, const glm::vec3& a, const glm::vec3& b,
+			const glm::vec3& col, float phase, float spd, float alt, bool withHeadlight)
+		{
+			GTA3DynamicController::Cruiser c{};
+			c.startPos = a; c.endPos = b; c.phaseOffset = phase; c.speedFactor = spd; c.altitude = alt;
+			c.body = SpawnGTA3Box(scene, name, a, glm::vec3(6.5f, 3.8f, 11.5f), col, col * 16.0f, 0.0f, 0.30f, false);
+			if (withHeadlight)
+			{
+				KLightDesc hl;
+				hl.type = LT_SPOT;
+				hl.color = glm::vec3(1.0f, 0.92f, 0.75f);
+				hl.intensity = 42000.0f;
+				hl.range = 420.0f;
+				hl.innerConeAngle = 15.0f;
+				hl.outerConeAngle = 34.0f;
+				c.headlight = SpawnGTA3Light(scene, name + "_Headlight", hl, a, b);
+				if (c.headlight) ctrl.allLights.push_back(c.headlight);
+			}
+			if (c.body) ctrl.cruisers.push_back(c);
+		};
+
+		// 1. Flatiron Downtown Canyon (Road Y = -487)
+		for (int i = 0; i < 6; ++i)
+		{
+			const float z = -120.0f + float(i) * 105.0f;
+			const glm::vec3 col = (i % 2 == 0) ? glm::vec3(1.0f, 0.60f, 0.20f) : glm::vec3(0.18f, 0.82f, 1.0f);
+			addPoint("Flatiron_Lamp_" + std::to_string(i), { 556.0f, -438.0f, z }, col, 15000.0f, 270.0f);
+			addNeon("Flatiron_LampBulb_" + std::to_string(i), { 556.0f, -432.0f, z }, { 2.5f, 1.2f, 2.5f }, col, 14.0f);
+		}
+		addNeon("Flatiron_Neon_Cyan",    { 518.0f, -402.0f,  -55.0f }, { 3.5f, 30.0f, 2.5f }, { 0.05f, 0.95f, 1.00f }, 20.0f, 0.15f);
+		addNeon("Flatiron_Neon_Magenta", { 532.0f, -386.0f, -185.0f }, { 24.0f, 6.5f, 2.5f }, { 1.00f, 0.10f, 0.65f }, 22.0f, 0.15f);
+		addNeon("Flatiron_Neon_Amber",   { 540.0f, -378.0f, -250.0f }, { 4.0f, 28.0f, 2.5f }, { 1.00f, 0.56f, 0.08f }, 20.0f, 0.15f);
+		addNeon("Flatiron_Neon_Emerald", { 435.0f, -385.0f,  210.0f }, { 4.5f, 34.0f, 3.5f }, { 0.10f, 1.00f, 0.35f }, 20.0f, 0.0f);
+		addNeon("Flatiron_Arcade_Bar",   { 530.0f, -452.0f, -170.0f }, { 34.0f, 2.5f, 3.5f }, { 1.00f, 0.30f, 0.85f }, 18.0f, 0.15f);
+		addArea("Flatiron_Area_Cyan",    { 538.0f, -438.0f,  -55.0f }, { 590.0f, -445.0f,  -55.0f }, { 0.06f, 0.90f, 1.00f }, 2.0f, 260.0f, 48.0f, 22.0f);
+		addArea("Flatiron_Area_Magenta", { 544.0f, -434.0f, -185.0f }, { 595.0f, -440.0f, -185.0f }, { 1.00f, 0.10f, 0.65f }, 2.4f, 260.0f, 52.0f, 24.0f);
+		addArea("Flatiron_Area_Amber",   { 552.0f, -425.0f, -250.0f }, { 605.0f, -432.0f, -250.0f }, { 1.00f, 0.50f, 0.08f }, 2.0f, 260.0f, 46.0f, 22.0f);
+		addSpot("Flatiron_HeroSpot",     { 590.0f, -365.0f,   50.0f }, { 455.0f, -455.0f,  210.0f }, { 0.25f, 0.95f, 0.60f }, 48000.0f, 480.0f, 18.0f, 38.0f, true);
+
+		// 2. Callahan Bridge Overpass & Lips106 Underpass (Underpass Y = -495, Deck Y = -435)
+		for (int i = 0; i < 4; ++i)
+		{
+			const float z = 420.0f + float(i) * 145.0f;
+			addArea("Underpass_Strip_" + std::to_string(i), { -450.0f, -448.0f, z }, { -450.0f, -495.0f, z },
+				{ 0.35f, 0.85f, 1.00f }, 2.8f, 280.0f, 68.0f, 16.0f, true);
+			addNeon("Underpass_Tube_" + std::to_string(i), { -450.0f, -445.0f, z }, { 26.0f, 2.0f, 3.0f },
+				{ 0.40f, 0.88f, 1.00f }, 16.0f);
+		}
+		addSpot("Lips106_BillboardSpot", { -525.0f, -430.0f, 440.0f }, { -565.0f, -385.0f, 525.0f }, { 1.00f, 0.82f, 0.45f }, 42000.0f, 380.0f, 18.0f, 38.0f);
+		addNeon("Overpass_Neon_Sign1",   { -560.0f, -388.0f, 515.0f }, { 3.0f, 22.0f, 16.0f }, { 0.10f, 0.65f, 1.00f }, 18.0f);
+		addNeon("Overpass_Neon_Sign2",   { -350.0f, -395.0f, 760.0f }, { 3.0f, 26.0f, 12.0f }, { 1.00f, 0.42f, 0.08f }, 18.0f);
+		for (int i = 0; i < 4; ++i)
+		{
+			const float x = -650.0f + float(i) * 150.0f;
+			addPoint("Overpass_DeckLamp_" + std::to_string(i), { x, -402.0f, 680.0f }, { 1.0f, 0.68f, 0.26f }, 18000.0f, 320.0f);
+		}
+
+		// 3. Belleville Park & Flashback Plaza (Ground Y = -515)
+		const glm::vec3 parkLamps[6] = {
+			{ -680.0f, -472.0f,  -40.0f }, { -520.0f, -472.0f,   80.0f }, { -360.0f, -472.0f,  180.0f },
+			{ -620.0f, -472.0f,  260.0f }, { -460.0f, -472.0f,  350.0f }, { -300.0f, -472.0f,  430.0f },
+		};
+		for (int i = 0; i < 6; ++i)
+		{
+			const glm::vec3 col = (i % 3 == 0) ? glm::vec3(0.20f, 1.00f, 0.65f) : glm::vec3(1.00f, 0.72f, 0.30f);
+			addPoint("Park_Lantern_" + std::to_string(i), parkLamps[i], col, 16000.0f, 280.0f);
+			addNeon("Park_Bollard_" + std::to_string(i), parkLamps[i] + glm::vec3(0.0f, -26.0f, 0.0f), { 3.0f, 12.0f, 3.0f }, col, 14.0f);
+		}
+		addSpot("Flashback_BillboardSpot", { -520.0f, -445.0f, 160.0f }, { -390.0f, -380.0f, 340.0f }, { 1.00f, 0.85f, 0.25f }, 48000.0f, 460.0f, 20.0f, 40.0f);
+		addNeon("Park_Plaza_Neon", { -420.0f, -415.0f, 280.0f }, { 22.0f, 5.5f, 3.0f }, { 0.12f, 0.92f, 1.00f }, 18.0f, 0.4f);
+
+		// 4. Portland Chinatown & Market Street (Ground Y = -520)
+		for (int i = 0; i < 6; ++i)
+		{
+			const float x = 2320.0f + float(i) * 115.0f;
+			const float z = -60.0f + float(i) * 78.0f;
+			const glm::vec3 col = (i % 2 == 0) ? glm::vec3(1.00f, 0.16f, 0.10f) : glm::vec3(1.00f, 0.76f, 0.14f);
+			addPoint("Chinatown_Lantern_" + std::to_string(i), { x, -468.0f, z }, col, 20000.0f, 320.0f);
+			addNeon("Chinatown_Sign_" + std::to_string(i), { x + 38.0f, -442.0f, z - 25.0f },
+				(i % 2 == 0) ? glm::vec3(4.0f, 24.0f, 3.0f) : glm::vec3(22.0f, 6.0f, 3.0f),
+				(i % 3 == 0) ? glm::vec3(0.12f, 1.00f, 0.42f) : col, 20.0f, 0.35f);
+		}
+		addArea("Chinatown_MarketGlow1", { 2560.0f, -475.0f, 120.0f }, { 2620.0f, -505.0f, 160.0f }, { 1.00f, 0.18f, 0.08f }, 3.0f, 320.0f, 70.0f, 24.0f);
+		addArea("Chinatown_MarketGlow2", { 2760.0f, -472.0f, 260.0f }, { 2700.0f, -505.0f, 220.0f }, { 1.00f, 0.72f, 0.12f }, 2.6f, 320.0f, 65.0f, 24.0f);
+
+		// 5. Callahan Suspension / Lift Bridge (Deck Y = -460, Lift Tower Top Y = -320)
+		for (int i = 0; i < 6; ++i)
+		{
+			const float x = -2120.0f + float(i) * 155.0f;
+			const float z = 340.0f + float(i) * 65.0f;
+			addPoint("Bridge_DeckLamp_" + std::to_string(i), { x, -422.0f, z }, { 1.00f, 0.62f, 0.20f }, 22000.0f, 360.0f);
+		}
+		addNeon("Bridge_TowerBeacon_L", { -1840.0f, -315.0f, 455.0f }, { 6.0f, 6.0f, 6.0f }, { 1.00f, 0.08f, 0.08f }, 28.0f);
+		addNeon("Bridge_TowerBeacon_R", { -1680.0f, -315.0f, 520.0f }, { 6.0f, 6.0f, 6.0f }, { 1.00f, 0.08f, 0.08f }, 28.0f);
+		addPoint("Bridge_TowerGlow_L",  { -1840.0f, -315.0f, 455.0f }, { 1.00f, 0.12f, 0.10f }, 32000.0f, 420.0f);
+		addPoint("Bridge_TowerGlow_R",  { -1680.0f, -315.0f, 520.0f }, { 1.00f, 0.12f, 0.10f }, 32000.0f, 420.0f);
+		addSpot("Bridge_TowerUplight",  { -1760.0f, -435.0f, 485.0f }, { -1760.0f, -320.0f, 485.0f }, { 1.00f, 0.35f, 0.18f }, 58000.0f, 450.0f, 22.0f, 44.0f);
+
+		// 6. Liberty Stadium & Construction Zone (Pitch Y = -560, Rim Y = -485)
+		const glm::vec3 stadCenter(-900.0f, -555.0f, -800.0f);
+		const glm::vec3 stadTowers[4] = {
+			{ -1120.0f, -370.0f, -1020.0f }, { -680.0f, -370.0f, -1020.0f },
+			{ -1120.0f, -370.0f,  -580.0f }, { -680.0f, -370.0f,  -580.0f },
+		};
+		for (int i = 0; i < 4; ++i)
+		{
+			addSpot("Stadium_Flood_" + std::to_string(i), stadTowers[i], stadCenter, { 0.88f, 0.96f, 1.00f },
+				85000.0f, 750.0f, 24.0f, 48.0f, (i == 0));
+			addNeon("Stadium_LightBank_" + std::to_string(i), stadTowers[i], { 16.0f, 6.0f, 4.0f }, { 0.92f, 0.97f, 1.00f }, 22.0f, float(i) * 0.78f);
+		}
+		addNeon("Stadium_Scoreboard", { -900.0f, -455.0f, -620.0f }, { 42.0f, 14.0f, 4.0f }, { 0.25f, 0.85f, 1.00f }, 16.0f);
+
+		// 7. Midtown Skyscrapers & Waterfront East Skyline Crowns
+		const glm::vec3 crowns[6][2] = {
+			{ { -200.0f, -210.0f, 1180.0f }, { 0.08f, 0.92f, 1.00f } },
+			{ {  -60.0f, -260.0f, 1080.0f }, { 1.00f, 0.14f, 0.68f } },
+			{ { -340.0f, -290.0f, 1260.0f }, { 1.00f, 0.65f, 0.10f } },
+			{ { 1320.0f, -240.0f, -380.0f }, { 0.45f, 0.20f, 1.00f } },
+			{ { 1460.0f, -320.0f, -460.0f }, { 0.12f, 1.00f, 0.45f } },
+			{ {  280.0f, -240.0f,  460.0f }, { 1.00f, 0.28f, 0.15f } },
+		};
+		for (int i = 0; i < 6; ++i)
+		{
+			addNeon("Skyline_Crown_" + std::to_string(i), crowns[i][0], { 28.0f, 6.0f, 28.0f }, crowns[i][1], 18.0f);
+			addPoint("Skyline_Glow_" + std::to_string(i), crowns[i][0] + glm::vec3(0.0f, -35.0f, 0.0f), crowns[i][1], 36000.0f, 460.0f);
+		}
+
+		// 8. Live Cruising Vehicles & Patrol Headlights Across Multiple Districts!
+		addCruiser("Cruiser_Flatiron_Cyan",    { 542.0f, -487.0f, -150.0f }, { 542.0f, -487.0f,  410.0f }, { 0.06f, 0.92f, 1.00f }, 0.10f, 0.14f, 9.0f, true);
+		addCruiser("Cruiser_Flatiron_Magenta", { 570.0f, -487.0f,  410.0f }, { 570.0f, -487.0f, -150.0f }, { 1.00f, 0.10f, 0.65f }, 0.55f, 0.12f, 9.0f, true);
+		addCruiser("Cruiser_Flatiron_Amber",   { 546.0f, -487.0f, -150.0f }, { 546.0f, -487.0f,  410.0f }, { 1.00f, 0.58f, 0.08f }, 0.62f, 0.16f, 24.0f, false);
+		addCruiser("Cruiser_Underpass_1",      { -465.0f, -495.0f, 320.0f }, { -465.0f, -495.0f, 1080.0f }, { 0.15f, 1.00f, 0.45f }, 0.20f, 0.13f, 8.0f, true);
+		addCruiser("Cruiser_Underpass_2",      { -435.0f, -495.0f, 1080.0f}, { -435.0f, -495.0f,  320.0f }, { 1.00f, 0.40f, 0.12f }, 0.70f, 0.11f, 8.0f, true);
+		addCruiser("Cruiser_Bridge_1",         {-2150.0f, -460.0f, 330.0f }, {-1320.0f, -460.0f,  680.0f }, { 0.10f, 0.85f, 1.00f }, 0.15f, 0.10f, 9.0f, true);
+		addCruiser("Cruiser_Chinatown_Tram",   { 2280.0f, -520.0f, -90.0f }, { 2920.0f, -520.0f,  390.0f }, { 1.00f, 0.72f, 0.12f }, 0.35f, 0.11f, 10.0f, true);
+
+		// Sweeping red/blue police beacons on Flatiron Avenue
+		KLightDesc red;
+		red.type = LT_SPOT; red.color = { 1.0f, 0.08f, 0.10f }; red.intensity = 45000.0f; red.range = 420.0f;
+		red.innerConeAngle = 14.0f; red.outerConeAngle = 34.0f;
+		ctrl.policeRed = SpawnGTA3Light(scene, "Flatiron_Police_Red", red, { 555.0f, -462.0f, 150.0f }, { 500.0f, -470.0f, 150.0f });
+		if (ctrl.policeRed) ctrl.allLights.push_back(ctrl.policeRed);
+		KLightDesc blue = red; blue.color = { 0.06f, 0.44f, 1.0f };
+		ctrl.policeBlue = SpawnGTA3Light(scene, "Flatiron_Police_Blue", blue, { 555.0f, -462.0f, 150.0f }, { 610.0f, -470.0f, 150.0f });
+		if (ctrl.policeBlue) ctrl.allLights.push_back(ctrl.policeBlue);
+	}
+
+	void PopulateGTA3ChaosAlchemy(IKScene& scene, GTA3DynamicController& ctrl)
+	{
+		const glm::vec3 emCols[12] = {
+			{ 0.05f, 0.95f, 1.00f }, { 1.00f, 0.08f, 0.62f }, { 1.00f, 0.55f, 0.05f }, { 0.12f, 1.00f, 0.30f },
+			{ 0.45f, 0.12f, 1.00f }, { 1.00f, 0.15f, 0.12f }, { 0.08f, 0.92f, 1.00f }, { 1.00f, 0.10f, 0.70f },
+			{ 1.00f, 0.72f, 0.08f }, { 0.15f, 1.00f, 0.55f }, { 1.00f, 0.20f, 0.85f }, { 0.10f, 0.85f, 1.00f },
+		};
+		for (int i = 0; i < 6; ++i)
+		{
+			ctrl.chaosEmissives.push_back(SpawnGTA3Box(scene, "ChaosFlyer_" + std::to_string(i),
+				{ 556.0f, -465.0f, 0.0f }, { 8.0f, 5.0f, 14.0f }, emCols[i], emCols[i] * 22.0f, 0.0f, 0.25f, false));
+		}
+		for (int i = 6; i < 10; ++i)
+		{
+			ctrl.chaosEmissives.push_back(SpawnGTA3Box(scene, "ChaosSpinner_" + std::to_string(i),
+				{ 540.0f, -386.0f, -180.0f }, { 5.0f, 34.0f, 5.0f }, emCols[i], emCols[i] * 24.0f, 0.0f, 0.25f, false));
+		}
+		for (int i = 10; i < 12; ++i)
+		{
+			ctrl.chaosEmissives.push_back(SpawnGTA3Box(scene, "ChaosLaser_" + std::to_string(i),
+				{ 540.0f, -386.0f, -180.0f }, { 36.0f, 4.0f, 4.0f }, emCols[i], emCols[i] * 22.0f, 0.0f, 0.25f, false));
+		}
+		for (int i = 0; i < 8; ++i)
+		{
+			const glm::vec3 ext = (i < 4) ? glm::vec3(12.0f, 10.0f, 18.0f) : glm::vec3(5.0f, 28.0f, 22.0f);
+			ctrl.chaosBlockers.push_back(SpawnGTA3Box(scene, "ChaosBlocker_" + std::to_string(i),
+				{ 556.0f, -475.0f, 80.0f }, ext, { 0.72f, 0.72f, 0.72f }, { 0.0f, 0.0f, 0.0f }, 0.0f, 0.85f, false));
+		}
+		for (int i = 0; i < 8; ++i)
+		{
+			KLightDesc d; d.type = LT_SPOT; d.color = GTA3HueToRGB(float(i) / 8.0f);
+			d.intensity = 52000.0f; d.range = 480.0f; d.innerConeAngle = 14.0f; d.outerConeAngle = 34.0f;
+			IKEntityPtr e = SpawnGTA3Light(scene, "ChaosSpot_" + std::to_string(i), d, { 555.0f, -412.0f, 120.0f }, { 526.0f, -386.0f, -191.0f });
+			if (e) { ctrl.chaosSpots.push_back(e); ctrl.allLights.push_back(e); }
+		}
+		for (int i = 0; i < 8; ++i)
+		{
+			KLightDesc d; d.type = LT_POINT; d.color = GTA3HueToRGB(float(i) / 8.0f + 0.15f);
+			d.intensity = 24000.0f; d.range = 320.0f;
+			IKEntityPtr e = SpawnGTA3Light(scene, "ChaosPoint_" + std::to_string(i), d, { 555.0f, -412.0f, 120.0f }, { 555.0f, -487.0f, 368.0f });
+			if (e) { ctrl.chaosPoints.push_back(e); ctrl.allLights.push_back(e); }
+		}
+		for (int i = 0; i < 4; ++i)
+		{
+			KLightDesc d; d.type = LT_RECT_AREA; d.color = GTA3HueToRGB(float(i) / 4.0f + 0.3f);
+			d.intensity = 2.8f; d.range = 280.0f; d.areaWidth = 54.0f; d.areaHeight = 22.0f; d.twoSided = true;
+			IKEntityPtr e = SpawnGTA3Light(scene, "ChaosArea_" + std::to_string(i), d, { 544.0f, -386.0f, -191.0f }, { 580.0f, -386.0f, -191.0f });
+			if (e) { ctrl.chaosAreas.push_back(e); ctrl.allLights.push_back(e); }
+		}
+		for (int i = 0; i < 4; ++i)
+		{
+			KLightDesc d; d.type = LT_POINT;
+			d.color = (i % 2 == 0) ? glm::vec3(1.0f, 0.10f, 0.08f) : glm::vec3(0.06f, 0.48f, 1.0f);
+			d.intensity = 42000.0f; d.range = 380.0f;
+			IKEntityPtr e = SpawnGTA3Light(scene, "ChaosStrobe_" + std::to_string(i), d, { 556.0f, -450.0f, 100.0f }, { 556.0f, -487.0f, 100.0f });
+			if (e) { ctrl.chaosStrobes.push_back(e); ctrl.allLights.push_back(e); }
+		}
+	}
+
+	bool LoadGTA3DynamicPreset(IKEngine& engine, const ExampleSceneAsset& asset)
+	{
+		IKEntityPtr cityEntity = KECS::EntityManager->CreateEntity();
+		IKRenderComponent* render = nullptr;
+		IKTransformComponent* transform = nullptr;
+		KAABBBox bound;
+		if (cityEntity->RegisterComponent(CT_TRANSFORM, &transform) && cityEntity->RegisterComponent(CT_RENDER, &render) &&
+			render->InitAsAsset(asset.resourcePath, false) &&
+			render->GetLocalBound(bound) && !bound.IsNull())
+		{
+			cityEntity->SetName(asset.label);
+			const glm::vec3 extent = bound.GetExtend();
+			const float longestEdge = std::max({ extent.x, extent.y, extent.z });
+			const float scale = (longestEdge > 0.0f) ? (ExampleSceneSize / longestEdge) * 10.6f : 1.0f;
+			const glm::mat4 worldMat = glm::scale(glm::mat4(1.0f), glm::vec3(scale)) *
+				glm::translate(glm::mat4(1.0f), -bound.GetCenter());
+			transform->SetStatic(true);
+			transform->SetFinal(worldMat);
+
+			if (engine.GetScene()->Add(cityEntity))
+			{
+				KRenderApplication::SetSceneLightingPreset(false);
+
+				auto ctrl = std::make_shared<GTA3DynamicController>();
+				ctrl->preset = asset.alchemyPreset;
+				ctrl->engine = &engine;
+				if (asset.alchemyPreset == AP_GTA3_CITY_LIGHTS)
+				{
+					PopulateGTA3CityLights(*engine.GetScene(), *ctrl);
+				}
+				else
+				{
+					PopulateGTA3ChaosAlchemy(*engine.GetScene(), *ctrl);
+				}
+				ctrl->Tick(0.0f);
+
+				IKEntityPtr tickEntity = KECS::EntityManager->CreateEntity();
+				IKUserComponent* userComp = nullptr;
+				if (tickEntity && tickEntity->RegisterComponent(CT_USER, &userComp))
+				{
+					tickEntity->SetName("GTA3_DynamicController");
+					userComp->SetTick([ctrl](float dt) { ctrl->Tick(dt); });
+					engine.GetScene()->Add(tickEntity);
+				}
+				else
+				{
+					ReleaseSceneEntity(tickEntity);
+				}
+				{
+					std::lock_guard<std::mutex> lock(g_GTA3ControllerMutex);
+					g_ActiveGTA3Controller = ctrl;
+				}
+
+				FrameAlchemyPreset(*engine.GetRenderCore(), asset.alchemyPreset, bound.Transform(worldMat), 1.0f);
+				engine.Wait();
+				KRenderApplication::SetAtmosphereTimeOfDay(22.50f, 185.0f, true);
+				KRenderApplication::RefreshSceneGIAndLights();
+				return true;
+			}
+			engine.GetScene()->Remove(cityEntity);
+		}
+		ReleaseSceneEntity(cityEntity);
+		return false;
+	}
+
+	// =========================================================================
+	// Master GI Alchemy & Regression Lab (6-Bay Procedural Torture Arena)
+	//   Bay 1: Far-to-Near Colonnade & Recessed Alcove (L0/L1 distance invariance & dark noise)
+	//   Bay 2: Cornell Multi-Bounce & PBR Material Gallery (color bleed & bounce energy)
+	//   Bay 3: Narrow HDR Neon & Thin Window-Sill Wall + Distant Sweeping Car Light (flicker)
+	//   Bay 4: Sealed Thin-Wall Bunker w/ Exterior Blazing Lights (zero light leak)
+	//   Bay 5: Enclosed Dynamic Chaos & 1-Frame Blackout Arena (fast convergence & zero ghosting)
+	//   Bay 6: Skylight Pergola & Contact Occlusion Plaza (macro SkyVis & near contact AO)
+	// =========================================================================
+	struct GIAlchemyLandmark
+	{
+		const char* name;
+		glm::vec3 eye;
+		glm::vec3 target;
+	};
+
+	constexpr int GIAlchemyLandmarkCount = 8;
+	const GIAlchemyLandmark GIAlchemyLandmarks[GIAlchemyLandmarkCount] =
+	{
+		{ "1. Corridor Far",     {  16.0f,  4.2f, -42.0f }, { -62.2f, 4.2f, -42.0f } },
+		{ "2. Corridor Near",    { -48.0f,  4.2f, -42.0f }, { -62.2f, 4.2f, -42.0f } },
+		{ "3. Cornell Bounce",   { -47.0f,  5.5f,  15.5f }, { -47.0f, 5.5f, -13.0f } },
+		{ "4. Neon Flicker Wall",{  -2.0f,  7.5f,  11.5f }, {  -2.0f, 7.5f, -12.0f } },
+		{ "5. Sealed Bunker",    {  36.5f,  4.5f,   5.5f }, {  45.0f, 5.0f,  -5.0f } },
+		{ "6. Chaos Arena",      { -38.0f,  6.0f,  51.5f }, { -38.0f, 5.0f,  34.0f } },
+		{ "7. Skylight Plaza",   {  26.0f,  6.5f,  53.0f }, {  26.0f, 4.0f,  34.0f } },
+		{ "8. Campus Overview",  {   0.0f, 92.0f, 112.0f }, {   0.0f, 4.0f,   0.0f } },
+	};
+
+	struct GIAlchemyLabController
+	{
+		IKEngine* engine = nullptr;
+		float simTime = 0.0f;
+
+		std::atomic<bool> animate{ true };
+		std::atomic<float> speed{ 1.0f };
+		std::atomic<bool> localLightsEnabled{ true };
+		std::atomic<bool> emissivesEnabled{ true };
+		std::atomic<int> pendingTeleport{ -1 };
+		std::atomic<int> pendingLightingPreset{ -1 }; // 0=Midday, 1=Sunset, 2=Night, 3=PureEmissive
+
+		bool lastLocalLightsEnabled = true;
+		bool lastEmissivesEnabled = true;
+
+		struct RestEntity { IKEntityPtr entity; glm::vec3 pos; float yaw; };
+		std::vector<RestEntity> staticEmissives;
+		std::vector<IKEntityPtr> allLights;
+		IKEntityPtr neonCarBody;
+		IKEntityPtr neonCarLight;
+		std::vector<IKEntityPtr> chaosEmissives;
+		std::vector<IKEntityPtr> chaosBlockers;
+		std::vector<IKEntityPtr> chaosLights;
+
+		void ApplyVisibilityToggles(bool lightsOn, bool emOn)
+		{
+			if (lightsOn != lastLocalLightsEnabled)
+			{
+				lastLocalLightsEnabled = lightsOn;
+				for (const auto& l : allLights)
+				{
+					IKLightComponent* lc = nullptr;
+					if (l && l->GetComponent(CT_LIGHT, &lc) && lc)
+					{
+						lc->SetEnabled(lightsOn);
+					}
+				}
+			}
+			if (emOn != lastEmissivesEnabled)
+			{
+				lastEmissivesEnabled = emOn;
+				for (const auto& re : staticEmissives)
+				{
+					SetGTA3EntityPose(re.entity, emOn ? re.pos : glm::vec3(0.0f, -9000.0f, 0.0f), re.yaw);
+				}
+				if (!emOn)
+				{
+					SetGTA3EntityPose(neonCarBody, glm::vec3(0.0f, -9000.0f, 0.0f));
+					for (const auto& e : chaosEmissives)
+					{
+						SetGTA3EntityPose(e, glm::vec3(0.0f, -9000.0f, 0.0f));
+					}
+				}
+			}
+		}
+
+		void Tick(float dt)
+		{
+			if (!engine) return;
+
+			const int tp = pendingTeleport.exchange(-1);
+			if (tp >= 0 && tp < GIAlchemyLandmarkCount)
+			{
+				KCamera* cam = engine->GetRenderCore()->GetCamera();
+				cam->SetPerspective(glm::radians(50.0f), cam->GetAspect(), 0.25f, 1200.0f);
+				cam->SetViewMatrix(glm::lookAt(GIAlchemyLandmarks[tp].eye, GIAlchemyLandmarks[tp].target, glm::vec3(0.0f, 1.0f, 0.0f)));
+			}
+
+			const int lp = pendingLightingPreset.exchange(-1);
+			if (lp >= 0)
+			{
+				if (lp == 0)
+				{
+					KRenderApplication::SetSceneLightingPreset(false);
+					KRenderApplication::SetAtmosphereTimeOfDay(11.07f, 145.0f, true);
+				}
+				else if (lp == 1)
+				{
+					KRenderApplication::SetSceneLightingPreset(false);
+					KRenderApplication::SetAtmosphereTimeOfDay(17.25f, 145.0f, true);
+				}
+				else if (lp == 2)
+				{
+					KRenderApplication::SetSceneLightingPreset(false);
+					KRenderApplication::SetAtmosphereTimeOfDay(22.50f, 185.0f, true);
+				}
+				else if (lp == 3)
+				{
+					KRenderApplication::SetSceneLightingPreset(true);
+				}
+				KRenderApplication::RefreshSceneGIAndLights();
+			}
+
+			const bool lightsOn = localLightsEnabled.load();
+			const bool emOn = emissivesEnabled.load();
+			ApplyVisibilityToggles(lightsOn, emOn);
+
+			const float clampedDt = std::min(std::max(dt, 0.0f), 0.05f);
+			if (animate.load())
+			{
+				simTime += clampedDt * speed.load();
+			}
+
+			// Bay 3: Distant sweeping car headlight patrolling along z = +16.5 (foreground road, isolated from upper neon facade)
+			{
+				const float phase = std::fmod(simTime * 0.25f, 1.0f);
+				const float carX = glm::mix(-15.0f, 11.0f, phase);
+				const glm::vec3 carPos(carX, 1.2f, 16.5f);
+				SetGTA3EntityPose(neonCarBody, emOn ? carPos : glm::vec3(0.0f, -9000.0f, 0.0f));
+				SetGTA3LightPose(neonCarLight, carPos + glm::vec3(1.5f, 0.4f, 0.0f), carPos + glm::vec3(11.0f, -0.8f, 0.0f), nullptr, -1.0f, lightsOn);
+			}
+
+			// Bay 5: Enclosed Chaos Arena (center = -38, 0, +39)
+			const glm::vec3 bay5Center(-38.0f, 5.5f, 39.0f);
+			for (size_t i = 0; i < chaosEmissives.size(); ++i)
+			{
+				if (!emOn)
+				{
+					SetGTA3EntityPose(chaosEmissives[i], glm::vec3(0.0f, -9000.0f, 0.0f));
+					continue;
+				}
+				const float a = simTime * (1.1f + 0.25f * float(i)) + float(i) * 1.5707963f;
+				const glm::vec3 p = bay5Center + glm::vec3(std::cos(a) * 11.0f, std::sin(a * 1.6f) * 3.2f, std::sin(a) * 8.0f);
+				SetGTA3EntityPose(chaosEmissives[i], p, a * 1.4f, a * 0.7f);
+			}
+			for (size_t i = 0; i < chaosBlockers.size(); ++i)
+			{
+				const float s = std::sin(simTime * (0.9f + 0.35f * float(i)) + float(i) * 2.1f);
+				const float bx = -38.0f + s * 10.5f;
+				const float bz = (i == 0) ? 35.0f : 43.0f;
+				SetGTA3EntityPose(chaosBlockers[i], { bx, 5.0f, bz }, s * 0.35f);
+			}
+			for (size_t i = 0; i < chaosLights.size(); ++i)
+			{
+				const float a = simTime * (1.35f + 0.18f * float(i)) + float(i) * 1.0471975f;
+				const glm::vec3 lpPos = bay5Center + glm::vec3(std::cos(a) * 13.0f, 2.2f + std::sin(a * 2.0f) * 2.4f, std::sin(a) * 9.0f);
+				const glm::vec3 col = GTA3HueToRGB(simTime * 0.25f + float(i) / 6.0f);
+				SetGTA3LightPose(chaosLights[i], lpPos, bay5Center + glm::vec3(0.0f, -3.5f, 0.0f), &col, 620.0f, lightsOn);
+			}
+		}
+	};
+
+	std::mutex g_GIAlchemyLabMutex;
+	std::weak_ptr<GIAlchemyLabController> g_ActiveGIAlchemyLab;
+
+	void PopulateGIAlchemyLab(IKScene& scene, GIAlchemyLabController& ctrl)
+	{
+		auto box = [&](const std::string& name, const glm::vec3& pos, const glm::vec3& halfExt,
+			const glm::vec3& col, float rough = 0.82f, float yaw = 0.0f, float metal = 0.0f)
+		{
+			SpawnGTA3Box(scene, name, pos, halfExt, col, glm::vec3(0.0f), yaw, rough, true, metal);
+		};
+		auto neon = [&](const std::string& name, const glm::vec3& pos, const glm::vec3& halfExt,
+			const glm::vec3& col, float emScale, float yaw = 0.0f)
+		{
+			if (IKEntityPtr e = SpawnGTA3Box(scene, name, pos, halfExt, col, col * emScale, yaw, 0.25f, true))
+			{
+				ctrl.staticEmissives.push_back({ e, pos, yaw });
+			}
+		};
+		auto addPoint = [&](const std::string& name, const glm::vec3& pos, const glm::vec3& col, float inten, float range, bool castShadow = false)
+		{
+			KLightDesc d;
+			d.type = LT_POINT; d.color = col; d.intensity = inten; d.range = range; d.castShadow = castShadow;
+			if (IKEntityPtr e = SpawnGTA3Light(scene, name, d, pos, pos - glm::vec3(0, 1, 0))) ctrl.allLights.push_back(e);
+		};
+		auto addSpot = [&](const std::string& name, const glm::vec3& pos, const glm::vec3& tgt, const glm::vec3& col,
+			float inten, float range, float innerDeg, float outerDeg, bool castShadow = false)
+		{
+			KLightDesc d;
+			d.type = LT_SPOT; d.color = col; d.intensity = inten; d.range = range;
+			d.innerConeAngle = innerDeg; d.outerConeAngle = outerDeg; d.castShadow = castShadow;
+			if (IKEntityPtr e = SpawnGTA3Light(scene, name, d, pos, tgt)) ctrl.allLights.push_back(e);
+		};
+
+		// Master Campus Ground Slab (148m x 124m => adapts GlobalSDF h0 ~ 0.90m, L0_half ~ 58m)
+		box("Lab_Ground", { 0.0f, -0.5f, 0.0f }, { 74.0f, 0.5f, 62.0f }, { 0.28f, 0.29f, 0.31f }, 0.88f);
+
+		// =====================================================================
+		// BAY 1: Far-to-Near Arched Colonnade & Recessed Emblem Alcove (84m long)
+		// =====================================================================
+		const glm::vec3 stone(0.50f, 0.46f, 0.41f);
+		const glm::vec3 darkStone(0.36f, 0.33f, 0.30f);
+		box("Bay1_Floor",     { -22.0f,  0.1f, -42.0f }, { 42.0f, 0.1f, 12.0f }, { 0.46f, 0.43f, 0.38f }, 0.85f);
+		box("Bay1_WallNorth", { -22.0f,  6.0f, -54.0f }, { 42.0f, 6.0f,  0.6f }, stone, 0.86f);
+		box("Bay1_WallSouth", { -22.0f,  6.0f, -30.0f }, { 42.0f, 6.0f,  0.6f }, stone, 0.86f);
+		box("Bay1_WallWest",  { -63.6f,  6.0f, -42.0f }, {  0.6f, 6.0f, 12.6f }, darkStone, 0.86f);
+		// Roof with central courtyard skylight opening x in [-28, -4] (mimics Sponza atrium!)
+		box("Bay1_RoofWest",  { -46.0f, 12.3f, -42.0f }, { 18.2f, 0.5f, 12.6f }, stone, 0.88f);
+		box("Bay1_RoofEast",  {   8.0f, 12.3f, -42.0f }, { 12.2f, 0.5f, 12.6f }, stone, 0.88f);
+		box("Bay1_RoofSideN", { -16.0f, 12.3f, -51.4f }, { 12.0f, 0.5f,  3.2f }, stone, 0.88f);
+		box("Bay1_RoofSideS", { -16.0f, 12.3f, -32.6f }, { 12.0f, 0.5f,  3.2f }, stone, 0.88f);
+		// Colonnade pillars, upper lintels, and hanging banners
+		const float pillarXs[6] = { -52.0f, -40.0f, -28.0f, -16.0f, -4.0f, 8.0f };
+		const glm::vec3 bannerCols[3] = { { 0.58f, 0.08f, 0.06f }, { 0.07f, 0.38f, 0.12f }, { 0.08f, 0.16f, 0.54f } };
+		for (int i = 0; i < 6; ++i)
+		{
+			box("Bay1_PilN_" + std::to_string(i), { pillarXs[i], 6.0f, -48.5f }, { 0.85f, 6.0f, 0.85f }, stone, 0.84f);
+			box("Bay1_PilS_" + std::to_string(i), { pillarXs[i], 6.0f, -35.5f }, { 0.85f, 6.0f, 0.85f }, stone, 0.84f);
+			if (i < 5)
+			{
+				const float midX = 0.5f * (pillarXs[i] + pillarXs[i + 1]);
+				box("Bay1_LintelN_" + std::to_string(i), { midX, 10.6f, -48.5f }, { 5.2f, 1.2f, 0.75f }, stone, 0.86f);
+				box("Bay1_LintelS_" + std::to_string(i), { midX, 10.6f, -35.5f }, { 5.2f, 1.2f, 0.75f }, stone, 0.86f);
+				const glm::vec3& bc = bannerCols[i % 3];
+				box("Bay1_BannerN_" + std::to_string(i), { midX, 5.2f, -48.5f }, { 1.4f, 3.4f, 0.12f }, bc, 0.90f);
+				box("Bay1_BannerS_" + std::to_string(i), { midX, 5.2f, -35.5f }, { 1.4f, 3.4f, 0.12f }, bc, 0.90f);
+			}
+		}
+		// Far-West Recessed Alcove + Multi-Faceted Emblem Relief ("Lab Lion") at x = -62.2
+		box("Bay1_AlcoveFrameN", { -61.8f, 4.5f, -46.0f }, { 1.4f, 4.5f, 0.8f }, darkStone, 0.85f);
+		box("Bay1_AlcoveFrameS", { -61.8f, 4.5f, -38.0f }, { 1.4f, 4.5f, 0.8f }, darkStone, 0.85f);
+		box("Bay1_AlcoveTop",    { -61.8f, 9.5f, -42.0f }, { 1.4f, 0.9f, 4.8f }, darkStone, 0.85f);
+		box("Bay1_EmblemBase",   { -62.4f, 4.2f, -42.0f }, { 0.45f, 2.2f, 2.2f }, { 0.48f, 0.43f, 0.36f }, 0.80f);
+		box("Bay1_EmblemFacetL", { -62.0f, 4.2f, -43.3f }, { 0.55f, 1.5f, 0.75f }, { 0.46f, 0.41f, 0.34f }, 0.78f,  0.38f);
+		box("Bay1_EmblemFacetR", { -62.0f, 4.2f, -40.7f }, { 0.55f, 1.5f, 0.75f }, { 0.46f, 0.41f, 0.34f }, 0.78f, -0.38f);
+		box("Bay1_EmblemBoss",   { -61.7f, 4.2f, -42.0f }, { 0.60f, 1.0f, 0.90f }, { 0.52f, 0.47f, 0.40f }, 0.72f,  0.22f);
+
+		// =====================================================================
+		// BAY 2: Cornell Multi-Bounce & PBR Material Gallery
+		// =====================================================================
+		const glm::vec3 matteWhite(0.80f, 0.80f, 0.80f);
+		box("Bay2_Floor",     { -47.0f,  0.1f,  -1.0f }, { 12.6f, 0.1f, 12.6f }, matteWhite, 0.88f);
+		box("Bay2_WallLeft",  { -59.5f,  7.0f,  -1.0f }, {  0.5f, 7.0f, 12.6f }, { 0.85f, 0.06f, 0.05f }, 0.88f); // Vivid Red
+		box("Bay2_WallRight", { -34.5f,  7.0f,  -1.0f }, {  0.5f, 7.0f, 12.6f }, { 0.06f, 0.82f, 0.10f }, 0.88f); // Vivid Green
+		box("Bay2_WallBack",  { -47.0f,  7.0f, -13.5f }, { 12.6f, 7.0f,  0.5f }, matteWhite, 0.88f);             // Neutral Bounce Sensor
+		box("Bay2_RoofNorth", { -47.0f, 14.2f,  -9.5f }, { 12.6f, 0.5f,  4.5f }, matteWhite, 0.88f);
+		box("Bay2_RoofSouth", { -47.0f, 14.2f,   7.5f }, { 12.6f, 0.5f,  4.5f }, matteWhite, 0.88f);
+		box("Bay2_BlueLintel",{ -47.0f, 12.8f,  11.5f }, { 12.0f, 1.2f,  0.6f }, { 0.08f, 0.22f, 0.85f }, 0.85f);
+		box("Bay2_TallBlock", { -52.0f,  4.0f,  -5.5f }, {  2.2f, 4.0f,  2.2f }, matteWhite, 0.86f,  0.32f);
+		box("Bay2_ShortBlock",{ -42.0f,  2.0f,  -2.5f }, {  2.2f, 2.0f,  2.2f }, matteWhite, 0.86f, -0.28f);
+		// 4 PBR Material Swatches (Matte, Glossy Dielectric, Brushed Metal, Mirror Chrome)
+		box("Bay2_MatMatte",  { -53.0f,  1.2f,   3.5f }, {  1.1f, 1.2f,  1.1f }, { 0.78f, 0.78f, 0.78f }, 0.90f, 0.0f, 0.0f);
+		box("Bay2_MatGloss",  { -49.0f,  1.2f,   3.5f }, {  1.1f, 1.2f,  1.1f }, { 0.78f, 0.78f, 0.78f }, 0.20f, 0.0f, 0.0f);
+		box("Bay2_MatBrushed",{ -45.0f,  1.2f,   3.5f }, {  1.1f, 1.2f,  1.1f }, { 0.88f, 0.72f, 0.40f }, 0.35f, 0.0f, 0.95f);
+		box("Bay2_MatChrome", { -41.0f,  1.2f,   3.5f }, {  1.1f, 1.2f,  1.1f }, { 0.92f, 0.92f, 0.94f }, 0.08f, 0.0f, 1.00f);
+		addPoint("Bay2_CornellCeilingLight", { -47.0f, 11.2f, -1.5f }, { 1.0f, 0.96f, 0.90f }, 520.0f, 30.0f, true);
+
+		// =====================================================================
+		// BAY 3: Narrow HDR Neon & Thin Window-Sill Anti-Flicker Wall
+		// =====================================================================
+		box("Bay3_Facade",    {  -2.0f,  9.0f, -12.6f }, { 15.0f, 9.0f,  0.6f }, { 0.56f, 0.54f, 0.52f }, 0.82f);
+		box("Bay3_BaffleW",   { -17.5f,  9.0f,   0.0f }, {  0.5f, 9.0f, 13.0f }, { 0.42f, 0.42f, 0.44f }, 0.85f);
+		box("Bay3_BaffleE",   {  13.5f,  9.0f,   0.0f }, {  0.5f, 9.0f, 13.0f }, { 0.42f, 0.42f, 0.44f }, 0.85f);
+		// 3 stories x 5 columns of thin window sills (0.28m thick) & mullions (0.24m wide)
+		for (int row = 0; row < 3; ++row)
+		{
+			const float wy = 3.2f + float(row) * 4.4f;
+			for (int col = 0; col < 5; ++col)
+			{
+				const float wx = -12.0f + float(col) * 5.0f;
+				box("Bay3_WinRecess_" + std::to_string(row * 5 + col), { wx, wy + 1.1f, -11.95f }, { 1.6f, 1.1f, 0.08f }, { 0.08f, 0.10f, 0.14f }, 0.25f);
+				box("Bay3_WinSill_"   + std::to_string(row * 5 + col), { wx, wy - 0.08f, -11.65f }, { 1.9f, 0.14f, 0.42f }, { 0.62f, 0.60f, 0.57f }, 0.80f);
+				box("Bay3_WinMull_"   + std::to_string(row * 5 + col), { wx, wy + 1.1f, -11.82f }, { 0.12f, 1.1f, 0.20f }, { 0.48f, 0.47f, 0.45f }, 0.78f);
+			}
+		}
+		// 3 Narrow High-HDR Emissive Neon Signs mounted on brackets 1.7m in front of the wall (0.6m clear of sills)
+		neon("Bay3_NeonMagenta", {  -6.5f,  7.6f, -10.3f }, { 2.8f, 0.55f, 0.32f }, { 1.00f, 0.06f, 0.55f }, 28.0f);
+		neon("Bay3_NeonAmber",   {   2.5f,  8.2f, -10.3f }, { 0.52f, 4.2f, 0.32f }, { 1.00f, 0.58f, 0.05f }, 28.0f);
+		neon("Bay3_NeonCyan",    { -13.5f,  8.0f, -10.3f }, { 0.45f, 3.8f, 0.32f }, { 0.05f, 0.85f, 1.00f }, 26.0f);
+		// Animated distant patrolling vehicle + headlight (isolated on foreground road z=+16.5!)
+		ctrl.neonCarBody = SpawnGTA3Box(scene, "Bay3_PatrolCar", { -10.0f, 1.2f, 16.5f }, { 1.8f, 0.65f, 0.9f },
+			{ 0.95f, 0.90f, 0.70f }, { 4.5f, 4.2f, 3.0f }, 0.0f, 0.30f, false);
+		{
+			KLightDesc hl;
+			hl.type = LT_SPOT; hl.color = { 1.0f, 0.94f, 0.82f }; hl.intensity = 450.0f; hl.range = 14.0f;
+			hl.innerConeAngle = 14.0f; hl.outerConeAngle = 30.0f;
+			ctrl.neonCarLight = SpawnGTA3Light(scene, "Bay3_PatrolHeadlight", hl, { -8.5f, 1.6f, 16.5f }, { 4.0f, 0.4f, 16.5f });
+			if (ctrl.neonCarLight) ctrl.allLights.push_back(ctrl.neonCarLight);
+		}
+
+		// =====================================================================
+		// BAY 4: Sealed Bunker w/ Blazing Exterior Shadow-Casting Lights (center = +42, 6, 0)
+		// =====================================================================
+		box("Bay4_Floor",   { 42.0f,  0.4f,  0.0f }, { 9.0f, 0.8f, 9.0f }, matteWhite, 0.88f);
+		box("Bay4_Ceiling", { 42.0f, 11.8f,  0.0f }, { 9.0f, 0.9f, 9.0f }, matteWhite, 0.88f);
+		box("Bay4_WallW",   { 34.0f,  6.0f,  0.0f }, { 0.9f, 6.4f, 9.0f }, matteWhite, 0.88f);
+		box("Bay4_WallE",   { 50.0f,  6.0f,  0.0f }, { 0.9f, 6.4f, 9.0f }, matteWhite, 0.88f);
+		box("Bay4_WallN",   { 42.0f,  6.0f, -8.0f }, { 9.0f, 6.4f, 0.9f }, matteWhite, 0.88f);
+		box("Bay4_WallS",   { 42.0f,  6.0f,  8.0f }, { 9.0f, 6.4f, 0.9f }, matteWhite, 0.88f);
+		// Blazing Shadow-Casting Exterior Lights & Emissives right outside the bunker walls!
+		addPoint("Bay4_ExtHotW", { 30.5f, 5.5f,   0.0f }, { 1.0f, 0.32f, 0.06f }, 1600.0f, 22.0f, true);
+		addPoint("Bay4_ExtHotE", { 53.5f, 5.5f,   0.0f }, { 0.08f, 0.85f, 1.0f }, 1600.0f, 22.0f, true);
+		addPoint("Bay4_ExtHotN", { 42.0f, 5.5f, -11.5f }, { 1.0f, 0.12f, 0.72f }, 1600.0f, 22.0f, true);
+		neon("Bay4_ExtEmissiveE", { 52.0f, 6.0f, 0.0f }, { 0.4f, 4.0f, 5.0f }, { 1.0f, 0.45f, 0.08f }, 30.0f);
+
+		// =====================================================================
+		// BAY 5: Enclosed Dynamic Chaos & 1-Frame Blackout Arena (center = -38, 7, +39)
+		// =====================================================================
+		const glm::vec3 arenaGrey(0.58f, 0.58f, 0.60f);
+		box("Bay5_Floor",   { -38.0f,  0.2f, 39.0f }, { 21.0f, 0.2f, 15.0f }, arenaGrey, 0.86f);
+		box("Bay5_Ceiling", { -38.0f, 14.4f, 39.0f }, { 21.0f, 0.5f, 15.0f }, arenaGrey, 0.88f);
+		box("Bay5_WallW",   { -58.5f,  7.2f, 39.0f }, {  0.5f, 7.2f, 15.0f }, arenaGrey, 0.86f);
+		box("Bay5_WallE",   { -17.5f,  7.2f, 39.0f }, {  0.5f, 7.2f, 15.0f }, arenaGrey, 0.86f);
+		box("Bay5_WallN",   { -38.0f,  7.2f, 24.5f }, { 21.0f, 7.2f,  0.5f }, arenaGrey, 0.86f);
+		box("Bay5_WallS",   { -38.0f,  7.2f, 53.5f }, { 21.0f, 7.2f,  0.5f }, arenaGrey, 0.86f);
+		const glm::vec3 chaosCols[4] = {
+			{ 0.06f, 0.92f, 1.00f }, { 1.00f, 0.08f, 0.60f }, { 1.00f, 0.60f, 0.06f }, { 0.15f, 1.00f, 0.25f }
+		};
+		for (int i = 0; i < 4; ++i)
+		{
+			ctrl.chaosEmissives.push_back(SpawnGTA3Box(scene, "Bay5_ChaosEm_" + std::to_string(i),
+				{ -38.0f, 5.5f, 39.0f }, { 1.4f, 1.4f, 1.4f }, chaosCols[i], chaosCols[i] * 24.0f, 0.0f, 0.25f, false));
+		}
+		for (int i = 0; i < 2; ++i)
+		{
+			ctrl.chaosBlockers.push_back(SpawnGTA3Box(scene, "Bay5_ChaosBlocker_" + std::to_string(i),
+				{ -38.0f, 5.0f, 35.0f + float(i) * 8.0f }, { 1.0f, 4.8f, 3.6f }, { 0.72f, 0.72f, 0.74f }, glm::vec3(0.0f), 0.0f, 0.85f, false));
+		}
+		for (int i = 0; i < 6; ++i)
+		{
+			KLightDesc d;
+			d.type = (i % 2 == 0) ? LT_POINT : LT_SPOT;
+			d.color = GTA3HueToRGB(float(i) / 6.0f);
+			d.intensity = 620.0f; d.range = 32.0f; d.innerConeAngle = 20.0f; d.outerConeAngle = 42.0f;
+			if (IKEntityPtr e = SpawnGTA3Light(scene, "Bay5_ChaosLight_" + std::to_string(i), d, { -38.0f, 7.0f, 39.0f }, { -38.0f, 0.0f, 39.0f }))
+			{
+				ctrl.chaosLights.push_back(e);
+				ctrl.allLights.push_back(e);
+			}
+		}
+
+		// =====================================================================
+		// BAY 6: Skylight Pergola & Near-Field Contact Occlusion Plaza
+		// =====================================================================
+		const glm::vec3 plazaStone(0.68f, 0.66f, 0.62f);
+		box("Bay6_Floor",     { 26.0f,  0.15f, 39.0f }, { 26.0f, 0.15f, 14.0f }, plazaStone, 0.85f);
+		box("Bay6_WallNorth", { 26.0f,  6.0f,  25.5f }, { 26.0f, 6.0f,   0.5f }, plazaStone, 0.86f);
+		// Pergola support columns + 7 overhead skylight louver beams
+		for (int i = 0; i < 4; ++i)
+		{
+			const float px = 6.0f + float(i) * 13.0f;
+			box("Bay6_ColN_" + std::to_string(i), { px, 5.5f, 28.5f }, { 0.75f, 5.5f, 0.75f }, plazaStone, 0.84f);
+			box("Bay6_ColS_" + std::to_string(i), { px, 5.5f, 47.5f }, { 0.75f, 5.5f, 0.75f }, plazaStone, 0.84f);
+		}
+		for (int i = 0; i < 7; ++i)
+		{
+			const float bz = 28.5f + float(i) * 3.1f;
+			box("Bay6_PergolaBeam_" + std::to_string(i), { 25.5f, 11.3f, bz }, { 21.0f, 0.55f, 0.65f }, plazaStone, 0.86f);
+		}
+		// Low Contact-Occlusion Overhang Canopy + Nested Plinths
+		box("Bay6_CanopyTop",  { 16.0f, 3.1f, 38.0f }, { 6.5f, 0.35f, 5.0f }, { 0.64f, 0.62f, 0.58f }, 0.84f);
+		box("Bay6_CanopyLeg1", { 10.2f, 1.5f, 33.6f }, { 0.45f, 1.5f, 0.45f }, { 0.56f, 0.54f, 0.50f }, 0.84f);
+		box("Bay6_CanopyLeg2", { 21.8f, 1.5f, 33.6f }, { 0.45f, 1.5f, 0.45f }, { 0.56f, 0.54f, 0.50f }, 0.84f);
+		box("Bay6_CanopyLeg3", { 10.2f, 1.5f, 42.4f }, { 0.45f, 1.5f, 0.45f }, { 0.56f, 0.54f, 0.50f }, 0.84f);
+		box("Bay6_CanopyLeg4", { 21.8f, 1.5f, 42.4f }, { 0.45f, 1.5f, 0.45f }, { 0.56f, 0.54f, 0.50f }, 0.84f);
+		box("Bay6_UnderBoxA",  { 14.5f, 0.9f, 37.5f }, { 1.4f, 0.9f, 1.4f }, { 0.72f, 0.70f, 0.66f }, 0.82f, 0.25f);
+		box("Bay6_UnderBoxB",  { 18.2f, 0.6f, 39.2f }, { 1.1f, 0.6f, 1.1f }, { 0.76f, 0.44f, 0.22f }, 0.82f, -0.35f);
+		// Stepped contact-shadow staircase
+		for (int s = 0; s < 5; ++s)
+		{
+			box("Bay6_Step_" + std::to_string(s), { 38.0f, 0.45f + float(s) * 0.45f, 32.0f + float(s) * 1.6f },
+				{ 6.0f, 0.45f + float(s) * 0.45f, 0.85f }, { 0.66f, 0.64f, 0.60f }, 0.85f);
+		}
+	}
+
+	bool LoadGIAlchemyLabPreset(IKEngine& engine)
+	{
+		KRenderApplication::SetSceneLightingPreset(false);
+
+		auto ctrl = std::make_shared<GIAlchemyLabController>();
+		ctrl->engine = &engine;
+		PopulateGIAlchemyLab(*engine.GetScene(), *ctrl);
+		ctrl->Tick(0.0f);
+
+		IKEntityPtr tickEntity = KECS::EntityManager->CreateEntity();
+		IKUserComponent* userComp = nullptr;
+		if (tickEntity && tickEntity->RegisterComponent(CT_USER, &userComp))
+		{
+			tickEntity->SetName("GIAlchemyLab_Controller");
+			userComp->SetTick([ctrl](float dt) { ctrl->Tick(dt); });
+			engine.GetScene()->Add(tickEntity);
+		}
+		else
+		{
+			ReleaseSceneEntity(tickEntity);
+		}
+		{
+			std::lock_guard<std::mutex> lock(g_GIAlchemyLabMutex);
+			g_ActiveGIAlchemyLab = ctrl;
+		}
+
+		KAABBBox bound;
+		GetSceneBound(*engine.GetScene(), bound);
+		FrameAlchemyPreset(*engine.GetRenderCore(), AP_GI_ALCHEMY_LAB, bound, 1.0f);
+		engine.Wait();
+		KRenderApplication::SetAtmosphereTimeOfDay(11.07f, 145.0f, true);
+		KRenderApplication::RefreshSceneGIAndLights();
+		return true;
+	}
+
 	bool LoadAlchemyPresetScene(IKEngine& engine, const ExampleSceneAsset& asset)
 	{
+		if (asset.alchemyPreset == AP_GI_ALCHEMY_LAB)
+		{
+			return LoadGIAlchemyLabPreset(engine);
+		}
+		if (asset.alchemyPreset == AP_GTA3_CITY_LIGHTS || asset.alchemyPreset == AP_GTA3_CHAOS_ALCHEMY)
+		{
+			return LoadGTA3DynamicPreset(engine, asset);
+		}
+
 		IKEntityPtr entity = KECS::EntityManager->CreateEntity();
 		IKRenderComponent* render = nullptr;
 		IKTransformComponent* transform = nullptr;
@@ -1265,6 +2450,14 @@ namespace
 			GetTaskGraphManager()->CreateAndDispatch(MakeLambdaTaskWork([this, index]()
 			{
 				m_Engine.Wait();
+				{
+					std::lock_guard<std::mutex> lock(g_GTA3ControllerMutex);
+					g_ActiveGTA3Controller.reset();
+				}
+				{
+					std::lock_guard<std::mutex> lock(g_GIAlchemyLabMutex);
+					g_ActiveGIAlchemyLab.reset();
+				}
 				UnloadScene(*m_Engine.GetScene());
 				m_Engine.GetRenderCore()->CollectUnusedResources();
 				if (index == NoScene)
@@ -1421,6 +2614,117 @@ namespace
 						ImGui::SameLine();
 						frameScene |= ImGui::Button("Frame scene");
 					}
+					{
+						std::shared_ptr<GIAlchemyLabController> labCtrl;
+						{
+							std::lock_guard<std::mutex> lock(g_GIAlchemyLabMutex);
+							labCtrl = g_ActiveGIAlchemyLab.lock();
+						}
+						if (labCtrl)
+						{
+							ImGui::Separator();
+							ImGui::TextColored(ImVec4(0.35f, 1.0f, 0.55f, 1.0f), "GI Alchemy Lab Controls (6 Bays)");
+							bool anim = labCtrl->animate.load();
+							if (ImGui::Checkbox("Animate Movers & Lights", &anim))
+								labCtrl->animate.store(anim);
+							float spd = labCtrl->speed.load();
+							ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Speed").x - 10.0f);
+							if (ImGui::SliderFloat("Speed", &spd, 0.0f, 3.0f, "%.2fx"))
+								labCtrl->speed.store(spd);
+							bool lOn = labCtrl->localLightsEnabled.load();
+							if (ImGui::Checkbox("Local Lights", &lOn))
+								labCtrl->localLightsEnabled.store(lOn);
+							ImGui::SameLine();
+							bool eOn = labCtrl->emissivesEnabled.load();
+							if (ImGui::Checkbox("Emissives", &eOn))
+								labCtrl->emissivesEnabled.store(eOn);
+							if (ImGui::Button("INSTANT BLACKOUT"))
+							{
+								labCtrl->localLightsEnabled.store(false);
+								labCtrl->emissivesEnabled.store(false);
+							}
+							ImGui::SameLine();
+							if (ImGui::Button("Restore All"))
+							{
+								labCtrl->localLightsEnabled.store(true);
+								labCtrl->emissivesEnabled.store(true);
+							}
+							ImGui::TextDisabled("Lighting Preset:");
+							if (ImGui::SmallButton("Midday"))  labCtrl->pendingLightingPreset.store(0);
+							ImGui::SameLine();
+							if (ImGui::SmallButton("Sunset"))  labCtrl->pendingLightingPreset.store(1);
+							ImGui::SameLine();
+							if (ImGui::SmallButton("Night"))   labCtrl->pendingLightingPreset.store(2);
+							ImGui::SameLine();
+							if (ImGui::SmallButton("EmissiveOnly")) labCtrl->pendingLightingPreset.store(3);
+
+							ImGui::TextDisabled("Teleport Test Bay:");
+							for (int li = 0; li < GIAlchemyLandmarkCount; ++li)
+							{
+								if ((li % 2) == 1) ImGui::SameLine();
+								if (ImGui::SmallButton(GIAlchemyLandmarks[li].name))
+								{
+									labCtrl->pendingTeleport.store(li);
+								}
+							}
+						}
+					}
+					{
+						std::shared_ptr<GTA3DynamicController> gtaCtrl;
+						{
+							std::lock_guard<std::mutex> lock(g_GTA3ControllerMutex);
+							gtaCtrl = g_ActiveGTA3Controller.lock();
+						}
+						if (gtaCtrl)
+						{
+							ImGui::Separator();
+							ImGui::TextColored(ImVec4(0.30f, 0.92f, 1.0f, 1.0f),
+								gtaCtrl->preset == AP_GTA3_CHAOS_ALCHEMY ? "Chaos Alchemy Live Controls" : "GTA3 Living City Controls");
+							bool anim = gtaCtrl->animate.load();
+							if (ImGui::Checkbox("Animate Dynamic Lights & Movers", &anim))
+								gtaCtrl->animate.store(anim);
+							float spd = gtaCtrl->speed.load();
+							ImGui::SetNextItemWidth(-ImGui::CalcTextSize("Speed").x - 10.0f);
+							if (ImGui::SliderFloat("Speed", &spd, 0.0f, 3.0f, "%.2fx"))
+								gtaCtrl->speed.store(spd);
+							bool lOn = gtaCtrl->localLightsEnabled.load();
+							if (ImGui::Checkbox("Local Lights", &lOn))
+								gtaCtrl->localLightsEnabled.store(lOn);
+							ImGui::SameLine();
+							bool eOn = gtaCtrl->emissivesEnabled.load();
+							if (ImGui::Checkbox("Emissives", &eOn))
+								gtaCtrl->emissivesEnabled.store(eOn);
+							if (ImGui::Button("INSTANT BLACKOUT"))
+							{
+								gtaCtrl->localLightsEnabled.store(false);
+								gtaCtrl->emissivesEnabled.store(false);
+							}
+							ImGui::SameLine();
+							if (ImGui::Button("Restore All"))
+							{
+								gtaCtrl->localLightsEnabled.store(true);
+								gtaCtrl->emissivesEnabled.store(true);
+							}
+							ImGui::TextDisabled("Time of Day:");
+							if (ImGui::SmallButton("Night"))  gtaCtrl->pendingToDPreset.store(0);
+							ImGui::SameLine();
+							if (ImGui::SmallButton("Sunset")) gtaCtrl->pendingToDPreset.store(1);
+							ImGui::SameLine();
+							if (ImGui::SmallButton("Dawn"))   gtaCtrl->pendingToDPreset.store(2);
+							ImGui::SameLine();
+							if (ImGui::SmallButton("Midday")) gtaCtrl->pendingToDPreset.store(3);
+
+							ImGui::TextDisabled("Teleport District:");
+							for (int li = 0; li < GTA3LandmarkCount; ++li)
+							{
+								if ((li % 2) == 1) ImGui::SameLine();
+								if (ImGui::SmallButton(GTA3Landmarks[li].name))
+								{
+									gtaCtrl->pendingTeleport.store(li);
+								}
+							}
+						}
+					}
 					if (requested != m_CurrentScene && !m_ScaleUpdatePending.load())
 						RequestScene(requested);
 					else if (m_CurrentScene >= 0)
@@ -1442,7 +2746,8 @@ int main(int argc, char** argv)
 	KCommandLine commandLine;
 	commandLine.AddBool("headless", false, false, "Render without a system window");
 	commandLine.AddBool("cpu-draws", false, false, "Disable automatic GPU raster batching for large scenes");
-	commandLine.AddBool("sdf-flood", false, false, "Build GlobalSDF from the GBuffer");
+	commandLine.AddBool("sdf-flood", true, false, "Build GlobalSDF from the GBuffer (default)");
+	commandLine.AddBool("mesh-sdf", false, false, "Use legacy offline MeshSDF brick atlas for GlobalSDF");
 	commandLine.AddInt("width", 1280, "Output width");
 	commandLine.AddInt("height", 720, "Output height");
 	commandLine.AddInt("frames", 120, "Number of headless frames");
@@ -1491,7 +2796,7 @@ int main(int argc, char** argv)
 	glm::vec4 pos2 = camera.GetProjectiveMatrix() * pos;
 	*/
 
-	KRenderApplication::ConfigureSceneRendering(!commandLine.GetBool("cpu-draws"), commandLine.GetBool("sdf-flood"));
+	KRenderApplication::ConfigureSceneRendering(!commandLine.GetBool("cpu-draws"), commandLine.GetBool("sdf-flood") && !commandLine.GetBool("mesh-sdf"));
 	KEngineGlobal::CreateEngine();
 	IKEnginePtr engine = KEngineGlobal::Engine;
 

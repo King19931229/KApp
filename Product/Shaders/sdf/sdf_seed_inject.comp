@@ -227,15 +227,14 @@ void main()
 
 		if (levelActive)
 		{
-			int mip = min(baseMip + shift, maxMip);
-			ivec2 mipSize = textureSize(HiZMinBuffer, mip);
-			ivec2 mipPix = basePix >> (mip - baseMip);
-			if (all(lessThan(mipPix, mipSize)))
+			// Always sample baseMip (no HiZMin mip dilation for L1-L3!) so foreground arches/pillars never seal open corridors!
+			ivec2 mipSize = textureSize(HiZMinBuffer, baseMip);
+			if (all(lessThan(basePix, mipSize)))
 			{
-				float deviceDepth = texelFetch(HiZMinBuffer, mipPix, mip).r;
+				float deviceDepth = texelFetch(HiZMinBuffer, basePix, baseMip).r;
 				if (SDF_IsFinite1(deviceDepth) && deviceDepth > 0.0 && deviceDepth < 1.0 - 1e-6)
 				{
-					vec3 P = ReconstructWorldPos(mipPix, mipSize, deviceDepth);
+					vec3 P = ReconstructWorldPos(basePix, mipSize, deviceDepth);
 					if (SDF_IsFinite3(P))
 					{
 						SDFFloodLevelDesc lvl = floodGrid.levels[level];

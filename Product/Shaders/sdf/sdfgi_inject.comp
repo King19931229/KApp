@@ -98,7 +98,11 @@ void main()
 	}
 
 	vec2 uv = (vec2(pixel) + 0.5) / vec2(fullSize);
-	vec3 worldPos = DecodePosition(gb0, uv);
+	float viewZ = max(camera.parameters.x + depth * (camera.parameters.y - camera.parameters.x), 0.1);
+	vec2 projScale = vec2(camera.projInv[0][0], camera.projInv[1][1]);
+	vec2 projJitter = vec2(camera.proj[2][0], camera.proj[2][1]);
+	vec3 viewPos = vec3(((2.0 * uv - 1.0) + projJitter) * projScale * viewZ, -viewZ);
+	vec3 worldPos = mat3(camera.viewInv) * viewPos + camera.viewInv[3].xyz;
 	if (!SDFGI_IsFinite3(worldPos))
 	{
 		return;
@@ -111,7 +115,8 @@ void main()
 	float radVoxelSize = sdfVoxelSize * (float(sdfDim) / float(radDimU));
 	vec3 levelMin = sdfgi.levelMinAndVoxelSize[level].xyz;
 	vec3 levelMax = sdfgi.levelMaxAndExtent[level].xyz;
-	ivec3 radLogicalMin = sdfgi.logicalMinAndDim[level].xyz >> 1;
+	int radShift = SDFGI_RadShift(sdfDim, radDim);
+	ivec3 radLogicalMin = sdfgi.logicalMinAndDim[level].xyz >> radShift;
 
 	vec3 N = normalize(worldNormal);
 	// Slight front-face offset prevents opposite sides of thin walls from sharing the same directional voxel.
@@ -146,7 +151,7 @@ void main()
 	{
 		if ((lightHeader.counts.w & LIGHT_HEADER_CLUSTERED) != 0u)
 		{
-			float viewDepth = max(-(camera.view * vec4(worldPos, 1.0)).z, lightHeader.clusterZParams.z);
+			float viewDepth = max(viewZ, lightHeader.clusterZParams.z);
 			uint clusterIdx = ComputeClusterIndex(uv, viewDepth);
 			uvec2 gridEntry = clusterLightGrid[clusterIdx];
 			for (uint ci = 0u; ci < gridEntry.y; ++ci)

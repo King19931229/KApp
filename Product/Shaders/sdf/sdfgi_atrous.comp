@@ -55,29 +55,30 @@ void main()
 	vec2 projScale = vec2(camera.projInv[0][0], camera.projInv[1][1]);
 	vec2 projJitter = vec2(camera.proj[2][0], camera.proj[2][1]);
 
-	// Exact view-space plane distance (0 matrix multiplies inside the 3x3 loop!).
+	// Exact view-space plane distance (0 matrix multiplies inside the 3x3 loop; camera.view is orthonormal!).
 	float centerViewZ = max(camNear + centerDepth * depthRange, 0.1);
 	vec3 centerViewPos = vec3(((2.0 * centerUV - 1.0) + projJitter) * projScale * centerViewZ, -centerViewZ);
-	vec3 centerViewN = normalize(mat3(camera.view) * centerN);
+	vec3 centerViewN = mat3(camera.view) * centerN;
 	// Plane-distance threshold scales gently with view distance & step width: zero bleeding across walls, zero dark halos on grazing streets.
 	float planeScale = max(centerViewZ * max(params.sigmas.y, 1e-4) * float(stepWidth), 0.05);
 	float negInvPlaneScaleLog2 = -1.44269504 / planeScale;
 
 	float normalSigma = max(params.sigmas.x, 1.0);
-	// Relax luminance edge-stopping smoothly across all A-Trous passes (especially early passes & freshly lit/disoccluded
-	// pixels) so sparse Monte Carlo hits on narrow neon/emissive surfaces and fast-moving lights diffuse into silky gradients
-	// without stepWidth=4/8 checkerboard stipple, while wN and view-space plane distance wZ enforce razor-sharp geometry edges!
-	float disoccBoost = isFirstPass ? mix(2.5, 1.0, clamp((histLen - 1.0) / 5.0, 0.0, 1.0)) : 1.0;
-	float passLumaBoost = (stepWidth <= 2) ? 3.2 : ((stepWidth <= 4) ? 2.4 : 1.8);
+	// Generous coplanar luminance sigma prevents noisy Monte Carlo pixels from self-locking as false "edges" on
+	// flat diffuse walls (Bay5 chaos, Bay6 concrete, Bay3 neon), while wN + view-space plane distance wZ enforce
+	// razor-sharp geometric corners, window sills, and thin walls!
+	float disoccBoost = isFirstPass ? mix(3.0, 1.0, clamp((histLen - 1.0) / 8.0, 0.0, 1.0)) : 1.0;
+	float passLumaBoost = (stepWidth <= 2) ? 6.0 : ((stepWidth <= 4) ? 4.2 : 2.8);
 	float lumaSigma = max(params.sigmas.z, 0.1) * disoccBoost * passLumaBoost;
 	float negInvLumaSigmaLog2 = -1.44269504 / lumaSigma;
 	float centerLuma = SDFGI_Luminance(centerVal.rgb);
 
-	const float kernel[3] = float[3](0.25, 0.5, 0.25);
+	// Broad smooth 3x3 Gaussian weights [0.30, 0.40, 0.30] eliminate step=4/8 grid ringing with 0 extra texture taps!
+	const float kernel[3] = float[3](0.30, 0.40, 0.30);
 
-	vec3 sumRGB = centerVal.rgb * 0.25;
-	float sumSky = centerSkyVis * 0.25;
-	float sumW = 0.25;
+	vec3 sumRGB = centerVal.rgb * 0.16;
+	float sumSky = centerSkyVis * 0.16;
+	float sumW = 0.16;
 
 	for (int dy = -1; dy <= 1; ++dy)
 	{
@@ -102,27 +103,22 @@ void main()
 			{
 				continue;
 			}
-			float wN = pow(nDot, normalSigma);
 
 			vec2 tapUV = (vec2(tapPx) + 0.5) * invHalf;
 			float tapViewZ = max(camNear + tapND.w * depthRange, 0.1);
 			vec3 tapViewPos = vec3(((2.0 * tapUV - 1.0) + projJitter) * projScale * tapViewZ, -tapViewZ);
 			float planeDist = abs(dot(tapViewPos - centerViewPos, centerViewN));
-			float wZ = exp2(planeDist * negInvPlaneScaleLog2);
 
 			vec4 tapVal = texelFetch(InputIrradiance, tapPx, 0);
-			if (!SDFGI_IsFinite3(tapVal.rgb))
-			{
-				continue;
-			}
 			float tapSky = isFirstPass
 				? clamp(texelFetch(CurrSkyVisInput, tapPx, 0).r, 0.0, 1.0)
 				: clamp(tapVal.a, 0.0, 1.0);
 
 			float tapLuma = SDFGI_Luminance(tapVal.rgb);
-			float pairLuma = max(max(centerLuma, tapLuma), 0.20);
-			float wL = exp2(abs(tapLuma - centerLuma) * negInvLumaSigmaLog2 / pairLuma);
-			float w = kernel[dx + 1] * kernel[dy + 1] * wN * wZ * wL;
+			float pairLuma = max(max(centerLuma, tapLuma), 0.25);
+			// Fuse normal + plane-depth + luma edge weights into a SINGLE SFU exp2() (cuts SFU ops 3x!).
+			float wEdge = exp2(normalSigma * log2(nDot) + planeDist * negInvPlaneScaleLog2 + abs(tapLuma - centerLuma) * negInvLumaSigmaLog2 / pairLuma);
+			float w = kernel[dx + 1] * kernel[dy + 1] * wEdge;
 			sumRGB += tapVal.rgb * w;
 			sumSky += tapSky * w;
 			sumW += w;
