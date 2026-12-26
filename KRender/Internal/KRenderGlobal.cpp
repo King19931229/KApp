@@ -40,6 +40,7 @@ namespace KRenderGlobal
 	KDeferredRenderer DeferredRenderer;
 
 	KSkyBox SkyBox;
+	KSkyAtmosphere SkyAtmosphere;
 	KPrefilerCubeMap CubeMap;
 	KWhiteFurnace WhiteFurnace;
 	KGBuffer GBuffer;

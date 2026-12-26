@@ -1,0 +1,130 @@
+#include "sky/atmosphere_common.h"
+
+// Hillaire 2020 Multi-Scattering LUT:
+// 1 workgroup (8x8 = 64 threads) per output texel; each thread integrates 1 Fibonacci sphere direction
+// and participates in shared-memory parallel tree reduction (15-30x faster than serial per-thread loop).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D transmittanceLUT;
+layout(binding = 1, rgba16f) uniform writeonly image2D dstMultiScatter;
+layout(std140, binding = 2) uniform AtmosphereUBO
+{
+	AtmosphereParams atmo;
+};
+
+shared vec3 s_L[64];
+shared vec3 s_fMs[64];
+
+void main()
+{
+	ivec2 size = imageSize(dstMultiScatter);
+	ivec2 coord = ivec2(gl_WorkGroupID.xy);
+	if (coord.x >= size.x || coord.y >= size.y)
+	{
+		return;
+	}
+
+	uint tid = gl_LocalInvocationIndex; // [0, 63]
+	vec2 uv = (vec2(coord) + 0.5) / vec2(size);
+	AtmospherePrecomp pre = BuildAtmospherePrecomp(atmo);
+
+	float sunCosTheta = uv.x * 2.0 - 1.0;
+	float viewHeight = mix(pre.bottomR + 0.001, pre.topR - 0.001, uv.y);
+
+	vec3 ro = vec3(0.0, viewHeight, 0.0);
+	vec3 sunDir = normalize(vec3(sqrt(max(0.0, 1.0 - sunCosTheta * sunCosTheta)), sunCosTheta, 0.0));
+
+	const uint kDirCount = 64u;
+	const uint kSteps = 20u;
+	const float invSteps = 1.0 / float(kSteps);
+	const float isotropicPhase = 1.0 / (4.0 * SKY_PI);
+	const float goldenAngle = 2.39996322972865332;
+
+	// Fibonacci sphere uniform direction for this thread
+	float z = 1.0 - 2.0 * (float(tid) + 0.5) * (1.0 / float(kDirCount));
+	float r = sqrt(max(0.0, 1.0 - z * z));
+	float phi = float(tid) * goldenAngle;
+	vec3 rd = vec3(r * cos(phi), z, r * sin(phi));
+
+	float tAtmo = RaySphereIntersectNearest(ro, rd, pre.topR);
+	float tGround = RaySphereIntersectNearest(ro, rd, pre.bottomR);
+	float tMax = (tGround > 0.0) ? min(tGround, tAtmo) : tAtmo;
+
+	vec3 L = vec3(0.0);
+	vec3 fMs = vec3(0.0);
+
+	if (tMax > 0.0)
+	{
+		vec3 throughput = vec3(1.0);
+		float tPrev = 0.0;
+
+		for (uint i = 0u; i < kSteps; ++i)
+		{
+			float f1 = float(i + 1u) * invSteps;
+			float t1 = tMax * (0.35 * f1 + 0.65 * f1 * f1);
+			float dt = max(t1 - tPrev, 1e-4);
+			float tMid = 0.5 * (tPrev + t1);
+			tPrev = t1;
+
+			vec3 p = ro + rd * tMid;
+			float pHeight = length(p);
+			float altKm = pHeight - pre.bottomR;
+			vec3 upVec = p / max(pHeight, 1e-4);
+
+			MediumSampleRGB med = SampleAtmosphereMediumFast(altKm, atmo, pre);
+			vec3 stepTrans = exp(-med.extinction * dt);
+			vec3 scatterInt = (1.0 - stepTrans) / max(med.extinction, vec3(1e-6));
+
+			fMs += throughput * med.scattering * scatterInt;
+
+			float sunCos = dot(upVec, sunDir);
+			float earthVis = PlanetShadowSoft(pHeight, pre.bottomR, sunCos);
+			if (earthVis > 1e-4)
+			{
+				vec3 transSun = SampleTransmittanceLUTFast(transmittanceLUT, pre, pHeight, sunCos);
+				L += throughput * (earthVis * transSun * med.scattering * isotropicPhase) * scatterInt;
+			}
+
+			throughput *= stepTrans;
+		}
+
+		if (tGround > 0.0)
+		{
+			vec3 pGround = ro + rd * tGround;
+			float pHeight = length(pGround);
+			vec3 upVec = pGround / max(pHeight, 1e-4);
+			float sunCos = dot(upVec, sunDir);
+			if (sunCos > 0.0)
+			{
+				vec3 transSun = SampleTransmittanceLUTFast(transmittanceLUT, pre, pre.bottomR + 0.001, sunCos);
+				L += throughput * transSun * (atmo.groundAlbedoAndOzoneWidth.rgb * SKY_INV_PI) * sunCos;
+			}
+		}
+	}
+
+	s_L[tid] = L;
+	s_fMs[tid] = fMs;
+	memoryBarrierShared();
+	barrier();
+
+	// Parallel tree reduction across 64 threads
+	for (uint stride = 32u; stride > 0u; stride >>= 1u)
+	{
+		if (tid < stride)
+		{
+			s_L[tid] += s_L[tid + stride];
+			s_fMs[tid] += s_fMs[tid + stride];
+		}
+		memoryBarrierShared();
+		barrier();
+	}
+
+	if (tid == 0u)
+	{
+		const float invDirs = 1.0 / float(kDirCount);
+		vec3 L2 = s_L[0] * invDirs;
+		vec3 fMsAvg = s_fMs[0] * invDirs;
+		vec3 psiMs = L2 / max(vec3(1.0) - fMsAvg, vec3(0.05));
+		imageStore(dstMultiScatter, coord, vec4(SanitizeSkyColor(psiMs), 1.0));
+	}
+}

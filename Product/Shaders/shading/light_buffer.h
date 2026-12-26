@@ -425,6 +425,52 @@ vec3 EvaluateRectAreaLightLTC(
 	outSpecular = specBRDF * specForm * radiance;
 	return (outDiffuse + outSpecular) * visibility;
 }
+#else
+vec3 EvaluateRectAreaLightDiffuseOnly(
+	MaterialSurface material,
+	vec3 worldPos,
+	vec3 N,
+	vec3 V,
+	GPULight l,
+	float visibility,
+	out vec3 outDiffuse,
+	out vec3 outSpecular)
+{
+	outDiffuse = vec3(0.0);
+	outSpecular = vec3(0.0);
+
+	vec3 toCenter = l.positionAndRange.xyz - worldPos;
+	float range = l.positionAndRange.w;
+	float distSq = dot(toCenter, toCenter);
+	if (range > 0.0 && distSq >= range * range)
+	{
+		return vec3(0.0);
+	}
+
+	bool behind = (dot(toCenter, l.directionAndType.xyz) > 0.0);
+	bool twoSided = (GetLightFlags(l) & LIGHT_FLAG_TWO_SIDED) != 0u;
+	if (behind && !twoSided)
+	{
+		return vec3(0.0);
+	}
+
+	mat3 basisT = LTC_BuildTangentBasisT(N, V);
+	vec3 ex = l.areaRightAndShadowIdx.xyz * l.shapeParams.x;
+	vec3 ey = l.areaUpAndShadowBias.xyz * l.shapeParams.y;
+
+	float diffForm = LTC_IntegrateAreaBasisZ(toCenter, ex, ey, basisT, behind);
+	if (diffForm <= 0.0)
+	{
+		return vec3(0.0);
+	}
+
+	float windowAtten = (range > 0.0) ? ComputeRangeWindowAttenuation(distSq, l.shapeParams.z) : 1.0;
+
+	vec3 F0 = mix(vec3(0.04), material.baseColor, material.metallic);
+	vec3 radiance = l.colorAndVolumetric.rgb * windowAtten;
+	outDiffuse = (vec3(1.0) - F0) * (1.0 - material.metallic) * material.baseColor * diffForm * radiance;
+	return outDiffuse * visibility;
+}
 #endif
 
 // Evaluate any single punctual or area light (directional / point / spot / rect area)
@@ -498,39 +544,12 @@ vec3 EvaluateGPULight(
 	{
 #ifdef LIGHT_ENABLE_LTC
 		vec3 shadowed = EvaluateRectAreaLightLTC(material, worldPos, N, V, l, visibility, outDiffuse, outSpecular);
+#else
+		// Exact polygon diffuse fallback for RT / non-LTC shaders
+		vec3 shadowed = EvaluateRectAreaLightDiffuseOnly(material, worldPos, N, V, l, visibility, outDiffuse, outSpecular);
+#endif
 		outUnshadowedLo = outDiffuse + outSpecular;
 		return shadowed;
-#else
-		// Exact polygon diffuse + representative-point specular fallback for RT / non-LTC shaders
-		vec3 toCenter = l.positionAndRange.xyz - worldPos;
-		float distSq = dot(toCenter, toCenter);
-		float range = l.positionAndRange.w;
-		if (range > 0.0 && distSq >= range * range)
-		{
-			return vec3(0.0);
-		}
-		vec3 pts[4];
-		BuildRectAreaQuadPoints(l, pts);
-		bool twoSided = (GetLightFlags(l) & LIGHT_FLAG_TWO_SIDED) != 0u;
-		float diffForm = LTC_EvaluatePolygon(N, V, worldPos, mat3(1.0), pts, twoSided);
-		if (diffForm <= 0.0)
-		{
-			return vec3(0.0);
-		}
-		float windowAtten = 1.0;
-		if (range > 0.0)
-		{
-			float factor = distSq * l.shapeParams.z;
-			float sf = clamp(1.0 - factor * factor, 0.0, 1.0);
-			windowAtten = sf * sf;
-		}
-		vec3 F0 = mix(vec3(0.04), material.baseColor, material.metallic);
-		vec3 radiance = l.colorAndVolumetric.rgb * windowAtten;
-		outDiffuse = (vec3(1.0) - F0) * (1.0 - material.metallic) * material.baseColor * diffForm * radiance;
-		outSpecular = vec3(0.0);
-		outUnshadowedLo = outDiffuse;
-		return outDiffuse * visibility;
-#endif
 	}
 	return vec3(0.0);
 }
@@ -675,38 +694,11 @@ vec3 EvaluateRectAreaLight(
 	outSpecular = vec3(0.0);
 #ifdef LIGHT_ENABLE_LTC
 	vec3 shadowed = EvaluateRectAreaLightLTC(material, worldPos, N, V, l, visibility, outDiffuse, outSpecular);
+#else
+	vec3 shadowed = EvaluateRectAreaLightDiffuseOnly(material, worldPos, N, V, l, visibility, outDiffuse, outSpecular);
+#endif
 	outUnshadowedLo = outDiffuse + outSpecular;
 	return shadowed;
-#else
-	vec3 toCenter = l.positionAndRange.xyz - worldPos;
-	float distSq = dot(toCenter, toCenter);
-	float range = l.positionAndRange.w;
-	if (range > 0.0 && distSq >= range * range)
-	{
-		return vec3(0.0);
-	}
-	vec3 pts[4];
-	BuildRectAreaQuadPoints(l, pts);
-	bool twoSided = (GetLightFlags(l) & LIGHT_FLAG_TWO_SIDED) != 0u;
-	float diffForm = LTC_EvaluatePolygon(N, V, worldPos, mat3(1.0), pts, twoSided);
-	if (diffForm <= 0.0)
-	{
-		return vec3(0.0);
-	}
-	float windowAtten = 1.0;
-	if (range > 0.0)
-	{
-		float factor = distSq * l.shapeParams.z;
-		float sf = clamp(1.0 - factor * factor, 0.0, 1.0);
-		windowAtten = sf * sf;
-	}
-	vec3 F0 = mix(vec3(0.04), material.baseColor, material.metallic);
-	vec3 radiance = l.colorAndVolumetric.rgb * windowAtten;
-	outDiffuse = (vec3(1.0) - F0) * (1.0 - material.metallic) * material.baseColor * diffForm * radiance;
-	outSpecular = vec3(0.0);
-	outUnshadowedLo = outDiffuse;
-	return outDiffuse * visibility;
-#endif
 }
 
 vec3 EvaluateGPULightWithLocalShadow(

@@ -679,7 +679,7 @@ bool KVulkanComputePipeline::SetupBarrier(IKCommandBufferPtr buffer, bool input)
 			{
 				range.baseMipLevel = binding.image.mipmap;
 				range.levelCount = 1;
-				range.layerCount = 1;
+				range.layerCount = VK_REMAINING_ARRAY_LAYERS;
 			}
 
 			VkImageMemoryBarrier imgMemBarrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };

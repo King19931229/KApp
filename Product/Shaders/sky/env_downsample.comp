@@ -1,0 +1,32 @@
+#include "sky/sky_common.h"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0, rgba16f) uniform readonly imageCube srcMip;
+layout(binding = 1, rgba16f) uniform writeonly imageCube dstMip;
+
+void main()
+{
+	ivec2 dstSize = imageSize(dstMip).xy;
+	ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+	int face = int(gl_GlobalInvocationID.z);
+	if (coord.x >= dstSize.x || coord.y >= dstSize.y || face >= 6)
+	{
+		return;
+	}
+
+	ivec2 srcSize = imageSize(srcMip).xy;
+	ivec2 base = coord * 2;
+	ivec2 p00 = clamp(base + ivec2(0, 0), ivec2(0), srcSize - 1);
+	ivec2 p10 = clamp(base + ivec2(1, 0), ivec2(0), srcSize - 1);
+	ivec2 p01 = clamp(base + ivec2(0, 1), ivec2(0), srcSize - 1);
+	ivec2 p11 = clamp(base + ivec2(1, 1), ivec2(0), srcSize - 1);
+
+	vec3 c00 = SanitizeSkyColor(imageLoad(srcMip, ivec3(p00, face)).rgb);
+	vec3 c10 = SanitizeSkyColor(imageLoad(srcMip, ivec3(p10, face)).rgb);
+	vec3 c01 = SanitizeSkyColor(imageLoad(srcMip, ivec3(p01, face)).rgb);
+	vec3 c11 = SanitizeSkyColor(imageLoad(srcMip, ivec3(p11, face)).rgb);
+
+	vec3 avg = 0.25 * (c00 + c10 + c01 + c11);
+	imageStore(dstMip, ivec3(coord, face), vec4(avg, 1.0));
+}

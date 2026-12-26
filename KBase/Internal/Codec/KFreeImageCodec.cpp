@@ -157,7 +157,7 @@ bool KFreeImageCodec::CodecImpl(IKDataStreamPtr stream, bool forceAlpha, KCodecR
 			}
 			case FIT_RGBAF:
 			{
-				result.eFormat = PF_R32G32B32_FLOAT;
+				result.eFormat = PF_R32G32B32A32_FLOAT;
 				break;
 			}
 			// keep the compiler happy

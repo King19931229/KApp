@@ -135,7 +135,13 @@ protected:
 	glm::vec3 m_EffectiveSunRadiance = glm::vec3(1.0f, 1.0f, 1.0f);
 	bool m_HasSceneDirectionalLight = false;
 
-	// FrameInFlight-free GPU buffers
+	// Optional sky/Time-of-Day override for the single primary sun + CSM
+	bool m_SunOverrideDirection = false;
+	bool m_SunOverrideRadiance = false;
+	glm::vec3 m_SunOverrideDir = glm::vec3(0.0f, -1.0f, 0.0f);
+	glm::vec3 m_SunOverrideRad = glm::vec3(1.0f, 1.0f, 1.0f);
+
+	// GPU buffers
 	IKStorageBufferPtr m_LightDataBuffer;       // hostVisible=false, persistent=false (RecordUpload)
 	IKStorageBufferPtr m_LightCullDataBuffer;   // hostVisible=false, persistent=false (32B view-space cull payload)
 	IKStorageBufferPtr m_ShadowAtlasDataBuffer; // hostVisible=false, persistent=false (RecordUpload)
@@ -269,6 +275,8 @@ public:
 	const glm::vec3& GetEffectiveSunDirection() const { return m_EffectiveSunDirection; }
 	const glm::vec3& GetEffectiveSunRadiance() const { return m_EffectiveSunRadiance; }
 	bool HasSceneDirectionalLight() const { return m_HasSceneDirectionalLight; }
+	void SetSunOverride(bool overrideDirection, const glm::vec3& travelDir, bool overrideRadiance, const glm::vec3& radiance);
+	void ClearSunOverride();
 
 	// Controls (ImGui / tests)
 	const glm::vec3& GetDefaultSunColor() const { return m_DefaultSunColor; }

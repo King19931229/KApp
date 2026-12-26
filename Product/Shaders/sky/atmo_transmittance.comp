@@ -1,0 +1,61 @@
+#include "sky/atmosphere_common.h"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0, rgba16f) uniform writeonly image2D dstTransmittance;
+layout(std140, binding = 1) uniform AtmosphereUBO
+{
+	AtmosphereParams atmo;
+};
+
+void main()
+{
+	ivec2 size = imageSize(dstTransmittance);
+	ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+	if (coord.x >= size.x || coord.y >= size.y)
+	{
+		return;
+	}
+
+	vec2 uv = (vec2(coord) + 0.5) / vec2(size);
+	AtmospherePrecomp pre = BuildAtmospherePrecomp(atmo);
+
+	float viewHeight, viewZenithCosAngle;
+	UVToTransmittanceParams(pre.bottomR, pre.topR, uv, viewHeight, viewZenithCosAngle);
+
+	vec3 ro = vec3(0.0, viewHeight, 0.0);
+	float sinTheta = sqrt(max(0.0, 1.0 - viewZenithCosAngle * viewZenithCosAngle));
+	vec3 rd = vec3(sinTheta, viewZenithCosAngle, 0.0);
+
+	float tMax = RaySphereIntersectNearest(ro, rd, pre.topR);
+	if (tMax <= 0.0)
+	{
+		imageStore(dstTransmittance, coord, vec4(1.0));
+		return;
+	}
+
+	// Non-linear step distribution concentrates samples near the lower atmosphere
+	// where Rayleigh/Mie/Ozone density changes most rapidly.
+	const uint kSteps = 32u;
+	const float invSteps = 1.0 / float(kSteps);
+	vec3 opticalDepth = vec3(0.0);
+	float tPrev = 0.0;
+
+	for (uint i = 0u; i < kSteps; ++i)
+	{
+		float f1 = float(i + 1u) * invSteps;
+		// Blend linear and quadratic distribution for smooth near-ground + stratospheric accuracy
+		float t1 = tMax * (0.3 * f1 + 0.7 * f1 * f1);
+		float dt = max(t1 - tPrev, 1e-4);
+		float tMid = 0.5 * (tPrev + t1);
+		tPrev = t1;
+
+		vec3 p = ro + rd * tMid;
+		float altKm = length(p) - pre.bottomR;
+		MediumSampleRGB m = SampleAtmosphereMediumFast(altKm, atmo, pre);
+		opticalDepth += m.extinction * dt;
+	}
+
+	vec3 transmittance = exp(-opticalDepth);
+	imageStore(dstTransmittance, coord, vec4(SanitizeSkyColor(transmittance), 1.0));
+}

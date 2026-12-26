@@ -1,6 +1,16 @@
 #include "Internal/KDataStream.h"
 #include <algorithm>
 #include <assert.h>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <Windows.h>
+#include <vector>
+#endif
 
 EXPORT_DLL IKDataStreamPtr GetDataStream(IOType eType)
 {
@@ -395,7 +405,24 @@ bool KFileHandleDataStream::Open(const char* pszFilePath, IOMode mode)
 #ifndef _WIN32
 			m_pFile = fopen(pszFilePath, ppszMode[uIndex]);
 #else
-			fopen_s(&m_pFile, pszFilePath, ppszMode[uIndex]);
+		{
+			// Try UTF-8 -> UTF-16 (_wfopen_s) first so non-ASCII Unicode paths work cleanly,
+			// then fall back to ANSI code page fopen_s for legacy callers.
+			static const wchar_t* ppszWideMode[] = { L"", L"rb", L"wb", L"wb+" };
+			const int wideLen = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, pszFilePath, -1, nullptr, 0);
+			if (wideLen > 0)
+			{
+				std::vector<wchar_t> widePath(static_cast<size_t>(wideLen), L'\0');
+				if (MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, pszFilePath, -1, widePath.data(), wideLen) > 0)
+				{
+					_wfopen_s(&m_pFile, widePath.data(), ppszWideMode[uIndex]);
+				}
+			}
+			if (!m_pFile)
+			{
+				fopen_s(&m_pFile, pszFilePath, ppszMode[uIndex]);
+			}
+		}
 #endif
 	}
 

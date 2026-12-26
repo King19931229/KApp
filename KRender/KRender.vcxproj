@@ -135,6 +135,7 @@
     <ClInclude Include="Internal\Object\KRTAO.h" />
     <ClInclude Include="Internal\Object\KDebugDrawer.h" />
     <ClInclude Include="Internal\Object\KSkyBox.h" />
+    <ClInclude Include="Internal\Object\KSkyAtmosphere.h" />
     <ClInclude Include="Internal\Object\KVolumetricFog.h" />
     <ClInclude Include="Internal\Object\KWhiteFurnace.h" />
     <ClInclude Include="Internal\Object\KScreenSpaceReflection.h" />
@@ -287,6 +288,7 @@
     <ClCompile Include="Internal\Object\KScreenSpaceReflection.cpp" />
     <ClCompile Include="Internal\Object\KWorldDiffuseGICache.cpp" />
     <ClCompile Include="Internal\Object\KSkyBox.cpp" />
+    <ClCompile Include="Internal\Object\KSkyAtmosphere.cpp" />
     <ClCompile Include="Internal\Object\KVoumetircFog.cpp" />
     <ClCompile Include="Internal\Object\KWhiteFurnace.cpp" />
     <ClCompile Include="Internal\PostProcess\KPostProcessConnection.cpp" />

@@ -19,6 +19,7 @@ public:
 	enum PanelId
 	{
 		PANEL_LIGHTS = 0,
+		PANEL_SKY,
 		PANEL_CSM,
 		PANEL_VOLUMETRIC_FOG,
 		PANEL_GLOBAL_SDF,
@@ -63,6 +64,10 @@ protected:
 	float m_LastInspectorWidth;
 	char m_SearchBuffer[128];
 	std::string m_LastSearchQuery;
+	char m_SkyCubePathBuffer[2048];
+	std::string m_LastSyncedSkyCubePath;
+	char m_SkyEquirectPathBuffer[2048];
+	std::string m_LastSyncedSkyEquirectPath;
 
 	void LoadDefaults();
 	float GetLogicalUIScale() const;
@@ -78,6 +83,9 @@ protected:
 	void DrawPopoutWindows();
 	void DrawPanelSection(PanelId id, bool defaultOpen, bool showCategoryBadge);
 	void DrawPanelContents(PanelId id);
+	void DrawSkyPanel();
+	void DrawSkyBoxControls();
+	void DrawSkyAtmosphereControls();
 	void DrawPopoutButton(PanelId id);
 	bool GetPanelEnabled(PanelId id, bool& hasState) const;
 	const char* GetPanelStatusBadge(PanelId id, bool& highlight) const;

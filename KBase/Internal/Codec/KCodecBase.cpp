@@ -6,6 +6,11 @@
 
 bool KCodecBase::Codec(const char* pszFile, bool forceAlpha, KCodecResult& result)
 {
+	if (!pszFile || !pszFile[0])
+	{
+		return false;
+	}
+
 	IKDataStreamPtr stream = nullptr;
 
 	IKFileSystemPtr system = KFileSystem::Manager->GetFileSystem(FSD_RESOURCE);
@@ -14,7 +19,12 @@ bool KCodecBase::Codec(const char* pszFile, bool forceAlpha, KCodecResult& resul
 		system = KFileSystem::Manager->GetFileSystem(FSD_BACKUP);
 		if (!system || !system->Open(pszFile, IT_FILEHANDLE, stream))
 		{
-			return false;
+			IKDataStreamPtr directStream = GetDataStream(IT_FILEHANDLE);
+			if (!directStream || !directStream->Open(pszFile, IM_READ))
+			{
+				return false;
+			}
+			stream = directStream;
 		}
 	}
 

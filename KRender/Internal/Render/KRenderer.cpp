@@ -250,7 +250,16 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 	{
 		{
 			KFrameProfile::Scope profile("Scene", KRenderGlobal::CurrentFrameNum);
+			if (mainView)
+			{
+				KRenderGlobal::SkyAtmosphere.UpdateSunBeforeLightManager();
+			}
 			KRenderGlobal::LightManager.Update(m_RHICommandList, m_Camera);
+			UpdateGlobal();
+			if (mainView)
+			{
+				KRenderGlobal::SkyBox.Update(m_RHICommandList, m_Camera);
+			}
 			KRenderGlobal::VirtualTextureManager.Update(m_RHICommandList, cullRes, view.selection);
 			gpuScene = KRenderGlobal::GPUScene.Execute(m_RHICommandList, m_Scene, m_CullCamera, view.selection, mainView);
 			if (mainView)
@@ -418,6 +427,7 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 		KRenderGlobal::DeferredRenderer.DeferredLighting(m_RHICommandList, mainView);
 		if (mainView)
 		{
+			KRenderGlobal::SkyAtmosphere.ApplyAerialPerspective(m_RHICommandList, m_Camera);
 			KRenderGlobal::ScreenSpaceReflection.RecordSurfaceColorHistory(m_Scene, *m_Camera);
 		}
 
@@ -528,8 +538,19 @@ bool KRenderer::Init(const KRendererInitContext& initContext)
 	KRenderGlobal::HiZOcclusion.Init();
 	KRenderGlobal::RayTraceManager.Init();
 
-	KRenderGlobal::CubeMap.Init(128, 128, 8, "Textures/uffizi_cube.ktx");
-	KRenderGlobal::SkyBox.Init(device, "Textures/uffizi_cube.ktx");
+	// Pass nullptr to CubeMap.Init so SkyBox.Init decodes uffizi_cube.ktx once and triggers the initial synchronous IBL bake
+	if (!KRenderGlobal::CubeMap.Init(128, 128, 8, nullptr))
+	{
+		KG_LOGE(LM_RENDER, "Failed to initialize KPrefilerCubeMap");
+	}
+	if (!KRenderGlobal::SkyBox.Init(device, "Textures/uffizi_cube.ktx"))
+	{
+		KG_LOGE(LM_RENDER, "Failed to initialize KSkyBox");
+	}
+	if (!KRenderGlobal::SkyAtmosphere.Init(device))
+	{
+		KG_LOGE(LM_RENDER, "Failed to initialize KSkyAtmosphere");
+	}
 	KRenderGlobal::WhiteFurnace.Init();
 
 	KRenderGlobal::OcclusionBox.Init(device);
@@ -707,8 +728,9 @@ bool KRenderer::UnInit()
 	KRenderGlobal::DeferredRenderer.UnInit();
 
 	KRenderGlobal::WhiteFurnace.UnInit();
-	KRenderGlobal::CubeMap.UnInit();
+	KRenderGlobal::SkyAtmosphere.UnInit();
 	KRenderGlobal::SkyBox.UnInit();
+	KRenderGlobal::CubeMap.UnInit();
 	KRenderGlobal::OcclusionBox.UnInit();
 	KRenderGlobal::ShadowMap.UnInit();
 	KRenderGlobal::CascadedShadowMap.UnInit();
@@ -906,7 +928,14 @@ bool KRenderer::UpdateGlobal()
 	IKUniformBufferPtr globalBuffer = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_GLOBAL);
 	if (globalBuffer)
 	{
-		float maxLod = (float)(KRenderGlobal::CubeMap.GetSpecularIrradiance()->GetFrameBuffer()->GetMipmaps() - 1);
+		float maxLod = 0.0f;
+		if (IKTexturePtr specTex = KRenderGlobal::CubeMap.GetSpecularIrradiance())
+		{
+			if (IKFrameBufferPtr specFB = specTex->GetFrameBuffer())
+			{
+				maxLod = static_cast<float>(std::max<uint32_t>(specFB->GetMipmaps(), 1u) - 1u);
+			}
+		}
 		glm::vec4 sunLightDirAndMaxReflectionLod = glm::vec4(KRenderGlobal::CascadedShadowMap.GetCamera().GetForward(), maxLod);
 
 		KConstantDefinition::GLOBAL GLOBAL;
@@ -936,6 +965,7 @@ void KRenderer::OnSwapChainRecreate(uint32_t width, uint32_t height)
 	KRenderGlobal::CascadedShadowMap.Resize(width, height);
 	KRenderGlobal::LightManager.Resize(width, height);
 	KRenderGlobal::GBuffer.Resize(width, height);
+	KRenderGlobal::SkyAtmosphere.Resize(width, height);
 	ResizePeelingResources(width, height);
 	KRenderGlobal::HiZBuffer.Resize(width, height);
 	KRenderGlobal::HiZOcclusion.Resize();
@@ -976,6 +1006,7 @@ void KRenderer::OnGpuFrameCompleted(uint64_t completedFrame)
 void KRenderer::DestroyReadyRetiredResources(uint64_t completedFrame)
 {
 	KRenderGlobal::MeshSDFManager.DestroyReadyRetiredResources(completedFrame);
+	KRenderGlobal::SkyBox.DestroyReadyRetiredResources(completedFrame);
 	KRenderGlobal::TemporalAntiAliasing.DestroyReadyRetiredResources(completedFrame);
 	KRenderGlobal::ScreenSpaceReflection.DestroyReadyRetiredResources(completedFrame);
 	KRenderGlobal::DepthOfField.DestroyReadyRetiredResources(completedFrame);

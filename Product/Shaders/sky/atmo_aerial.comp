@@ -1,0 +1,109 @@
+#include "sky/atmosphere_common.h"
+
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D transmittanceLUT;
+layout(binding = 1) uniform sampler2D multiScatterLUT;
+layout(binding = 2, rgba16f) uniform writeonly image3D dstAerialVolume;
+layout(std140, binding = 3) uniform CameraUBO
+{
+#include "camera_fields.h"
+} camera;
+layout(std140, binding = 4) uniform AtmosphereUBO
+{
+	AtmosphereParams atmo;
+};
+
+void main()
+{
+	ivec3 size = imageSize(dstAerialVolume);
+	ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+	if (xy.x >= size.x || xy.y >= size.y)
+	{
+		return;
+	}
+
+	vec2 uv = (vec2(xy) + 0.5) / vec2(size.xy);
+	vec2 ndc = uv * 2.0 - 1.0;
+	vec4 viewPos = camera.projInv * vec4(ndc, 1.0, 1.0);
+	viewPos.xyz /= max(abs(viewPos.w), 1e-6);
+	vec3 rd = normalize((camera.viewInv * vec4(viewPos.xyz, 0.0)).xyz);
+
+	vec3 sunDir = normalize(atmo.sunDirAndIlluminance.xyz);
+	AtmospherePrecomp pre = BuildAtmospherePrecomp(atmo);
+	float viewHeight = GetCameraPlanetHeightKm(atmo);
+	vec3 ro = vec3(0.0, viewHeight, 0.0);
+
+	float maxDistKm = max(atmo.sunDiskAndAerial.y, 0.5);
+	float aerialScale = max(atmo.sunDiskAndAerial.z, 0.0);
+	float tGround = RaySphereIntersectNearest(ro, rd, pre.bottomR);
+	float tLimit = (tGround > 0.0) ? min(maxDistKm, tGround) : maxDistKm;
+
+	float cosTheta = dot(rd, sunDir);
+	float phaseR = RayleighPhase(cosTheta);
+	float phaseM = CornetteShanksMiePhase(atmo.mieExtinctionAndG.w, cosTheta);
+	vec3 sunIlluminance = atmo.sunColorAndDisk.rgb * atmo.sunDirAndIlluminance.w;
+
+	// Slice 0 is exact camera origin (t = 0): zero inscatter, unit transmittance.
+	// This makes trilinear interpolation between slice 0 and slice 1 exact with zero near-plane step.
+	imageStore(dstAerialVolume, ivec3(xy, 0), vec4(0.0, 0.0, 0.0, 1.0));
+
+	vec3 throughput = vec3(1.0);
+	vec3 inscatter = vec3(0.0);
+	float tPrev = 0.0;
+	float invMaxSlice = 1.0 / max(float(size.z - 1), 1.0);
+
+	for (int slice = 1; slice < size.z; ++slice)
+	{
+		float w = float(slice) * invMaxSlice;
+		float tSlice = min(w * w * maxDistKm, tLimit);
+
+		const uint kSubSteps = 2u;
+		float sliceSpan = max(tSlice - tPrev, 0.0);
+		if (sliceSpan > 1e-5)
+		{
+			float dt = sliceSpan / float(kSubSteps);
+			for (uint s = 0u; s < kSubSteps; ++s)
+			{
+				float tMid = tPrev + (float(s) + 0.5) * dt;
+				vec3 p = ro + rd * tMid;
+				float pHeight = length(p);
+				if (pHeight >= pre.topR || pHeight < pre.bottomR)
+				{
+					break;
+				}
+				float altKm = max(pHeight - pre.bottomR, 0.0);
+				vec3 upVec = p / max(pHeight, 1e-4);
+
+				MediumSampleRGB med = SampleAtmosphereMediumFast(altKm, atmo, pre);
+				med.scatteringRayleigh *= aerialScale;
+				med.scatteringMie *= aerialScale;
+				med.scattering *= aerialScale;
+				med.extinction *= aerialScale;
+
+				vec3 stepTrans = exp(-med.extinction * dt);
+				vec3 scatterInt = (1.0 - stepTrans) / max(med.extinction, vec3(1e-6));
+
+				float sunCos = dot(upVec, sunDir);
+				float earthVis = PlanetShadowSoft(pHeight, pre.bottomR, sunCos);
+				vec3 psiMs = SampleMultiScatterLUTFast(multiScatterLUT, atmo, pre, pHeight, sunCos);
+
+				vec3 singleScat = vec3(0.0);
+				if (earthVis > 1e-4)
+				{
+					vec3 transSun = SampleTransmittanceLUTFast(transmittanceLUT, pre, pHeight, sunCos);
+					vec3 phaseScat = med.scatteringRayleigh * phaseR + med.scatteringMie * phaseM;
+					singleScat = (earthVis * transSun) * phaseScat;
+				}
+
+				vec3 S = (singleScat + psiMs * med.scattering) * sunIlluminance;
+				inscatter += throughput * S * scatterInt;
+				throughput *= stepTrans;
+			}
+			tPrev = tSlice;
+		}
+
+		float avgTrans = clamp((throughput.r + throughput.g + throughput.b) * (1.0 / 3.0), 0.0, 1.0);
+		imageStore(dstAerialVolume, ivec3(xy, slice), vec4(SanitizeSkyColor(inscatter), avgTrans));
+	}
+}

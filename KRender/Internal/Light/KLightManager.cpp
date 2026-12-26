@@ -249,6 +249,10 @@ bool KLightManager::UnInit()
 	m_ClusterAABBsDirty = true;
 	m_ForceRedrawLocalShadows = true;
 	m_HasSceneDirectionalLight = false;
+	m_SunOverrideDirection = false;
+	m_SunOverrideRadiance = false;
+	m_SunOverrideDir = glm::vec3(0.0f, -1.0f, 0.0f);
+	m_SunOverrideRad = glm::vec3(1.0f);
 	m_Dirty = true;
 	m_Stats = {};
 	m_Initialized = false;
@@ -309,7 +313,7 @@ bool KLightManager::InitBuffers()
 	const size_t lightDataBytes = sizeof(KGPULightHeader) + sizeof(KGPULight) * MAX_GPU_LIGHTS;
 	ASSERT_RESULT(device->CreateStorageBuffer(m_LightDataBuffer));
 	m_LightDataBuffer->InitMemory(lightDataBytes, nullptr);
-	// FrameInFlight-free per-frame async RecordUpload pattern (hostVisible=false, persistent=false)
+	// per-frame async RecordUpload pattern (hostVisible=false, persistent=false)
 	m_LightDataBuffer->InitDevice(false, false, false);
 	m_LightDataBuffer->SetDebugName("LightDataBuffer");
 
@@ -784,6 +788,40 @@ void KLightManager::InvalidateLocalShadows()
 	m_LastTileSignatures.clear();
 }
 
+void KLightManager::SetSunOverride(bool overrideDirection, const glm::vec3& travelDir, bool overrideRadiance, const glm::vec3& radiance)
+{
+	const glm::vec3 normDir = SafeNormalize(travelDir, glm::vec3(0.0f, -1.0f, 0.0f));
+	const glm::vec3 clampedRad(
+		std::isfinite(radiance.x) ? std::max(radiance.x, 0.0f) : 0.0f,
+		std::isfinite(radiance.y) ? std::max(radiance.y, 0.0f) : 0.0f,
+		std::isfinite(radiance.z) ? std::max(radiance.z, 0.0f) : 0.0f);
+	const bool changed =
+		(m_SunOverrideDirection != overrideDirection) ||
+		(m_SunOverrideRadiance != overrideRadiance) ||
+		(overrideDirection && glm::dot(m_SunOverrideDir, normDir) < 0.999999f) ||
+		(overrideRadiance && glm::length(m_SunOverrideRad - clampedRad) > 1e-4f);
+
+	m_SunOverrideDirection = overrideDirection;
+	m_SunOverrideRadiance = overrideRadiance;
+	if (overrideDirection) m_SunOverrideDir = normDir;
+	if (overrideRadiance) m_SunOverrideRad = clampedRad;
+
+	if (changed)
+	{
+		MarkDirty(true);
+	}
+}
+
+void KLightManager::ClearSunOverride()
+{
+	if (m_SunOverrideDirection || m_SunOverrideRadiance)
+	{
+		m_SunOverrideDirection = false;
+		m_SunOverrideRadiance = false;
+		MarkDirty(true);
+	}
+}
+
 void KLightManager::RebuildLightBuffers(const KCamera* mainCamera)
 {
 	std::vector<KGPULight> dirLights;
@@ -830,6 +868,7 @@ void KLightManager::RebuildLightBuffers(const KCamera* mainCamera)
 	};
 
 	int primarySunIdx = -1;
+	int primarySunDebugIdx = -1;
 	m_HasSceneDirectionalLight = false;
 
 	for (IKEntity* entity : m_LightEntities)
@@ -900,6 +939,7 @@ void KLightManager::RebuildLightBuffers(const KCamera* mainCamera)
 					dirLights[primarySunIdx].directionAndType.w = UintBitsToFloat(prevBits);
 				}
 				primarySunIdx = static_cast<int>(dirLights.size());
+				primarySunDebugIdx = static_cast<int>(m_DebugLights.size()) - 1;
 			}
 			if (isSun)
 			{
@@ -1026,6 +1066,44 @@ void KLightManager::RebuildLightBuffers(const KCamera* mainCamera)
 		const KGPULight& sun = dirLights[primarySunIdx];
 		m_EffectiveSunDirection = glm::vec3(sun.directionAndType);
 		m_EffectiveSunRadiance = glm::vec3(sun.colorAndVolumetric);
+	}
+
+	// Apply Sky Atmosphere / Time-of-Day override to the single primary sun + CSM
+	if (primarySunIdx >= 0 && (m_SunOverrideDirection || m_SunOverrideRadiance))
+	{
+		KGPULight& sun = dirLights[primarySunIdx];
+		if (m_SunOverrideDirection)
+		{
+			sun.directionAndType.x = m_SunOverrideDir.x;
+			sun.directionAndType.y = m_SunOverrideDir.y;
+			sun.directionAndType.z = m_SunOverrideDir.z;
+			m_EffectiveSunDirection = m_SunOverrideDir;
+		}
+		if (m_SunOverrideRadiance)
+		{
+			sun.colorAndVolumetric.x = m_SunOverrideRad.x;
+			sun.colorAndVolumetric.y = m_SunOverrideRad.y;
+			sun.colorAndVolumetric.z = m_SunOverrideRad.z;
+			m_EffectiveSunRadiance = m_SunOverrideRad;
+		}
+		// Keep the primary directional light debug gizmo aligned with the active ToD sun
+		if (primarySunDebugIdx >= 0 && primarySunDebugIdx < static_cast<int>(m_DebugLights.size()))
+		{
+			KDebugLightEntry& dbg = m_DebugLights[primarySunDebugIdx];
+			if (m_SunOverrideDirection)
+			{
+				dbg.forward = m_EffectiveSunDirection;
+			}
+			if (m_SunOverrideRadiance)
+			{
+				const float maxComp = std::max({ m_EffectiveSunRadiance.r, m_EffectiveSunRadiance.g, m_EffectiveSunRadiance.b, 1e-4f });
+				dbg.color = glm::clamp(m_EffectiveSunRadiance / maxComp, glm::vec3(0.05f), glm::vec3(1.0f));
+			}
+		}
+	}
+
+	if (primarySunIdx >= 0 && (m_HasSceneDirectionalLight || m_SunOverrideDirection))
+	{
 		SyncCameraForward(KRenderGlobal::CascadedShadowMap.GetCamera(), m_EffectiveSunDirection);
 	}
 
@@ -1167,7 +1245,7 @@ void KLightManager::Update(KRHICommandList& commandList, const KCamera* mainCame
 
 	RebuildLightBuffers(mainCamera);
 
-	// FrameInFlight-free async RecordUpload every frame on PreGraphics command buffer (outside any RenderPass)
+	// async RecordUpload every frame on PreGraphics command buffer (outside any RenderPass)
 	if (m_LightDataBuffer && m_LightUploadSnapshot && !m_LightUploadSnapshot->empty())
 	{
 		IKStorageBufferPtr storage = m_LightDataBuffer;

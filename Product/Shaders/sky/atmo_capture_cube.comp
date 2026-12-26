@@ -1,0 +1,55 @@
+#include "sky/atmosphere_common.h"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D skyViewLUT;
+layout(binding = 1) uniform sampler2D transmittanceLUT;
+layout(binding = 2, rgba16f) uniform writeonly imageCube dstEnvCube;
+layout(std140, binding = 3) uniform AtmosphereUBO
+{
+	AtmosphereParams atmo;
+};
+
+void main()
+{
+	ivec2 dstSize = imageSize(dstEnvCube).xy;
+	ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+	uint face = gl_GlobalInvocationID.z;
+	if (coord.x >= dstSize.x || coord.y >= dstSize.y || face >= 6u)
+	{
+		return;
+	}
+
+	vec2 uv = (vec2(coord) + 0.5) / vec2(dstSize);
+	vec3 cubeDir = CubeFaceUVToDir(face, uv);
+	vec3 worldDir = CubeDirToWorldDir(cubeDir);
+	vec3 sunDir = normalize(atmo.sunDirAndIlluminance.xyz);
+
+	float skyViewH = float(textureSize(skyViewLUT, 0).y);
+	vec2 skyUV = WorldDirToSkyViewUV(worldDir, sunDir, skyViewH);
+	vec3 radiance = textureLod(skyViewLUT, skyUV, 0.0).rgb;
+
+	// Inject a soft, energy-capped solar highlight into the env cubemap for crisp specular/RTR reflections
+	// without double-counting direct sun energy or creating specular IBL fireflies.
+	float viewHeight = GetCameraPlanetHeightKm(atmo);
+	float horizonVis = PlanetShadowSoft(viewHeight, atmo.planetRadiiAndAlt.x, worldDir.y);
+	if (horizonVis > 1e-4)
+	{
+		float cosSun = dot(worldDir, sunDir);
+		float cosRadius = atmo.sunColorAndDisk.w;
+		float softOuter = max(cosRadius - 3.0 * (1.0 - cosRadius), -1.0);
+		float sunGlow = smoothstep(softOuter, cosRadius, cosSun);
+		if (sunGlow > 1e-4)
+		{
+			vec3 trans = SampleTransmittanceLUT(transmittanceLUT, atmo, viewHeight, sunDir.y);
+			vec3 sunRad = trans * atmo.sunColorAndDisk.rgb * min(atmo.sunDiskAndAerial.x * 0.12, 6.0);
+			radiance += sunRad * (sunGlow * horizonVis);
+		}
+	}
+
+	// Night sky ambient (omit single-pixel stars so diffuse/specular IBL remains noise-free)
+	float skyLum = dot(radiance, vec3(0.2126, 0.7152, 0.0722));
+	radiance += EvaluateNightSky(worldDir, atmo, false, skyLum);
+
+	imageStore(dstEnvCube, ivec3(coord, int(face)), vec4(SanitizeSkyColor(radiance), 1.0));
+}

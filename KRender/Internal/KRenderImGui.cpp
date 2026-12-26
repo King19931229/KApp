@@ -7,14 +7,28 @@
 #include "Product/Shaders/taa/resolve_config.h"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <initializer_list>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <utility>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <commdlg.h>
+#endif
 
 namespace
 {
@@ -86,6 +100,7 @@ namespace
 	constexpr PanelDescriptor kPanels[KRenderImGui::PANEL_COUNT] =
 	{
 		{ KRenderImGui::PANEL_LIGHTS,           "Lights",            "Lights & Local Shadows",    KRenderImGui::CAT_LIGHTING, "light sun directional point spot area shadow tile tiled 2.5d heatmap clustered wireframe fallback" },
+		{ KRenderImGui::PANEL_SKY,              "Sky",               "Sky & Atmosphere",          KRenderImGui::CAT_LIGHTING, "sky skybox cubemap equirect panorama hdri sixface atmosphere sun time of day tod sunset night stars moon aerial perspective ibl" },
 		{ KRenderImGui::PANEL_CSM,              "CSM",               "Cascaded Shadow Map (CSM)", KRenderImGui::CAT_LIGHTING, "csm cascade shadow map depth bias slope fix scene texel minimize draw" },
 		{ KRenderImGui::PANEL_VOLUMETRIC_FOG,   "VolumetricFog",     "Volumetric Fog",            KRenderImGui::CAT_LIGHTING, "fog volumetric atmosphere start depth anisotropy density scattering" },
 		{ KRenderImGui::PANEL_GLOBAL_SDF,       "GlobalSDF",         "Global SDF",                KRenderImGui::CAT_GI,       "sdf global clipmap mesh flood seed iteration slice trace brick bake rebuild" },
@@ -197,6 +212,158 @@ namespace
 		{
 			KRenderGlobal::GIMethod = static_cast<KRenderGlobal::EGIMethod>(giMethod);
 		}
+	}
+
+	enum class ESkyBrowseTarget : int
+	{
+		None = 0,
+		Cubemap,
+		Equirect,
+		AutoMatchSixFace,
+		SixFaceSlot
+	};
+
+	struct AsyncSkyFileDialog
+	{
+		struct State
+		{
+			std::mutex mutex;
+			std::atomic<bool> active{ false };
+			std::atomic<bool> cancelled{ false };
+			bool hasResult = false;
+			ESkyBrowseTarget target = ESkyBrowseTarget::None;
+			uint32_t faceSlot = 0;
+			std::string resultPath;
+		};
+
+		std::shared_ptr<State> state = std::make_shared<State>();
+		std::thread worker;
+
+		~AsyncSkyFileDialog()
+		{
+			Shutdown();
+		}
+
+		bool IsActive() const { return state && state->active.load(std::memory_order_acquire); }
+
+		void Launch(ESkyBrowseTarget reqTarget, uint32_t reqFaceSlot, const wchar_t* filter, size_t filterCharCount)
+		{
+#ifdef _WIN32
+			if (KRenderGlobal::MainWindow && KRenderGlobal::MainWindow->GetType() == RENDER_WINDOW_HEADLESS)
+			{
+				return;
+			}
+			if (!state)
+			{
+				state = std::make_shared<State>();
+			}
+			bool expected = false;
+			if (!state->active.compare_exchange_strong(expected, true, std::memory_order_acq_rel))
+			{
+				return;
+			}
+			if (worker.joinable())
+			{
+				worker.join();
+			}
+			state->cancelled.store(false, std::memory_order_release);
+			std::vector<wchar_t> filterCopy(filter, filter + filterCharCount);
+			// Capture shared_ptr<State> by value so detached shutdown never triggers use-after-free
+			std::shared_ptr<State> sharedState = state;
+			worker = std::thread([sharedState, reqTarget, reqFaceSlot, filterCopy = std::move(filterCopy)]()
+			{
+				// Run GetOpenFileNameW off the Render Thread with hwndOwner = nullptr to avoid Win32 cross-thread
+				// SendMessage deadlock against the Game Thread blocked in m_FrameSync.Sync().
+				std::vector<wchar_t> fileBuf(32768, L'\0');
+				OPENFILENAMEW ofn = {};
+				ofn.lStructSize = sizeof(ofn);
+				ofn.hwndOwner = nullptr;
+				ofn.lpstrFilter = filterCopy.data();
+				ofn.lpstrFile = fileBuf.data();
+				ofn.nMaxFile = static_cast<DWORD>(fileBuf.size());
+				ofn.Flags = OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR;
+				if (GetOpenFileNameW(&ofn) && !sharedState->cancelled.load(std::memory_order_acquire))
+				{
+					const int utf8Len = WideCharToMultiByte(CP_UTF8, 0, fileBuf.data(), -1, nullptr, 0, nullptr, nullptr);
+					if (utf8Len > 1)
+					{
+						std::string utf8Path(static_cast<size_t>(utf8Len - 1), '\0');
+						WideCharToMultiByte(CP_UTF8, 0, fileBuf.data(), -1, &utf8Path[0], utf8Len, nullptr, nullptr);
+						std::lock_guard<std::mutex> lock(sharedState->mutex);
+						if (!sharedState->cancelled.load(std::memory_order_acquire))
+						{
+							sharedState->target = reqTarget;
+							sharedState->faceSlot = reqFaceSlot;
+							sharedState->resultPath = std::move(utf8Path);
+							sharedState->hasResult = true;
+						}
+					}
+				}
+				sharedState->active.store(false, std::memory_order_release);
+			});
+#else
+			(void)reqTarget;
+			(void)reqFaceSlot;
+			(void)filter;
+			(void)filterCharCount;
+#endif
+		}
+
+		bool TryConsume(ESkyBrowseTarget& outTarget, uint32_t& outFaceSlot, std::string& outPath)
+		{
+			if (!state) return false;
+			std::lock_guard<std::mutex> lock(state->mutex);
+			if (!state->hasResult) return false;
+			outTarget = state->target;
+			outFaceSlot = state->faceSlot;
+			outPath = std::move(state->resultPath);
+			state->hasResult = false;
+			state->target = ESkyBrowseTarget::None;
+			state->faceSlot = 0;
+			return true;
+		}
+
+		void Shutdown()
+		{
+			if (state)
+			{
+				state->cancelled.store(true, std::memory_order_release);
+			}
+			if (worker.joinable())
+			{
+				if (!state || !state->active.load(std::memory_order_acquire))
+				{
+					worker.join();
+				}
+				else
+				{
+					worker.detach();
+				}
+			}
+			if (state)
+			{
+				std::lock_guard<std::mutex> lock(state->mutex);
+				state->hasResult = false;
+				state->resultPath.clear();
+			}
+		}
+	};
+
+	AsyncSkyFileDialog g_SkyFileDialog;
+
+	std::string TruncatePathTailUtf8(const std::string& s, size_t maxBytes)
+	{
+		if (s.size() <= maxBytes || maxBytes <= 4)
+		{
+			return s;
+		}
+		size_t start = s.size() - (maxBytes - 3);
+		// Advance past any UTF-8 continuation bytes (10xxxxxx) so we never split a multi-byte codepoint
+		while (start < s.size() && (static_cast<unsigned char>(s[start]) & 0xC0u) == 0x80u)
+		{
+			++start;
+		}
+		return "..." + s.substr(start);
 	}
 
 	void DrawDeferredDebugMenuItems()
@@ -466,6 +633,10 @@ void KRenderImGui::LoadDefaults()
 	memset(m_ForceCollapse, 0, sizeof(m_ForceCollapse));
 	memset(m_SearchBuffer, 0, sizeof(m_SearchBuffer));
 	m_LastSearchQuery.clear();
+	memset(m_SkyCubePathBuffer, 0, sizeof(m_SkyCubePathBuffer));
+	m_LastSyncedSkyCubePath.clear();
+	memset(m_SkyEquirectPathBuffer, 0, sizeof(m_SkyEquirectPathBuffer));
+	m_LastSyncedSkyEquirectPath.clear();
 }
 
 void KRenderImGui::Open()
@@ -551,6 +722,7 @@ void KRenderImGui::Exit()
 	}
 	root->AddMember("Popouts", popouts);
 	jsonDoc->SaveAsFile(ConfigFile);
+	g_SkyFileDialog.Shutdown();
 }
 
 bool KRenderImGui::WantCaptureInput() const
@@ -637,6 +809,7 @@ bool KRenderImGui::GetPanelEnabled(PanelId id, bool& hasState) const
 	switch (id)
 	{
 	case PANEL_LIGHTS:         return KRenderGlobal::LightManager.IsInitialized();
+	case PANEL_SKY:            return KRenderGlobal::SkyBox.IsInitialized();
 	case PANEL_CSM:            return KRenderGlobal::CascadedShadowMap.GetEnable();
 	case PANEL_VOLUMETRIC_FOG: return KRenderGlobal::VolumetricFog.GetEnable();
 	case PANEL_GLOBAL_SDF:     return KRenderGlobal::GlobalSDFClipmap.GetEnable();
@@ -662,6 +835,9 @@ const char* KRenderImGui::GetPanelStatusBadge(PanelId id, bool& highlight) const
 	highlight = false;
 	switch (id)
 	{
+	case PANEL_SKY:
+		highlight = (KRenderGlobal::SkyBox.GetSkyMode() == SKY_MODE_ATMOSPHERE);
+		return highlight ? "ATMO" : "SKYBOX";
 	case PANEL_SDF_GI:
 		if (KRenderGlobal::GIMethod == KRenderGlobal::SDF_GI)
 		{
@@ -1126,6 +1302,16 @@ void KRenderImGui::DrawOverviewTab(const KRenderStatistics& statistics)
 
 		BeginPropertyRow("GI Method", "Choose the active global illumination backend.");
 		DrawGIMethodCombo("##overview_gi_method");
+
+		BeginPropertyRow("Sky Mode", "Switch between multi-source Skybox and physical Sky Atmosphere.");
+		{
+			static const char* kSkyModes[] = { "Skybox", "Sky Atmosphere" };
+			int skyMode = static_cast<int>(KRenderGlobal::SkyBox.GetSkyMode());
+			if (ImGui::Combo("##overview_sky_mode", &skyMode, kSkyModes, 2))
+			{
+				KRenderGlobal::SkyBox.SetSkyMode(static_cast<ESkyMode>(skyMode));
+			}
+		}
 		EndPropertyGrid();
 	}
 
@@ -1293,7 +1479,7 @@ void KRenderImGui::DrawCategoryTab(Category category)
 		if (kPanels[i].category != category) continue;
 		const PanelId id = static_cast<PanelId>(i);
 		bool defaultOpen = false;
-		if (category == CAT_LIGHTING && id == PANEL_LIGHTS) defaultOpen = true;
+		if (category == CAT_LIGHTING && (id == PANEL_LIGHTS || id == PANEL_SKY)) defaultOpen = true;
 		if (category == CAT_GI)
 		{
 			if (id == PANEL_GLOBAL_SDF) defaultOpen = true;
@@ -1616,6 +1802,12 @@ void KRenderImGui::DrawPanelContents(PanelId id)
 				KRenderGlobal::LightManager.SetDefaultSunIntensity(sunIntensity);
 			}
 		}
+		break;
+	}
+
+	case PANEL_SKY:
+	{
+		DrawSkyPanel();
 		break;
 	}
 
@@ -2535,8 +2727,562 @@ void KRenderImGui::DrawPanelContents(PanelId id)
 	}
 }
 
+void KRenderImGui::DrawSkyPanel()
+{
+	auto& sky = KRenderGlobal::SkyBox;
+	auto& atmo = KRenderGlobal::SkyAtmosphere;
+
+	static const char* kSkyModeNames[] = { "Skybox (Texture)", "Sky Atmosphere (Physical)" };
+	int mode = static_cast<int>(sky.GetSkyMode());
+	if (BeginPropertyGrid("SkyModeGrid"))
+	{
+		BeginPropertyRow("Sky Mode", "Real-time switch between multi-source Skybox and Hillaire 2020 Sky Atmosphere.");
+		if (ImGui::Combo("##sky_mode", &mode, kSkyModeNames, 2))
+		{
+			sky.SetSkyMode(static_cast<ESkyMode>(mode));
+		}
+		EndPropertyGrid();
+	}
+
+	if (ImGui::SmallButton("Refresh IBL"))
+	{
+		sky.RequestIBLRefresh(true);
+	}
+	ImGui::SameLine();
+	if (ImGui::SmallButton("Rescan Assets"))
+	{
+		sky.ScanAvailableAssets();
+	}
+	ImGui::SameLine();
+	if (ImGui::SmallButton("Reload Shaders"))
+	{
+		// Wait for all in-flight GPU work before destroying and rebuilding pipelines
+		FLUSH_PENDING_RENDER_JOB();
+		if (KRenderGlobal::RenderDevice)
+		{
+			KRenderGlobal::RenderDevice->Wait();
+		}
+		KRenderGlobal::CubeMap.Reload();
+		sky.Reload();
+		atmo.Reload();
+		sky.RequestIBLRefresh(true);
+	}
+	ImGui::SameLine();
+	ImGui::TextDisabled("IBL #%llu", static_cast<unsigned long long>(KRenderGlobal::CubeMap.GetIBLRevision()));
+	ImGui::Separator();
+
+	if (sky.GetSkyMode() == SKY_MODE_SKYBOX)
+	{
+		DrawSkyBoxControls();
+	}
+	else
+	{
+		DrawSkyAtmosphereControls();
+	}
+}
+
+void KRenderImGui::DrawSkyBoxControls()
+{
+	auto& sky = KRenderGlobal::SkyBox;
+	const bool dialogBusy = g_SkyFileDialog.IsActive();
+
+	static const char* kSourceNames[] = {
+		"Cubemap (.ktx / .dds)",
+		"2D Equirectangular (.hdr / .exr / .png / .jpg)",
+		"6-Face Images (+X/-X/+Y/-Y/+Z/-Z)"
+	};
+	int srcType = static_cast<int>(sky.GetSourceType());
+	if (BeginPropertyGrid("SkyBoxSourceGrid"))
+	{
+		BeginPropertyRow("Texture Source", "Select cubemap, 2D equirectangular panorama, or 6 separate face images.");
+		if (ImGui::Combo("##sky_src_type", &srcType, kSourceNames, 3))
+		{
+			sky.SetSourceType(static_cast<ESkyBoxSourceType>(srcType));
+		}
+		EndPropertyGrid();
+	}
+
+	auto DrawSingleTexturePicker = [&](const char* gridId, const char* rowLabel, const char* emptyPreview,
+		const char* comboId, const char* inputId, const char* loadBtnId, const char* browseBtnId,
+		const std::vector<std::string>& assetList, const std::string& curPath,
+		char* pathBuf, size_t pathBufSize, std::string& lastSyncedPath,
+		ESkyBrowseTarget browseTarget, const wchar_t* filter, size_t filterLen,
+		bool (KSkyBox::*setter)(const std::string&))
+	{
+		if (BeginPropertyGrid(gridId))
+		{
+			BeginPropertyRow(rowLabel);
+			const char* preview = curPath.empty() ? emptyPreview : curPath.c_str();
+			if (ImGui::BeginCombo(comboId, preview))
+			{
+				for (const std::string& item : assetList)
+				{
+					const bool selected = (item == curPath);
+					if (ImGui::Selectable(item.c_str(), selected))
+					{
+						(sky.*setter)(item);
+					}
+					if (selected) ImGui::SetItemDefaultFocus();
+				}
+				ImGui::EndCombo();
+			}
+			EndPropertyGrid();
+		}
+
+		if (lastSyncedPath != curPath)
+		{
+			std::snprintf(pathBuf, pathBufSize, "%s", curPath.c_str());
+			lastSyncedPath = curPath;
+		}
+		ImGui::SetNextItemWidth(-120.0f);
+		ImGui::InputText(inputId, pathBuf, pathBufSize);
+		ImGui::SameLine();
+		if (ImGui::Button(loadBtnId))
+		{
+			(sky.*setter)(pathBuf);
+		}
+		ImGui::SameLine();
+		ImGui::BeginDisabled(dialogBusy);
+		if (ImGui::Button(browseBtnId))
+		{
+			g_SkyFileDialog.Launch(browseTarget, 0, filter, filterLen);
+		}
+		ImGui::EndDisabled();
+	};
+
+	if (sky.GetSourceType() == SKY_SOURCE_CUBEMAP)
+	{
+		static constexpr wchar_t kCubeFilter[] = L"Cubemap Textures (*.ktx;*.dds)\0*.ktx;*.dds\0All Files\0*.*\0\0";
+		DrawSingleTexturePicker("SkyCubePickerGrid", "Preset Cubemap", "<None>",
+			"##sky_cube_combo", "##sky_cube_path", "Load##cube", "Browse##cube",
+			sky.GetAvailableCubemaps(), sky.GetCubemapPath(),
+			m_SkyCubePathBuffer, sizeof(m_SkyCubePathBuffer), m_LastSyncedSkyCubePath,
+			ESkyBrowseTarget::Cubemap, kCubeFilter, ARRAY_SIZE(kCubeFilter), &KSkyBox::SetCubemapPath);
+	}
+	else if (sky.GetSourceType() == SKY_SOURCE_EQUIRECT)
+	{
+		static constexpr wchar_t kEqFilter[] = L"2D Panorama (*.hdr;*.exr;*.png;*.jpg;*.jpeg;*.tga)\0*.hdr;*.exr;*.png;*.jpg;*.jpeg;*.tga\0All Files\0*.*\0\0";
+		DrawSingleTexturePicker("SkyEqPickerGrid", "Preset 2D Sky", "<Select 2D Panorama>",
+			"##sky_eq_combo", "##sky_eq_path", "Load##eq", "Browse##eq",
+			sky.GetAvailableEquirects(), sky.GetEquirectPath(),
+			m_SkyEquirectPathBuffer, sizeof(m_SkyEquirectPathBuffer), m_LastSyncedSkyEquirectPath,
+			ESkyBrowseTarget::Equirect, kEqFilter, ARRAY_SIZE(kEqFilter), &KSkyBox::SetEquirectPath);
+	}
+	else if (sky.GetSourceType() == SKY_SOURCE_SIX_FACE)
+	{
+		static constexpr wchar_t kFaceFilter[] = L"Image Files (*.png;*.jpg;*.jpeg;*.tga;*.hdr;*.exr)\0*.png;*.jpg;*.jpeg;*.tga;*.hdr;*.exr\0All Files\0*.*\0\0";
+		ImGui::BeginDisabled(dialogBusy);
+		if (ImGui::Button("Auto-Match 6 Faces from Any Face..."))
+		{
+			g_SkyFileDialog.Launch(ESkyBrowseTarget::AutoMatchSixFace, 0, kFaceFilter, ARRAY_SIZE(kFaceFilter));
+		}
+		ImGui::EndDisabled();
+		HelpTooltip("Pick any one face named with posx/negx/..., px/nx/..., right/left/..., or rt/lf/... to auto-load all 6 faces.");
+
+		const auto& facePaths = sky.GetSixFacePaths();
+		for (uint32_t f = 0; f < 6; ++f)
+		{
+			ImGui::PushID(static_cast<int>(f));
+			ImGui::AlignTextToFramePadding();
+			ImGui::Text("%-11s", KSkyBox::kSixFaceLabels[f]);
+			ImGui::SameLine();
+			std::string display = facePaths[f].empty() ? "<Unassigned>" : TruncatePathTailUtf8(facePaths[f], 36);
+			ImGui::TextDisabled("%s", display.c_str());
+			ImGui::SameLine();
+			ImGui::BeginDisabled(dialogBusy);
+			if (ImGui::SmallButton("Browse"))
+			{
+				g_SkyFileDialog.Launch(ESkyBrowseTarget::SixFaceSlot, f, kFaceFilter, ARRAY_SIZE(kFaceFilter));
+			}
+			ImGui::EndDisabled();
+			ImGui::PopID();
+		}
+	}
+
+	ImGui::SeparatorText("Skybox Appearance");
+	if (BeginPropertyGrid("SkyBoxAppearGrid"))
+	{
+		BeginPropertyRow("Yaw Rotation", "Rotate skybox and IBL around the vertical Y axis in real time.");
+		float yaw = sky.GetYawDegrees();
+		if (ImGui::SliderFloat("##sky_yaw", &yaw, -180.0f, 180.0f, "%.1f deg", ImGuiSliderFlags_AlwaysClamp))
+		{
+			sky.SetYawDegrees(yaw);
+		}
+
+		BeginPropertyRow("Intensity", "Linear brightness multiplier applied to both sky background and IBL.");
+		float intensity = sky.GetIntensity();
+		if (ImGui::SliderFloat("##sky_intensity", &intensity, 0.0f, 8.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+		{
+			sky.SetIntensity(intensity);
+		}
+		EndPropertyGrid();
+	}
+
+	bool autoSrgb = sky.GetAutoSRGB();
+	if (PropertyCheckbox("Auto sRGB to Linear (LDR)", &autoSrgb, "Automatically linearize 8-bit UNORM images while keeping HDR/KTX linear."))
+	{
+		sky.SetAutoSRGB(autoSrgb);
+	}
+	if (!autoSrgb)
+	{
+		bool forceSrgb = sky.GetForceSRGBToLinear();
+		if (PropertyCheckbox("Force sRGB to Linear", &forceSrgb))
+		{
+			sky.SetForceSRGBToLinear(forceSrgb);
+		}
+	}
+
+	if (!sky.GetLastStatus().empty())
+	{
+		HelpTextWrapped("%s", sky.GetLastStatus().c_str());
+	}
+}
+
+void KRenderImGui::DrawSkyAtmosphereControls()
+{
+	auto& atmo = KRenderGlobal::SkyAtmosphere;
+
+	static const char* kPresetNames[ATMO_PRESET_COUNT] = {
+		"Clear Day",
+		"Golden Hour",
+		"Sunset",
+		"Twilight (Blue Hour)",
+		"Starry Night",
+		"High Altitude (14 km)",
+		"Mars"
+	};
+
+	if (BeginPropertyGrid("AtmoPresetGrid"))
+	{
+		BeginPropertyRow("Preset");
+		const int activePreset = atmo.GetActivePreset();
+		const char* preview = (activePreset >= 0 && activePreset < ATMO_PRESET_COUNT) ? kPresetNames[activePreset] : "Custom";
+		if (ImGui::BeginCombo("##atmo_preset", preview))
+		{
+			for (int i = 0; i < ATMO_PRESET_COUNT; ++i)
+			{
+				const bool selected = (activePreset == i);
+				if (ImGui::Selectable(kPresetNames[i], selected))
+				{
+					atmo.ApplyPreset(static_cast<ESkyAtmospherePreset>(i));
+				}
+				if (selected) ImGui::SetItemDefaultFocus();
+			}
+			ImGui::EndCombo();
+		}
+		EndPropertyGrid();
+	}
+
+	ImGui::SeparatorText("Time of Day & Sun");
+	bool useToD = atmo.GetUseTimeOfDay();
+	if (PropertyCheckbox("Use 24h Time of Day", &useToD, "Drive sun position from 0-24h clock instead of manual elevation."))
+	{
+		atmo.SetUseTimeOfDay(useToD);
+	}
+
+	if (atmo.GetUseTimeOfDay())
+	{
+		float tod = atmo.GetTimeOfDayHours();
+		const float safeTod = std::isfinite(tod) ? std::fmod(std::fmod(tod, 24.0f) + 24.0f, 24.0f) : 0.0f;
+		const int hours = static_cast<int>(safeTod) % 24;
+		const int mins = static_cast<int>((safeTod - std::floor(safeTod)) * 60.0f) % 60;
+		char timeBuf[32];
+		std::snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d", hours, mins);
+
+		if (BeginPropertyGrid("AtmoToDGrid"))
+		{
+			BeginPropertyRow("Time of Day");
+			if (ImGui::SliderFloat("##atmo_tod", &tod, 0.0f, 24.0f, timeBuf, ImGuiSliderFlags_AlwaysClamp))
+			{
+				atmo.SetTimeOfDayHours(tod);
+			}
+
+			BeginPropertyRow("Cycle Speed", "In-game hours advanced per real second when Auto Cycle is enabled.");
+			float speed = atmo.GetTimeOfDaySpeed();
+			if (ImGui::SliderFloat("##atmo_tod_speed", &speed, 0.0f, 6.0f, "%.2f h/s", ImGuiSliderFlags_AlwaysClamp))
+			{
+				atmo.SetTimeOfDaySpeed(speed);
+			}
+
+			BeginPropertyRow("Latitude Tilt");
+			float lat = atmo.GetLatitudeDeg();
+			if (ImGui::SliderFloat("##atmo_lat", &lat, -80.0f, 80.0f, "%.1f deg", ImGuiSliderFlags_AlwaysClamp))
+			{
+				atmo.SetLatitudeDeg(lat);
+			}
+
+			BeginPropertyRow("Azimuth Offset");
+			float az = atmo.GetSunAzimuthDeg();
+			if (ImGui::SliderFloat("##atmo_az", &az, 0.0f, 360.0f, "%.1f deg", ImGuiSliderFlags_AlwaysClamp))
+			{
+				atmo.SetSunAzimuthDeg(az);
+			}
+			EndPropertyGrid();
+		}
+
+		bool autoToD = atmo.GetAutoTimeOfDay();
+		if (PropertyCheckbox("Auto Cycle Time", &autoToD, "Continuously advance Time of Day for live day-night transition."))
+		{
+			atmo.SetAutoTimeOfDay(autoToD);
+		}
+	}
+	else if (BeginPropertyGrid("AtmoManualSunGrid"))
+	{
+		BeginPropertyRow("Sun Elevation");
+		float elev = atmo.GetSunElevationDeg();
+		if (ImGui::SliderFloat("##atmo_elev", &elev, -30.0f, 89.0f, "%.1f deg", ImGuiSliderFlags_AlwaysClamp))
+		{
+			atmo.SetSunElevationDeg(elev);
+		}
+
+		BeginPropertyRow("Sun Azimuth");
+		float az = atmo.GetSunAzimuthDeg();
+		if (ImGui::SliderFloat("##atmo_manual_az", &az, 0.0f, 360.0f, "%.1f deg", ImGuiSliderFlags_AlwaysClamp))
+		{
+			atmo.SetSunAzimuthDeg(az);
+		}
+		EndPropertyGrid();
+	}
+
+	bool driveSun = atmo.GetDrivePrimarySun();
+	if (PropertyCheckbox("Drive Primary Sun & CSM", &driveSun, "Sync the single primary directional light and CSM shadow direction with the sky sun."))
+	{
+		atmo.SetDrivePrimarySun(driveSun);
+	}
+	bool driveSunColor = atmo.GetDriveSunColor();
+	if (PropertyCheckbox("Atmospheric Sun Color", &driveSunColor, "Tint and attenuate direct sunlight by physical atmospheric transmittance."))
+	{
+		atmo.SetDriveSunColor(driveSunColor);
+	}
+	bool rtIBL = atmo.GetRealtimeIBLUpdate();
+	if (PropertyCheckbox("Real-time IBL Capture", &rtIBL, "Capture sky atmosphere into the unified cubemap and update IBL/reflections/GI live."))
+	{
+		atmo.SetRealtimeIBLUpdate(rtIBL);
+	}
+
+	if (BeginPropertyGrid("AtmoSunRadianceGrid"))
+	{
+		BeginPropertyRow("Direct Sun Intensity");
+		float directSun = atmo.GetDirectSunIntensity();
+		if (ImGui::SliderFloat("##atmo_direct_sun", &directSun, 0.0f, 12.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+		{
+			atmo.SetDirectSunIntensity(directSun);
+		}
+
+		BeginPropertyRow("Sky Luminance");
+		float skyLum = atmo.GetSkyLuminanceScale();
+		if (ImGui::SliderFloat("##atmo_sky_lum", &skyLum, 0.5f, 30.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp))
+		{
+			atmo.SetSkyLuminanceScale(skyLum);
+		}
+
+		BeginPropertyRow("Sun Color");
+		glm::vec3 sunCol = atmo.GetSunColor();
+		if (ImGui::ColorEdit3("##atmo_sun_col", &sunCol.x))
+		{
+			atmo.SetSunColor(sunCol);
+		}
+
+		BeginPropertyRow("Sun Disk Radius");
+		float diskRad = atmo.GetSunDiskAngularRadiusDeg();
+		if (ImGui::SliderFloat("##atmo_disk_rad", &diskRad, 0.15f, 3.0f, "%.2f deg", ImGuiSliderFlags_AlwaysClamp))
+		{
+			atmo.SetSunDiskAngularRadiusDeg(diskRad);
+		}
+
+		BeginPropertyRow("Sun Disk Intensity");
+		float diskInt = atmo.GetSunDiskIntensity();
+		if (ImGui::SliderFloat("##atmo_disk_int", &diskInt, 0.0f, 120.0f, "%.1f", ImGuiSliderFlags_AlwaysClamp))
+		{
+			atmo.SetSunDiskIntensity(diskInt);
+		}
+
+		BeginPropertyRow("Multi-Scattering");
+		float msFactor = atmo.GetMultiScatterFactor();
+		if (ImGui::SliderFloat("##atmo_ms", &msFactor, 0.0f, 2.5f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+		{
+			atmo.SetMultiScatterFactor(msFactor);
+		}
+
+		BeginPropertyRow("IBL Angle Threshold");
+		float iblThresh = atmo.GetIBLUpdateAngleThresholdDeg();
+		if (ImGui::SliderFloat("##atmo_ibl_thresh", &iblThresh, 0.1f, 5.0f, "%.2f deg", ImGuiSliderFlags_AlwaysClamp))
+		{
+			atmo.SetIBLUpdateAngleThresholdDeg(iblThresh);
+		}
+		EndPropertyGrid();
+	}
+
+	const glm::vec3 txCol = atmo.GetLastTransmittedSunColor();
+	ImGui::ColorButton("##atmo_tx_preview", ImVec4(txCol.r, txCol.g, txCol.b, 1.0f),
+		ImGuiColorEditFlags_HDR | ImGuiColorEditFlags_NoTooltip, ImVec2(16, 16));
+	ImGui::SameLine();
+	ImGui::TextDisabled("Transmitted Sun: (%.2f, %.2f, %.2f)", txCol.r, txCol.g, txCol.b);
+
+	if (ImGui::TreeNode("Aerial Perspective"))
+	{
+		bool aerialEnable = atmo.GetAerialPerspectiveEnable();
+		if (PropertyCheckbox("Enable Aerial Perspective", &aerialEnable, "Apply 32x32x32 3D atmospheric perspective LUT to distant scene geometry."))
+		{
+			atmo.SetAerialPerspectiveEnable(aerialEnable);
+		}
+		ImGui::BeginDisabled(!atmo.GetAerialPerspectiveEnable());
+		if (BeginPropertyGrid("AtmoAerialGrid"))
+		{
+			BeginPropertyRow("Max Distance");
+			float maxDist = atmo.GetAerialMaxDistanceKm();
+			if (ImGui::SliderFloat("##atmo_aerial_dist", &maxDist, 1.0f, 128.0f, "%.1f km", ImGuiSliderFlags_AlwaysClamp))
+			{
+				atmo.SetAerialMaxDistanceKm(maxDist);
+			}
+			BeginPropertyRow("Distance Scale", "Artistic multiplier for aerial haze density (increase on smaller scenes).");
+			float distScale = atmo.GetAerialDistanceScale();
+			if (ImGui::SliderFloat("##atmo_aerial_scale", &distScale, 0.0f, 20.0f, "%.2fx", ImGuiSliderFlags_AlwaysClamp))
+			{
+				atmo.SetAerialDistanceScale(distScale);
+			}
+			EndPropertyGrid();
+		}
+		ImGui::EndDisabled();
+		ImGui::TreePop();
+	}
+
+	if (ImGui::TreeNode("Night Sky & Moon"))
+	{
+		if (BeginPropertyGrid("AtmoNightGrid"))
+		{
+			BeginPropertyRow("Night Sky Color");
+			glm::vec3 nightCol = atmo.GetNightSkyColor();
+			if (ImGui::ColorEdit3("##atmo_night_col", &nightCol.x))
+			{
+				atmo.SetNightSkyColor(nightCol);
+			}
+			BeginPropertyRow("Night Ambient");
+			float nightInt = atmo.GetNightSkyIntensity();
+			if (ImGui::SliderFloat("##atmo_night_int", &nightInt, 0.0f, 5.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+			{
+				atmo.SetNightSkyIntensity(nightInt);
+			}
+			BeginPropertyRow("Starfield");
+			float starInt = atmo.GetStarIntensity();
+			if (ImGui::SliderFloat("##atmo_stars", &starInt, 0.0f, 4.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+			{
+				atmo.SetStarIntensity(starInt);
+			}
+			EndPropertyGrid();
+		}
+
+		bool moonEn = atmo.GetMoonEnable();
+		if (PropertyCheckbox("Enable Moon", &moonEn))
+		{
+			atmo.SetMoonEnable(moonEn);
+		}
+		if (atmo.GetMoonEnable() && BeginPropertyGrid("AtmoMoonGrid"))
+		{
+			BeginPropertyRow("Moon Brightness");
+			float moonInt = atmo.GetMoonIntensity();
+			if (ImGui::SliderFloat("##atmo_moon_int", &moonInt, 0.0f, 5.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+			{
+				atmo.SetMoonIntensity(moonInt);
+			}
+			BeginPropertyRow("Moon Direct Light");
+			float moonDir = atmo.GetMoonDirectIntensity();
+			if (ImGui::SliderFloat("##atmo_moon_dir", &moonDir, 0.0f, 1.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+			{
+				atmo.SetMoonDirectIntensity(moonDir);
+			}
+			EndPropertyGrid();
+		}
+		ImGui::TreePop();
+	}
+
+	if (ImGui::TreeNode("Atmosphere Medium (Advanced)"))
+	{
+		if (BeginPropertyGrid("AtmoMediumGrid"))
+		{
+			BeginPropertyRow("Rayleigh (x1e-3)");
+			glm::vec3 rayScaled = atmo.GetRayleighScattering() * 1000.0f;
+			if (ImGui::DragFloat3("##atmo_ray", &rayScaled.x, 0.1f, 0.0f, 100.0f, "%.2f"))
+			{
+				atmo.SetRayleighScattering(rayScaled * 0.001f);
+			}
+			BeginPropertyRow("Rayleigh Height");
+			float rayH = atmo.GetRayleighScaleHeightKm();
+			if (ImGui::SliderFloat("##atmo_ray_h", &rayH, 0.5f, 30.0f, "%.1f km", ImGuiSliderFlags_AlwaysClamp))
+			{
+				atmo.SetRayleighScaleHeightKm(rayH);
+			}
+
+			BeginPropertyRow("Mie Scat (x1e-3)");
+			glm::vec3 mieScaled = atmo.GetMieScattering() * 1000.0f;
+			if (ImGui::DragFloat3("##atmo_mie", &mieScaled.x, 0.1f, 0.0f, 100.0f, "%.2f"))
+			{
+				atmo.SetMieScattering(mieScaled * 0.001f);
+			}
+			BeginPropertyRow("Mie Absorb (x1e-3)");
+			float mieAbsScaled = atmo.GetMieAbsorption() * 1000.0f;
+			if (ImGui::SliderFloat("##atmo_mie_abs", &mieAbsScaled, 0.0f, 50.0f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+			{
+				atmo.SetMieAbsorption(mieAbsScaled * 0.001f);
+			}
+			BeginPropertyRow("Mie Height");
+			float mieH = atmo.GetMieScaleHeightKm();
+			if (ImGui::SliderFloat("##atmo_mie_h", &mieH, 0.1f, 12.0f, "%.2f km", ImGuiSliderFlags_AlwaysClamp))
+			{
+				atmo.SetMieScaleHeightKm(mieH);
+			}
+			BeginPropertyRow("Mie Phase g");
+			float mieG = atmo.GetMiePhaseG();
+			if (ImGui::SliderFloat("##atmo_mie_g", &mieG, -0.5f, 0.96f, "%.2f", ImGuiSliderFlags_AlwaysClamp))
+			{
+				atmo.SetMiePhaseG(mieG);
+			}
+
+			BeginPropertyRow("Ozone (x1e-3)");
+			glm::vec3 ozScaled = atmo.GetOzoneAbsorption() * 1000.0f;
+			if (ImGui::DragFloat3("##atmo_ozone", &ozScaled.x, 0.05f, 0.0f, 20.0f, "%.3f"))
+			{
+				atmo.SetOzoneAbsorption(ozScaled * 0.001f);
+			}
+			BeginPropertyRow("Ground Albedo");
+			glm::vec3 ground = atmo.GetGroundAlbedo();
+			if (ImGui::ColorEdit3("##atmo_ground", &ground.x))
+			{
+				atmo.SetGroundAlbedo(ground);
+			}
+			BeginPropertyRow("Camera Altitude");
+			float camAlt = atmo.GetCameraAltitudeKm();
+			if (ImGui::SliderFloat("##atmo_cam_alt", &camAlt, 0.01f, 40.0f, "%.2f km", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp))
+			{
+				atmo.SetCameraAltitudeKm(camAlt);
+			}
+			BeginPropertyRow("World Units / km");
+			float unitScale = atmo.GetWorldUnitsPerKm();
+			if (ImGui::SliderFloat("##atmo_unit_scale", &unitScale, 10.0f, 10000.0f, "%.0f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp))
+			{
+				atmo.SetWorldUnitsPerKm(unitScale);
+			}
+			EndPropertyGrid();
+		}
+		ImGui::TreePop();
+	}
+}
+
 void KRenderImGui::Run()
 {
+	// Apply completed async file picker results on the Render Thread
+	ESkyBrowseTarget browseTarget = ESkyBrowseTarget::None;
+	uint32_t browseSlot = 0;
+	std::string browsePath;
+	if (g_SkyFileDialog.TryConsume(browseTarget, browseSlot, browsePath))
+	{
+		auto& sky = KRenderGlobal::SkyBox;
+		if (browseTarget == ESkyBrowseTarget::Cubemap) sky.SetCubemapPath(browsePath);
+		else if (browseTarget == ESkyBrowseTarget::Equirect) sky.SetEquirectPath(browsePath);
+		else if (browseTarget == ESkyBrowseTarget::AutoMatchSixFace) sky.AutoMatchAndLoadSixFaces(browsePath);
+		else if (browseTarget == ESkyBrowseTarget::SixFaceSlot) sky.SetSixFacePath(browseSlot, browsePath);
+	}
+
 	ApplyFontScale();
 	HandleHotkeys();
 

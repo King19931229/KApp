@@ -14,6 +14,7 @@
 #include "Internal/PostProcess/KPostProcessPass.h"
 
 #include "Internal/Object/KSkyBox.h"
+#include "Internal/Object/KSkyAtmosphere.h"
 #include "Internal/Object/KOcclusionBox.h"
 #include "Internal/Object/KPrefiterCubeMap.h"
 #include "Internal/Object/KWhiteFurnace.h"
@@ -102,6 +103,7 @@ namespace KRenderGlobal
 	extern KDeferredRenderer DeferredRenderer;
 
 	extern KSkyBox SkyBox;
+	extern KSkyAtmosphere SkyAtmosphere;
 	extern KPrefilerCubeMap CubeMap;
 	extern KWhiteFurnace WhiteFurnace;
 	extern KGBuffer GBuffer;

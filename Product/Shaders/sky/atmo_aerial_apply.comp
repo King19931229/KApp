@@ -1,0 +1,65 @@
+#include "sky/atmosphere_common.h"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D gbuffer0;
+layout(binding = 1) uniform sampler3D aerialVolume;
+layout(binding = 2, rgba16f) uniform image2D sceneColor;
+layout(std140, binding = 3) uniform CameraUBO
+{
+#include "camera_fields.h"
+} camera;
+layout(std140, binding = 4) uniform AtmosphereUBO
+{
+	AtmosphereParams atmo;
+};
+
+#include "shading/gbuffer.h"
+
+void main()
+{
+	ivec2 size = imageSize(sceneColor);
+	ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+	if (pixel.x >= size.x || pixel.y >= size.y)
+	{
+		return;
+	}
+
+	vec2 uv = (vec2(pixel) + 0.5) / vec2(size);
+	vec4 g0 = textureLod(gbuffer0, uv, 0.0);
+	float linearDepth01 = DecodeDepth(g0);
+
+	// Early-out on sky background pixels (no opaque geometry)
+	if (linearDepth01 <= 0.0 || linearDepth01 >= 0.9999 || dot(g0.xyz, g0.xyz) <= 1e-6)
+	{
+		return;
+	}
+
+	vec3 viewPos = DecodePositionViewSpace(g0, uv);
+	float distKm = length(viewPos) / max(atmo.planetRadiiAndAlt.w, 1e-3);
+	if (distKm <= 1e-4)
+	{
+		return;
+	}
+
+	float maxDistKm = max(atmo.sunDiskAndAerial.y, 0.5);
+	float sliceW = sqrt(clamp(distKm / maxDistKm, 0.0, 1.0));
+
+	// Exact texel-center alignment: slice 0 (t=0) sits at z = 0.5/N, slice N-1 (t=maxDist) sits at (N-0.5)/N
+	float numSlices = max(float(textureSize(aerialVolume, 0).z), 2.0);
+	float zUV = (sliceW * (numSlices - 1.0) + 0.5) / numSlices;
+
+	vec4 aerial = textureLod(aerialVolume, vec3(uv, zUV), 0.0);
+	vec3 inscatter = SanitizeSkyColor(aerial.rgb);
+	float transmittance = clamp(aerial.a, 0.0, 1.0);
+
+	// Skip memory RMW if atmospheric contribution is negligible on very close geometry
+	if (transmittance > 0.9998 && dot(inscatter, inscatter) < 1e-10)
+	{
+		return;
+	}
+
+	vec4 cur = imageLoad(sceneColor, pixel);
+	vec3 outRgb = SanitizeSkyColor(cur.rgb * transmittance + inscatter);
+	imageStore(sceneColor, pixel, vec4(outRgb, cur.a));
+}

@@ -1,0 +1,108 @@
+#include "sky/atmosphere_common.h"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D transmittanceLUT;
+layout(binding = 1) uniform sampler2D multiScatterLUT;
+layout(binding = 2, rgba16f) uniform writeonly image2D dstSkyView;
+layout(std140, binding = 3) uniform AtmosphereUBO
+{
+	AtmosphereParams atmo;
+};
+
+void main()
+{
+	ivec2 size = imageSize(dstSkyView);
+	ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+	if (coord.x >= size.x || coord.y >= size.y)
+	{
+		return;
+	}
+
+	vec2 uv = (vec2(coord) + 0.5) / vec2(size);
+	vec3 sunDir = normalize(atmo.sunDirAndIlluminance.xyz);
+	vec3 rd = SkyViewUVToWorldDir(uv, sunDir, float(size.y));
+
+	AtmospherePrecomp pre = BuildAtmospherePrecomp(atmo);
+	float viewHeight = GetCameraPlanetHeightKm(atmo);
+	vec3 ro = vec3(0.0, viewHeight, 0.0);
+
+	float tAtmo = RaySphereIntersectNearest(ro, rd, pre.topR);
+	float tGround = RaySphereIntersectNearest(ro, rd, pre.bottomR);
+	float tMax = (tGround > 0.0) ? min(tGround, tAtmo) : tAtmo;
+	if (tMax <= 0.0)
+	{
+		imageStore(dstSkyView, coord, vec4(0.0, 0.0, 0.0, 1.0));
+		return;
+	}
+
+	float cosTheta = dot(rd, sunDir);
+	float phaseR = RayleighPhase(cosTheta);
+	float phaseM = CornetteShanksMiePhase(atmo.mieExtinctionAndG.w, cosTheta);
+	vec3 sunIlluminance = atmo.sunColorAndDisk.rgb * atmo.sunDirAndIlluminance.w;
+
+	const uint kSteps = 32u;
+	const float invSteps = 1.0 / float(kSteps);
+	vec3 throughput = vec3(1.0);
+	vec3 radiance = vec3(0.0);
+	float tPrev = 0.0;
+
+	for (uint i = 0u; i < kSteps; ++i)
+	{
+		// Quadratic step distribution concentrates samples near the camera & horizon
+		float f1 = float(i + 1u) * invSteps;
+		float t1 = tMax * (f1 * f1);
+		float dt = max(t1 - tPrev, 1e-4);
+		float tMid = 0.5 * (tPrev + t1);
+		tPrev = t1;
+
+		vec3 p = ro + rd * tMid;
+		float pHeight = length(p);
+		float altKm = pHeight - pre.bottomR;
+		vec3 upVec = p / max(pHeight, 1e-4);
+
+		MediumSampleRGB med = SampleAtmosphereMediumFast(altKm, atmo, pre);
+		vec3 stepTrans = exp(-med.extinction * dt);
+		vec3 scatterInt = (1.0 - stepTrans) / max(med.extinction, vec3(1e-6));
+
+		float sunCos = dot(upVec, sunDir);
+		float earthVis = PlanetShadowSoft(pHeight, pre.bottomR, sunCos);
+		vec3 psiMs = SampleMultiScatterLUTFast(multiScatterLUT, atmo, pre, pHeight, sunCos);
+
+		vec3 singleScat = vec3(0.0);
+		if (earthVis > 1e-4)
+		{
+			vec3 transSun = SampleTransmittanceLUTFast(transmittanceLUT, pre, pHeight, sunCos);
+			vec3 phaseScat = med.scatteringRayleigh * phaseR + med.scatteringMie * phaseM;
+			singleScat = (earthVis * transSun) * phaseScat;
+		}
+
+		vec3 S = (singleScat + psiMs * med.scattering) * sunIlluminance;
+		radiance += throughput * S * scatterInt;
+		throughput *= stepTrans;
+
+		// Early out once path optical depth saturates (dense horizon / Mars dust)
+		if (dot(throughput, vec3(0.3333)) < 1e-4)
+		{
+			break;
+		}
+	}
+
+	// Coherent sunlit + sky-lit ground hemisphere below horizon (improves reflections & IBL)
+	if (tGround > 0.0)
+	{
+		vec3 pGround = ro + rd * tGround;
+		float pHeight = length(pGround);
+		vec3 upVec = pGround / max(pHeight, 1e-4);
+		float sunCos = dot(upVec, sunDir);
+		float sunNdotL = max(sunCos, 0.0);
+		vec3 transSun = SampleTransmittanceLUTFast(transmittanceLUT, pre, pre.bottomR + 0.001, sunCos);
+		vec3 psiMs = SampleMultiScatterLUTFast(multiScatterLUT, atmo, pre, pre.bottomR + 0.001, sunCos);
+		// Subtle nadir darkening avoids flat uniform ground look while preserving energy balance
+		float nadirShade = mix(0.92, 0.52, smoothstep(0.0, 0.65, clamp(-rd.y, 0.0, 1.0)));
+		vec3 groundDiffuse = (transSun * sunNdotL + psiMs * 0.65) * (atmo.groundAlbedoAndOzoneWidth.rgb * SKY_INV_PI) * sunIlluminance;
+		radiance += throughput * groundDiffuse * nadirShade;
+	}
+
+	imageStore(dstSkyView, coord, vec4(SanitizeSkyColor(radiance), 1.0));
+}
