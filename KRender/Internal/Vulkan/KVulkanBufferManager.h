@@ -1,5 +1,6 @@
 #pragma once
 #include "KVulkanBuffer.h"
+#include <atomic>
 #include <list>
 #include <mutex>
 
@@ -23,6 +24,13 @@ struct KVulkanBufferTicket
 	bool hostReadback = false;
 	bool retired = false;
 	std::string name;
+
+	static constexpr uint64_t INVALID_REQUEST_FRAME = UINT64_MAX;
+	struct
+	{
+		std::atomic<KVulkanBuffer*> buffer{ nullptr };
+		std::atomic<uint64_t> frameNum{ INVALID_REQUEST_FRAME };
+	} frameRequest;
 };
 
 class KVulkanBufferManager

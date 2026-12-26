@@ -1527,8 +1527,8 @@ namespace
 			{ "V5_ThinFloorDown", glm::vec3(-110.0f, 1080.0f, -640.0f), glm::vec3(-450.0f, 700.0f, -150.0f), glm::vec3(0.0f, 1.0f, 0.0f) },
 		};
 
-		// Warmup + measure full clipmap rebuild (fill all in-flight UBO slots!).
-		const uint32_t settleFrames = std::max(4u, KRenderGlobal::NumFramesInFlight + 1u);
+		// Warmup + measure full clipmap rebuild.
+		const uint32_t settleFrames = 4u;
 		const auto tBuild0 = std::chrono::steady_clock::now();
 		Check(KRenderApplication::RunHeadless(*core, settleFrames, nullptr), "Warmup render Bonza");
 		const auto tBuild1 = std::chrono::steady_clock::now();
@@ -1629,7 +1629,7 @@ namespace
 			cam->SetPosition(v.pos);
 			cam->LookAt(v.target, v.up);
 
-			// Render enough frames to populate every in-flight slot of CBT_CAMERA, GlobalSDF UBO, and GBuffer0.
+			// Let the camera, GlobalSDF and GBuffer settle before readback.
 			Check(KRenderApplication::RunHeadless(*core, settleFrames, nullptr), "Render Bonza bench view");
 			KRenderGlobal::RenderDevice->Wait();
 

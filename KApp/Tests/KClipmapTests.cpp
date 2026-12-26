@@ -63,7 +63,7 @@ static bool Inside(const glm::ivec3& point, const glm::ivec3& min, const glm::iv
 
 static void TestPlanning()
 {
-	const uint32_t savedFrame = KRenderGlobal::CurrentFrameNum;
+	const uint64_t savedFrame = KRenderGlobal::CurrentFrameNum;
 	KCamera camera;
 	camera.SetPosition(glm::vec3(0));
 	ClipmapPlanProbe clipmap(camera);

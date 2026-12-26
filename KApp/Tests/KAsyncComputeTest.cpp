@@ -1,6 +1,7 @@
 #define NOMINMAX
 #include "KEngine/Interface/IKEngine.h"
 #include "KRender/Internal/KRenderGlobal.h"
+#include "KRender/Interface/IKSwapChain.h"
 #include "KRender/Internal/Vulkan/KVulkanGlobal.h"
 #include "KRender/Internal/Vulkan/KVulkanInitializer.h"
 #include "KRender/Internal/Vulkan/KVulkanCommandBuffer.h"
@@ -25,7 +26,7 @@ static void Check(bool result, const char* operation)
 }
 
 // Exercises the real resource factories, sampled-image descriptors, command
-// buffers and queues with two frame slots and one shared image. No per-frame
+// buffers and queues with one shared image. No per-frame
 // device wait is used: the final graphics fence joins the compute branch.
 static void RunCanary(uint32_t frameCount, bool negativeControl)
 {
@@ -45,7 +46,7 @@ static void RunCanary(uint32_t frameCount, bool negativeControl)
 
 	IKRenderTargetPtr input;
 	device->CreateRenderTarget(input);
-	Check(input->InitFromStorage(1, 1, 1, EF_R32_FLOAT), "Create shared frame image");
+	Check(input->InitFromStorage(1, 1, 1, PF_R32_FLOAT), "Create shared frame image");
 	IKSamplerPtr sampler;
 	device->CreateSampler(sampler);
 	sampler->SetFilterMode(FM_NEAREST, FM_NEAREST);
@@ -79,17 +80,21 @@ static void RunCanary(uint32_t frameCount, bool negativeControl)
 	device->CreateCommandPool(computePool);
 	Check(graphicsPool->Init(QUEUE_GRAPHICS, 0, CBR_RESET_POOL), "Graphics command pool");
 	Check(computePool->Init(QUEUE_COMPUTE, 0, CBR_RESET_POOL), "Compute command pool");
-	IKSemaphorePtr ready, computed;
-	device->CreateSemaphore(ready);
-	device->CreateSemaphore(computed);
-	ready->Init();
-	computed->Init();
+	// Production reuses one pair in queue order. Only the deliberately split queues
+	// need separate signals for the slow consumer and the competing overwrite.
+	const uint32_t signalCount = negativeControl ? 2 : 1;
+	std::vector<IKSemaphorePtr> ready(signalCount), computed(signalCount);
+	for (uint32_t i = 0; i < signalCount; ++i)
+	{
+		device->CreateSemaphore(ready[i]);
+		device->CreateSemaphore(computed[i]);
+		Check(ready[i]->Init() && computed[i]->Init(), "Create canary semaphores");
+	}
 	IKFencePtr fence;
 	device->CreateFence(fence);
-	fence->Init(true);
+	fence->Init(false);
 
-	uint32_t savedFrame = KRenderGlobal::CurrentFrameNum;
-	uint32_t savedIndex = KRenderGlobal::CurrentInFlightFrameIndex;
+	uint64_t savedFrame = KRenderGlobal::CurrentFrameNum;
 	VkQueryPool timestamps = VK_NULL_HANDLE;
 	if (KVulkanGlobal::deviceProperties.limits.timestampComputeAndGraphics)
 	{
@@ -105,11 +110,7 @@ static void RunCanary(uint32_t frameCount, bool negativeControl)
 	for (uint32_t frame = 0; frame < frameCount; ++frame)
 	{
 		KRenderGlobal::CurrentFrameNum = frame + 1;
-		KRenderGlobal::CurrentInFlightFrameIndex = frame % KRenderGlobal::NumFramesInFlight;
-		Check(fence->Wait(), "Wait for reusable frame slot");
-		fence->Reset();
-		graphicsPool->Reset();
-		computePool->Reset();
+		const uint32_t step = negativeControl ? frame % 2 : 0;
 		IKCommandBufferPtr pre = graphicsPool->Request(CBL_PRIMARY);
 		pre->BeginPrimary();
 		pre->PipelineMemoryBarrier(PIPELINE_STAGE_ALL_COMMANDS, PIPELINE_STAGE_ALL_COMMANDS);
@@ -166,10 +167,18 @@ static void RunCanary(uint32_t frameCount, bool negativeControl)
 		post->BeginPrimary();
 		post->PipelineMemoryBarrier(PIPELINE_STAGE_ALL_COMMANDS, PIPELINE_STAGE_ALL_COMMANDS);
 		post->End();
-		graphics->Submit(pre, {}, { ready }, nullptr);
-		compute->Submit(ao, { { ready, PIPELINE_STAGE_ALL_COMMANDS } }, { computed }, nullptr);
-		graphics->Submit(parallel, {}, {}, nullptr);
-		finalGraphics->Submit(post, { { computed, PIPELINE_STAGE_ALL_COMMANDS } }, {}, fence);
+		const bool endBatch = (frame + 1) % (negativeControl ? 2 : 7) == 0 || frame + 1 == frameCount;
+		Check(graphics->Submit(pre, {}, { ready[step] }, nullptr), "Submit canary producer");
+		Check(compute->Submit(ao, { { ready[step], PIPELINE_STAGE_ALL_COMMANDS } }, { computed[step] }, nullptr), "Submit canary compute");
+		Check(graphics->Submit(parallel, {}, {}, nullptr), "Submit parallel canary");
+		Check(finalGraphics->Submit(post, { { computed[step], PIPELINE_STAGE_ALL_COMMANDS } }, {}, endBatch ? fence : nullptr), "Submit canary join");
+		if (endBatch)
+		{
+			Check(fence->Wait() && fence->Reset(), "Wait for the canary batch");
+			if (negativeControl) device->Wait();
+			device->RecycleCompletedFrameResources(frame + 1);
+			KRenderGlobal::DynamicConstantBufferManager.RecycleFrameAllocations(frame + 1);
+		}
 	}
 	device->Wait();
 	if (timestamps)
@@ -211,8 +220,8 @@ static void RunCanary(uint32_t frameCount, bool negativeControl)
 		outputs[branch]->UnInit();
 	}
 	fence->UnInit();
-	ready->UnInit();
-	computed->UnInit();
+	for (auto& semaphore : ready) semaphore->UnInit();
+	for (auto& semaphore : computed) semaphore->UnInit();
 	computePool->UnInit();
 	graphicsPool->UnInit();
 	compute->UnInit();
@@ -221,7 +230,6 @@ static void RunCanary(uint32_t frameCount, bool negativeControl)
 	sampler->UnInit();
 	input->UnInit();
 	KRenderGlobal::CurrentFrameNum = savedFrame;
-	KRenderGlobal::CurrentInFlightFrameIndex = savedIndex;
 	Check(valid, "Frame canary mismatch: shared image overwritten or UBO reused early");
 	std::printf("[AsyncComputeTest] canary PASS: %u frame values and UBO checksums per branch\n", frameCount);
 }
@@ -243,10 +251,15 @@ int main(int argc, char** argv)
 		IKRenderWindow* window = windowOwner.get();
 		Check(engine->Init(std::move(windowOwner), options), "Engine initialization");
 		ShowWindow(static_cast<HWND>(window->GetHWND()), SW_HIDE);
-		engine->Wait();
+		Check(engine->Wait(), "Wait for initialization");
+		Check(!engine->GetRenderCore()->IsRenderFrameFinished(KRenderGlobal::CurrentFrameNum), "Initial frame is not complete before submission");
 		bool negativeControl = argc > 1 && std::strcmp(argv[1], "--negative-control") == 0;
 		RunCanary(1000, negativeControl);
 		Check(!negativeControl, "Negative control did not reproduce the original cross-frame race");
+		// Exercise completion and allocator reuse across the old 32-bit boundary.
+		KRenderGlobal::CurrentFrameNum = uint64_t(UINT32_MAX) - 64;
+		const uint64_t firstFrame = KRenderGlobal::CurrentFrameNum;
+		std::atomic<bool> invalidCompletion(false);
 		if (argc > 1)
 		{
 			Check(engine->GetScene()->Load(argv[1]), "Load smoke-test scene");
@@ -255,12 +268,27 @@ int main(int argc, char** argv)
 		std::atomic<uint32_t> resize(0);
 		std::atomic<uint32_t> actions(0);
 		IKRenderWindowPtr secondary;
+		std::atomic<uint64_t> mainFrame(UINT64_MAX);
+		std::atomic<uint32_t> secondaryPresents(0);
+		KDevicePresentCallback checkSecondary = [&](uint32_t, uint64_t frame)
+		{
+			if (frame != mainFrame.load() || engine->GetRenderCore()->IsRenderFrameFinished(frame))
+				invalidCompletion = true;
+			++secondaryPresents;
+		};
 		uint32_t frames = 0;
 		uint32_t computeCount = KRenderGlobal::NumComputeQueue;
 		glm::vec3 cameraPosition = engine->GetRenderCore()->GetCamera()->GetPosition();
 		KRenderCoreUIRenderCallback tick = [&]()
 		{
+			const uint64_t current = KRenderGlobal::CurrentFrameNum;
+			mainFrame = current;
+			auto* core = engine->GetRenderCore();
+			if (core->IsRenderFrameFinished(current) ||
+				(current >= firstFrame + 3 && !core->IsRenderFrameFinished(current - 3)))
+				invalidCompletion = true;
 			uint32_t frame = frames++;
+			KRenderGlobal::HiZOcclusion.GetEnable() = frame >= 32 && frame < 160;
 			if (frame % 128 == 0)
 			{
 				KRenderGlobal::EnableAsyncCompute = (frame / 128) % 2 != 0;
@@ -350,9 +378,11 @@ int main(int argc, char** argv)
 					Check(secondary->Init(0, 0, 640, 360, true, false), "Initialize secondary window");
 					ShowWindow(static_cast<HWND>(secondary->GetHWND()), SW_HIDE);
 					Check(engine->GetRenderCore()->RegisterSecordaryWindow(secondary), "Register secondary window");
+					Check(secondary->GetSwapChain()->RegisterPostPresentCallback(&checkSecondary), "Observe secondary presents");
 				}
 				if ((action & 8) && secondary)
 				{
+					secondary->GetSwapChain()->UnRegisterPostPresentCallback(&checkSecondary);
 					Check(engine->GetRenderCore()->UnRegisterSecordaryWindow(secondary), "Unregister secondary window");
 				}
 			}
@@ -363,8 +393,15 @@ int main(int argc, char** argv)
 			}
 			engine->Tick();
 		}
-		engine->Wait();
-		engine->GetRenderCore()->UnRegisterUIRenderCallback(&tick);
+		Check(engine->Wait(), "Drain scene submissions");
+		Check(secondaryPresents.load() > 0, "Secondary window must actually present");
+		Check(!invalidCompletion.load(), "Completion must stay behind recording and within the submission budget");
+		auto* core = engine->GetRenderCore();
+		const uint64_t nextFrame = KRenderGlobal::CurrentFrameNum;
+		Check(nextFrame > 1 && core->IsRenderFrameFinished(nextFrame - 1), "Wait completes the last submitted frame");
+		Check(core->IsRenderFrameFinished(nextFrame - 2), "Previous frames must also be complete");
+		Check(!core->IsRenderFrameFinished(nextFrame), "Do not report an unsubmitted frame as complete");
+		core->UnRegisterUIRenderCallback(&tick);
 		Check(done.load(), "Window closed before smoke-test completion");
 		if (secondary)
 		{

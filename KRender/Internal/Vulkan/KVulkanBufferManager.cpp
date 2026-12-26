@@ -1,6 +1,23 @@
 #include "KVulkanBufferManager.h"
 #include "Internal/KRenderGlobal.h"
 
+static void InvalidateFrameRequest(KVulkanBufferTicket& ticket)
+{
+	ticket.frameRequest.frameNum.store(KVulkanBufferTicket::INVALID_REQUEST_FRAME, std::memory_order_release);
+}
+
+static KVulkanBuffer& PublishFrameRequest(KVulkanBufferTicket& ticket, KVulkanBuffer& buffer, uint64_t frameNum)
+{
+	if (ticket.hostVisible && ticket.bufferSize)
+	{
+		// A reader that sees the replacement pointer also sees the invalidation on its frame recheck.
+		InvalidateFrameRequest(ticket);
+		ticket.frameRequest.buffer.store(&buffer, std::memory_order_release);
+		ticket.frameRequest.frameNum.store(frameNum, std::memory_order_release);
+	}
+	return buffer;
+}
+
 KVulkanBufferManager::~KVulkanBufferManager()
 {
 	ASSERT_RESULT(m_Tickets.empty());
@@ -36,16 +53,31 @@ KVulkanBufferTicket* KVulkanBufferManager::Create(VkBufferUsageFlags usages, boo
 
 KVulkanBuffer& KVulkanBufferManager::Request(KVulkanBufferTicket* ticket, const void* initialData)
 {
+	assert(ticket);
+	const uint64_t recordingFrame = KRenderGlobal::CurrentFrameNum;
+	if (ticket->frameRequest.frameNum.load(std::memory_order_acquire) == recordingFrame)
+	{
+		KVulkanBuffer* buffer = ticket->frameRequest.buffer.load(std::memory_order_acquire);
+		if (ticket->frameRequest.frameNum.load(std::memory_order_acquire) == recordingFrame)
+		{
+			return *buffer;
+		}
+	}
+
 	std::lock_guard<decltype(m_Lock)> lockGuard(m_Lock);
 	ASSERT_RESULT(ticket && !ticket->retired);
 	const uint64_t frameNum = KRenderGlobal::CurrentFrameNum;
+	if (ticket->frameRequest.frameNum.load(std::memory_order_relaxed) == frameNum)
+	{
+		return *ticket->frameRequest.buffer.load(std::memory_order_relaxed);
+	}
 	if (ticket->current.buffer)
 	{
 		for (auto& allocation : ticket->buffers)
 		{
 			if (&allocation.buffer == ticket->current.buffer && allocation.occupied && allocation.frameNum == frameNum)
 			{
-				return allocation.buffer;
+				return PublishFrameRequest(*ticket, allocation.buffer, frameNum);
 			}
 		}
 	}
@@ -72,7 +104,7 @@ KVulkanBuffer& KVulkanBufferManager::Request(KVulkanBufferTicket* ticket, const 
 	available->frameNum = frameNum;
 	available->occupied = true;
 	ticket->current = { &available->buffer, ticket->bufferSize };
-	return available->buffer;
+	return PublishFrameRequest(*ticket, available->buffer, frameNum);
 }
 
 KVulkanBuffer* KVulkanBufferManager::RequestUpload(KVulkanBufferTicket* ticket, uint64_t size, uint64_t frameNum)
@@ -112,6 +144,7 @@ void KVulkanBufferManager::CommitUpload(KVulkanBufferTicket* ticket, KVulkanBuff
 {
 	std::lock_guard<decltype(m_Lock)> lockGuard(m_Lock);
 	if (!ticket || ticket->retired) return;
+	InvalidateFrameRequest(*ticket);
 	ticket->current = { buffer, size };
 }
 
@@ -123,11 +156,12 @@ void KVulkanBufferManager::CancelUpload(KVulkanBufferTicket* ticket, KVulkanBuff
 	{
 		if (&allocation.buffer == buffer)
 		{
-			allocation.occupied = false;
 			if (ticket->current.buffer == buffer)
 			{
+				InvalidateFrameRequest(*ticket);
 				ticket->current = {};
 			}
+			allocation.occupied = false;
 			break;
 		}
 	}
@@ -138,6 +172,7 @@ void KVulkanBufferManager::ClearCurrent(KVulkanBufferTicket* ticket)
 {
 	std::lock_guard<decltype(m_Lock)> lockGuard(m_Lock);
 	if (!ticket || ticket->retired) return;
+	InvalidateFrameRequest(*ticket);
 	ticket->current = {};
 }
 
@@ -175,6 +210,7 @@ void KVulkanBufferManager::DestroyUnusedTickets()
 void KVulkanBufferManager::Destroy(KVulkanBufferTicket* ticket)
 {
 	std::lock_guard<decltype(m_Lock)> lockGuard(m_Lock);
+	InvalidateFrameRequest(*ticket);
 	ticket->retired = true;
 	DestroyUnusedTickets();
 }
@@ -184,6 +220,10 @@ void KVulkanBufferManager::RecycleFrameAllocations(uint64_t completedFrame)
 	std::lock_guard<decltype(m_Lock)> lockGuard(m_Lock);
 	for (auto& ticket : m_Tickets)
 	{
+		if (ticket.frameRequest.frameNum.load(std::memory_order_relaxed) <= completedFrame)
+		{
+			InvalidateFrameRequest(ticket);
+		}
 		for (auto& allocation : ticket.buffers)
 		{
 			if (allocation.occupied && allocation.frameNum <= completedFrame)

@@ -110,6 +110,8 @@ public:
 class DofProbe : public KDepthOfField
 {
 public:
+	void SetLastUseFrameForTest(uint64_t frame) { m_LastUseFrame = frame; }
+
 	struct AutoFocusViewGPUData
 	{
 		glm::vec4 dofParams;
@@ -1209,13 +1211,14 @@ static void RunFixtures(IKRenderCore& core, const fs::path& manifest)
 				const auto oldFinal = static_cast<KVulkanFrameBuffer*>(dof.GetFinal()->GetFrameBuffer().get())->GetImage();
 				std::weak_ptr<IKRenderTarget> oldNear = dof.Near();
 				std::weak_ptr<IKRenderTarget> oldMean = dof.ColorMean();
+				const bool hadMean = !oldMean.expired();
 				IKFencePtr oldFrameFence;
 				IKQueuePtr completionQueue;
 				KRenderGlobal::RenderDevice->CreateFence(oldFrameFence);
 				KRenderGlobal::RenderDevice->CreateQueue(completionQueue);
 				Require(oldFrameFence->Init(false) && completionQueue->Init(QUEUE_GRAPHICS, 0), "Cannot create retirement fixture");
 				// 固定 Pending 状态，验证切档/切 Bracketing 不会销毁旧 RT；完成真实 Fence 后必须及时回收。
-				dof.SetFrameCompletionFence(oldFrameFence);
+				dof.SetLastUseFrameForTest(10);
 				dof.GetWorkingResolution() = ratio == 0.25f ? 1 : 0;
 				dof.GetBracketedEnable() = bracket != 0;
 				dof.GetNearTileEnable() = tile != 0;
@@ -1223,8 +1226,9 @@ static void RunFixtures(IKRenderCore& core, const fs::path& manifest)
 				if (action == "switch")
 					Require(dof.HasPendingResolutionChange(), "Retirement fixture must change working resolution");
 				Require(dof.ApplySettingsWithTestFormat(bracketFP16 != 0), "Runtime settings switch failed");
+				dof.DestroyReadyRetiredResources(9);
 				Require(!oldNear.expired(), "In-flight working target destroyed before its fence completed");
-				if (oldMean.lock()) Require(!oldMean.expired(), "In-flight ColorMean destroyed before its fence completed");
+				if (hadMean) Require(!oldMean.expired(), "In-flight ColorMean destroyed before its fence completed");
 				Require(oldFinal == static_cast<KVulkanFrameBuffer*>(dof.GetFinal()->GetFrameBuffer().get())->GetImage(),
 					"Working settings switch must preserve Final");
 				auto completionBuffer = pool->Request(CBL_PRIMARY);
@@ -1234,9 +1238,10 @@ static void RunFixtures(IKRenderCore& core, const fs::path& manifest)
 				completionCommands.EndRecord();
 				Require(completionQueue->Submit(completionBuffer, {}, {}, oldFrameFence) && oldFrameFence->Wait(),
 					"Retirement fixture completion failed");
+				dof.DestroyReadyRetiredResources(10);
 				Require(dof.ApplySettings() && oldNear.expired() && oldMean.expired(), "Completed working targets were not retired");
 				oldFrameFence->UnInit();
-				dof.SetFrameCompletionFence(nullptr);
+				dof.SetLastUseFrameForTest(0);
 				completionQueue->UnInit();
 			}
 			else if (action == "switch_ps_cs")
