@@ -415,5 +415,6 @@ public:
 	uint64_t GetMegaBufferRebuilds() const { return m_MegaBufferRebuilds; }
 	bool ReadBasePassTriangles(uint64_t& triangles) const;
 
+	void ReleaseEmptyResources();
 	void Reload();
 };

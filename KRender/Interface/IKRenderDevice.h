@@ -97,6 +97,7 @@ struct IKRenderDevice
 
 	virtual bool Wait() = 0;
 	virtual void RecycleCompletedFrameResources(uint64_t completedFrame) = 0;
+	virtual void ReleaseUnusedMemory() {}
 	virtual bool Tick() = 0;
 
 	virtual bool RegisterDeviceInitCallback(KDeviceInitCallback* callback) = 0;

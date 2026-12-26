@@ -95,6 +95,7 @@ void KMesh::UpdateTriangleMesh()
 {
 	if (!KRenderGlobal::InEditor)
 	{
+		DiscardCPUGeometry();
 		return;
 	}
 
@@ -313,10 +314,7 @@ bool KMesh::InitFromImportResult(const KMeshRawData& result, const std::vector<V
 		}
 	}
 
-	if (KRenderGlobal::InEditor)
-	{
-		DiscardCPUGeometry();
-	}
+	DiscardCPUGeometry();
 	return true;
 }
 

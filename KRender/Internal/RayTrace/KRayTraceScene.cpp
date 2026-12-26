@@ -814,6 +814,48 @@ void KRayTraceScene::Reload()
 	}
 }
 
+void KRayTraceScene::ReleaseEmptyResources()
+{
+	if (!m_BottomASMap.empty())
+	{
+		return;
+	}
+
+	m_OrderedHandles.clear();
+	m_OrderedHandles.shrink_to_fit();
+	m_InstanceMappings.clear();
+	m_InstanceMappings.shrink_to_fit();
+	m_OpacityInstances.clear();
+	m_OpacityInstances.shrink_to_fit();
+	m_OpacityTextureImages.clear();
+	m_OpacityTextureSamplers.clear();
+	m_PendingOpacityTextures.clear();
+	m_HasTranslucentInstances = false;
+	m_TranslucentWorldBound.SetNull();
+
+	if (m_TopDown && m_bNeedRecreateAS)
+	{
+		RecreateAS();
+	}
+
+	if (m_InstanceMappingBuffer && m_InstanceMappingBuffer->GetBufferSize() > sizeof(KRTInstanceMapping))
+	{
+		m_InstanceMappingBuffer->UnInit();
+		m_InstanceMappingBuffer->InitMemory(sizeof(KRTInstanceMapping), nullptr);
+		m_InstanceMappingBuffer->InitDevice(false, false);
+		m_InstanceMappingBuffer->SetDebugName(((m_Scene ? m_Scene->GetName() : std::string("RT")) + "_InstanceMapping").c_str());
+	}
+
+	if (m_OpacityInstanceBuffer && m_OpacityInstanceBuffer->GetBufferSize() > sizeof(KRTOpacityInstance))
+	{
+		KRTOpacityInstance emptyInst;
+		m_OpacityInstanceBuffer->UnInit();
+		m_OpacityInstanceBuffer->InitMemory(sizeof(KRTOpacityInstance), &emptyInst);
+		m_OpacityInstanceBuffer->InitDevice(false, false);
+		m_OpacityInstanceBuffer->SetDebugName(((m_Scene ? m_Scene->GetName() : std::string("RT")) + "_OpacityInstances").c_str());
+	}
+}
+
 bool KRayTraceScene::Execute(KRHICommandList& commandList)
 {
 	if (!m_PendingOpacityTextures.empty() && std::none_of(m_PendingOpacityTextures.begin(), m_PendingOpacityTextures.end(),

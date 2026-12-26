@@ -1932,6 +1932,11 @@ void KVulkanRenderDevice::RecycleCompletedFrameResources(uint64_t completedFrame
 	m_DescriptorManager.RecycleFrameAllocations(completedFrame);
 }
 
+void KVulkanRenderDevice::ReleaseUnusedMemory()
+{
+	KVulkanHeapAllocator::ReleaseUnusedPages();
+}
+
 bool KVulkanRenderDevice::Wait()
 {
 	if (m_Device != VK_NULL_HANDLE)

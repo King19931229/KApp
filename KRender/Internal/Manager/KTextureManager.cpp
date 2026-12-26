@@ -79,6 +79,18 @@ bool KTextureManager::RemoveUnreferenced()
 			++it;
 		}
 	}
+	for (auto it = m_VirtualTextures.begin(); it != m_VirtualTextures.end();)
+	{
+		const KVirtualTextureResourceRef& ref = it->second;
+		if (ref.GetRefCount() == 1)
+		{
+			it = m_VirtualTextures.erase(it);
+		}
+		else
+		{
+			++it;
+		}
+	}
 	return true;
 }
 

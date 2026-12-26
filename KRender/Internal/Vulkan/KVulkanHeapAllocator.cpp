@@ -879,11 +879,10 @@ namespace KVulkanHeapAllocator
 			for(uint32_t memHeapIdx = 0; memHeapIdx < memoryProperties.memoryHeapCount; ++memHeapIdx)
 			{
 				HEAP_REMAIN_SIZE[memHeapIdx] = memoryProperties.memoryHeaps[memHeapIdx].size;
-				MIN_PAGE_SIZE[memHeapIdx] = std::min
-				(
-					HEAP_REMAIN_SIZE[memHeapIdx],
-					BLOCK_SIZE_FACTOR * KNumerical::Pow2GreaterEqual(memoryProperties.memoryHeaps[memHeapIdx].size * memoryProperties.memoryHeapCount / MAX_ALLOC_COUNT)
-				);
+				constexpr VkDeviceSize kMinSuballocPageSize = 4u * 1024u * 1024u;
+				const VkDeviceSize computedPageSize = BLOCK_SIZE_FACTOR * KNumerical::Pow2GreaterEqual(
+					memoryProperties.memoryHeaps[memHeapIdx].size * memoryProperties.memoryHeapCount / MAX_ALLOC_COUNT);
+				MIN_PAGE_SIZE[memHeapIdx] = std::min(HEAP_REMAIN_SIZE[memHeapIdx], std::max(kMinSuballocPageSize, computedPageSize));
 			}
 
 			return true;

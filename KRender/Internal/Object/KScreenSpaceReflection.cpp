@@ -653,6 +653,16 @@ void KScreenSpaceReflection::RetireRTResources(bool buffers)
 	m_BoundRTOpacityTextureCount = 0;
 }
 
+void KScreenSpaceReflection::ReleaseUnusedSceneResources()
+{
+	RetireRTResources(true);
+	DestroyReadyRetiredResources(UINT64_MAX);
+	m_SurfaceColorHistory = {};
+	m_HistoryCamera = nullptr;
+	m_HistoryMode = REFLECTION_MODE_DISABLED;
+	m_DiagnosticsReadable = false;
+}
+
 void KScreenSpaceReflection::RetireWorkingResources()
 {
 	RetireRTResources(true);

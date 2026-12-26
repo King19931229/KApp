@@ -232,6 +232,7 @@ public:
 
 	bool Reload();
 	void OnShadersReloaded();
+	void ReleaseUnusedSceneResources();
 	bool Resize(uint32_t width, uint32_t height);
 
 	bool DebugRender(IKRenderPassPtr renderPass, KRHICommandList& commandList);

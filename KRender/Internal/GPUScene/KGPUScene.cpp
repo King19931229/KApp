@@ -691,7 +691,8 @@ void KGPUScene::RebuildMeshStateBuffer()
 	}
 
 	m_MegaBuffer.meshStateBuffer->UnInit();
-	m_MegaBuffer.meshStateBuffer->InitMemory(uint64_t(sizeof(KGPUSceneMeshState)) * m_MeshStates.size(), m_MeshStates.data());
+	const size_t meshStateCount = std::max<size_t>(1, m_MeshStates.size());
+	m_MegaBuffer.meshStateBuffer->InitMemory(uint64_t(sizeof(KGPUSceneMeshState)) * meshStateCount, m_MeshStates.empty() ? nullptr : m_MeshStates.data());
 	m_MegaBuffer.meshStateBuffer->InitDevice(false, false);
 }
 
@@ -1321,6 +1322,137 @@ bool KGPUScene::UnInit()
 	SAFE_UNINIT(m_GroupScatterPipeline);
 
 	return true;
+}
+
+void KGPUScene::ReleaseEmptyResources()
+{
+	if (!m_Scene || !m_Entities.empty() || !m_SubMeshes.empty())
+	{
+		return;
+	}
+
+	UnInitShadowDrawSets();
+	m_UploadSnapshot.reset();
+	m_Instances.clear();
+	m_Instances.shrink_to_fit();
+	m_InstanceMetadatas.clear();
+	m_InstanceMetadatas.shrink_to_fit();
+	m_MeshStates.clear();
+	m_MeshStates.shrink_to_fit();
+	m_MaterialRecords.clear();
+	m_MaterialRecords.shrink_to_fit();
+
+	for (uint32_t vertexFormat = 0; vertexFormat < VF_SCENE_COUNT; ++vertexFormat)
+	{
+		if (m_MegaBuffer.vertexBuffers[vertexFormat])
+		{
+			const KVertexDefinition::VertexDetail& detail = KVertexDefinition::GetVertexDetail((VertexFormat)vertexFormat);
+			m_MegaBuffer.vertexBuffers[vertexFormat]->UnInit();
+			m_MegaBuffer.vertexBuffers[vertexFormat]->InitMemory(detail.vertexSize, nullptr);
+			m_MegaBuffer.vertexBuffers[vertexFormat]->InitDevice(false, false);
+			m_MegaBuffer.vertexBuffers[vertexFormat]->SetDebugName((std::string("GPUSceneVertexData_") + detail.name).c_str());
+		}
+	}
+
+	if (m_MegaBuffer.indexBuffer)
+	{
+		m_MegaBuffer.indexBuffer->UnInit();
+		m_MegaBuffer.indexBuffer->InitMemory(sizeof(uint32_t), nullptr);
+		m_MegaBuffer.indexBuffer->InitDevice(false, false);
+		m_MegaBuffer.indexBuffer->SetDebugName("GPUSceneIndexData");
+	}
+
+	if (m_MegaBuffer.meshStateBuffer)
+	{
+		m_MegaBuffer.meshStateBuffer->UnInit();
+		m_MegaBuffer.meshStateBuffer->InitMemory(sizeof(KGPUSceneMeshState), nullptr);
+		m_MegaBuffer.meshStateBuffer->InitDevice(false, false);
+		m_MegaBuffer.meshStateBuffer->SetDebugName("GPUSceneMeshState");
+	}
+
+	if (m_MegaShaderStateBuffer)
+	{
+		m_MegaShaderStateBuffer->UnInit();
+		m_MegaShaderStateBuffer->InitMemory(sizeof(KGPUSceneMegaShaderState), nullptr);
+		m_MegaShaderStateBuffer->InitDevice(false, false, false);
+		m_MegaShaderStateBuffer->SetDebugName("GPUSceneMegaShaderState");
+	}
+
+	if (m_InstanceDataBuffer && m_InstanceDataBuffer->GetBufferSize() > sizeof(KGPUSceneInstance))
+	{
+		m_InstanceDataBuffer->UnInit();
+		m_InstanceDataBuffer->InitMemory(sizeof(KGPUSceneInstance), nullptr);
+		m_InstanceDataBuffer->InitDevice(false, false, false);
+		m_InstanceDataBuffer->SetDebugName("GPUSceneInstanceData");
+	}
+
+	if (m_InstanceLODBuffer && m_InstanceLODBuffer->GetBufferSize() > sizeof(glm::uvec4))
+	{
+		m_InstanceLODBuffer->UnInit();
+		m_InstanceLODBuffer->InitMemory(sizeof(glm::uvec4), nullptr);
+		m_InstanceLODBuffer->InitDevice(false, false, true);
+		m_InstanceLODBuffer->SetDebugName("GPUSceneInstanceLOD");
+	}
+
+	if (m_InstanceSelectedMeshBuffer && m_InstanceSelectedMeshBuffer->GetBufferSize() > sizeof(uint32_t))
+	{
+		m_InstanceSelectedMeshBuffer->UnInit();
+		m_InstanceSelectedMeshBuffer->InitMemory(sizeof(uint32_t), nullptr);
+		m_InstanceSelectedMeshBuffer->InitDevice(false, false, false);
+		m_InstanceSelectedMeshBuffer->SetDebugName("GPUSceneInstanceSelectedMesh");
+	}
+
+	if (m_InstanceLODHistoryBuffer && m_InstanceLODHistoryBuffer->GetBufferSize() > sizeof(uint32_t))
+	{
+		const uint32_t initLodVal = KSubMesh::LOD_COUNT;
+		m_InstanceLODHistoryBuffer->UnInit();
+		m_InstanceLODHistoryBuffer->InitMemory(sizeof(uint32_t), &initLodVal);
+		m_InstanceLODHistoryBuffer->InitDevice(false, false, true);
+		m_InstanceLODHistoryBuffer->SetDebugName("GPUSceneInstanceLODHistory");
+	}
+
+	if (m_InstanceMetadataBuffer && m_InstanceMetadataBuffer->GetBufferSize() > sizeof(KGPUSceneInstanceMetadata))
+	{
+		m_InstanceMetadataBuffer->UnInit();
+		m_InstanceMetadataBuffer->InitMemory(sizeof(KGPUSceneInstanceMetadata), nullptr);
+		m_InstanceMetadataBuffer->InitDevice(false, false);
+		m_InstanceMetadataBuffer->SetDebugName("GPUSceneInstanceMetadata");
+	}
+
+	if (m_GroupDataBuffer && m_GroupDataBuffer->GetBufferSize() > sizeof(glm::uvec2))
+	{
+		m_GroupDataBuffer->UnInit();
+		m_GroupDataBuffer->InitMemory(sizeof(glm::uvec2), nullptr);
+		m_GroupDataBuffer->InitDevice(false, false, false);
+		m_GroupDataBuffer->SetDebugName("GPUSceneGroupData");
+	}
+
+	if (m_InstanceCullResultBuffer && m_InstanceCullResultBuffer->GetBufferSize() > sizeof(uint32_t))
+	{
+		m_InstanceCullResultBuffer->UnInit();
+		m_InstanceCullResultBuffer->InitMemory(sizeof(uint32_t), nullptr);
+		m_InstanceCullResultBuffer->InitDevice(false, false, false);
+		m_InstanceCullResultBuffer->SetDebugName("GPUSceneInstanceCullResult");
+	}
+
+	if (m_MaterialTextureBindingBuffer && m_MaterialRecordBuffer && m_GlobalPBRMaterialParamBuffer)
+	{
+		RebuildTextureBindings();
+	}
+	else
+	{
+		m_MaterialTextureImages.clear();
+		m_MaterialTextureSamplers.clear();
+	}
+
+	m_DataDirtyBits = 0;
+	++m_SnapshotRevision;
+	m_LastUploadedMaterialRevision = UINT64_MAX;
+	m_MaterialParamsDirty = true;
+	m_InstancesDirty = true;
+	m_LastInstanceUploadFrame = UINT64_MAX;
+	m_HasBasePassDrawArgs = false;
+	m_HasPrevHiZCam = false;
 }
 
 bool KGPUScene::RebuildDirtyBuffer()

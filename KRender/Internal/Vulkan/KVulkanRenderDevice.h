@@ -219,6 +219,7 @@ public:
 	void RegisterCommandPool(KVulkanCommandPool* pool);
 	void UnRegisterCommandPool(KVulkanCommandPool* pool);
 	void RecycleCompletedFrameResources(uint64_t completedFrame) override;
+	void ReleaseUnusedMemory() override;
 
 	virtual bool Wait();
 	virtual bool Tick();

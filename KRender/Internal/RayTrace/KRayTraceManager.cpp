@@ -64,6 +64,15 @@ bool KRayTraceManager::Reload()
 	return true;
 }
 
+void KRayTraceManager::ReleaseEmptyResources()
+{
+	for (IKRayTraceScenePtr scene : m_Scenes)
+	{
+		KRayTraceScene* traceScene = (KRayTraceScene*)scene.get();
+		traceScene->ReleaseEmptyResources();
+	}
+}
+
 bool KRayTraceManager::CreateRayTraceScene(IKRayTraceScenePtr& scene)
 {
 	scene = IKRayTraceScenePtr(KNEW KRayTraceScene());

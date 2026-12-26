@@ -158,4 +158,5 @@ public:
 
 	void UpdateSize();
 	void Reload();
+	void ReleaseEmptyResources();
 };

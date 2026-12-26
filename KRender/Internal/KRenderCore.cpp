@@ -839,9 +839,18 @@ bool KRenderCore::Wait()
 
 void KRenderCore::CollectUnusedResources()
 {
-	ENQUEUE_RENDER_COMMAND(KRenderCore_CollectUnusedResources)([]()
+	ENQUEUE_RENDER_COMMAND(KRenderCore_CollectUnusedResources)([this]()
 	{
+		FLUSH_PENDING_RENDER_JOB();
+		PollCompletedFrames();
+		KRenderGlobal::ScreenSpaceReflection.ReleaseUnusedSceneResources();
+		KRenderGlobal::GPUScene.ReleaseEmptyResources();
+		KRenderGlobal::RayTraceManager.ReleaseEmptyResources();
 		KRenderGlobal::Renderer.RemoveUnreferenced();
+		if (m_Device)
+		{
+			m_Device->ReleaseUnusedMemory();
+		}
 	});
 	FLUSH_RENDER_COMMAND();
 }

@@ -19,6 +19,7 @@ public:
 	bool UpdateCamera();
 	bool Resize(uint32_t width, uint32_t height);
 	bool Reload();
+	void ReleaseEmptyResources();
 
 	virtual bool CreateRayTraceScene(IKRayTraceScenePtr& scene);
 	virtual bool RemoveRayTraceScene(IKRayTraceScenePtr& scene);
