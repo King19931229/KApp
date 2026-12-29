@@ -38,6 +38,8 @@ KCameraMoveController::KCameraMoveController()
 	: m_Camera(nullptr),
 	m_Window(nullptr),
 	m_Enable(true),
+	m_MouseEnable(true),
+	m_KeyboardEnable(true),
 	m_GizmoTriggered(false),
 	m_Speed(1.0f)
 {
@@ -81,11 +83,22 @@ void KCameraMoveController::ZeroData()
 
 void KCameraMoveController::SetEnable(bool enable)
 {
-	const bool prev = m_Enable.exchange(enable, std::memory_order_acq_rel);
+	m_Enable.store(enable, std::memory_order_release);
+	SetMouseEnable(enable);
+	SetKeyboardEnable(enable);
+}
+
+void KCameraMoveController::SetMouseEnable(bool enable)
+{
+	m_MouseEnable.store(enable, std::memory_order_release);
+}
+
+void KCameraMoveController::SetKeyboardEnable(bool enable)
+{
+	const bool prev = m_KeyboardEnable.exchange(enable, std::memory_order_acq_rel);
 	if (prev && !enable)
 	{
 		ClearMoveKeys();
-		ZERO_ARRAY_MEMORY(m_MouseDown);
 	}
 }
 
@@ -109,14 +122,14 @@ bool KCameraMoveController::Init(KCamera* camera, IKRenderWindow* window, IKGizm
 				return;
 			}
 
-			// Always honor release regardless of IsEnable() so key state can never underflow or stick.
+			// Always honor release regardless of IsKeyboardEnable() so key state can never underflow or stick.
 			if (action == INPUT_ACTION_RELEASE)
 			{
 				m_KeyDown[idx].store(false, std::memory_order_release);
 				return;
 			}
 
-			if (action == INPUT_ACTION_PRESS && IsEnable())
+			if (action == INPUT_ACTION_PRESS && IsKeyboardEnable())
 			{
 				m_KeyDown[idx].store(true, std::memory_order_release);
 			}
@@ -126,7 +139,7 @@ bool KCameraMoveController::Init(KCamera* camera, IKRenderWindow* window, IKGizm
 		{
 			if (action == INPUT_ACTION_PRESS)
 			{
-				if (!IsEnable())
+				if (!IsMouseEnable())
 				{
 					return;
 				}
@@ -140,7 +153,10 @@ bool KCameraMoveController::Init(KCamera* camera, IKRenderWindow* window, IKGizm
 			}
 			if (action == INPUT_ACTION_REPEAT)
 			{
-				if (IsEnable())
+				// Never interrupt an active orbit/pan drag if the cursor brushes across UI mid-drag.
+				const bool activeDrag = !m_GizmoTriggered.load(std::memory_order_acquire) &&
+					(m_MouseDown[INPUT_MOUSE_BUTTON_RIGHT] || m_MouseDown[INPUT_MOUSE_BUTTON_LEFT]);
+				if (IsMouseEnable() || activeDrag)
 				{
 					float deltaX = xPos - m_MousePos[0];
 					float deltaY = yPos - m_MousePos[1];
@@ -189,7 +205,7 @@ bool KCameraMoveController::Init(KCamera* camera, IKRenderWindow* window, IKGizm
 
 		m_ScrollCallback = [this](float xOffset, float yOffset)
 		{
-			if (IsEnable())
+			if (IsMouseEnable())
 			{
 				const float fSpeed = 15.0f * m_Speed;
 				m_Camera->MoveForward(fSpeed * yOffset);
@@ -247,7 +263,7 @@ bool KCameraMoveController::Init(KCamera* camera, IKRenderWindow* window, IKGizm
 
 			if (m_TouchAction == 1 && touchPositions.size() == 1)
 			{
-				if (IsEnable())
+				if (IsMouseEnable())
 				{
 					float dx = std::get<0>(touchPositions[0]) - m_TouchPos[0][0];
 					float dy = std::get<1>(touchPositions[0]) - m_TouchPos[0][1];
@@ -276,7 +292,7 @@ bool KCameraMoveController::Init(KCamera* camera, IKRenderWindow* window, IKGizm
 
 				if (m_LastTouchDistance > 0.0f)
 				{
-					if (IsEnable())
+					if (IsMouseEnable())
 					{
 						m_Camera->MoveForward((distance - m_LastTouchDistance) * fSpeed);
 					}
@@ -358,7 +374,7 @@ bool KCameraMoveController::Update(float dt)
 {
 	if (m_Camera && m_Window)
 	{
-		if (IsEnable())
+		if (IsKeyboardEnable())
 		{
 #ifdef _WIN32
 			// Guard against any missed WM_KEYUP / IME / focus-transition release event on Windows

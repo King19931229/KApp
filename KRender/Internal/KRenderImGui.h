@@ -49,17 +49,13 @@ protected:
 	bool m_ShowStatsHUD;
 	bool m_RequestResetLayout;
 	bool m_PopoutOpen[PANEL_COUNT];
+	bool m_SectionOpen[PANEL_COUNT];
+	bool m_HasSavedSectionOpen[PANEL_COUNT];
 	bool m_ForceExpand[PANEL_COUNT];
 	bool m_ForceCollapse[PANEL_COUNT];
 	int m_ActiveTab;
 	int m_RequestSwitchTab;
 	int m_UIScaleMode;
-	int m_PreviousDisplayWidth;
-	int m_PreviousDisplayHeight;
-	int m_HudPreviousDisplayWidth;
-	int m_HudPreviousDisplayHeight;
-	int m_PopoutPreviousDisplayWidth;
-	int m_PopoutPreviousDisplayHeight;
 	float m_LastInspectorLeft;
 	float m_LastInspectorWidth;
 	char m_SearchBuffer[128];
@@ -101,6 +97,8 @@ public:
 	void Run();
 
 	bool WantCaptureInput() const;
+	bool WantCaptureMouse() const;
+	bool WantCaptureTextInput() const;
 	bool IsPanelOpen() const { return m_PanelOpen; }
 	bool IsInspectorExpanded() const { return m_PanelOpen && !m_PanelCollapsed; }
 };

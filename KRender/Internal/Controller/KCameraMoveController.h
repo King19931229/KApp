@@ -42,18 +42,23 @@ protected:
 	float m_TouchPos[2][2];
 
 	std::atomic<bool> m_Enable;
+	std::atomic<bool> m_MouseEnable;
+	std::atomic<bool> m_KeyboardEnable;
 	std::atomic<bool> m_GizmoTriggered;
 
 	float m_Speed;
 
 	void ClearMoveKeys();
 	void ZeroData();
-	inline bool IsEnable() const { return m_Enable.load(std::memory_order_acquire) && !m_GizmoTriggered.load(std::memory_order_acquire); }
+	inline bool IsMouseEnable() const { return m_MouseEnable.load(std::memory_order_acquire) && !m_GizmoTriggered.load(std::memory_order_acquire); }
+	inline bool IsKeyboardEnable() const { return m_KeyboardEnable.load(std::memory_order_acquire) && !m_GizmoTriggered.load(std::memory_order_acquire); }
 public:
 	KCameraMoveController();
 	~KCameraMoveController();
 
 	void SetEnable(bool enable) override;
+	void SetMouseEnable(bool enable);
+	void SetKeyboardEnable(bool enable);
 	void SetSpeed(float speed) override  { m_Speed = (speed > 0.0f) ? speed : m_Speed; }
 	bool Init(KCamera* camera, IKRenderWindow* window, IKGizmoPtr gizmo) override;
 	bool UnInit() override;

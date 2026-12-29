@@ -570,6 +570,27 @@ namespace
 		ImGui::TextColored(color, "[%s]", text);
 	}
 
+	void ClampCurrentWindowToViewport(float menuHeight)
+	{
+		const ImGuiIO& io = ImGui::GetIO();
+		if (io.DisplaySize.x < 320.0f || io.DisplaySize.y < 200.0f) return;
+
+		const ImVec2 pos = ImGui::GetWindowPos();
+		const ImVec2 size = ImGui::GetWindowSize();
+		float newX = pos.x;
+		float newY = pos.y;
+		const float minVisibleX = std::min(80.0f, size.x * 0.5f);
+		if (pos.x > io.DisplaySize.x - minVisibleX) newX = io.DisplaySize.x - minVisibleX;
+		if (pos.x + size.x < minVisibleX) newX = minVisibleX - size.x;
+		if (pos.y < menuHeight) newY = menuHeight;
+		if (pos.y > io.DisplaySize.y - 24.0f) newY = io.DisplaySize.y - 24.0f;
+
+		if (newX != pos.x || newY != pos.y)
+		{
+			ImGui::SetWindowPos(ImVec2(newX, newY), ImGuiCond_Always);
+		}
+	}
+
 	void DrawDrawStatsContent(const KRenderStatistics& statistics, bool includeFrameLine, bool includeStageTree)
 	{
 		if (includeFrameLine)
@@ -620,15 +641,11 @@ void KRenderImGui::LoadDefaults()
 	m_ActiveTab = CAT_VIEW;
 	m_RequestSwitchTab = -1;
 	m_UIScaleMode = 0;
-	m_PreviousDisplayWidth = 0;
-	m_PreviousDisplayHeight = 0;
-	m_HudPreviousDisplayWidth = 0;
-	m_HudPreviousDisplayHeight = 0;
-	m_PopoutPreviousDisplayWidth = 0;
-	m_PopoutPreviousDisplayHeight = 0;
 	m_LastInspectorLeft = 860.0f;
 	m_LastInspectorWidth = 410.0f;
 	memset(m_PopoutOpen, 0, sizeof(m_PopoutOpen));
+	memset(m_SectionOpen, 0, sizeof(m_SectionOpen));
+	memset(m_HasSavedSectionOpen, 0, sizeof(m_HasSavedSectionOpen));
 	memset(m_ForceExpand, 0, sizeof(m_ForceExpand));
 	memset(m_ForceCollapse, 0, sizeof(m_ForceCollapse));
 	memset(m_SearchBuffer, 0, sizeof(m_SearchBuffer));
@@ -675,16 +692,6 @@ void KRenderImGui::Open()
 					const int maxScale = static_cast<int>(sizeof(kUIScaleValues) / sizeof(kUIScaleValues[0])) - 1;
 					m_UIScaleMode = std::max(0, std::min(maxScale, scale));
 				}
-				if (jsonDoc->HasMember("DisplayWidth") && jsonDoc->GetMember("DisplayWidth")->IsInt())
-				{
-					m_PreviousDisplayWidth = jsonDoc->GetMember("DisplayWidth")->GetInt();
-					m_HudPreviousDisplayWidth = m_PreviousDisplayWidth;
-				}
-				if (jsonDoc->HasMember("DisplayHeight") && jsonDoc->GetMember("DisplayHeight")->IsInt())
-				{
-					m_PreviousDisplayHeight = jsonDoc->GetMember("DisplayHeight")->GetInt();
-					m_HudPreviousDisplayHeight = m_PreviousDisplayHeight;
-				}
 				if (jsonDoc->HasMember("Popouts") && jsonDoc->GetMember("Popouts")->IsObject())
 				{
 					IKJsonValuePtr popouts = jsonDoc->GetMember("Popouts");
@@ -694,6 +701,19 @@ void KRenderImGui::Open()
 						if (popouts->HasMember(key) && popouts->GetMember(key)->IsBool())
 						{
 							m_PopoutOpen[i] = popouts->GetMember(key)->GetBool();
+						}
+					}
+				}
+				if (jsonDoc->HasMember("SectionsOpen") && jsonDoc->GetMember("SectionsOpen")->IsObject())
+				{
+					IKJsonValuePtr sections = jsonDoc->GetMember("SectionsOpen");
+					for (int i = 0; i < PANEL_COUNT; ++i)
+					{
+						const char* key = kPanels[i].configKey;
+						if (sections->HasMember(key) && sections->GetMember(key)->IsBool())
+						{
+							m_SectionOpen[i] = sections->GetMember(key)->GetBool();
+							m_HasSavedSectionOpen[i] = true;
 						}
 					}
 				}
@@ -712,15 +732,19 @@ void KRenderImGui::Exit()
 	root->AddMember("ShowStatsHUD", jsonDoc->CreateBool(m_ShowStatsHUD));
 	root->AddMember("ActiveTab", jsonDoc->CreateInt(m_ActiveTab));
 	root->AddMember("UIScaleMode", jsonDoc->CreateInt(m_UIScaleMode));
-	root->AddMember("DisplayWidth", jsonDoc->CreateInt(m_PreviousDisplayWidth));
-	root->AddMember("DisplayHeight", jsonDoc->CreateInt(m_PreviousDisplayHeight));
 
 	IKJsonValuePtr popouts = jsonDoc->CreateObject();
+	IKJsonValuePtr sections = jsonDoc->CreateObject();
 	for (int i = 0; i < PANEL_COUNT; ++i)
 	{
 		popouts->AddMember(kPanels[i].configKey, jsonDoc->CreateBool(m_PopoutOpen[i]));
+		if (m_HasSavedSectionOpen[i])
+		{
+			sections->AddMember(kPanels[i].configKey, jsonDoc->CreateBool(m_SectionOpen[i]));
+		}
 	}
 	root->AddMember("Popouts", popouts);
+	root->AddMember("SectionsOpen", sections);
 	jsonDoc->SaveAsFile(ConfigFile);
 	g_SkyFileDialog.Shutdown();
 }
@@ -729,6 +753,16 @@ bool KRenderImGui::WantCaptureInput() const
 {
 	const ImGuiIO& io = ImGui::GetIO();
 	return io.WantCaptureMouse || io.WantCaptureKeyboard || io.WantTextInput;
+}
+
+bool KRenderImGui::WantCaptureMouse() const
+{
+	return ImGui::GetIO().WantCaptureMouse;
+}
+
+bool KRenderImGui::WantCaptureTextInput() const
+{
+	return ImGui::GetIO().WantTextInput;
 }
 
 float KRenderImGui::GetLogicalUIScale() const
@@ -1111,19 +1145,14 @@ void KRenderImGui::DrawStatsHUD(const KRenderStatistics& statistics)
 	if (KRenderGlobal::InEditor || !m_ShowStatsHUD) return;
 
 	const ImGuiIO& io = ImGui::GetIO();
-	const int displayW = static_cast<int>(io.DisplaySize.x);
-	const int displayH = static_cast<int>(io.DisplaySize.y);
-	const bool displayResized = (displayW > 0 && displayH > 0) &&
-		(m_HudPreviousDisplayWidth != displayW || m_HudPreviousDisplayHeight != displayH);
-	m_HudPreviousDisplayWidth = displayW;
-	m_HudPreviousDisplayHeight = displayH;
-
-	// Bottom-left anchor stays clear of Sample Scenes [F3] (top-left), Render Inspector (right), and pop-outs.
-	const ImGuiCond cond = displayResized ? ImGuiCond_Always : ImGuiCond_FirstUseEver;
+	const float menuHeight = ImGui::GetFrameHeight();
+	// Restore saved imgui.ini position across launches/resizes; only reset on explicit Reset Layout.
+	const ImGuiCond cond = m_RequestResetLayout ? ImGuiCond_Always : ImGuiCond_FirstUseEver;
 	ImGui::SetNextWindowPos(ImVec2(10.0f, io.DisplaySize.y - 10.0f), cond, ImVec2(0.0f, 1.0f));
 	ImGui::SetNextWindowBgAlpha(0.84f);
 	if (ImGui::Begin("Stats HUD", &m_ShowStatsHUD, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoFocusOnAppearing))
 	{
+		ClampCurrentWindowToViewport(menuHeight);
 		DrawDrawStatsContent(statistics, true, true);
 	}
 	ImGui::End();
@@ -1169,24 +1198,11 @@ void KRenderImGui::DrawInspector(const KRenderStatistics& statistics)
 	const float maxAutoHeight = std::min(io.DisplaySize.y - menuHeight - 16.0f, 820.0f * std::min(uiScale, 1.25f));
 	const float defaultHeight = std::max(260.0f, maxAutoHeight);
 
-	const int displayW = static_cast<int>(io.DisplaySize.x);
-	const int displayH = static_cast<int>(io.DisplaySize.y);
-	const bool displayResized = (displayW > 0 && displayH > 0) &&
-		(m_PreviousDisplayWidth != displayW || m_PreviousDisplayHeight != displayH);
-	m_PreviousDisplayWidth = displayW;
-	m_PreviousDisplayHeight = displayH;
-
-	if (!KRenderGlobal::InEditor && (m_RequestResetLayout || displayResized))
+	// Always honor saved imgui.ini position/size across launches and resizes; only reset on explicit Reset Layout.
+	if (m_RequestResetLayout)
 	{
 		ImGui::SetNextWindowPos(ImVec2(std::max(8.0f, io.DisplaySize.x - defaultWidth - 10.0f), menuHeight + 8.0f), ImGuiCond_Always);
-		ImGui::SetNextWindowSize(ImVec2(defaultWidth, defaultHeight), ImGuiCond_Always);
-		m_RequestResetLayout = false;
-	}
-	else if (m_RequestResetLayout)
-	{
-		ImGui::SetNextWindowPos(ImVec2(std::max(8.0f, io.DisplaySize.x - defaultWidth - 10.0f), menuHeight + 8.0f), ImGuiCond_Always);
-		ImGui::SetNextWindowSize(ImVec2(defaultWidth, std::min(defaultHeight, 760.0f)), ImGuiCond_Always);
-		m_RequestResetLayout = false;
+		ImGui::SetNextWindowSize(ImVec2(defaultWidth, KRenderGlobal::InEditor ? std::min(defaultHeight, 760.0f) : defaultHeight), ImGuiCond_Always);
 	}
 	else
 	{
@@ -1202,6 +1218,7 @@ void KRenderImGui::DrawInspector(const KRenderStatistics& statistics)
 	ImGui::SetNextWindowBgAlpha(0.92f);
 
 	const bool expanded = ImGui::Begin("Render Inspector", &m_PanelOpen);
+	ClampCurrentWindowToViewport(menuHeight);
 	m_PanelCollapsed = ImGui::IsWindowCollapsed();
 	if (expanded)
 	{
@@ -1585,9 +1602,13 @@ void KRenderImGui::DrawPanelSection(PanelId id, bool defaultOpen, bool showCateg
 		ImGui::SetNextItemOpen(false, ImGuiCond_Always);
 		m_ForceCollapse[idx] = false;
 	}
+	else if (!showCategoryBadge && m_HasSavedSectionOpen[idx])
+	{
+		ImGui::SetNextItemOpen(m_SectionOpen[idx], ImGuiCond_Once);
+	}
 
 	ImGuiTreeNodeFlags flags = ImGuiTreeNodeFlags_AllowOverlap;
-	if (defaultOpen) flags |= ImGuiTreeNodeFlags_DefaultOpen;
+	if (defaultOpen && !m_HasSavedSectionOpen[idx]) flags |= ImGuiTreeNodeFlags_DefaultOpen;
 
 	char headerLabel[128];
 	if (showCategoryBadge)
@@ -1602,6 +1623,11 @@ void KRenderImGui::DrawPanelSection(PanelId id, bool defaultOpen, bool showCateg
 	}
 
 	const bool open = ImGui::CollapsingHeader(headerLabel, flags);
+	if (!showCategoryBadge)
+	{
+		m_SectionOpen[idx] = open;
+		m_HasSavedSectionOpen[idx] = true;
+	}
 
 	const ImVec2 headerMin = ImGui::GetItemRectMin();
 	const ImVec2 headerMax = ImGui::GetItemRectMax();
@@ -1663,14 +1689,6 @@ void KRenderImGui::DrawPopoutWindows()
 	const float popWidth = std::max(340.0f, std::min(400.0f * std::min(uiScale, 1.30f), io.DisplaySize.x * 0.36f));
 	const float maxPopHeight = std::max(200.0f, io.DisplaySize.y - menuHeight - 32.0f);
 
-	const int displayW = static_cast<int>(io.DisplaySize.x);
-	const int displayH = static_cast<int>(io.DisplaySize.y);
-	const bool displayResized = (displayW > 0 && displayH > 0) &&
-		(m_PopoutPreviousDisplayWidth != 0 && m_PopoutPreviousDisplayHeight != 0) &&
-		(m_PopoutPreviousDisplayWidth != displayW || m_PopoutPreviousDisplayHeight != displayH);
-	m_PopoutPreviousDisplayWidth = displayW;
-	m_PopoutPreviousDisplayHeight = displayH;
-
 	int openIndex = 0;
 	for (int i = 0; i < PANEL_COUNT; ++i)
 	{
@@ -1678,14 +1696,14 @@ void KRenderImGui::DrawPopoutWindows()
 
 		const PanelDescriptor& desc = kPanels[i];
 		const float stagger = static_cast<float>(openIndex % 5) * 26.0f;
-		// Tile pop-outs immediately left of Render Inspector (clear of top-left F3 and bottom-left F2).
+		// Default placement (first time ever or Reset Layout) sits left of Render Inspector.
 		const float rightAnchor = m_PanelOpen ? (m_LastInspectorLeft - 12.0f) : (io.DisplaySize.x - 12.0f);
 		const float defaultX = std::max(12.0f, rightAnchor - popWidth - stagger);
 		const float defaultY = std::min(io.DisplaySize.y - 120.0f, menuHeight + 8.0f + stagger);
 
-		const ImGuiCond posCond = displayResized ? ImGuiCond_Always : ImGuiCond_FirstUseEver;
-		ImGui::SetNextWindowPos(ImVec2(defaultX, defaultY), posCond);
-		ImGui::SetNextWindowSize(ImVec2(popWidth, 0.0f), ImGuiCond_FirstUseEver);
+		const ImGuiCond cond = m_RequestResetLayout ? ImGuiCond_Always : ImGuiCond_FirstUseEver;
+		ImGui::SetNextWindowPos(ImVec2(defaultX, defaultY), cond);
+		ImGui::SetNextWindowSize(ImVec2(popWidth, 0.0f), cond);
 		ImGui::SetNextWindowSizeConstraints(ImVec2(300.0f, 120.0f), ImVec2(std::max(520.0f, io.DisplaySize.x * 0.65f), maxPopHeight));
 		ImGui::SetNextWindowBgAlpha(0.94f);
 
@@ -1693,9 +1711,14 @@ void KRenderImGui::DrawPopoutWindows()
 		std::snprintf(winTitle, sizeof(winTitle), "%s###Popout_%s", desc.title, desc.configKey);
 		if (ImGui::Begin(winTitle, &m_PopoutOpen[i], ImGuiWindowFlags_None))
 		{
+			ClampCurrentWindowToViewport(menuHeight);
 			ImGui::PushID(1000 + i);
 			DrawPanelContents(static_cast<PanelId>(i));
 			ImGui::PopID();
+		}
+		else
+		{
+			ClampCurrentWindowToViewport(menuHeight);
 		}
 		ImGui::End();
 		++openIndex;
@@ -3456,4 +3479,5 @@ void KRenderImGui::Run()
 	DrawInspector(statistics);
 	DrawStatsHUD(statistics);
 	DrawPopoutWindows();
+	m_RequestResetLayout = false;
 }

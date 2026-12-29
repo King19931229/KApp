@@ -485,9 +485,12 @@ void KRenderCore::Update()
 		UpdateGizmo();
 	}
 
-	bool enableCameraControl = KRenderGlobal::InEditor ? m_EditorViewport.focused : !GRenderImGui.WantCaptureInput();
-	m_CameraMoveController.SetEnable(enableCameraControl);
-	m_GizmoContoller.SetEnable(enableCameraControl);
+	const bool enableMouseControl = KRenderGlobal::InEditor ? m_EditorViewport.focused : !GRenderImGui.WantCaptureMouse();
+	const bool enableKeyboardControl = KRenderGlobal::InEditor ? m_EditorViewport.focused : !GRenderImGui.WantCaptureTextInput();
+	const bool enableGizmoControl = KRenderGlobal::InEditor ? m_EditorViewport.focused : !GRenderImGui.WantCaptureInput();
+	m_CameraMoveController.SetMouseEnable(enableMouseControl);
+	m_CameraMoveController.SetKeyboardEnable(enableKeyboardControl);
+	m_GizmoContoller.SetEnable(enableGizmoControl);
 }
 
 void KRenderCore::PollCompletedFrames()

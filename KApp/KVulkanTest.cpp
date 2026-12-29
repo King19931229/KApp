@@ -2775,20 +2775,17 @@ namespace
 
 			const float uiScale = std::max(1.0f, ImGui::GetFontSize() / 16.0f);
 			const float menuHeight = ImGui::GetFrameHeight();
-			const float compactWidth = ImGui::CalcTextSize("Sample Scenes [F3]").x + 50.0f * uiScale;
 			const float expandedWidth = std::min(340.0f * uiScale, io.DisplaySize.x * 0.45f);
-			bool targetCollapsed = m_LastCollapsed;
 			ImGui::SetNextWindowPos(ImVec2(10.0f, menuHeight + 8.0f), ImGuiCond_FirstUseEver);
+			ImGui::SetNextWindowSize(ImVec2(expandedWidth, 0.0f), ImGuiCond_FirstUseEver);
 			ImGui::SetNextWindowCollapsed(true, ImGuiCond_FirstUseEver);
 			if (m_RequestToggleOpen)
 			{
 				m_RequestToggleOpen = false;
-				targetCollapsed = !m_LastCollapsed;
-				ImGui::SetNextWindowCollapsed(targetCollapsed, ImGuiCond_Always);
+				ImGui::SetNextWindowCollapsed(!m_LastCollapsed, ImGuiCond_Always);
 			}
-			ImGui::SetNextWindowSize(ImVec2(targetCollapsed ? compactWidth : expandedWidth, 0.0f), ImGuiCond_Always);
 			ImGui::SetNextWindowBgAlpha(0.90f);
-			const bool expanded = ImGui::Begin("Sample Scenes [F3]", nullptr, ImGuiWindowFlags_NoResize);
+			const bool expanded = ImGui::Begin("Sample Scenes [F3]", nullptr, ImGuiWindowFlags_None);
 			m_LastCollapsed = ImGui::IsWindowCollapsed();
 			if (expanded)
 			{
