@@ -13,6 +13,25 @@
 #include "KVulkanHelper.h"
 #include "KVulkanDebug.h"
 #include "Internal/KRenderGlobal.h"
+#include "Internal/KRenderOptimizations.h"
+#include "Internal/KFrameProfile.h"
+
+namespace
+{
+	struct ComputeProfile
+	{
+		std::atomic<uint64_t> updates{0}, reused{0}, inputs{0}, covered{0};
+	};
+	ComputeProfile profile;
+}
+
+void ReportComputeProfile()
+{
+	if (!KFrameProfile::Enabled()) return;
+	KG_LOG(LM_RENDER, "Compute profile: descriptor updates skipped %llu/%llu, input barriers skipped %llu/%llu",
+		(unsigned long long)profile.reused.exchange(0), (unsigned long long)profile.updates.exchange(0),
+		(unsigned long long)profile.covered.exchange(0), (unsigned long long)profile.inputs.exchange(0));
+}
 
 namespace
 {
@@ -246,11 +265,11 @@ VkWriteDescriptorSet KVulkanComputePipeline::PopulateDynamicUniformBufferWrite(B
 	return KVulkanInitializer::CreateDescriptorBufferWrite(&binding.uniform.bufferDescriptor, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, dstSet, dstBinding, 1);
 }
 
-VkDescriptorSet KVulkanComputePipeline::Alloc()
+KVulkanDescriptorPoolAllocatedSetPtr KVulkanComputePipeline::Alloc()
 {
 	bool newSet = false;
 	KVulkanDescriptorPoolAllocatedSetPtr allocation = static_cast<KVulkanRenderDevice*>(KRenderGlobal::RenderDevice)->GetDescriptorManager().Alloc(m_DescriptorTicket, 0, newSet);
-	if (!allocation) return VK_NULL_HANDLE;
+	if (!allocation) return nullptr;
 	VkDescriptorSet set = allocation->set;
 	if (newSet)
 	{
@@ -261,21 +280,33 @@ VkDescriptorSet KVulkanComputePipeline::Alloc()
 		}
 		vkUpdateDescriptorSets(KVulkanGlobal::device, static_cast<uint32_t>(staticWrites.size()), staticWrites.data(), 0, nullptr);
 	}
-	return set;
+	return allocation;
 }
 
 bool KVulkanComputePipeline::ValidateDescriptorLimits() const
 {
 	const VkPhysicalDeviceLimits& limits = KVulkanGlobal::deviceProperties.limits;
 	uint64_t samplerCount = 0;
+	uint64_t storageImageCount = 0;
 	uint64_t stageResources = 0;
 	for (const VkDescriptorSetLayoutBinding& layoutBinding : m_LayoutBindings)
 	{
 		stageResources += layoutBinding.descriptorCount;
+		if (layoutBinding.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE)
+		{
+			storageImageCount += layoutBinding.descriptorCount;
+		}
 		if (layoutBinding.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
 		{
 			samplerCount += layoutBinding.descriptorCount;
 		}
+	}
+	if (storageImageCount > limits.maxPerStageDescriptorStorageImages ||
+		storageImageCount > limits.maxDescriptorSetStorageImages)
+	{
+		KG_LOGW(LM_RENDER, "Compute layout needs %llu storage images, device supports %u per stage and %u per set",
+			(unsigned long long)storageImageCount, limits.maxPerStageDescriptorStorageImages, limits.maxDescriptorSetStorageImages);
+		return false;
 	}
 	bool supported = samplerCount <= limits.maxDescriptorSetSamplers &&
 		samplerCount <= limits.maxDescriptorSetSampledImages &&
@@ -570,8 +601,54 @@ bool KVulkanComputePipeline::UnInit()
 	return true;
 }
 
-bool KVulkanComputePipeline::UpdateDynamicWrite(VkDescriptorSet dstSet, const KDynamicConstantBufferUsage* usage)
+namespace
 {
+	// Layout and descriptor types are fixed for the life of the descriptor ticket.
+	// Compare actual values, never host pointers, padding or dynamic offsets.
+	bool SameComputeDescriptors(KVulkanDescriptorPoolAllocatedSet& allocation,
+		const std::vector<VkWriteDescriptorSet>& writes)
+	{
+		thread_local std::vector<uint64_t> values;
+		values.clear();
+		for (const auto& write : writes)
+		{
+			if (write.pNext || write.pTexelBufferView || (!write.pBufferInfo && !write.pImageInfo))
+			{
+				allocation.computeDescriptors.clear();
+				return false;
+			}
+			values.push_back(write.dstBinding);
+			values.push_back(write.dstArrayElement);
+			values.push_back(write.descriptorCount);
+			for (uint32_t i = 0; i < write.descriptorCount; ++i)
+			{
+				if (write.pBufferInfo)
+				{
+					const auto& info = write.pBufferInfo[i];
+					values.push_back((uint64_t)info.buffer);
+					values.push_back(info.offset);
+					values.push_back(info.range);
+				}
+				else
+				{
+					const auto& info = write.pImageInfo[i];
+					values.push_back((uint64_t)info.imageView);
+					values.push_back((uint64_t)info.sampler);
+					values.push_back(info.imageLayout);
+				}
+			}
+		}
+		const uint64_t generation = KVulkanGlobal::descriptorGeneration.load(std::memory_order_relaxed);
+		if (allocation.computeGeneration == generation && allocation.computeDescriptors == values) return true;
+		allocation.computeDescriptors = values;
+		allocation.computeGeneration = generation;
+		return false;
+	}
+}
+
+bool KVulkanComputePipeline::UpdateDynamicWrite(KVulkanDescriptorPoolAllocatedSet& allocation, const KDynamicConstantBufferUsage* usage)
+{
+	VkDescriptorSet dstSet = allocation.set;
 	std::vector<VkWriteDescriptorSet> dynamicWrites;
 	dynamicWrites.reserve(m_Bindings.size());
 
@@ -624,8 +701,15 @@ bool KVulkanComputePipeline::UpdateDynamicWrite(VkDescriptorSet dstSet, const KD
 		dynamicWrites.push_back(newWrite);
 	}
 
-	if (dynamicWrites.size() > 0)
+	if (!dynamicWrites.empty())
 	{
+		const bool reuse = KRenderOptimizations::Get().descriptorCache && SameComputeDescriptors(allocation, dynamicWrites);
+		if (KFrameProfile::Enabled())
+		{
+			++profile.updates;
+			if (reuse) ++profile.reused;
+		}
+		if (reuse) return true;
 		vkUpdateDescriptorSets(KVulkanGlobal::device, static_cast<uint32_t>(dynamicWrites.size()), dynamicWrites.data(), 0, nullptr);
 	}
 
@@ -636,8 +720,11 @@ bool KVulkanComputePipeline::UpdateDynamicWrite(VkDescriptorSet dstSet, const KD
 bool KVulkanComputePipeline::SetupBarrier(IKCommandBufferPtr buffer, bool input)
 {
 	KVulkanCommandBuffer* commandBuffer = static_cast<KVulkanCommandBuffer*>(buffer.get());
-	VkCommandBuffer cmdBuf = commandBuffer->GetVkHandle();
+	VkCommandBuffer cmdBuf = commandBuffer->m_CommandBuffer;
 
+	const bool prune = KRenderOptimizations::Get().pruneBarriers;
+	bool covered = false;
+	bool sampledDependency = false;
 	std::vector<VkImageMemoryBarrier> imageBarriers;
 	std::vector<VkBufferMemoryBarrier> buffBarriers;
 
@@ -708,12 +795,35 @@ bool KVulkanComputePipeline::SetupBarrier(IKCommandBufferPtr buffer, bool input)
 
 			const VkImageLayout barrierLayout = ResolveComputeImageLayout(binding.type == BindingInfo::IMAGE, vulkanFrameBuffer->GetImageLayout());
 
+			// Read-only layouts cannot be storage outputs. Preserve the dependency on earlier
+			// compute writes across layout transitions without re-declaring each sampled image writable.
+			if (input && binding.type == BindingInfo::SAMPLER && barrierLayout == VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+			{
+				sampledDependency = true;
+				break;
+			}
 			imgMemBarrier.image = vulkanFrameBuffer->GetImage();
 			imgMemBarrier.oldLayout = barrierLayout;
 			imgMemBarrier.newLayout = barrierLayout;
 			imgMemBarrier.subresourceRange = range;
 
-			imageBarriers.push_back(imgMemBarrier);
+			if (input && prune && commandBuffer->ComputeReadVisible(imgMemBarrier))
+			{
+				covered = true;
+			}
+			else
+			{
+				imageBarriers.push_back(imgMemBarrier);
+			}
+		}
+
+		// All other input barriers here have the same shader-write -> shader-read scope,
+		// unchanged layouts and no ownership transfer. A single memory barrier covers them.
+		if (sampledDependency)
+		{
+			imageBarriers.clear();
+			buffBarriers.clear();
+			break;
 		}
 
 		if (binding.storage.buffer)
@@ -739,20 +849,44 @@ bool KVulkanComputePipeline::SetupBarrier(IKCommandBufferPtr buffer, bool input)
 			bufMemBarrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 			bufMemBarrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
 
-			buffBarriers.push_back(bufMemBarrier);
+			if (input && prune && commandBuffer->ComputeReadVisible(bufMemBarrier))
+			{
+				covered = true;
+			}
+			else
+			{
+				buffBarriers.push_back(bufMemBarrier);
+			}
 		}
 	}
 
+	// Keep execution-only barriers. Only elide an input dependency covered in full.
+	const bool skip = covered && !sampledDependency && imageBarriers.empty() && buffBarriers.empty();
+	if (input && KFrameProfile::Enabled())
+	{
+		++profile.inputs;
+		if (skip) ++profile.covered;
+	}
+	if (skip) return true;
 	VkPipelineStageFlags stageFlags = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-	vkCmdPipelineBarrier(cmdBuf, stageFlags, stageFlags, VK_DEPENDENCY_DEVICE_GROUP_BIT, 0, nullptr, (uint32_t)buffBarriers.size(), buffBarriers.data(), (uint32_t)imageBarriers.size(), imageBarriers.data());
+	VkMemoryBarrier sampled = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+	sampled.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+	sampled.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+	vkCmdPipelineBarrier(cmdBuf, stageFlags, stageFlags, 0, sampledDependency ? 1u : 0u, sampledDependency ? &sampled : nullptr,
+		(uint32_t)buffBarriers.size(), buffBarriers.data(), (uint32_t)imageBarriers.size(), imageBarriers.data());
+	if (!input && prune)
+	{
+		commandBuffer->m_VisibleImages.swap(imageBarriers);
+		commandBuffer->m_VisibleBuffers.swap(buffBarriers);
+	}
 
 	return true;
 }
 
-bool KVulkanComputePipeline::PreDispatch(IKCommandBufferPtr primaryBuffer, VkDescriptorSet dstSet, const KDynamicConstantBufferUsage* usage)
+bool KVulkanComputePipeline::PreDispatch(IKCommandBufferPtr primaryBuffer, KVulkanDescriptorPoolAllocatedSet& allocation, const KDynamicConstantBufferUsage* usage)
 {
 	KVulkanCommandBuffer* commandBuffer = static_cast<KVulkanCommandBuffer*>(primaryBuffer.get());
-	VkCommandBuffer cmdBuf = commandBuffer->GetVkHandle();
+	VkCommandBuffer cmdBuf = commandBuffer->m_CommandBuffer;
 
 	uint32_t dynamicOffsets = 0;
 	uint32_t dynamicBufferCount = 0;
@@ -764,14 +898,14 @@ bool KVulkanComputePipeline::PreDispatch(IKCommandBufferPtr primaryBuffer, VkDes
 	}
 
 	// Update the descriptor
-	if (!UpdateDynamicWrite(dstSet, usage)) return false;
+	if (!UpdateDynamicWrite(allocation, usage)) return false;
 
 	// Synchronize resources read or written by this dispatch.
 	SetupBarrier(primaryBuffer, true);
 
 	// Preparing for the compute shader
 	vkCmdBindPipeline(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, m_Pipeline);
-	vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, m_PipelineLayout, 0, 1, &dstSet, dynamicBufferCount, &dynamicOffsets);
+	vkCmdBindDescriptorSets(cmdBuf, VK_PIPELINE_BIND_POINT_COMPUTE, m_PipelineLayout, 0, 1, &allocation.set, dynamicBufferCount, &dynamicOffsets);
 	return true;
 }
 
@@ -785,12 +919,12 @@ bool KVulkanComputePipeline::Execute(IKCommandBufferPtr primaryBuffer, uint32_t 
 {
 	if (primaryBuffer && EnsurePipeline())
 	{
-		VkDescriptorSet dstSet = Alloc();
-		if (dstSet == VK_NULL_HANDLE || !PreDispatch(primaryBuffer, dstSet, usage)) return false;
+		auto allocation = Alloc();
+		if (!allocation || !PreDispatch(primaryBuffer, *allocation, usage)) return false;
 
 		// Dispatching the shader
 		KVulkanCommandBuffer* commandBuffer = static_cast<KVulkanCommandBuffer*>(primaryBuffer.get());
-		VkCommandBuffer cmdBuf = commandBuffer->GetVkHandle();
+		VkCommandBuffer cmdBuf = commandBuffer->m_CommandBuffer;
 		{
 			KVULKAN_COMPUTE_SCOPE(this);
 			vkCmdDispatch(cmdBuf, groupX, groupY, groupZ);
@@ -812,12 +946,12 @@ bool KVulkanComputePipeline::ExecuteIndirect(IKCommandBufferPtr primaryBuffer, I
 	}
 	if (primaryBuffer && EnsurePipeline())
 	{
-		VkDescriptorSet dstSet = Alloc();
-		if (dstSet == VK_NULL_HANDLE || !PreDispatch(primaryBuffer, dstSet, usage)) return false;
+		auto allocation = Alloc();
+		if (!allocation || !PreDispatch(primaryBuffer, *allocation, usage)) return false;
 
 		// Dispatching the shader
 		KVulkanCommandBuffer* commandBuffer = static_cast<KVulkanCommandBuffer*>(primaryBuffer.get());
-		VkCommandBuffer cmdBuf = commandBuffer->GetVkHandle();
+		VkCommandBuffer cmdBuf = commandBuffer->m_CommandBuffer;
 
 		KVulkanStorageBuffer* storageBuffer = static_cast<KVulkanStorageBuffer*>(indirectBuffer.get());
 		VkBuffer indirectBuf = storageBuffer->GetVulkanHandle();

@@ -12,6 +12,7 @@ class KVulkanShader : public IKShader
 {
 protected:
 	VkShaderModule m_ShaderModule;
+	uint64_t m_VertexLocations = UINT64_MAX;
 	std::vector<VkSpecializationMapEntry> m_SpecializationMapEntry;
 	VkSpecializationInfo m_SpecializationInfo;
 	ShaderType m_Type;
@@ -93,6 +94,7 @@ public:
 	virtual ResourceState GetResourceState();
 	virtual bool WaitForShaderModule();
 
+	uint64_t GetVertexLocations() const { return m_VertexLocations; }
 	inline VkShaderModule GetShaderModule() { return m_ShaderModule; }
 	inline const VkSpecializationInfo* GetSpecializationInfo() { return m_ConstantEntries.size() > 0 ? &m_SpecializationInfo : nullptr; }
 };

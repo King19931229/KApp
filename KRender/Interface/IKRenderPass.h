@@ -107,4 +107,7 @@ struct IKRenderPass
 
 	virtual bool SetDebugName(const char* name) = 0;
 	virtual const char* GetDebugName() const = 0;
+
+	// Single color target, inline commands only, previous contents discarded.
+	virtual bool InitInlineColor(uint32_t mipmap) { return Init(mipmap); }
 };

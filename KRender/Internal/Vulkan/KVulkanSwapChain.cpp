@@ -296,6 +296,7 @@ bool KVulkanSwapChain::CleanupSwapChain()
 	}
 	for(VkImageView vkImageView : m_SwapChainImageViews)
 	{
+		KVulkanGlobal::InvalidateComputeDescriptors();
 		vkDestroyImageView(KVulkanGlobal::device, vkImageView, nullptr);
 	}
 	m_SwapChainImageViews.clear();

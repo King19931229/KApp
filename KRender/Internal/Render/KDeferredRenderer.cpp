@@ -434,7 +434,7 @@ void KDeferredRenderer::RecreatePipeline()
 			pipeline->SetSampler(SHADER_BINDING_TEXTURE13,
 				KRenderGlobal::LightManager.GetShadowAtlasTarget()->GetFrameBuffer(),
 				KRenderGlobal::LightManager.GetShadowAtlasSampler(),
-				false);
+				true);
 			if (KRenderGlobal::LightManager.GetLTC1Texture() && KRenderGlobal::LightManager.GetLTC2Texture())
 			{
 				pipeline->SetSampler(SHADER_BINDING_TEXTURE14,
@@ -499,7 +499,7 @@ void KDeferredRenderer::RecreatePipeline()
 		pipeline->BindSampler(TILED_BIND_SPECULAR_IRRADIANCE, KRenderGlobal::CubeMap.GetSpecularIrradiance()->GetFrameBuffer(), KRenderGlobal::CubeMap.GetSpecularIrradianceSampler(), false);
 		pipeline->BindSampler(TILED_BIND_INTEGRATE_BRDF, KRenderGlobal::CubeMap.GetIntegrateBRDF()->GetFrameBuffer(), KRenderGlobal::CubeMap.GetIntegrateBRDFSampler(), false);
 
-		pipeline->BindSampler(TILED_BIND_SHADOW_ATLAS_TEX, KRenderGlobal::LightManager.GetShadowAtlasTarget()->GetFrameBuffer(), KRenderGlobal::LightManager.GetShadowAtlasSampler(), false);
+		pipeline->BindSampler(TILED_BIND_SHADOW_ATLAS_TEX, KRenderGlobal::LightManager.GetShadowAtlasTarget()->GetFrameBuffer(), KRenderGlobal::LightManager.GetShadowAtlasSampler(), true);
 		pipeline->BindSampler(TILED_BIND_LTC1_TEX, KRenderGlobal::LightManager.GetLTC1Texture()->GetFrameBuffer(), KRenderGlobal::LightManager.GetLTCSampler(), false);
 		pipeline->BindSampler(TILED_BIND_LTC2_TEX, KRenderGlobal::LightManager.GetLTC2Texture()->GetFrameBuffer(), KRenderGlobal::LightManager.GetLTCSampler(), false);
 
@@ -867,7 +867,7 @@ void KDeferredRenderer::EmptyAO(KRHICommandList& commandList)
 	commandList.SetViewport(m_EmptyAORenderPass->GetViewPort());
 
 	commandList.EndRenderPass();
-	commandList.Transition(KRenderGlobal::GBuffer.GetAOTarget()->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
+	commandList.Transition(KRenderGlobal::GBuffer.GetAOTarget()->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_COMPUTE_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_GENERAL);
 	commandList.EndDebugMarker();
 }
 

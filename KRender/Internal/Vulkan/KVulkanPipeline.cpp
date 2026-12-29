@@ -146,13 +146,17 @@ bool KVulkanPipelineHandle::InitializeVulkanTerminology(const KPipelineState& st
 	m_BindingDescriptions.clear();
 	m_AttributeDescriptions.clear();
 
-	for (KVulkanHelper::VulkanBindingDetail& detail : bindingDetails)
+	const auto* vertex = static_cast<KVulkanShader*>(binding.shaders[LAYOUT_SHADER_VERTEX].get());
+	const uint64_t locations = vertex ? vertex->GetVertexLocations() : UINT64_MAX;
+	for (const auto& detail : bindingDetails)
 	{
-		m_BindingDescriptions.push_back(detail.bindingDescription);
-		m_AttributeDescriptions.insert(m_AttributeDescriptions.end(),
-			detail.attributeDescriptions.begin(),
-			detail.attributeDescriptions.end()
-		);
+		const size_t before = m_AttributeDescriptions.size();
+		for (const auto& attribute : detail.attributeDescriptions)
+		{
+			if (attribute.location >= 64 || (locations & (uint64_t(1) << attribute.location)))
+				m_AttributeDescriptions.push_back(attribute);
+		}
+		if (m_AttributeDescriptions.size() != before) m_BindingDescriptions.push_back(detail.bindingDescription);
 	}
 
 	m_ColorWriteMask = 0;
@@ -398,6 +402,18 @@ bool KVulkanPipelineHandle::Init(IKPipelineLayout* layout, IKRenderPass* renderP
 	pipelineInfo.layout = vulkanPipelineLayout->GetPipelineLayout();
 	// 指定渲染通道
 	pipelineInfo.renderPass = vulkanRenderPass->GetVkRenderPass();
+#ifdef VK_KHR_dynamic_rendering
+	const VkFormat colorFormat = VK_FORMAT_R32_SFLOAT;
+	VkPipelineRenderingCreateInfoKHR rendering = { VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO_KHR };
+	if (vulkanRenderPass->UsesDynamicRendering())
+	{
+		rendering.colorAttachmentCount = 1;
+		rendering.pColorAttachmentFormats = &colorFormat;
+		rendering.pNext = pipelineInfo.pNext;
+		pipelineInfo.pNext = &rendering;
+		pipelineInfo.pDepthStencilState = nullptr;
+	}
+#endif
 	pipelineInfo.subpass = 0;
 
 	pipelineInfo.basePipelineHandle = VK_NULL_HANDLE; // Optional

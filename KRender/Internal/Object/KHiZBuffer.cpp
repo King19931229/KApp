@@ -1,4 +1,5 @@
 #include "KHiZBuffer.h"
+#include "Internal/KRenderOptimizations.h"
 #include "Internal/KRenderGlobal.h"
 #include "KBase/Publish/KMath.h"
 
@@ -87,8 +88,49 @@ void KHiZBuffer::InitializePipeline()
 	}
 }
 
+namespace
+{
+	constexpr uint32_t ReductionLevels = 4;
+	constexpr uint32_t ReductionTile = 1u << ReductionLevels;
+}
+
+bool KHiZBuffer::InitReduction(IKComputePipelinePtr& pipeline, IKFrameBufferPtr target, bool minimum)
+{
+	if (!KRenderGlobal::RenderDevice->CreateComputePipeline(pipeline)) return false;
+	for (uint32_t mip = 0; mip <= ReductionLevels; ++mip)
+	{
+		pipeline->BindStorageImage(mip, target, PF_UNKNOWN, mip == 0 ? COMPUTE_RESOURCE_IN : COMPUTE_RESOURCE_OUT, mip, true);
+	}
+	KShaderCompileEnvironment env;
+	env.enableSourceDebug = false;
+	env.macros.push_back({ "HIZ_MIN", minimum ? "1" : "0" });
+	if (!pipeline->Init("shading/hiz_reduce.comp", env, false)) return false;
+	pipeline->SetDebugName(minimum ? "HiZMinReduce" : "HiZMaxReduce");
+	return true;
+}
+
+void KHiZBuffer::ReduceMips(KRHICommandList& commands, IKFrameBufferPtr target, IKComputePipelinePtr pipeline)
+{
+	const auto readers = PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER;
+	commands.TransitionMipmap(target, 0, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_COMPUTE_SHADER,
+		IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_GENERAL);
+	for (uint32_t mip = 1; mip <= ReductionLevels; ++mip)
+	{
+		commands.TransitionMipmap(target, mip, readers, PIPELINE_STAGE_COMPUTE_SHADER,
+			IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_GENERAL);
+	}
+	commands.Execute(pipeline, m_HiZWidth / ReductionTile, m_HiZHeight / ReductionTile, 1);
+	for (uint32_t mip = 0; mip <= ReductionLevels; ++mip)
+	{
+		commands.TransitionMipmap(target, mip, PIPELINE_STAGE_COMPUTE_SHADER, readers,
+			IMAGE_LAYOUT_GENERAL, IMAGE_LAYOUT_SHADER_READ_ONLY);
+	}
+}
+
 bool KHiZBuffer::Resize(uint32_t width, uint32_t height)
 {
+	SAFE_UNINIT(m_FusedMin);
+	SAFE_UNINIT(m_FusedMax);
 	m_ViewValid = false;
 	m_HiZWidth = width;
 	m_HiZHeight = height;
@@ -117,13 +159,13 @@ bool KHiZBuffer::Resize(uint32_t width, uint32_t height)
 		m_HiZMinRenderPass[mipmap]->SetColorAttachment(0, m_HiZMinBuffer->GetFrameBuffer());
 		m_HiZMinRenderPass[mipmap]->SetClearColor(0, { 0.0f, 0.0f, 0.0f, 0.0f });
 		m_HiZMinRenderPass[mipmap]->SetOpColor(0, LO_DONT_CARE, SO_STORE);
-		m_HiZMinRenderPass[mipmap]->Init(mipmap);
+		m_HiZMinRenderPass[mipmap]->InitInlineColor(mipmap);
 
 		KRenderGlobal::RenderDevice->CreateRenderPass(m_HiZMaxRenderPass[mipmap]);
 		m_HiZMaxRenderPass[mipmap]->SetColorAttachment(0, m_HiZMaxBuffer->GetFrameBuffer());
 		m_HiZMaxRenderPass[mipmap]->SetClearColor(0, { 0.0f, 0.0f, 0.0f, 0.0f });
 		m_HiZMaxRenderPass[mipmap]->SetOpColor(0, LO_DONT_CARE, SO_STORE);
-		m_HiZMaxRenderPass[mipmap]->Init(mipmap);
+		m_HiZMaxRenderPass[mipmap]->InitInlineColor(mipmap);
 	}
 
 	m_HiZSampler.Release();
@@ -136,6 +178,20 @@ bool KHiZBuffer::Resize(uint32_t width, uint32_t height)
 	KRenderGlobal::SamplerManager.Acquire(desc, m_HiZSampler);
 
 	InitializePipeline();
+
+	// Odd extents require overlapping sample footprints. Keep the raster path there.
+	KRenderDeviceProperties* properties = nullptr;
+	if (KRenderOptimizations::Get().fusedHiZ && m_NumMips > ReductionLevels &&
+		width % ReductionTile == 0 && height % ReductionTile == 0 &&
+		KRenderGlobal::RenderDevice->QueryProperty(&properties) && properties && properties->r32fStorageImageSupport)
+	{
+		if (!InitReduction(m_FusedMin, m_HiZMinBuffer->GetFrameBuffer(), true) ||
+			!InitReduction(m_FusedMax, m_HiZMaxBuffer->GetFrameBuffer(), false))
+		{
+			SAFE_UNINIT(m_FusedMin);
+			SAFE_UNINIT(m_FusedMax);
+		}
+	}
 
 	return true;
 }
@@ -170,6 +226,8 @@ bool KHiZBuffer::Init(uint32_t width, uint32_t height)
 
 bool KHiZBuffer::UnInit()
 {
+	SAFE_UNINIT(m_FusedMin);
+	SAFE_UNINIT(m_FusedMax);
 	m_QuadVS.Release();
 	m_ReadDepthFS.Release();
 	m_BuildHiZFS.Release();
@@ -254,7 +312,15 @@ bool KHiZBuffer::Construct(KRHICommandList& commandList)
 
 			commandList.EndRenderPass();
 			commandList.EndDebugMarker();
-			commandList.TransitionMipmap(m_HiZMinBuffer->GetFrameBuffer(), i, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
+			if (m_FusedMin)
+			{
+				ReduceMips(commandList, m_HiZMinBuffer->GetFrameBuffer(), m_FusedMin);
+				i = ReductionLevels;
+			}
+			else
+			{
+				commandList.TransitionMipmap(m_HiZMinBuffer->GetFrameBuffer(), i, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
+			}
 		}
 		else
 		{
@@ -342,7 +408,15 @@ bool KHiZBuffer::Construct(KRHICommandList& commandList)
 
 			commandList.EndRenderPass();
 			commandList.EndDebugMarker();
-			commandList.TransitionMipmap(m_HiZMaxBuffer->GetFrameBuffer(), i, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
+			if (m_FusedMax)
+			{
+				ReduceMips(commandList, m_HiZMaxBuffer->GetFrameBuffer(), m_FusedMax);
+				i = ReductionLevels;
+			}
+			else
+			{
+				commandList.TransitionMipmap(m_HiZMaxBuffer->GetFrameBuffer(), i, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
+			}
 		}
 		else
 		{
@@ -388,6 +462,8 @@ bool KHiZBuffer::Construct(KRHICommandList& commandList)
 
 bool KHiZBuffer::Reload()
 {
+	if (m_FusedMin && !m_FusedMin->Reload()) return false;
+	if (m_FusedMax && !m_FusedMax->Reload()) return false;
 	if (m_QuadVS)
 		m_QuadVS->Reload();
 	if (m_ReadDepthFS)

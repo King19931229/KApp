@@ -27,7 +27,7 @@ constexpr KGBufferDescription GBufferDescription[GBUFFER_TARGET_COUNT]
 	{ GBUFFER_TARGET1, PF_R16G16B16A16_FLOAT, "xy:raster_motion z:previous_linear_depth w:surface_validity" },
 	{ GBUFFER_TARGET2, PF_R8G8B8A8_UNORM, "xyz:base_color w:ao" },
 	{ GBUFFER_TARGET3, PF_R8G8_UNORM, "x:metal y:roughness zw:idle" },
-	{ GBUFFER_TARGET4, PF_R16G16B16A16_FLOAT, "xyz:emissive(HDR) w:idle" },
+	{ GBUFFER_TARGET4, PF_R11G11B10_FLOAT, "xyz:emissive(HDR)" },
 };
 
 constexpr PixelFormat AOFormat = PF_R8_UNORM;//PF_R8G8B8A8_UNORM;

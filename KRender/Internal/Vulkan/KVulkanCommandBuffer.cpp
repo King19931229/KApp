@@ -413,8 +413,40 @@ bool KVulkanCommandBuffer::SetDebugName(const char* name)
 	return false;
 }
 
+bool KVulkanCommandBuffer::ComputeReadVisible(const VkImageMemoryBarrier& read) const
+{
+	const auto& range = read.subresourceRange;
+	for (const auto& write : m_VisibleImages)
+	{
+		const auto& covered = write.subresourceRange;
+		if (write.image == read.image && write.newLayout == read.oldLayout &&
+			covered.aspectMask == range.aspectMask && covered.baseArrayLayer == range.baseArrayLayer &&
+			covered.layerCount == range.layerCount && covered.baseMipLevel == range.baseMipLevel &&
+			covered.levelCount >= range.levelCount && (write.dstAccessMask & read.dstAccessMask) == read.dstAccessMask)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+bool KVulkanCommandBuffer::ComputeReadVisible(const VkBufferMemoryBarrier& read) const
+{
+	for (const auto& write : m_VisibleBuffers)
+	{
+		if (write.buffer == read.buffer && write.offset == read.offset && write.size >= read.size &&
+			(write.dstAccessMask & read.dstAccessMask) == read.dstAccessMask)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
 VkCommandBuffer KVulkanCommandBuffer::GetVkHandle()
 {
+	m_VisibleBuffers.clear();
+	m_VisibleImages.clear();
 	return m_CommandBuffer;
 }
 
@@ -758,12 +790,20 @@ bool KVulkanCommandBuffer::BeginRenderPass(IKRenderPassPtr renderPass, SubpassCo
 		renderPassInfo.renderArea.offset = { (int32_t)area.x, (int32_t)area.y };
 		renderPassInfo.renderArea.extent = { area.width, area.height };
 
-		KVulkanRenderPass::VkClearValueArray clearValues;
-		vulkanRenderPass->GetVkClearValues(clearValues);
+		m_DynamicRendering = vulkanRenderPass->UsesDynamicRendering();
+		if (m_DynamicRendering)
+		{
+			assert(content == SUBPASS_CONTENTS_INLINE);
+			vulkanRenderPass->BeginInlineColor(commandBuffer, renderPassInfo.renderArea);
+			BeginRenderPassDrawStats(statsStage);
+			return true;
+		}
+
+		KVulkanRenderPass::VkClearValueArray clearValues = {};
 		// 注意清理缓冲值的顺序要和RenderPass绑定Attachment的顺序一致
 
-		renderPassInfo.pClearValues = clearValues.data();
-		renderPassInfo.clearValueCount = (uint32_t)clearValues.size();
+		renderPassInfo.clearValueCount = vulkanRenderPass->GetVkClearValues(clearValues);
+		renderPassInfo.pClearValues = renderPassInfo.clearValueCount ? clearValues.data() : nullptr;
 
 		VkSubpassContents subpassContents = VK_SUBPASS_CONTENTS_MAX_ENUM;
 		switch (content)
@@ -844,7 +884,17 @@ bool KVulkanCommandBuffer::EndRenderPass()
 	assert(commandBuffer != VK_NULL_HANDLE);
 	if(commandBuffer != VK_NULL_HANDLE)
 	{
-		vkCmdEndRenderPass(commandBuffer);
+#ifdef VK_KHR_dynamic_rendering
+		if (m_DynamicRendering)
+		{
+			KVulkanGlobal::endRendering(commandBuffer);
+			m_DynamicRendering = false;
+		}
+		else
+#endif
+		{
+			vkCmdEndRenderPass(commandBuffer);
+		}
 		EndRenderPassDrawStats();
 		return true;
 	}
@@ -853,7 +903,7 @@ bool KVulkanCommandBuffer::EndRenderPass()
 
 bool KVulkanCommandBuffer::BeginDebugMarker(const std::string& marker, const glm::vec4& color)
 {
-	VkCommandBuffer commandBuffer = GetVkHandle();
+	VkCommandBuffer commandBuffer = m_CommandBuffer;
 	if (m_Timer) m_Timer->Begin(commandBuffer, marker);
 #ifdef VK_USE_DEBUG_UTILS_AS_DEBUG_MARKER
 	KVulkanHelper::DebugUtilsBeginRegion(commandBuffer, marker.c_str(), color);
@@ -865,7 +915,7 @@ bool KVulkanCommandBuffer::BeginDebugMarker(const std::string& marker, const glm
 
 bool KVulkanCommandBuffer::EndDebugMarker()
 {
-	VkCommandBuffer commandBuffer = GetVkHandle();
+	VkCommandBuffer commandBuffer = m_CommandBuffer;
 	if (m_Timer) m_Timer->End(commandBuffer);
 #ifdef VK_USE_DEBUG_UTILS_AS_DEBUG_MARKER
 	KVulkanHelper::DebugUtilsEndRegion(commandBuffer);

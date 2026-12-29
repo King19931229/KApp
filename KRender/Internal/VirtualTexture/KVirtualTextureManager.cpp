@@ -619,7 +619,6 @@ void KVirtualTextureManager::DispatchFeedbackAnalyze(KRHICommandList& commandLis
 	}
 
 	commandList.Transition(m_FeedbackTarget->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
-	commandList.Transition(m_PhysicalContentTarget->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
 }
 
 void KVirtualTextureManager::ReleaseCompletedSourceTextures(uint64_t completedFrame)
@@ -717,8 +716,14 @@ bool KVirtualTextureManager::Update(KRHICommandList& commandList, const std::vec
 	if (!m_TileOffsetRecords.empty()) HandleFeedbackResult();
 	UpdateBuffer(commandList);
 	ProcessPhysicalUpdate(commandList);
-	FeedbackRender(commandList, cullRes, lodView);
-	DispatchFeedbackAnalyze(commandList);
+	// With no tile records there is no feedback to decode next frame. Keep the physical
+	// cache transition paired with ProcessPhysicalUpdate even when analysis is skipped.
+	if (m_FeedbackTileCount != 0)
+	{
+		FeedbackRender(commandList, cullRes, lodView);
+		DispatchFeedbackAnalyze(commandList);
+	}
+	commandList.Transition(m_PhysicalContentTarget->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
 	return true;
 }
 

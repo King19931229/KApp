@@ -6,6 +6,7 @@
 #include "KBase/Interface/IKLog.h"
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 
 #include <mutex>
 
@@ -170,7 +171,7 @@ namespace KVulkanHeapAllocator
 #endif
 		}
 
-		BlockInfo* Alloc(VkDeviceSize sizeToFit, VkDeviceSize alignment, AllocationStatus& status)
+		BlockInfo* Alloc(VkDeviceSize sizeToFit, VkDeviceSize alignment, AllocationStatus& status, const VkMemoryDedicatedAllocateInfo* dedicated = nullptr)
 		{
 			if(sizeToFit > size)
 			{
@@ -187,12 +188,13 @@ namespace KVulkanHeapAllocator
 
 					allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
 					allocInfo.allocationSize = size;
-					allocInfo.pNext = nullptr;
+					allocInfo.pNext = dedicated;
+					VkMemoryAllocateFlagsInfo allocFlagsInfo = {};
 					allocInfo.memoryTypeIndex = memoryTypeIndex;
 
 					if (MEMORY_ALLOCATE_TYPE_PROPERITES[type].needDeviceAddress)
 					{
-						static VkMemoryAllocateFlagsInfo allocFlagsInfo = {};
+						allocFlagsInfo.pNext = dedicated;
 						// If the buffer has VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT set we also need to enable the appropriate flag during allocation
 						allocFlagsInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
 						allocFlagsInfo.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT_KHR;
@@ -573,14 +575,14 @@ namespace KVulkanHeapAllocator
 			return newSize;
 		}
 
-		BlockInfo* Alloc(VkDeviceSize sizeToFit, VkDeviceSize alignment, bool persistentMap, bool noShared, MemoryAllocateType type, AllocationStatus& status)
+		BlockInfo* Alloc(VkDeviceSize sizeToFit, VkDeviceSize alignment, bool persistentMap, const VkMemoryDedicatedAllocateInfo* dedicated, MemoryAllocateType type, AllocationStatus& status)
 		{
 			std::lock_guard<decltype(ALLOC_FREE_LOCK)> guard(ALLOC_FREE_LOCK);
 
-			if (noShared)
+			if (dedicated)
 			{
-				PageInfo* pPage = KNEW PageInfo(this, vkDevice, sizeToFit, type, memoryTypeIndex, memoryHeapIndex, persistentMap, noShared);
-				BlockInfo* pBlock = pPage->Alloc(sizeToFit, alignment, status);
+				PageInfo* pPage = KNEW PageInfo(this, vkDevice, sizeToFit, type, memoryTypeIndex, memoryHeapIndex, persistentMap, true);
+				BlockInfo* pBlock = pPage->Alloc(sizeToFit, alignment, status, dedicated);
 				if (!pBlock)
 				{
 					SAFE_DELETE(pPage);
@@ -601,8 +603,31 @@ namespace KVulkanHeapAllocator
 			{
 				alignment = KNumerical::LCM(alignment, ALLOC_FACTOR);
 				const VkDeviceSize minSize = KMath::DivideAndRoundUp(sizeToFit, ALLOC_FACTOR) * ALLOC_FACTOR;
+				// Host-visible / ReBAR pools (e.g. small per-frame UBOs/SSBOs on heap=0 memType=4)
+				// hold only a few hundred KB; cap their shared page at 4 MiB instead of 32 MiB.
+				const VkDeviceSize rawMinPage = MIN_PAGE_SIZE[memoryHeapIndex];
+				const VkDeviceSize minPage = persistentMap ? std::min<VkDeviceSize>(rawMinPage, 4ull << 20) : rawMinPage;
+				// Large allocations (>= half of minPage) get an exact-sized page to avoid tail waste
+				// and allow immediate VRAM reclamation on free/resize; smaller allocations sub-allocate
+				// densely inside shared minPage blocks (avoiding 15k+ separate vkAllocateMemory calls).
+				const bool useExactPage = (minPage > 0) && (minSize >= (minPage >> 1));
 
-				PageInfo* pPage = Find(sizeToFit, alignment, type, persistentMap);
+				PageInfo* pPage = nullptr;
+				if (useExactPage)
+				{
+					for (PageInfo* pTemp = pHead[type]; pTemp; pTemp = pTemp->pNext)
+					{
+						if (pTemp->vkMemroy == VK_NULL_HANDLE && pTemp->size >= minSize)
+						{
+							pPage = pTemp;
+							break;
+						}
+					}
+				}
+				else
+				{
+					pPage = Find(sizeToFit, alignment, type, persistentMap);
+				}
 				if(!pPage)
 				{
 					// 当前所有page里找不到足够空间 分配一个新的插入到最后 保证heap总空间2倍递增
@@ -610,11 +635,15 @@ namespace KVulkanHeapAllocator
 					{
 						pPage = Nail(type);
 						VkDeviceSize newSize = NewPageSize(type);
+						if (newSize < minSize)
+						{
+							newSize = std::max(minSize, minPage);
+						}
 
 						lastPageSize[type] = newSize;
 						totalPageSize[type] += newSize;
 
-						PageInfo* pNewPage = KNEW PageInfo(this, vkDevice, newSize, type, memoryTypeIndex, memoryHeapIndex, persistentMap, noShared);
+						PageInfo* pNewPage = KNEW PageInfo(this, vkDevice, newSize, type, memoryTypeIndex, memoryHeapIndex, persistentMap, false);
 
 						if(pPage)
 							pPage->pNext = pNewPage;
@@ -627,7 +656,7 @@ namespace KVulkanHeapAllocator
 							pHead[type] = pNewPage;
 						}
 
-						if(pNewPage->size >= sizeToFit)
+						if(pNewPage->size >= minSize)
 						{
 							pPage = pNewPage;
 							break;
@@ -641,7 +670,8 @@ namespace KVulkanHeapAllocator
 					// Ensure an unallocated (freed/merged) page adopts the requested persistentMap mode
 					// before allocating VkDeviceMemory so mapped & unmapped allocations never share a VkDeviceMemory.
 					pPage->persistentMap = persistentMap ? 1 : 0;
-					VkDeviceSize newPageSize = std::min(pPage->size, std::max(minSize, MIN_PAGE_SIZE[memoryHeapIndex]));
+					VkDeviceSize targetPageSize = useExactPage ? minSize : std::max(minSize, minPage);
+					VkDeviceSize newPageSize = std::min(pPage->size, targetPageSize);
 					Split(pPage, newPageSize);
 				}
 				BlockInfo* pBlock = pPage->Alloc(sizeToFit, alignment, status);
@@ -879,10 +909,16 @@ namespace KVulkanHeapAllocator
 			for(uint32_t memHeapIdx = 0; memHeapIdx < memoryProperties.memoryHeapCount; ++memHeapIdx)
 			{
 				HEAP_REMAIN_SIZE[memHeapIdx] = memoryProperties.memoryHeaps[memHeapIdx].size;
-				constexpr VkDeviceSize kMinSuballocPageSize = 4u * 1024u * 1024u;
-				const VkDeviceSize computedPageSize = BLOCK_SIZE_FACTOR * KNumerical::Pow2GreaterEqual(
-					memoryProperties.memoryHeaps[memHeapIdx].size * memoryProperties.memoryHeapCount / MAX_ALLOC_COUNT);
-				MIN_PAGE_SIZE[memHeapIdx] = std::min(HEAP_REMAIN_SIZE[memHeapIdx], std::max(kMinSuballocPageSize, computedPageSize));
+				// Clamp effective allocation budget because drivers such as NVIDIA report
+				// maxMemoryAllocationCount == UINT32_MAX, which previously drove MIN_PAGE_SIZE to
+				// 16 bytes and forced 15,000+ individual vkAllocateMemory() calls (WDDM overhead & OOM).
+				const VkDeviceSize effectiveMaxAllocs = std::min<VkDeviceSize>(std::max<VkDeviceSize>(MAX_ALLOC_COUNT, 1), 4096u);
+				const VkDeviceSize computedPage = BLOCK_SIZE_FACTOR * KNumerical::Pow2GreaterEqual(
+					std::max<VkDeviceSize>(1, memoryProperties.memoryHeaps[memHeapIdx].size * memoryProperties.memoryHeapCount / effectiveMaxAllocs));
+				const VkDeviceSize targetFloor = (HEAP_REMAIN_SIZE[memHeapIdx] >= (512ull << 20)) ? (32ull << 20) : (8ull << 20);
+				const VkDeviceSize targetCeil = 64ull << 20;
+				const VkDeviceSize clampedPage = std::max(targetFloor, std::min(computedPage, targetCeil));
+				MIN_PAGE_SIZE[memHeapIdx] = std::min(HEAP_REMAIN_SIZE[memHeapIdx], clampedPage);
 			}
 
 			return true;
@@ -906,8 +942,92 @@ namespace KVulkanHeapAllocator
 		}
 	}
 
+	static bool IsVramReportEnabled()
+	{
+#ifdef _WIN32
+		char* val = nullptr;
+		size_t len = 0;
+		const bool set = (_dupenv_s(&val, &len, "KAPP_VRAM_REPORT") == 0 && val && val[0] != '\0');
+		if (val) std::free(val);
+		return set;
+#else
+		const char* val = std::getenv("KAPP_VRAM_REPORT");
+		return val && val[0] != '\0';
+#endif
+	}
+
+	static void DumpHeapStatsUnlocked(const char* reason)
+	{
+		std::fprintf(stderr, "=== KVulkanHeapAllocator Stats (%s) ALLOC_FACTOR=%llu ===\n",
+			reason ? reason : "", (unsigned long long)ALLOC_FACTOR);
+		for (uint32_t h = 0; h < HEAP_REMAIN_SIZE.size(); ++h)
+		{
+			std::fprintf(stderr, "  Heap[%u]: minPage=%.2f MiB remain=%.2f MiB\n",
+				h, MIN_PAGE_SIZE[h] / (1024.0 * 1024.0), HEAP_REMAIN_SIZE[h] / (1024.0 * 1024.0));
+		}
+		for (uint32_t mt = 0; mt < MEMORY_TYPE_COUNT; ++mt)
+		{
+			MemoryHeap* heap = MEMORY_TYPE_TO_HEAP[mt];
+			if (!heap) continue;
+			for (uint32_t t = 0; t < MAT_COUNT; ++t)
+			{
+				uint64_t allocBytes = 0, usedBytes = 0, freeBytes = 0, unusedPageBytes = 0, dedBytes = 0;
+				uint32_t livePages = 0, unusedPages = 0, dedPages = 0, blockCount = 0;
+				for (PageInfo* p = heap->pHead[t]; p; p = p->pNext)
+				{
+					if (p->vkMemroy == VK_NULL_HANDLE) continue;
+					++livePages;
+					allocBytes += p->size;
+					if (p->IsUnused()) { ++unusedPages; unusedPageBytes += p->size; }
+					for (BlockInfo* b = p->pHead; b; b = b->pNext)
+					{
+						if (b->isFree) freeBytes += b->size;
+						else { usedBytes += b->size; ++blockCount; }
+					}
+				}
+				for (PageInfo* p = heap->pNoShareHead[t]; p; p = p->pNext)
+				{
+					if (p->vkMemroy == VK_NULL_HANDLE) continue;
+					++dedPages;
+					dedBytes += p->size;
+				}
+				if (livePages || dedPages)
+				{
+					std::fprintf(stderr,
+						"  memType=%u(heap=%u) mat=%u: sharedPages=%u(unused=%u/%.1fMiB) alloc=%.1fMiB used=%.1fMiB(blocks=%u) freeInPages=%.1fMiB | dedPages=%u(%.1fMiB)\n",
+						mt, heap->memoryHeapIndex, t, livePages, unusedPages, unusedPageBytes / (1024.0 * 1024.0),
+						allocBytes / (1024.0 * 1024.0), usedBytes / (1024.0 * 1024.0), blockCount,
+						freeBytes / (1024.0 * 1024.0), dedPages, dedBytes / (1024.0 * 1024.0));
+					if (heap->memoryHeapIndex == 0 && usedBytes >= (64ull << 20))
+					{
+						std::vector<uint64_t> sizes;
+						for (PageInfo* p = heap->pHead[t]; p; p = p->pNext)
+						{
+							if (p->vkMemroy == VK_NULL_HANDLE) continue;
+							for (BlockInfo* b = p->pHead; b; b = b->pNext)
+							{
+								if (!b->isFree) sizes.push_back(b->size);
+							}
+						}
+						std::sort(sizes.begin(), sizes.end(), [](uint64_t a, uint64_t b) { return a > b; });
+						std::fprintf(stderr, "    top blocks (MiB):");
+						for (size_t k = 0; k < std::min<size_t>(sizes.size(), 15); ++k)
+						{
+							std::fprintf(stderr, " %.1f", sizes[k] / (1024.0 * 1024.0));
+						}
+						std::fprintf(stderr, "\n");
+					}
+				}
+			}
+		}
+	}
+
 	bool UnInit()
 	{
+		if (IsVramReportEnabled())
+		{
+			DumpHeapStatsUnlocked("UnInit");
+		}
 		for(uint32_t memoryTypeIndex = 0; memoryTypeIndex < MEMORY_TYPE_COUNT; ++memoryTypeIndex)
 		{
 			MemoryHeap* pHeap = MEMORY_TYPE_TO_HEAP[memoryTypeIndex];
@@ -928,6 +1048,13 @@ namespace KVulkanHeapAllocator
 
 	bool Tick()
 	{
+		static uint32_t s_TickCount = 0;
+		++s_TickCount;
+		if (s_TickCount == 8 && IsVramReportEnabled())
+		{
+			std::lock_guard<decltype(ALLOC_FREE_LOCK)> guard(ALLOC_FREE_LOCK);
+			DumpHeapStatsUnlocked("Tick8_Live");
+		}
 		for (uint32_t memoryTypeIndex = 0; memoryTypeIndex < MEMORY_TYPE_COUNT; ++memoryTypeIndex)
 		{
 			MemoryHeap* pHeap = MEMORY_TYPE_TO_HEAP[memoryTypeIndex];
@@ -939,7 +1066,7 @@ namespace KVulkanHeapAllocator
 		return true;
 	}
 
-	bool Alloc(VkDeviceSize size, VkDeviceSize alignment, uint32_t memoryTypeIndex, VkMemoryPropertyFlags memoryUsage, VkBufferUsageFlags bufferUsage, bool noShared, AllocInfo& info)
+	bool Alloc(VkDeviceSize size, VkDeviceSize alignment, uint32_t memoryTypeIndex, VkMemoryPropertyFlags memoryUsage, VkBufferUsageFlags bufferUsage, const VkMemoryDedicatedAllocateInfo* dedicated, AllocInfo& info, bool allowFailure)
 	{
 		info = AllocInfo();
 		if(memoryTypeIndex < MEMORY_TYPE_COUNT)
@@ -959,14 +1086,30 @@ namespace KVulkanHeapAllocator
 				type = MAT_ACCELERATION_STRUCTURE;
 			}
 
-			bool persistentMap = memoryUsage & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+			bool persistentMap = (memoryUsage & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
 
 			AllocationStatus status;
-			info.internalData = pHeap->Alloc(size, alignment, persistentMap, noShared, type, status);
+			info.internalData = pHeap->Alloc(size, alignment, persistentMap, dedicated, type, status);
 			if (!info.internalData)
 			{
+				// Reclaim unused pages across all heaps before giving up or falling back.
+				if (ReleaseUnusedPages() > 0)
+				{
+					info.internalData = pHeap->Alloc(size, alignment, persistentMap, dedicated, type, status);
+				}
+			}
+			if (!info.internalData)
+			{
+				if (allowFailure)
+				{
+					return false;
+				}
 				std::fprintf(stderr, "Vulkan allocation failed: bytes=%llu heap=%u type=%u\n",
 					(unsigned long long)size, pHeap->memoryHeapIndex, memoryTypeIndex);
+				{
+					std::lock_guard<decltype(ALLOC_FREE_LOCK)> guard(ALLOC_FREE_LOCK);
+					DumpHeapStatsUnlocked("OOM");
+				}
 				KVulkanCheckOOM(status.result, status.call, __FILE__, status.line);
 			}
 

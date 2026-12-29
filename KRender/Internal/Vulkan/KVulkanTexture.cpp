@@ -40,6 +40,7 @@ void KVulkanTexture::ReleaseDevice()
 	if (m_bDeviceInit)
 	{
 		using namespace KVulkanGlobal;
+		KVulkanGlobal::InvalidateComputeDescriptors();
 		vkDestroyImageView(device, m_TextureImageView, nullptr);
 		m_TextureImageView = VK_NULL_HANDLE;
 		KVulkanInitializer::FreeVkImage(m_TextureImage, m_AllocInfo);

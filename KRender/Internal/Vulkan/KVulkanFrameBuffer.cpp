@@ -130,6 +130,11 @@ bool KVulkanFrameBuffer::InitColor(VkFormat format, TextureType textureType, uin
 	ASSERT_RESULT(KVulkanHelper::TextureTypeToVkImageType(textureType, m_ImageType, m_ImageViewType));
 
 	VkImageCreateFlags createFlags = textureType == TT_TEXTURE_CUBE_MAP ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
+	VkImageUsageFlags colorUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	if (KVulkanHelper::IsFormatSupported(KVulkanGlobal::physicalDevice, m_Format, m_Tiling, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
+	{
+		colorUsage |= VK_IMAGE_USAGE_STORAGE_BIT;
+	}
 	{
 		KVulkanInitializer::CreateVkImage(m_Width,
 			m_Height,
@@ -140,7 +145,7 @@ bool KVulkanFrameBuffer::InitColor(VkFormat format, TextureType textureType, uin
 			m_ImageType,
 			m_Format,
 			m_Tiling,
-			VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT,
+			colorUsage,
 			VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
 			createFlags,
 			m_Image, m_AllocInfo);
@@ -456,7 +461,7 @@ VkImageView KVulkanFrameBuffer::GetMipmapImageView(uint32_t startMip, uint32_t n
 	auto it = m_MipmapImageViews.find(key);
 	if (it == m_MipmapImageViews.end())
 	{
-		KVulkanInitializer::CreateVkImageView(m_Image, m_ImageViewType, m_Format, VK_IMAGE_ASPECT_COLOR_BIT, startMip, numMip, 0, 1, vkImageView);
+		KVulkanInitializer::CreateVkImageView(m_Image, m_ImageViewType, m_Format, VK_IMAGE_ASPECT_COLOR_BIT, startMip, numMip, 0, (m_ImageViewType == VK_IMAGE_VIEW_TYPE_CUBE) ? 6 : 1, vkImageView);
 		m_MipmapImageViews[key] = vkImageView;
 	}
 	else
@@ -499,6 +504,10 @@ VkImageView KVulkanFrameBuffer::GetReinterpretImageView(PixelFormat format)
 
 bool KVulkanFrameBuffer::UnInit()
 {
+	if (m_ImageView || !m_MipmapImageViews.empty() || !m_ReinterpretImageView.empty() || m_MSAAImageView)
+	{
+		KVulkanGlobal::InvalidateComputeDescriptors();
+	}
 	if (m_FrameBufferType != FT_EXTERNAL_SOURCE)
 	{
 		if (m_ImageView != VK_NULL_HANDLE)

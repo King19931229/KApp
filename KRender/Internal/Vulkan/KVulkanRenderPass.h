@@ -9,6 +9,8 @@ class KVulkanRenderPass : public IKRenderPass
 	
 protected:
 	// Vulkan里面RenderPass与Framebuffer是绑死在一起的
+	VkImageView m_InlineView = VK_NULL_HANDLE;
+	uint32_t m_InlineMip = 0;
 	VkRenderPass										m_RenderPass;
 	VkFramebuffer										m_FrameBuffer;
 
@@ -60,10 +62,13 @@ public:
 	bool SetDebugName(const char* name) override;
 	const char* GetDebugName() const override;
 
+	bool InitInlineColor(uint32_t mipmap) override;
+	bool UsesDynamicRendering() const { return m_InlineView != VK_NULL_HANDLE; }
+	void BeginInlineColor(VkCommandBuffer cmd, const VkRect2D& area);
 	inline VkRenderPass GetVkRenderPass() const { return m_RenderPass; }
 	inline VkFramebuffer GetVkFrameBuffer() const { return m_FrameBuffer; }
 	inline VkSampleCountFlagBits GetMSAAFlag() const { return m_MSAAFlag; }
 
-	typedef std::vector<VkClearValue> VkClearValueArray;
-	bool GetVkClearValues(VkClearValueArray& clearValues);
+	using VkClearValueArray = std::array<VkClearValue, MAX_ATTACHMENT + 1>;
+	uint32_t GetVkClearValues(VkClearValueArray& clearValues) const;
 };

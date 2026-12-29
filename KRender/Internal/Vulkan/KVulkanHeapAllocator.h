@@ -22,7 +22,7 @@ namespace KVulkanHeapAllocator
 
 	bool Init();
 	bool UnInit();
-	bool Alloc(VkDeviceSize size, VkDeviceSize alignment, uint32_t memoryTypeIndex, VkMemoryPropertyFlags memoryUsage, VkBufferUsageFlags bufferUsage, bool noShared, AllocInfo& info);
+	bool Alloc(VkDeviceSize size, VkDeviceSize alignment, uint32_t memoryTypeIndex, VkMemoryPropertyFlags memoryUsage, VkBufferUsageFlags bufferUsage, const VkMemoryDedicatedAllocateInfo* dedicated, AllocInfo& info, bool allowFailure = false);
 	bool Free(const AllocInfo& data);
 	bool Tick();
 	// 回收已无活动分配的内存页

@@ -6,6 +6,7 @@
 #include "KVulkanSampler.h"
 #include "Internal/Asset/Material/KMaterialTextureBinding.h"
 #include "KBase/Publish/KHash.h"
+#include "KBase/Publish/KNumerical.h"
 #include <unordered_map>
 
 KVulkanAccelerationStructure::KVulkanAccelerationStructure()
@@ -379,57 +380,14 @@ bool KVulkanAccelerationStructure::BuildTopDown(const std::vector<BottomASTransf
 
 		size_t instanceSize = sizeof(VkAccelerationStructureInstanceKHR) * instances.size();
 
-		VkBufferCreateInfo bufferCreateInfo = {};
-		bufferCreateInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-		bufferCreateInfo.size = instanceSize;
-		// 以防instances为空
-		bufferCreateInfo.size = std::max((size_t)bufferCreateInfo.size, sizeof(VkAccelerationStructureInstanceKHR));
-		bufferCreateInfo.usage = VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR;
-		KVulkanInitializer::SetupResourceSharing(bufferCreateInfo);
-		VK_ASSERT_RESULT(vkCreateBuffer(KVulkanGlobal::device, &bufferCreateInfo, nullptr, &instanceBufferHandle));
-
-		VkMemoryRequirements memoryRequirements = {};
-		vkGetBufferMemoryRequirements(KVulkanGlobal::device, instanceBufferHandle, &memoryRequirements);
-
-		// Find memory requirements
-		VkMemoryRequirements2			memReqs = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
-		VkMemoryDedicatedRequirements	dedicatedRegs = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
-		VkBufferMemoryRequirementsInfo2	bufferReqs = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2 };
-
-		memReqs.pNext = &dedicatedRegs;
-		bufferReqs.buffer = instanceBufferHandle;
-
-		vkGetBufferMemoryRequirements2(KVulkanGlobal::device, &bufferReqs, &memReqs);
-
-		memoryRequirements = memReqs.memoryRequirements;
-
-		uint32_t memoryTypeIndex = 0;
-		ASSERT_RESULT(KVulkanHelper::FindMemoryType(KVulkanGlobal::physicalDevice,
-			memoryRequirements.memoryTypeBits,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-			memoryTypeIndex));
-
-		ASSERT_RESULT(KVulkanHeapAllocator::Alloc(memoryRequirements.size, memoryRequirements.alignment, memoryTypeIndex, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, bufferCreateInfo.usage, dedicatedRegs.requiresDedicatedAllocation, instanceAlloc));
-
-		// 这里没有拷贝数据导致数据为空验证层居然在之后不报错
-		if (instanceSize)
-		{
-			if (instanceAlloc.pMapped)
-			{
-				memcpy(instanceAlloc.pMapped, instances.data(), instanceSize);
-			}
-			else
-			{
-				void* instanceData = nullptr;
-				VK_ASSERT_RESULT(vkMapMemory(KVulkanGlobal::device, instanceAlloc.vkMemroy, instanceAlloc.vkOffset, instanceSize, 0, &instanceData));
-				memcpy(instanceData, instances.data(), instanceSize);
-				vkUnmapMemory(KVulkanGlobal::device, instanceAlloc.vkMemroy);
-			}
-		}
-		VK_ASSERT_RESULT(vkBindBufferMemory(KVulkanGlobal::device, instanceBufferHandle, instanceAlloc.vkMemroy, instanceAlloc.vkOffset));
-
-		VkDeviceOrHostAddressConstKHR instanceDataDeviceAddress{};
-		ASSERT_RESULT(KVulkanHelper::GetBufferDeviceAddress(instanceBufferHandle, instanceDataDeviceAddress.deviceAddress));
+		constexpr VkDeviceSize instanceAlignment = 16; // Contiguous TLAS instances, VUID 03715.
+		KVulkanInitializer::CreateVkBuffer(std::max(instanceSize, sizeof(VkAccelerationStructureInstanceKHR)) + instanceAlignment - 1,
+			VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR,
+			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, instanceBufferHandle, instanceAlloc);
+		VkDeviceAddress base = 0;
+		ASSERT_RESULT(KVulkanHelper::GetBufferDeviceAddress(instanceBufferHandle, base));
+		const VkDeviceAddress address = KNumerical::AlignedSize(base, instanceAlignment);
+		if (instanceSize) memcpy(static_cast<uint8_t*>(instanceAlloc.pMapped) + (address - base), instances.data(), instanceSize);
 
 		// Build
 
@@ -438,7 +396,7 @@ bool KVulkanAccelerationStructure::BuildTopDown(const std::vector<BottomASTransf
 		VkAccelerationStructureGeometryInstancesDataKHR instancesVk = {};
 		instancesVk.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
 		instancesVk.arrayOfPointers = VK_FALSE;
-		instancesVk.data.deviceAddress = instanceDataDeviceAddress.deviceAddress;
+		instancesVk.data.deviceAddress = address;
 
 		// Put the above into a VkAccelerationStructureGeometryKHR. We need to put the instances struct in a union and label it as instance data.
 		VkAccelerationStructureGeometryKHR accelerationStructureGeometry = {};

@@ -100,11 +100,14 @@ protected:
 
 	uint32_t m_Width;
 	uint32_t m_Height;
+	uint32_t m_AllocatedWidth;
+	uint32_t m_AllocatedHeight;
 
 	uint32_t m_CurrentAOIndex;
 
 	bool m_Enable;
 
+	void AllocateTargets(uint32_t width, uint32_t height);
 	void UpdateAOUniform();
 	void UpdateMeanUniform();
 	void BindOpacityResources();

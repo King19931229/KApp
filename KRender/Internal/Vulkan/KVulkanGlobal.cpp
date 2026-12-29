@@ -6,6 +6,7 @@ namespace KVulkanGlobal
 {
 	// Different wrappers can refer to the same VkQueue.
 	static std::mutex queueMutex;
+	std::atomic<uint64_t> descriptorGeneration{ 1 };
 
 	VkResult QueueSubmit(VkQueue queue, uint32_t submitCount, const VkSubmitInfo* submits, VkFence fence,
 		uint64_t* submissionId)
@@ -98,11 +99,16 @@ namespace KVulkanGlobal
 	VkDevice device = VK_NULL_HANDLE;
 	VkPhysicalDevice physicalDevice = VK_NULL_HANDLE;
 	VkCommandPool graphicsCommandPool = VK_NULL_HANDLE;
+#ifdef VK_KHR_dynamic_rendering
+	PFN_vkCmdBeginRenderingKHR beginRendering = nullptr;
+	PFN_vkCmdEndRenderingKHR endRendering = nullptr;
+#endif
 	VkPipelineCache pipelineCache = VK_NULL_HANDLE;
  
 	VkPhysicalDeviceProperties deviceProperties = {};
 	VkPhysicalDeviceFeatures deviceFeatures = {};
 
+	VkDeviceSize scratchAddressAlignment = 1;
 	VkPhysicalDeviceRayTracingPipelinePropertiesKHR  rayTracingPipelineProperties = {};
 	VkPhysicalDeviceAccelerationStructureFeaturesKHR accelerationStructureFeatures = {};
 	VkPhysicalDeviceMeshShaderPropertiesNV nvMeshShaderProperties = {};

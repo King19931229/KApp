@@ -116,6 +116,7 @@ void KVulkanShader::LoadFromString(const std::vector<char>& code)
 	if (InitFromStringImpl(code.data(), code.size(), &module) == SHADER_INIT_SUCCESS)
 	{
 		m_ShaderModule = module;
+		m_VertexLocations = UINT64_MAX;
 		m_ResourceState = RS_DEVICE_LOADED;
 	}
 	else
@@ -418,6 +419,24 @@ bool KVulkanShader::GenerateReflection(const std::vector<unsigned int>& spirv, K
 	return true;
 }
 
+// Reflect the actual module. Keep the full vertex declaration for multi-location inputs.
+static uint64_t VertexLocations(const std::vector<unsigned int>& spirv)
+{
+	spirv_cross::Compiler compiler(spirv);
+	const auto resources = compiler.get_shader_resources();
+	uint64_t mask = 0;
+	for (const auto& input : resources.stage_inputs)
+	{
+		const auto& type = compiler.get_type(input.type_id);
+		if (!compiler.has_decoration(input.id, spv::DecorationLocation) || type.columns != 1 ||
+			!type.array.empty() || type.width > 32 || type.basetype == spirv_cross::SPIRType::Struct) return UINT64_MAX;
+		const uint32_t location = compiler.get_decoration(input.id, spv::DecorationLocation);
+		if (location >= 64) return UINT64_MAX;
+		mask |= uint64_t(1) << location;
+	}
+	return mask;
+}
+
 KVulkanShader::ShaderInitResult KVulkanShader::InitFromFileImpl(const std::string& path, VkShaderModule* pModule, KShaderInformation& information)
 {
 	m_SourceFile->SetHeaderText("#version 460 core\n");
@@ -434,9 +453,11 @@ KVulkanShader::ShaderInitResult KVulkanShader::InitFromFileImpl(const std::strin
 		if (GenerateSpirV(m_Type, finalSource, m_EnableSourceDebug, spirvNoOpt, spirv))
 		{
 			GenerateReflection(spirvNoOpt, information);
+			const uint64_t locations = m_Type == ST_VERTEX ? VertexLocations(spirv) : UINT64_MAX;
 
 			if (InitFromStringImpl((const char*)spirv.data(), spirv.size() * sizeof(decltype(spirv[0])), pModule) == SHADER_INIT_SUCCESS)
 			{
+				m_VertexLocations = locations;
 				return SHADER_INIT_SUCCESS;
 			}
 			else

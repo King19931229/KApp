@@ -58,6 +58,41 @@ namespace KVulkanHelper
 		return FindMemoryType(physicalDevice, typeFilter, properties, 0, idx, 0, 0);
 	}
 
+	bool FindFallbackMemoryType(VkPhysicalDevice physicalDevice, uint32_t typeFilter, VkMemoryPropertyFlags requiredProperties, uint32_t avoidHeapIndex, uint32_t& idx)
+	{
+		VkPhysicalDeviceMemoryProperties memProperties;
+		vkGetPhysicalDeviceMemoryProperties(physicalDevice, &memProperties);
+		const bool needHostVisible = (requiredProperties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0;
+		// Pass 1: if CPU mapping is not required, prefer a non-HOST_VISIBLE type on another heap
+		// (e.g. NVIDIA memType 0 on system-RAM Heap[1]) so we do not waste host VA mapping space.
+		if (!needHostVisible)
+		{
+			for (uint32_t i = 0; i < memProperties.memoryTypeCount; ++i)
+			{
+				if ((typeFilter & (1u << i)) &&
+					memProperties.memoryTypes[i].heapIndex != avoidHeapIndex &&
+					(memProperties.memoryTypes[i].propertyFlags & requiredProperties) == requiredProperties &&
+					(memProperties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0)
+				{
+					idx = i;
+					return true;
+				}
+			}
+		}
+		// Pass 2: any compatible memory type on a different heap.
+		for (uint32_t i = 0; i < memProperties.memoryTypeCount; ++i)
+		{
+			if ((typeFilter & (1u << i)) &&
+				memProperties.memoryTypes[i].heapIndex != avoidHeapIndex &&
+				(memProperties.memoryTypes[i].propertyFlags & requiredProperties) == requiredProperties)
+			{
+				idx = i;
+				return true;
+			}
+		}
+		return false;
+	}
+
 	bool TextureTypeToVkImageType(TextureType textureType, VkImageType& imageType, VkImageViewType& imageViewType)
 	{
 		switch (textureType)
@@ -132,6 +167,9 @@ namespace KVulkanHelper
 			return true;
 		case PF_R16G16B16A16_FLOAT:
 			vkFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
+			return true;
+		case PF_R11G11B10_FLOAT:
+			vkFormat = VK_FORMAT_B10G11R11_UFLOAT_PACK32;
 			return true;
 
 		case PF_R32_FLOAT:

@@ -924,6 +924,7 @@ bool KDepthOfField::RebuildWorkingResources(uint32_t width, uint32_t height, uin
 	m_CompositePipeline = std::move(newCompositePipeline);
 
 	m_NeedInitialTransition = true;
+	m_IntermediatesNeedInitialTransition = true;
 	m_ColorMeanNeedsInitialTransition = bool(m_HorizontalColorMean);
 	return true;
 }
@@ -1608,14 +1609,12 @@ bool KDepthOfField::Execute(KRHICommandList& commandList, Input sceneColor, Inpu
 			IMAGE_LAYOUT_SHADER_READ_ONLY);
 	};
 
-	auto ToColorAttachment = [&](IKRenderTargetPtr& target)
+	auto BeginWrite = [&](const IKRenderTargetPtr& target, bool firstUse, bool compute = false)
 	{
-		commandList.Transition(
-			target->GetFrameBuffer(),
-			PIPELINE_STAGE_FRAGMENT_SHADER,
-			PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
-			IMAGE_LAYOUT_SHADER_READ_ONLY,
-			IMAGE_LAYOUT_COLOR_ATTACHMENT);
+		commandList.Transition(target->GetFrameBuffer(), firstUse ? PIPELINE_STAGE_TOP_OF_PIPE : PIPELINE_STAGE_FRAGMENT_SHADER,
+			compute ? PIPELINE_STAGE_COMPUTE_SHADER : PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+			firstUse ? IMAGE_LAYOUT_UNDEFINED : IMAGE_LAYOUT_SHADER_READ_ONLY,
+			compute ? IMAGE_LAYOUT_GENERAL : IMAGE_LAYOUT_COLOR_ATTACHMENT);
 	};
 
 	auto DrawPass = [&](const char* marker, IKRenderPassPtr& pass, IKPipelinePtr& pipeline, bool bindDofParams)
@@ -1690,33 +1689,16 @@ bool KDepthOfField::Execute(KRHICommandList& commandList, Input sceneColor, Inpu
 	transitionInput(stableDepth, depthReadStages, true);
 	transitionInput(sceneColor, sceneReadStages, true);
 
-	auto InitializeReadOnly = [&](IKRenderTargetPtr& target)
+	const bool firstWork = m_NeedInitialTransition;
+	if (!m_Enable && firstWork)
 	{
-		commandList.Transition(target->GetFrameBuffer(), PIPELINE_STAGE_TOP_OF_PIPE, PIPELINE_STAGE_FRAGMENT_SHADER,
-			IMAGE_LAYOUT_UNDEFINED, IMAGE_LAYOUT_SHADER_READ_ONLY);
-	};
-	if (m_NeedInitialTransition)
-	{
-		InitializeReadOnly(m_NearColor);
-		InitializeReadOnly(m_FarColor);
-		for (IKRenderTargetPtr& intermediate : m_ComplexIntermediate)
-		{
-			InitializeReadOnly(intermediate);
-		}
-		m_NeedInitialTransition = false;
+		// The disabled composite still binds both sampled images, but skips the blur passes.
+		for (auto target : { m_NearColor, m_FarColor })
+			commandList.Transition(target->GetFrameBuffer(), PIPELINE_STAGE_TOP_OF_PIPE, PIPELINE_STAGE_FRAGMENT_SHADER,
+				IMAGE_LAYOUT_UNDEFINED, IMAGE_LAYOUT_SHADER_READ_ONLY);
 	}
-	if (m_HorizontalColorMean && m_ColorMeanNeedsInitialTransition)
-	{
-		InitializeReadOnly(m_HorizontalColorMean);
-		m_ColorMeanNeedsInitialTransition = false;
-	}
+	m_NeedInitialTransition = false;
 	const PipelineStages finalReadStages = PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER;
-	if (m_FinalNeedsInitialTransition)
-	{
-		commandList.Transition(m_Final->GetFrameBuffer(), PIPELINE_STAGE_TOP_OF_PIPE, finalReadStages,
-			IMAGE_LAYOUT_UNDEFINED, IMAGE_LAYOUT_SHADER_READ_ONLY);
-		m_FinalNeedsInitialTransition = false;
-	}
 	if (m_NearTileCoC && m_TileNeedsInitialTransition)
 	{
 		// Composite 的 Storage Image 描述符始终声明 GENERAL，即使当帧关闭 Tile/DOF 也须匹配布局。
@@ -1783,10 +1765,8 @@ bool KDepthOfField::Execute(KRHICommandList& commandList, Input sceneColor, Inpu
 		if (useCompute)
 		{
 			// CS Preprocess：将共享的 Near/Far 从跨帧只读布局转为 GENERAL 供 imageStore 写入。
-			commandList.Transition(m_NearColor->GetFrameBuffer(), PIPELINE_STAGE_FRAGMENT_SHADER,
-				PIPELINE_STAGE_COMPUTE_SHADER, IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_GENERAL);
-			commandList.Transition(m_FarColor->GetFrameBuffer(), PIPELINE_STAGE_FRAGMENT_SHADER,
-				PIPELINE_STAGE_COMPUTE_SHADER, IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_GENERAL);
+			BeginWrite(m_NearColor, firstWork, true);
+			BeginWrite(m_FarColor, firstWork, true);
 			if (useTile)
 			{
 				commandList.Transition(m_NearTileCoC->GetFrameBuffer(), PIPELINE_STAGE_FRAGMENT_SHADER,
@@ -1815,8 +1795,8 @@ bool KDepthOfField::Execute(KRHICommandList& commandList, Input sceneColor, Inpu
 		}
 		else
 		{
-			ToColorAttachment(m_NearColor);
-			ToColorAttachment(m_FarColor);
+			BeginWrite(m_NearColor, firstWork);
+			BeginWrite(m_FarColor, firstWork);
 			DrawPass("DOF_Preprocess", m_PreprocessPass, m_PreprocessPipeline, true);
 			ToReadOnly(m_NearColor);
 			ToReadOnly(m_FarColor);
@@ -1838,11 +1818,12 @@ bool KDepthOfField::Execute(KRHICommandList& commandList, Input sceneColor, Inpu
 			}
 		}
 
-		ToColorAttachment(m_ComplexIntermediate[0]);
-		ToColorAttachment(m_ComplexIntermediate[1]);
+		BeginWrite(m_ComplexIntermediate[0], m_IntermediatesNeedInitialTransition);
+		BeginWrite(m_ComplexIntermediate[1], m_IntermediatesNeedInitialTransition);
 		if (useBracketed)
 		{
-			ToColorAttachment(m_HorizontalColorMean);
+			BeginWrite(m_HorizontalColorMean, m_ColorMeanNeedsInitialTransition);
+			m_ColorMeanNeedsInitialTransition = false;
 		}
 		DrawPass("DOF_NearHorizontal", m_NearHorizontalPass,
 			useTile ? m_NearTileHorizontalPipeline : m_NearHorizontalPipeline, false);
@@ -1853,19 +1834,20 @@ bool KDepthOfField::Execute(KRHICommandList& commandList, Input sceneColor, Inpu
 			ToReadOnly(m_HorizontalColorMean);
 		}
 
-		ToColorAttachment(m_NearColor);
+		BeginWrite(m_NearColor, false);
 		DrawPass("DOF_NearVertical", m_NearVerticalPass,
 			useTile ? m_NearTileVerticalPipeline : m_NearVerticalPipeline, false);
 		ToReadOnly(m_NearColor);
 
 		// Near V 已读完前两张复数纹理及 ColorMean，此后 Far H 可覆盖全部四张及 ColorMean；跨帧仍回到只读布局。
-		for (IKRenderTargetPtr& intermediate : m_ComplexIntermediate)
+		for (size_t i = 0; i < ARRAY_SIZE(m_ComplexIntermediate); ++i)
 		{
-			ToColorAttachment(intermediate);
+			BeginWrite(m_ComplexIntermediate[i], i >= 2 && m_IntermediatesNeedInitialTransition);
 		}
+		m_IntermediatesNeedInitialTransition = false;
 		if (useBracketed)
 		{
-			ToColorAttachment(m_HorizontalColorMean);
+			BeginWrite(m_HorizontalColorMean, false);
 		}
 		DrawPass("DOF_FarHorizontal", m_FarHorizontalPass, m_FarHorizontalPipeline, false);
 		for (IKRenderTargetPtr& intermediate : m_ComplexIntermediate)
@@ -1877,13 +1859,14 @@ bool KDepthOfField::Execute(KRHICommandList& commandList, Input sceneColor, Inpu
 			ToReadOnly(m_HorizontalColorMean);
 		}
 
-		ToColorAttachment(m_FarColor);
+		BeginWrite(m_FarColor, false);
 		DrawPass("DOF_FarVertical", m_FarVerticalPass, m_FarVerticalPipeline, false);
 		ToReadOnly(m_FarColor);
 	}
 
-	commandList.Transition(m_Final->GetFrameBuffer(), finalReadStages,
-		PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_COLOR_ATTACHMENT);
+	commandList.Transition(m_Final->GetFrameBuffer(), m_FinalNeedsInitialTransition ? PIPELINE_STAGE_TOP_OF_PIPE : finalReadStages,
+		PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, m_FinalNeedsInitialTransition ? IMAGE_LAYOUT_UNDEFINED : IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_COLOR_ATTACHMENT);
+	m_FinalNeedsInitialTransition = false;
 	DrawPass("DOF_Composite", m_CompositePass, m_CompositePipeline, true);
 	commandList.Transition(m_Final->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
 		finalReadStages, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);

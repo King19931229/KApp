@@ -122,3 +122,42 @@ The runner compiles the production SVO shaders and fixture shaders, validates th
 Both voxel paths and RHI modes are covered, with bounce disabled/enabled, scene changes, full clearing of dense attributes and radiance, and lifecycle checks. The Octree UBO case reads GPU parameters before submitting the caller's deferred batch. GPU uploads/readbacks and waits in the fixture are test operations; the production Octree path retains its existing synchronous rebuild design.
 
 Logs and numerical summaries are saved under `.codex-diagnostics/svo/<Configuration>`. The runner restores GUI settings and its validation environment variable after execution.
+
+## Vulkan rendering regression
+
+Build KRender, KEngine and KApp in order for x64 Release with VS2019. Run from the repository root
+with Python 3, NumPy, Pillow, the Vulkan validation layer, and the Sponza assets. Use a Vulkan 1.2
+device with ray queries, R32F storage support, at least five compute storage image slots and sufficient VRAM for 4K.
+The cache-population assertion expects a driver that exports more than 36 bytes of pipeline data.
+
+    python KApp/Tests/TestVulkanOptimizations.py --output .codex-diagnostics/vulkan-regression
+
+The test runs KApp serially with an isolated LOCALAPPDATA directory. It checks the original and
+optimized 4K paths, 1080p and odd-size raster fallbacks, readback differences, validation errors,
+descriptor and barrier counts, cache round trips, truncation and checksum failures. The output
+directory retains the logs, profiles and two images. Screen comparisons exclude the menu and
+right-hand controls. Timings under validation are diagnostic only.
+
+Add `--best-practices` to run the same cases with Vulkan Best Practices enabled. The test
+checks for empty dispatches, invalid image access/layout combinations, unused clear values
+and unconsumed shader inputs. The layer must emit at least one Best Practices diagnostic
+to confirm it is active. Inspect the logs for remaining broad stage masks and first-use
+layout transitions. A sampled history descriptor can require a read-only layout even when
+its shader skips the fetch until history is valid.
+
+The following environment variables default to enabled. Set a variable to 0 before launching
+the process to disable a path for comparison.
+
+| Variable | Scope |
+| --- | --- |
+| KAPP_PIPELINE_CACHE | Windows graphics and compute caches in %LOCALAPPDATA%\KApp, keyed by architecture, device, driver and pipelineCacheUUID |
+| KAPP_HIZ_FUSION | First four Hi-Z reductions for complete 16×16 source tiles |
+| KAPP_HIZ_DYNAMIC_RENDERING | Inline Hi-Z color passes when VK_KHR_dynamic_rendering is supported |
+| KAPP_COMPUTE_DESCRIPTOR_CACHE | Skip identical dynamic writes on the same live descriptor set |
+| KAPP_COMPUTE_BARRIER_PRUNING | Elide compute input dependencies covered by the last published outputs |
+| KAPP_SDFGI_SPECIALIZE | Default ReSTIR ray and step budgets, with a general pipeline for runtime edits |
+| KAPP_SSR_SPECIALIZE | Compile the fixed SSR trace parameters into the shader |
+| KAPP_RTAO_SPECIALIZE | Fast path for a single distance-weighted sample |
+
+With KAPP_FRAME_PROFILE set to a CSV path, the shutdown log includes the number of skipped compute
+descriptor updates and fully skipped input barriers. Partial range pruning does not count as a skipped call.

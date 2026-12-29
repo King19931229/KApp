@@ -196,6 +196,62 @@ size_t KVulkanRenderPass::CalcAttachmentHash(uint32_t mipmap)
 	return hash;
 }
 
+bool KVulkanRenderPass::InitInlineColor(uint32_t mipmap)
+{
+#ifdef VK_KHR_dynamic_rendering
+	if (KVulkanGlobal::beginRendering && KVulkanGlobal::endRendering &&
+		!m_ToSwapChain && !m_DepthFrameBuffer && GetColorAttachmentCount() == 1 && m_ColorFrameBuffers[0] &&
+		m_OpColors[0].loadOp == LO_DONT_CARE && m_OpColors[0].storeOp == SO_STORE)
+	{
+		auto target = static_cast<KVulkanFrameBuffer*>(m_ColorFrameBuffers[0].get());
+		if (target->GetForamt() == VK_FORMAT_R32_SFLOAT && target->GetMSAAFlag() == VK_SAMPLE_COUNT_1_BIT &&
+			mipmap < target->GetMipmaps())
+		{
+			UnInit();
+			m_InlineView = target->GetMipmapImageView(mipmap, 1);
+			if (m_InlineView)
+			{
+				m_InlineMip = mipmap;
+				m_MSAAFlag = VK_SAMPLE_COUNT_1_BIT;
+				m_ViewPortArea = {};
+				m_ViewPortArea.width = std::max(1u, target->GetWidth() >> mipmap);
+				m_ViewPortArea.height = std::max(1u, target->GetHeight() >> mipmap);
+				return true;
+			}
+		}
+	}
+#endif
+	return Init(mipmap);
+}
+
+void KVulkanRenderPass::BeginInlineColor(VkCommandBuffer cmd, const VkRect2D& area)
+{
+#ifdef VK_KHR_dynamic_rendering
+	auto target = static_cast<KVulkanFrameBuffer*>(m_ColorFrameBuffers[0].get());
+	VkImageMemoryBarrier barrier = { VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER };
+	barrier.srcQueueFamilyIndex = barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+	barrier.image = target->GetImage();
+	barrier.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+	barrier.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+	barrier.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+	barrier.subresourceRange = { VK_IMAGE_ASPECT_COLOR_BIT, m_InlineMip, 1, 0, 1 };
+	vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+		0, 0, nullptr, 0, nullptr, 1, &barrier);
+
+	VkRenderingAttachmentInfoKHR color = { VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO_KHR };
+	color.imageView = m_InlineView;
+	color.imageLayout = barrier.newLayout;
+	color.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+	color.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+	VkRenderingInfoKHR info = { VK_STRUCTURE_TYPE_RENDERING_INFO_KHR };
+	info.renderArea = area;
+	info.layerCount = 1;
+	info.colorAttachmentCount = 1;
+	info.pColorAttachments = &color;
+	KVulkanGlobal::beginRendering(cmd, &info);
+#endif
+}
+
 bool KVulkanRenderPass::Init(uint32_t mipmap)
 {
 	ASSERT_RESULT(mipmap == 0 || (!m_DepthFrameBuffer && m_MSAAFlag == VK_SAMPLE_COUNT_1_BIT));
@@ -232,6 +288,7 @@ bool KVulkanRenderPass::Init(uint32_t mipmap)
 			{
 				if (m_ColorFrameBuffers[attachment])
 				{
+					ASSERT_AND_RETURN(attachment == 0 || m_ColorFrameBuffers[attachment - 1]);
 					ASSERT_AND_RETURN(m_ColorFrameBuffers[attachment]->GetWidth() == compareRef->GetWidth());
 					ASSERT_AND_RETURN(m_ColorFrameBuffers[attachment]->GetHeight() == compareRef->GetHeight());
 					ASSERT_AND_RETURN(m_ColorFrameBuffers[attachment]->GetMSAA() == compareRef->GetMSAA());
@@ -481,6 +538,7 @@ bool KVulkanRenderPass::UnInit()
 		m_FrameBuffer = VK_NULL_HANDLE;
 	}
 
+	m_InlineView = VK_NULL_HANDLE;
 	m_AttachmentHash = 0;
 
 	return true;
@@ -505,27 +563,25 @@ const char* KVulkanRenderPass::GetDebugName() const
 	return m_Name.size() ? m_Name.c_str() : nullptr;
 }
 
-bool KVulkanRenderPass::GetVkClearValues(VkClearValueArray& clearValues)
+uint32_t KVulkanRenderPass::GetVkClearValues(VkClearValueArray& clearValues) const
 {
-	clearValues.clear();
-	clearValues.reserve(MAX_ATTACHMENT + 1);
-
+	// Values are indexed by attachment, including any gaps before the last clear.
+	uint32_t index = 0, count = 0;
 	for (uint32_t i = 0; i < MAX_ATTACHMENT; ++i)
 	{
-		if (m_ColorFrameBuffers[i])
+		if (!m_ColorFrameBuffers[i]) continue;
+		if (m_OpColors[i].loadOp == LO_CLEAR)
 		{
-			VkClearValue vkClearValue;
-			vkClearValue.color = { m_ClearColors[i].r, m_ClearColors[i].g, m_ClearColors[i].b, m_ClearColors[i].a };
-			clearValues.push_back(vkClearValue);
+			const auto& color = m_ClearColors[i];
+			clearValues[index].color = { color.r, color.g, color.b, color.a };
+			count = index + 1;
 		}
+		++index;
 	}
-
-	if (m_DepthFrameBuffer)
+	if (m_DepthFrameBuffer && (m_OpDepth.loadOp == LO_CLEAR || m_OpStencil.loadOp == LO_CLEAR))
 	{
-		VkClearValue vkClearValue;
-		vkClearValue.depthStencil = { m_ClearDepthStencil.depth, (uint32_t)m_ClearDepthStencil.stencil };
-		clearValues.push_back(vkClearValue);
+		clearValues[index].depthStencil = { m_ClearDepthStencil.depth, (uint32_t)m_ClearDepthStencil.stencil };
+		count = index + 1;
 	}
-
-	return true;
+	return count;
 }

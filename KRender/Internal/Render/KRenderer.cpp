@@ -342,7 +342,6 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 
 		// 清空AO结果
 		KRenderGlobal::DeferredRenderer.EmptyAO(m_RHICommandList);
-		m_RHICommandList.Transition(KRenderGlobal::GBuffer.GetAOTarget()->GetFrameBuffer(), PIPELINE_STAGE_ALL_COMMANDS, PIPELINE_STAGE_COMPUTE_SHADER, IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_GENERAL);
 	}
 	m_RHICommandList.EndRecord();
 	m_RHICommandList.QueueSubmit(m_PreGraphics.queue, {}, { m_PreGraphics.finish }, nullptr);
@@ -357,7 +356,7 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 	}
 
 	m_RHICommandList.EndRecord();
-	m_RHICommandList.QueueSubmit(m_Compute.queue, { { m_PreGraphics.finish, PIPELINE_STAGE_ALL_COMMANDS } }, { m_Compute.finish }, nullptr);
+	m_RHICommandList.QueueSubmit(m_Compute.queue, { { m_PreGraphics.finish, PIPELINE_STAGE_COMPUTE_SHADER } }, { m_Compute.finish }, nullptr);
 	m_RHICommandList.Flush(RHICommandFlush::DispatchToRHIThread);
 
 	bool hasTransparent = false;
@@ -436,7 +435,7 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 	m_RHICommandList.BeginRecord();
 	{
 		KFrameProfile::Scope profile("BuildPost", KRenderGlobal::CurrentFrameNum);
-		m_RHICommandList.Transition(KRenderGlobal::GBuffer.GetAOTarget()->GetFrameBuffer(), PIPELINE_STAGE_ALL_COMMANDS, PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER, IMAGE_LAYOUT_GENERAL, IMAGE_LAYOUT_SHADER_READ_ONLY);
+		m_RHICommandList.Transition(KRenderGlobal::GBuffer.GetAOTarget()->GetFrameBuffer(), PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_FRAGMENT_SHADER | PIPELINE_STAGE_COMPUTE_SHADER, IMAGE_LAYOUT_GENERAL, IMAGE_LAYOUT_SHADER_READ_ONLY);
 
 		KRenderGlobal::DeferredRenderer.DeferredLighting(m_RHICommandList, mainView);
 		if (mainView)
@@ -516,7 +515,7 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 	}
 	m_RHICommandList.EndRecord();
 
-	m_RHICommandList.QueueSubmit(m_PostGraphics.queue, { { m_Compute.finish, PIPELINE_STAGE_ALL_COMMANDS }, ImageAvailableWait(m_SwapChain) }, { m_SwapChain->GetRenderFinishSemaphore() }, presentFence);
+	m_RHICommandList.QueueSubmit(m_PostGraphics.queue, { { m_Compute.finish, PIPELINE_STAGE_COMPUTE_SHADER | PIPELINE_STAGE_FRAGMENT_SHADER }, ImageAvailableWait(m_SwapChain) }, { m_SwapChain->GetRenderFinishSemaphore() }, presentFence);
 	KRenderGlobal::Renderer.GetRHICommandList().Flush(RHICommandFlush::DispatchToRHIThread);
 	m_TemporalViews[window].Commit(m_ViewFrame, m_Camera, m_Scene,
 		KRenderGlobal::TemporalAntiAliasing.GetGeneration() + (m_Scene->GetTemporalHistoryRevision() << 32));
@@ -565,11 +564,9 @@ bool KRenderer::Init(const KRendererInitContext& initContext)
 	{
 		KG_LOGE(LM_RENDER, "Failed to initialize KSkyAtmosphere");
 	}
-	KRenderGlobal::WhiteFurnace.Init();
 
 	KRenderGlobal::OcclusionBox.Init(device);
 	KRenderGlobal::LightManager.Init(width, height);
-	KRenderGlobal::ShadowMap.Init(device, 2048);
 	KRenderGlobal::CascadedShadowMap.Init(camera, 3, 2048, width, height);
 
 	if (KRenderGlobal::GIMethod == KRenderGlobal::SVO_GI)
@@ -741,12 +738,10 @@ bool KRenderer::UnInit()
 
 	KRenderGlobal::DeferredRenderer.UnInit();
 
-	KRenderGlobal::WhiteFurnace.UnInit();
 	KRenderGlobal::SkyAtmosphere.UnInit();
 	KRenderGlobal::SkyBox.UnInit();
 	KRenderGlobal::CubeMap.UnInit();
 	KRenderGlobal::OcclusionBox.UnInit();
-	KRenderGlobal::ShadowMap.UnInit();
 	KRenderGlobal::CascadedShadowMap.UnInit();
 	KRenderGlobal::RTAO.UnInit();
 	KRenderGlobal::ScreenSpaceReflection.UnInit();
@@ -1009,6 +1004,10 @@ void KRenderer::OnSwapChainRecreate(uint32_t width, uint32_t height)
 	KRenderGlobal::RTAO.Resize(width, height);
 	KRenderGlobal::RayTraceManager.Resize(width, height);
 	KRenderGlobal::VirtualTextureManager.Resize(width, height);
+	if (KRenderGlobal::RenderDevice)
+	{
+		KRenderGlobal::RenderDevice->ReleaseUnusedMemory();
+	}
 }
 
 void KRenderer::OnGpuFrameCompleted(uint64_t completedFrame)

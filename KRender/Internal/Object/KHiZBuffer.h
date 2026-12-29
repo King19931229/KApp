@@ -31,6 +31,10 @@ protected:
 	std::vector<IKRenderPassPtr> m_HiZMinRenderPass;
 	std::vector<IKRenderPassPtr> m_HiZMaxRenderPass;
 
+	IKComputePipelinePtr m_FusedMin;
+	IKComputePipelinePtr m_FusedMax;
+	bool InitReduction(IKComputePipelinePtr& pipeline, IKFrameBufferPtr target, bool minimum);
+	void ReduceMips(KRHICommandList& commands, IKFrameBufferPtr target, IKComputePipelinePtr pipeline);
 	void InitializePipeline();
 public:
 	KHiZBuffer();

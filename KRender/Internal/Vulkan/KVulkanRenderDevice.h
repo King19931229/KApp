@@ -52,6 +52,7 @@ class KVulkanRenderDevice : public IKRenderDevice
 
 	struct SupportedProperties
 	{
+		VkPhysicalDeviceAccelerationStructurePropertiesKHR accelerationStructure = {};
 		VkPhysicalDeviceRayTracingPipelinePropertiesKHR rayTracingPipeline = {};
 		VkPhysicalDeviceMeshShaderPropertiesNV nvMeshShader = {};
 		VkPhysicalDeviceMeshShaderPropertiesEXT extMeshShader = {};

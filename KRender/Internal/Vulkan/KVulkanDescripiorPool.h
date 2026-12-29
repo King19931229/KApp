@@ -10,6 +10,9 @@ struct KVulkanDescriptorPoolAllocatedSet
 	VkCommandPool commandPool;
 	size_t hash0;
 	size_t hash1;
+	// The snapshot dies with this specific allocation, even if the driver reuses its handle.
+	uint64_t computeGeneration = 0;
+	std::vector<uint64_t> computeDescriptors;
 
 	KVulkanDescriptorPoolAllocatedSet(VkDescriptorSet inSet, VkCommandPool inCommandPool)
 		: set(inSet)

@@ -3,7 +3,9 @@
 #include "KVulkanConfig.h"
 #include <unordered_map>
 
+void ReportComputeProfile();
 struct KVulkanDescriptorTicket;
+struct KVulkanDescriptorPoolAllocatedSet;
 
 class KVulkanComputePipeline : public IKComputePipeline
 {
@@ -104,12 +106,12 @@ protected:
 
 	VkWriteDescriptorSet PopulateDynamicUniformBufferWrite(BindingInfo& binding, const KDynamicConstantBufferUsage& usage, VkDescriptorSet dstSet);
 
-	VkDescriptorSet Alloc();
+	std::shared_ptr<KVulkanDescriptorPoolAllocatedSet> Alloc();
 
-	bool UpdateDynamicWrite(VkDescriptorSet dstSet, const KDynamicConstantBufferUsage* usage = nullptr);
+	bool UpdateDynamicWrite(KVulkanDescriptorPoolAllocatedSet& allocation, const KDynamicConstantBufferUsage* usage = nullptr);
 	bool SetupBarrier(IKCommandBufferPtr buffer, bool input);
 
-	bool PreDispatch(IKCommandBufferPtr primaryBuffer, VkDescriptorSet dstSet, const KDynamicConstantBufferUsage* usage);
+	bool PreDispatch(IKCommandBufferPtr primaryBuffer, KVulkanDescriptorPoolAllocatedSet& allocation, const KDynamicConstantBufferUsage* usage);
 	void PostDispatch(IKCommandBufferPtr primaryBuffer);
 public:
 	KVulkanComputePipeline();

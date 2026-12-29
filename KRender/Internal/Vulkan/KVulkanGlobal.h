@@ -2,6 +2,7 @@
 
 #include "KVulkanConfig.h"
 #include <vector>
+#include <atomic>
 
 namespace KVulkanGlobal
 {
@@ -13,10 +14,21 @@ namespace KVulkanGlobal
 
 	extern bool hashDescriptorUpdate;
 
+	// Handle values can be recycled after destroying a descriptor resource.
+	extern std::atomic<uint64_t> descriptorGeneration;
+	inline void InvalidateComputeDescriptors()
+	{
+		descriptorGeneration.fetch_add(1, std::memory_order_relaxed);
+	}
+
 	extern VkInstance instance;
 	extern VkDevice device;
 	extern VkPhysicalDevice physicalDevice;
 	extern VkCommandPool graphicsCommandPool;
+#ifdef VK_KHR_dynamic_rendering
+	extern PFN_vkCmdBeginRenderingKHR beginRendering;
+	extern PFN_vkCmdEndRenderingKHR endRendering;
+#endif
 	extern VkPipelineCache pipelineCache;
 
 	extern std::vector<uint32_t> graphicsFamilyIndices;
@@ -40,6 +52,7 @@ namespace KVulkanGlobal
 	extern VkPhysicalDeviceProperties deviceProperties;
 	extern VkPhysicalDeviceFeatures deviceFeatures;
 
+	extern VkDeviceSize scratchAddressAlignment;
 	extern VkPhysicalDeviceRayTracingPipelinePropertiesKHR  rayTracingPipelineProperties;
 	extern VkPhysicalDeviceAccelerationStructureFeaturesKHR accelerationStructureFeatures;
 	extern VkPhysicalDeviceMeshShaderPropertiesNV nvMeshShaderProperties;

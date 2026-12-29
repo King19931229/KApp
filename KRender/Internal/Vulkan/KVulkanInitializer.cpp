@@ -2,11 +2,51 @@
 #include "KVulkanHelper.h"
 #include "KVulkanGlobal.h"
 #include "KBase/Publish/KNumerical.h"
+#include "KBase/Interface/IKLog.h"
 #include <algorithm>
+#include <atomic>
 #include <mutex>
 
 namespace KVulkanInitializer
 {
+	static bool AllocWithDeviceFallback(
+		VkDeviceSize size,
+		VkDeviceSize alignment,
+		uint32_t memoryTypeBits,
+		uint32_t primaryMemTypeIndex,
+		VkMemoryPropertyFlags requiredProperties,
+		VkBufferUsageFlags bufferUsage,
+		const VkMemoryDedicatedAllocateInfo* dedicated,
+		KVulkanHeapAllocator::AllocInfo& outAlloc)
+	{
+		VkPhysicalDeviceMemoryProperties memProps = {};
+		vkGetPhysicalDeviceMemoryProperties(KVulkanGlobal::physicalDevice, &memProps);
+		const bool primaryIsDeviceLocal = (primaryMemTypeIndex < memProps.memoryTypeCount) &&
+			((memProps.memoryTypes[primaryMemTypeIndex].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0);
+		if (KVulkanHeapAllocator::Alloc(size, alignment, primaryMemTypeIndex, requiredProperties, bufferUsage, dedicated, outAlloc, primaryIsDeviceLocal))
+		{
+			return true;
+		}
+		if (primaryIsDeviceLocal)
+		{
+			const uint32_t avoidHeap = memProps.memoryTypes[primaryMemTypeIndex].heapIndex;
+			const VkMemoryPropertyFlags fallbackProps = requiredProperties & ~VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+			uint32_t fallbackMemType = UINT32_MAX;
+			if (KVulkanHelper::FindFallbackMemoryType(KVulkanGlobal::physicalDevice, memoryTypeBits, fallbackProps, avoidHeap, fallbackMemType))
+			{
+				static std::atomic<uint32_t> s_SpillCount{ 0 };
+				const uint32_t count = s_SpillCount.fetch_add(1, std::memory_order_relaxed);
+				if (count == 0 || (count & 63u) == 0u)
+				{
+					KG_LOGW(LM_RENDER, "DEVICE_LOCAL heap exhausted (%.2f MiB, primaryType=%u); spilling to shared GPU memory type %u (spill #%u)",
+						size / (1024.0 * 1024.0), primaryMemTypeIndex, fallbackMemType, count + 1u);
+				}
+				return KVulkanHeapAllocator::Alloc(size, alignment, fallbackMemType, fallbackProps, bufferUsage, dedicated, outAlloc, false);
+			}
+		}
+		// No fallback heap exists; invoke fatal OOM handler on primary memory type.
+		return KVulkanHeapAllocator::Alloc(size, alignment, primaryMemTypeIndex, requiredProperties, bufferUsage, dedicated, outAlloc, false);
+	}
 	// Resource creation and RHI uploads share the transient graphics pool.
 	// Vulkan requires host synchronization for its entire recording/recycle scope.
 	static std::mutex singleTimeCommandMutex;
@@ -46,10 +86,8 @@ namespace KVulkanInitializer
 		SetupResourceSharing(bufferInfo);
 		VK_ASSERT_RESULT(vkCreateBuffer(KVulkanGlobal::device, &bufferInfo, nullptr, &vkBuffer));
 		{
-			VkMemoryRequirements memRequirements = {};
-			vkGetBufferMemoryRequirements(KVulkanGlobal::device, vkBuffer, &memRequirements);
-
-			// Find memory requirements
+			VkMemoryDedicatedAllocateInfo dedicated = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
+			dedicated.buffer = vkBuffer;
 			VkMemoryRequirements2			memReqs = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
 			VkMemoryDedicatedRequirements	dedicatedRegs = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
 			VkBufferMemoryRequirementsInfo2	bufferReqs = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2 };
@@ -58,7 +96,7 @@ namespace KVulkanInitializer
 			bufferReqs.buffer = vkBuffer;
 
 			vkGetBufferMemoryRequirements2(KVulkanGlobal::device, &bufferReqs, &memReqs);
-			memRequirements = memReqs.memoryRequirements;
+			VkMemoryRequirements memRequirements = memReqs.memoryRequirements;
 
 			VkMemoryAllocateInfo allocInfo = {};
 			allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
@@ -95,7 +133,7 @@ namespace KVulkanInitializer
 				{
 					memRequirements.alignment = KNumerical::LCM(memRequirements.alignment, KVulkanGlobal::deviceProperties.limits.minStorageBufferOffsetAlignment);
 				}
-				ASSERT_RESULT(KVulkanHeapAllocator::Alloc(allocInfo.allocationSize, memRequirements.alignment, allocInfo.memoryTypeIndex, requiredProperties, usage, dedicatedRegs.requiresDedicatedAllocation, heapAllocInfo));
+				ASSERT_RESULT(AllocWithDeviceFallback(allocInfo.allocationSize, memRequirements.alignment, memRequirements.memoryTypeBits, allocInfo.memoryTypeIndex, requiredProperties, usage, dedicatedRegs.requiresDedicatedAllocation ? &dedicated : nullptr, heapAllocInfo));
 				VK_ASSERT_RESULT(vkBindBufferMemory(KVulkanGlobal::device, vkBuffer, heapAllocInfo.vkMemroy, heapAllocInfo.vkOffset));
 			}
 		}
@@ -155,10 +193,8 @@ namespace KVulkanInitializer
 
 		VK_ASSERT_RESULT(vkCreateImage(KVulkanGlobal::device, &imageInfo, nullptr, &image));
 		{
-			VkMemoryRequirements memRequirements;
-			vkGetImageMemoryRequirements(KVulkanGlobal::device, image, &memRequirements);
-
-			// Find memory requirements
+			VkMemoryDedicatedAllocateInfo dedicated = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO };
+			dedicated.image = image;
 			VkMemoryRequirements2			memReqs{ VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
 			VkMemoryDedicatedRequirements	dedicatedRegs = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
 			VkImageMemoryRequirementsInfo2	imageReqs{ VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2 };
@@ -167,7 +203,7 @@ namespace KVulkanInitializer
 			memReqs.pNext = &dedicatedRegs;
 
 			vkGetImageMemoryRequirements2(KVulkanGlobal::device, &imageReqs, &memReqs);
-			memRequirements = memReqs.memoryRequirements;
+			VkMemoryRequirements memRequirements = memReqs.memoryRequirements;
 
 			VkMemoryAllocateInfo allocInfo = {};
 			allocInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
@@ -179,7 +215,7 @@ namespace KVulkanInitializer
 				properties,
 				allocInfo.memoryTypeIndex));
 
-			ASSERT_RESULT(KVulkanHeapAllocator::Alloc(allocInfo.allocationSize, memRequirements.alignment, allocInfo.memoryTypeIndex, properties, 0, dedicatedRegs.requiresDedicatedAllocation, heapAllocInfo));
+			ASSERT_RESULT(AllocWithDeviceFallback(allocInfo.allocationSize, memRequirements.alignment, memRequirements.memoryTypeBits, allocInfo.memoryTypeIndex, properties, 0, dedicatedRegs.requiresDedicatedAllocation ? &dedicated : nullptr, heapAllocInfo));
 			VK_ASSERT_RESULT(vkBindImageMemory(KVulkanGlobal::device, image, heapAllocInfo.vkMemroy, heapAllocInfo.vkOffset));
 		}
 	}
@@ -227,40 +263,9 @@ namespace KVulkanInitializer
 
 	void CreateVkAccelerationStructure(VkAccelerationStructureTypeKHR type, VkAccelerationStructureBuildSizesInfoKHR buildSizeInfo, AccelerationStructureHandle& accelerationStructure)
 	{
-		// Buffer and memory
-		VkBufferCreateInfo bufferCreateInfo = {};
-		bufferCreateInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-		bufferCreateInfo.size = buildSizeInfo.accelerationStructureSize;
-		bufferCreateInfo.usage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-		SetupResourceSharing(bufferCreateInfo);
-		VK_ASSERT_RESULT(vkCreateBuffer(KVulkanGlobal::device, &bufferCreateInfo, nullptr, &accelerationStructure.buffer));
-
-		VkMemoryRequirements memoryRequirements = {};
-		vkGetBufferMemoryRequirements(KVulkanGlobal::device, accelerationStructure.buffer, &memoryRequirements);
-
-		// Find memory requirements
-		VkMemoryRequirements2			memReqs = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
-		VkMemoryDedicatedRequirements	dedicatedRegs = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
-		VkBufferMemoryRequirementsInfo2	bufferReqs = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2 };
-
-		memReqs.pNext = &dedicatedRegs;
-		bufferReqs.buffer = accelerationStructure.buffer;
-
-		vkGetBufferMemoryRequirements2(KVulkanGlobal::device, &bufferReqs, &memReqs);
-
-		memoryRequirements = memReqs.memoryRequirements;
-
-		uint32_t memoryTypeIndex = 0;
-		ASSERT_RESULT(KVulkanHelper::FindMemoryType(
-			KVulkanGlobal::physicalDevice,
-			memoryRequirements.memoryTypeBits,
-			VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-			memoryTypeIndex));
-
-		ASSERT_RESULT(KVulkanHeapAllocator::Alloc(memoryRequirements.size, memoryRequirements.alignment, memoryTypeIndex, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, bufferCreateInfo.usage, dedicatedRegs.requiresDedicatedAllocation, accelerationStructure.allocInfo));
-		VK_ASSERT_RESULT(vkBindBufferMemory(KVulkanGlobal::device, accelerationStructure.buffer,
-			accelerationStructure.allocInfo.vkMemroy,
-			accelerationStructure.allocInfo.vkOffset));
+		CreateVkBuffer(buildSizeInfo.accelerationStructureSize,
+			VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+			VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, accelerationStructure.buffer, accelerationStructure.allocInfo);
 
 		// Acceleration structure
 		VkAccelerationStructureCreateInfoKHR accelerationStructureCreate_info = {};
@@ -277,47 +282,25 @@ namespace KVulkanInitializer
 		accelerationStructure.deviceAddress = KVulkanGlobal::vkGetAccelerationStructureDeviceAddressKHR(KVulkanGlobal::device, &accelerationDeviceAddressInfo);
 	}
 
+	static void AllocateBuildScratch(VkAccelerationStructureBuildGeometryInfoKHR& build,
+		const VkAccelerationStructureBuildSizesInfoKHR& sizes, VkBuffer& buffer, KVulkanHeapAllocator::AllocInfo& allocation)
+	{
+		const VkDeviceSize size = build.mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR ? sizes.buildScratchSize : sizes.updateScratchSize;
+		const VkDeviceSize alignment = KVulkanGlobal::scratchAddressAlignment;
+		// The device address, not just the binding offset, must be aligned.
+		CreateVkBuffer(std::max<VkDeviceSize>(size, 1) + alignment - 1,
+			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+			VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, buffer, allocation);
+		VkDeviceAddress address = 0;
+		ASSERT_RESULT(KVulkanHelper::GetBufferDeviceAddress(buffer, address));
+		build.scratchData.deviceAddress = KNumerical::AlignedSize(address, alignment);
+	}
+
 	void BuildBottomUpVkAccelerationStructure(VkAccelerationStructureBuildGeometryInfoKHR accelerationStructureBuildGeometryInfo, VkAccelerationStructureBuildSizesInfoKHR accelerationStructureBuildSizesInfo, const uint32_t* triangleCounts)
 	{
 		VkBuffer scratchBufferHandle = VK_NULL_HANDEL;
-		VkDeviceAddress scratchBufferAddress = VK_NULL_HANDEL;
-
-		VkBufferCreateInfo bufferCreateInfo = {};
-		bufferCreateInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-		bufferCreateInfo.size = (accelerationStructureBuildGeometryInfo.mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR) ? accelerationStructureBuildSizesInfo.buildScratchSize : accelerationStructureBuildSizesInfo.updateScratchSize;
-		bufferCreateInfo.usage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-		SetupResourceSharing(bufferCreateInfo);
-		VK_ASSERT_RESULT(vkCreateBuffer(KVulkanGlobal::device, &bufferCreateInfo, nullptr, &scratchBufferHandle));
-
-		VkMemoryRequirements memoryRequirements = {};
-		vkGetBufferMemoryRequirements(KVulkanGlobal::device, scratchBufferHandle, &memoryRequirements);
-
-		// Find memory requirements
-		VkMemoryRequirements2			memReqs = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
-		VkMemoryDedicatedRequirements	dedicatedRegs = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
-		VkBufferMemoryRequirementsInfo2	bufferReqs = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2 };
-
-		memReqs.pNext = &dedicatedRegs;
-		bufferReqs.buffer = scratchBufferHandle;
-
-		vkGetBufferMemoryRequirements2(KVulkanGlobal::device, &bufferReqs, &memReqs);
-
-		memoryRequirements = memReqs.memoryRequirements;
-
-		uint32_t memoryTypeIndex = 0;
-		ASSERT_RESULT(KVulkanHelper::FindMemoryType(KVulkanGlobal::physicalDevice,
-			memoryRequirements.memoryTypeBits,
-			VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-			memoryTypeIndex));
-
 		KVulkanHeapAllocator::AllocInfo stageAlloc;
-		ASSERT_RESULT(KVulkanHeapAllocator::Alloc(memoryRequirements.size, memoryRequirements.alignment, memoryTypeIndex, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, bufferCreateInfo.usage, dedicatedRegs.requiresDedicatedAllocation, stageAlloc));
-		VK_ASSERT_RESULT(vkBindBufferMemory(KVulkanGlobal::device, scratchBufferHandle, stageAlloc.vkMemroy, stageAlloc.vkOffset));
-
-		// Buffer device address
-		ASSERT_RESULT(KVulkanHelper::GetBufferDeviceAddress(scratchBufferHandle, scratchBufferAddress));
-
-		accelerationStructureBuildGeometryInfo.scratchData.deviceAddress = scratchBufferAddress;
+		AllocateBuildScratch(accelerationStructureBuildGeometryInfo, accelerationStructureBuildSizesInfo, scratchBufferHandle, stageAlloc);
 
 		std::vector<VkAccelerationStructureBuildRangeInfoKHR> ranges(accelerationStructureBuildGeometryInfo.geometryCount);
 		for (size_t i = 0; i < ranges.size(); ++i)
@@ -344,48 +327,8 @@ namespace KVulkanInitializer
 	void BuildTopDownVkAccelerationStructure(VkAccelerationStructureBuildGeometryInfoKHR accelerationStructureBuildGeometryInfo, VkAccelerationStructureBuildSizesInfoKHR accelerationStructureBuildSizesInfo, uint32_t numInstances)
 	{
 		VkBuffer scratchBufferHandle = VK_NULL_HANDEL;
-		VkDeviceAddress scratchBufferAddress = VK_NULL_HANDEL;
-
-		VkBufferCreateInfo bufferCreateInfo{};
-		bufferCreateInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-		bufferCreateInfo.size = (accelerationStructureBuildGeometryInfo.mode == VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR) ? accelerationStructureBuildSizesInfo.buildScratchSize : accelerationStructureBuildSizesInfo.updateScratchSize;
-		bufferCreateInfo.usage = VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-		SetupResourceSharing(bufferCreateInfo);
-		VK_ASSERT_RESULT(vkCreateBuffer(KVulkanGlobal::device, &bufferCreateInfo, nullptr, &scratchBufferHandle));
-
-		VkMemoryRequirements memoryRequirements = {};
-		vkGetBufferMemoryRequirements(KVulkanGlobal::device, scratchBufferHandle, &memoryRequirements);
-
-		// Find memory requirements
-		VkMemoryRequirements2			memoryRequirements2 = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
-		VkMemoryDedicatedRequirements	dedicatedRegs = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
-		VkBufferMemoryRequirementsInfo2	bufferReqs = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2 };
-
-		memoryRequirements2.pNext = &dedicatedRegs;
-		bufferReqs.buffer = scratchBufferHandle;
-
-		vkGetBufferMemoryRequirements2(KVulkanGlobal::device, &bufferReqs, &memoryRequirements2);
-
-		memoryRequirements = memoryRequirements2.memoryRequirements;
-
-		VkMemoryAllocateFlagsInfo memoryAllocateFlagsInfo = {};
-		memoryAllocateFlagsInfo.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO;
-		memoryAllocateFlagsInfo.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT_KHR;
-
-		uint32_t memoryTypeIndex = 0;
-		ASSERT_RESULT(KVulkanHelper::FindMemoryType(KVulkanGlobal::physicalDevice,
-			memoryRequirements.memoryTypeBits,
-			VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT,
-			memoryTypeIndex));
-
 		KVulkanHeapAllocator::AllocInfo stageAlloc;
-		ASSERT_RESULT(KVulkanHeapAllocator::Alloc(memoryRequirements.size, memoryRequirements.alignment, memoryTypeIndex, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, bufferCreateInfo.usage, dedicatedRegs.requiresDedicatedAllocation, stageAlloc));
-		VK_ASSERT_RESULT(vkBindBufferMemory(KVulkanGlobal::device, scratchBufferHandle, stageAlloc.vkMemroy, stageAlloc.vkOffset));
-
-		// Buffer device address
-		ASSERT_RESULT(KVulkanHelper::GetBufferDeviceAddress(scratchBufferHandle, scratchBufferAddress));
-
-		accelerationStructureBuildGeometryInfo.scratchData.deviceAddress = scratchBufferAddress;
+		AllocateBuildScratch(accelerationStructureBuildGeometryInfo, accelerationStructureBuildSizesInfo, scratchBufferHandle, stageAlloc);
 
 		VkAccelerationStructureBuildRangeInfoKHR accelerationStructureBuildRangeInfo = {};
 		accelerationStructureBuildRangeInfo.primitiveCount = numInstances;
@@ -637,6 +580,23 @@ namespace KVulkanInitializer
 		EndSingleTimeCommand(KVulkanGlobal::graphicsCommandPool, commandBuffer);
 	}
 
+	// Only for the synchronous upload/initialization path. Unknown consumers (including
+	// sampled textures) retain the full scope unless the caller supplies explicit stages.
+	static VkPipelineStageFlags InitializationStage(VkImageLayout layout)
+	{
+		switch (layout)
+		{
+		case VK_IMAGE_LAYOUT_UNDEFINED: return VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+		case VK_IMAGE_LAYOUT_PREINITIALIZED: return VK_PIPELINE_STAGE_HOST_BIT;
+		case VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL:
+		case VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL: return VK_PIPELINE_STAGE_TRANSFER_BIT;
+		case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: return VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
+			return VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+		default: return VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+		}
+	}
+
 	void TransitionImageLayout(VkImage image, VkFormat format,
 		uint32_t baseLayer, uint32_t layers,
 		uint32_t baseMipLevel, uint32_t mipLevels,
@@ -646,7 +606,7 @@ namespace KVulkanInitializer
 		BeginSingleTimeCommand(KVulkanGlobal::graphicsCommandPool, commandBuffer);
 		TransitionImageLayoutCmdBuffer(image, format, baseLayer, layers, baseMipLevel, mipLevels,
 			VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
-			VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+			InitializationStage(oldLayout), InitializationStage(newLayout),
 			oldLayout, newLayout, commandBuffer);
 		EndSingleTimeCommand(KVulkanGlobal::graphicsCommandPool, commandBuffer);
 	}

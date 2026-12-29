@@ -147,6 +147,9 @@
     <ClInclude Include="Internal\Vulkan\KVulkanConfig.h">
       <Filter>Internal\Vulkan</Filter>
     </ClInclude>
+    <ClInclude Include="Internal\Vulkan\KVulkanPipelineCache.h">
+      <Filter>Internal\Vulkan</Filter>
+    </ClInclude>
     <ClInclude Include="Internal\Vulkan\KVulkanHeapAllocator.h">
       <Filter>Internal\Vulkan</Filter>
     </ClInclude>
@@ -232,6 +235,9 @@
       <Filter>Internal\Asset</Filter>
     </ClInclude>
     <ClInclude Include="Internal\KRenderGlobal.h">
+      <Filter>Internal</Filter>
+    </ClInclude>
+    <ClInclude Include="Internal\KRenderOptimizations.h">
       <Filter>Internal</Filter>
     </ClInclude>
     <ClInclude Include="Internal\Manager\KFrameResourceManager.h">

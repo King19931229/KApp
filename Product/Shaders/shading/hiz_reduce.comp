@@ -1,0 +1,51 @@
+// One workgroup reduces one complete 16x16 tile. The host checks divisibility.
+layout(local_size_x = 8, local_size_y = 8) in;
+layout(binding = 0, r32f) readonly uniform image2D sourceDepth;
+layout(binding = 1, r32f) writeonly uniform image2D level1;
+layout(binding = 2, r32f) writeonly uniform image2D level2;
+layout(binding = 3, r32f) writeonly uniform image2D level3;
+layout(binding = 4, r32f) writeonly uniform image2D level4;
+shared float tile[64];
+
+float reduce4(float a, float b, float c, float d)
+{
+#if HIZ_MIN
+	return min(min(a, b), min(c, d));
+#else
+	return max(max(a, b), max(c, d));
+#endif
+}
+
+float reduceTile(int i, int stepSize)
+{
+	return reduce4(tile[i], tile[i + stepSize], tile[i + 8 * stepSize], tile[i + 9 * stepSize]);
+}
+
+void main()
+{
+	ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+	ivec2 q = p * 2;
+	int i = int(gl_LocalInvocationIndex);
+	tile[i] = reduce4(imageLoad(sourceDepth, q).r, imageLoad(sourceDepth, q + ivec2(1, 0)).r,
+		imageLoad(sourceDepth, q + ivec2(0, 1)).r, imageLoad(sourceDepth, q + ivec2(1)).r);
+	imageStore(level1, p, vec4(tile[i]));
+
+	// Each surviving lane writes the top-left element of its own disjoint block.
+	barrier();
+	if (all(equal(p % 2, ivec2(0))))
+	{
+		tile[i] = reduceTile(i, 1);
+		imageStore(level2, p / 2, vec4(tile[i]));
+	}
+	barrier();
+	if (all(equal(p % 4, ivec2(0))))
+	{
+		tile[i] = reduceTile(i, 2);
+		imageStore(level3, p / 4, vec4(tile[i]));
+	}
+	barrier();
+	if (i == 0)
+	{
+		imageStore(level4, p / 8, vec4(reduceTile(0, 4)));
+	}
+}

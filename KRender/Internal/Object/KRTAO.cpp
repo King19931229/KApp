@@ -1,3 +1,4 @@
+#include "Internal/KRenderOptimizations.h"
 #include "KRTAO.h"
 #include "Internal/KRenderGlobal.h"
 #include "Internal/RayTrace/KRayTraceScene.h"
@@ -12,6 +13,8 @@ KRTAO::KRTAO()
 	, m_PrevProj(1.0f)
 	, m_Width(1024)
 	, m_Height(1024)
+	, m_AllocatedWidth(0)
+	, m_AllocatedHeight(0)
 	, m_CurrentAOIndex(0)
 	, m_Enable(true)
 {
@@ -160,7 +163,18 @@ bool KRTAO::Init(IKRayTraceScene* scene)
 				KShaderCompileEnvironment env;
 				env.parentEnv = &m_RTAOEnv;
 				env.enableSourceDebug = false;
-				m_AOComputePipeline[i]->Init("ao/rtao.comp", env, KRenderGlobal::EnableAsyncShaderCompile);
+				if (KRenderOptimizations::Get().specializeAO)
+				{
+					env.macros.push_back({ "RTAO_SINGLE_SAMPLE", "1" });
+				}
+				const char* shader = "ao/rtao.comp";
+				const bool specialized = !env.macros.empty() && m_AOComputePipeline[i]->Init(shader, env, false);
+				env.macros.clear();
+				if (!specialized && !m_AOComputePipeline[i]->Init(shader, env, KRenderGlobal::EnableAsyncShaderCompile))
+				{
+					UnInit();
+					return false;
+				}
 			}
 
 			renderDevice->CreateComputePipeline(m_MeanHorizontalComputePipeline);
@@ -366,8 +380,26 @@ void KRTAO::InvalidateHistory()
 
 bool KRTAO::Execute(KRHICommandList& commandList)
 {
-	if (m_AOComputePipeline[m_CurrentAOIndex] && m_Enable)
+	if (!m_Enable)
 	{
+		if (m_AtrousAOTarget && (m_AllocatedWidth > 1u || m_AllocatedHeight > 1u))
+		{
+			commandList.Flush(RHICommandFlush::FlushRHIThread);
+			if (KRenderGlobal::RenderDevice) KRenderGlobal::RenderDevice->Wait();
+			AllocateTargets(1u, 1u);
+			if (KRenderGlobal::RenderDevice) KRenderGlobal::RenderDevice->ReleaseUnusedMemory();
+		}
+		return false;
+	}
+	if (m_AOComputePipeline[m_CurrentAOIndex])
+	{
+		if (m_AtrousAOTarget && (m_AllocatedWidth != m_Width || m_AllocatedHeight != m_Height))
+		{
+			commandList.Flush(RHICommandFlush::FlushRHIThread);
+			if (KRenderGlobal::RenderDevice) KRenderGlobal::RenderDevice->Wait();
+			AllocateTargets(m_Width, m_Height);
+			InvalidateHistory();
+		}
 		commandList.BeginDebugMarker("RTAO", glm::vec4(1));
 
 		uint32_t groupX = (m_Width + (RTAO_GROUP_SIZE - 1)) / RTAO_GROUP_SIZE;
@@ -497,6 +529,57 @@ bool KRTAO::Reload()
 	return true;
 }
 
+void KRTAO::AllocateTargets(uint32_t width, uint32_t height)
+{
+	width = std::max(width, 1u);
+	height = std::max(height, 1u);
+	if (!m_AtrousAOTarget || (m_AllocatedWidth == width && m_AllocatedHeight == height))
+	{
+		return;
+	}
+
+	for (uint32_t i = 0; i < 2; ++i)
+	{
+		m_AOTarget[i]->UnInit();
+		m_AOTarget[i]->InitFromStorage(width, height, 1, PF_R16_FLOAT);
+
+		m_HitDistanceTarget[i]->UnInit();
+		m_HitDistanceTarget[i]->InitFromStorage(width, height, 1, PF_R16_FLOAT);
+
+		m_NormalDepthTarget[i]->UnInit();
+		m_NormalDepthTarget[i]->InitFromStorage(width, height, 1, PF_R16G16B16A16_FLOAT);
+
+		m_SquaredMeanTarget[i]->UnInit();
+		m_SquaredMeanTarget[i]->InitFromStorage(width, height, 1, PF_R16_FLOAT);
+
+		m_TSPP[i]->UnInit();
+		m_TSPP[i]->InitFromStorage(width, height, 1, PF_R16_FLOAT);
+	}
+
+	m_MeanVarianceTarget[0]->UnInit();
+	m_MeanVarianceTarget[0]->InitFromStorage(width, height, 1, PF_R16G16_FLOAT);
+	m_MeanVarianceTarget[1]->UnInit();
+	m_MeanVarianceTarget[1]->InitFromStorage(width, height, 1, PF_R16G16_FLOAT);
+
+	m_ReprojectedTarget->UnInit();
+	m_ReprojectedTarget->InitFromStorage(width, height, 1, PF_R16G16B16A16_FLOAT);
+
+	m_VarianceTarget->UnInit();
+	m_VarianceTarget->InitFromStorage(width, height, 1, PF_R16_FLOAT);
+
+	m_BlurStrengthTarget->UnInit();
+	m_BlurStrengthTarget->InitFromStorage(width, height, 1, PF_R16_FLOAT);
+
+	m_AtrousAOTarget->UnInit();
+	m_AtrousAOTarget->InitFromStorage(width, height, 1, PF_R16_FLOAT);
+
+	m_BlurTempTarget->UnInit();
+	m_BlurTempTarget->InitFromStorage(width, height, 1, PF_R16_FLOAT);
+
+	m_AllocatedWidth = width;
+	m_AllocatedHeight = height;
+}
+
 void KRTAO::Resize(uint32_t width, uint32_t height)
 {
 	m_HistoryCamera = nullptr;
@@ -512,42 +595,6 @@ void KRTAO::Resize(uint32_t width, uint32_t height)
 			m_Height = newHeight;
 		}
 
-		for (uint32_t i = 0; i < 2; ++i)
-		{
-			m_AOTarget[i]->UnInit();
-			m_AOTarget[i]->InitFromStorage(m_Width, m_Height, 1, PF_R16_FLOAT);
-
-			m_HitDistanceTarget[i]->UnInit();
-			m_HitDistanceTarget[i]->InitFromStorage(m_Width, m_Height, 1, PF_R16_FLOAT);
-
-			m_NormalDepthTarget[i]->UnInit();
-			m_NormalDepthTarget[i]->InitFromStorage(m_Width, m_Height, 1, PF_R16G16B16A16_FLOAT);
-
-			m_SquaredMeanTarget[i]->UnInit();
-			m_SquaredMeanTarget[i]->InitFromStorage(m_Width, m_Height, 1, PF_R16_FLOAT);
-
-			m_TSPP[i]->UnInit();
-			m_TSPP[i]->InitFromStorage(m_Width, m_Height, 1, PF_R16_FLOAT);
-		}
-
-		m_MeanVarianceTarget[0]->UnInit();
-		m_MeanVarianceTarget[0]->InitFromStorage(m_Width, m_Height, 1, PF_R16G16_FLOAT);
-		m_MeanVarianceTarget[1]->UnInit();
-		m_MeanVarianceTarget[1]->InitFromStorage(m_Width, m_Height, 1, PF_R16G16_FLOAT);
-
-		m_ReprojectedTarget->UnInit();
-		m_ReprojectedTarget->InitFromStorage(m_Width, m_Height, 1, PF_R16G16B16A16_FLOAT);
-
-		m_VarianceTarget->UnInit();
-		m_VarianceTarget->InitFromStorage(m_Width, m_Height, 1, PF_R16_FLOAT);
-
-		m_BlurStrengthTarget->UnInit();
-		m_BlurStrengthTarget->InitFromStorage(m_Width, m_Height, 1, PF_R16_FLOAT);
-
-		m_AtrousAOTarget->UnInit();
-		m_AtrousAOTarget->InitFromStorage(m_Width, m_Height, 1, PF_R16_FLOAT);
-
-		m_BlurTempTarget->UnInit();
-		m_BlurTempTarget->InitFromStorage(m_Width, m_Height, 1, PF_R16_FLOAT);
+		AllocateTargets(m_Enable ? m_Width : 1u, m_Enable ? m_Height : 1u);
 	}
 }

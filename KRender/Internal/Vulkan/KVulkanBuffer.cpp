@@ -217,6 +217,7 @@ bool KVulkanBuffer::UnInit()
 {
 	if (m_vkBuffer != VK_NULL_HANDLE)
 	{
+		KVulkanGlobal::InvalidateComputeDescriptors();
 		KVulkanInitializer::FreeVkBuffer(m_vkBuffer, m_AllocInfo);
 		m_vkBuffer = VK_NULL_HANDLE;
 		ZERO_MEMORY(m_AllocInfo);

@@ -699,7 +699,7 @@ bool KHDRPostProcess::Execute(KRHICommandList& commandList,
 
 	const bool runAutoExposure = m_AutoExposureEnable && mainView &&
 		m_ReducePipeline && m_AdaptPipeline && m_ReduceBuffer && (groupX * groupY <= m_ReduceCapacity);
-	const bool runRcas = m_RcasEnable && (clampedSharpness > 0.0f) &&
+	const bool runRcas = m_RcasEnable && !m_LastRcasAttemptFailed && (clampedSharpness > 0.0f) &&
 		(clampedOp != TM_BYPASS) && (clampedDebug == DV_FINAL) &&
 		m_ToneMappedTarget && m_RcasPipeline;
 
@@ -732,18 +732,13 @@ bool KHDRPostProcess::Execute(KRHICommandList& commandList,
 
 	commandList.BeginDebugMarker("HDR_PostProcess", glm::vec4(1.0f, 0.75f, 0.25f, 1.0f));
 
-	if (m_FinalNeedsInitialTransition)
+	// Newly allocated targets are completely overwritten by their first dispatch.
+	auto beginWrite = [&](const IKRenderTargetPtr& target, PipelineStages readers, bool& firstUse)
 	{
-		commandList.Transition(m_Final->GetFrameBuffer(), PIPELINE_STAGE_TOP_OF_PIPE, readStages,
-			IMAGE_LAYOUT_UNDEFINED, IMAGE_LAYOUT_SHADER_READ_ONLY);
-		m_FinalNeedsInitialTransition = false;
-	}
-	if (runRcas && m_ToneMappedNeedsInitialTransition)
-	{
-		commandList.Transition(m_ToneMappedTarget->GetFrameBuffer(), PIPELINE_STAGE_TOP_OF_PIPE,
-			PIPELINE_STAGE_COMPUTE_SHADER, IMAGE_LAYOUT_UNDEFINED, IMAGE_LAYOUT_SHADER_READ_ONLY);
-		m_ToneMappedNeedsInitialTransition = false;
-	}
+		commandList.Transition(target->GetFrameBuffer(), firstUse ? PIPELINE_STAGE_TOP_OF_PIPE : readers,
+			PIPELINE_STAGE_COMPUTE_SHADER, firstUse ? IMAGE_LAYOUT_UNDEFINED : IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_GENERAL);
+		firstUse = false;
+	};
 
 	if (runAutoExposure)
 	{
@@ -797,16 +792,14 @@ bool KHDRPostProcess::Execute(KRHICommandList& commandList,
 
 	if (runRcas)
 	{
-		commandList.Transition(m_ToneMappedTarget->GetFrameBuffer(), PIPELINE_STAGE_COMPUTE_SHADER,
-			PIPELINE_STAGE_COMPUTE_SHADER, IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_GENERAL);
+		beginWrite(m_ToneMappedTarget, PIPELINE_STAGE_COMPUTE_SHADER, m_ToneMappedNeedsInitialTransition);
 		commandList.BeginDebugMarker("HDR_ToneMap", glm::vec4(1.0f, 0.6f, 0.2f, 1.0f));
 		commandList.Execute(m_ToneMapPipeline, groupX, groupY, 1, &tmUsage);
 		commandList.EndDebugMarker();
 		commandList.Transition(m_ToneMappedTarget->GetFrameBuffer(), PIPELINE_STAGE_COMPUTE_SHADER,
 			PIPELINE_STAGE_COMPUTE_SHADER, IMAGE_LAYOUT_GENERAL, IMAGE_LAYOUT_SHADER_READ_ONLY);
 
-		commandList.Transition(m_Final->GetFrameBuffer(), readStages, PIPELINE_STAGE_COMPUTE_SHADER,
-			IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_GENERAL);
+		beginWrite(m_Final, readStages, m_FinalNeedsInitialTransition);
 		commandList.BeginDebugMarker("HDR_RCAS", glm::vec4(0.9f, 0.5f, 0.8f, 1.0f));
 		RcasParamsGPU rcasParams = {};
 		rcasParams.sharpenParams = glm::vec4(clampedSharpness, m_DitherEnable ? 1.0f : 0.0f, framePhase, 0.0f);
@@ -821,8 +814,7 @@ bool KHDRPostProcess::Execute(KRHICommandList& commandList,
 	}
 	else
 	{
-		commandList.Transition(m_Final->GetFrameBuffer(), readStages, PIPELINE_STAGE_COMPUTE_SHADER,
-			IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_GENERAL);
+		beginWrite(m_Final, readStages, m_FinalNeedsInitialTransition);
 		commandList.BeginDebugMarker("HDR_ToneMap", glm::vec4(1.0f, 0.6f, 0.2f, 1.0f));
 		commandList.Execute(m_ToneMapPipeline, groupX, groupY, 1, &tmUsage);
 		commandList.EndDebugMarker();

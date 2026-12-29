@@ -33,6 +33,7 @@ bool KVulkanSampler::ReleaseDevice()
 {
 	if (m_TextureSampler != VK_NULL_HANDLE)
 	{
+		KVulkanGlobal::InvalidateComputeDescriptors();
 		vkDestroySampler(KVulkanGlobal::device, m_TextureSampler, nullptr);
 		m_TextureSampler = VK_NULL_HANDLE;
 	}

@@ -109,6 +109,7 @@ protected:
 	uint32_t m_Height;
 
 	bool m_NeedInitialTransition;
+	bool m_IntermediatesNeedInitialTransition = true;
 	bool m_ColorMeanNeedsInitialTransition;
 	bool m_FinalNeedsInitialTransition;
 	bool m_TileNeedsInitialTransition;

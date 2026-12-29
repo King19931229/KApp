@@ -1,3 +1,4 @@
+#include "Internal/KRenderOptimizations.h"
 #include "KScreenSpaceReflection.h"
 #include "Internal/KRenderGlobal.h"
 #include "Internal/RayTrace/KRayTraceScene.h"
@@ -34,6 +35,8 @@ namespace
 	constexpr uint32_t WORLD_GI_REINHARD = 1u << 1u;
 	constexpr uint32_t WORLD_GI_SCREEN_ENABLED = 1u << 2u;
 
+	constexpr uint32_t HybridSteps = 28;
+	constexpr uint32_t ScreenSteps = 48;
 	struct SSRParamsGPU
 	{
 		glm::uvec4 sizeMipFlags;
@@ -237,7 +240,20 @@ bool KScreenSpaceReflection::InitializeComputePipelines(bool runSSR)
 		m_SSRTracePipeline->BindStorageBuffer(6, m_SampleBuffer, COMPUTE_RESOURCE_OUT, true);
 		m_SSRTracePipeline->BindDynamicUniformBuffer(7);
 		m_SSRTracePipeline->BindStorageBuffer(8, m_PackingDiagnosticsBuffer, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, true);
-		if (!m_SSRTracePipeline->Init("reflection/reflection_ssr.comp", KShaderCompileEnvironment(), asyncCompile)) return false;
+		KShaderCompileEnvironment env;
+		if (KRenderOptimizations::Get().specializeSSR)
+		{
+			env.macros.push_back({ "SSR_THICKNESS", std::to_string(m_DepthThickness) });
+			env.macros.push_back({ "SSR_HYBRID_STEPS", std::to_string(HybridSteps) });
+			env.macros.push_back({ "SSR_SCREEN_STEPS", std::to_string(ScreenSteps) });
+		}
+		const char* shader = "reflection/reflection_ssr.comp";
+		const bool specialized = !env.macros.empty() && m_SSRTracePipeline->Init(shader, env, false);
+		if (!specialized && !m_SSRTracePipeline->Init(shader, KShaderCompileEnvironment(), asyncCompile))
+		{
+			SAFE_UNINIT(m_SSRTracePipeline);
+			return false;
+		}
 		m_SSRTracePipeline->SetDebugName("Reflection_SSRTrace");
 	}
 
@@ -1156,7 +1172,7 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 
 		const uint32_t maxHiZMip = (KRenderGlobal::HiZBuffer.GetNumMips() > 0) ? (KRenderGlobal::HiZBuffer.GetNumMips() - 1u) : 0u;
 		const float mostDetailMip = 0.0f;
-		const float maxSteps = runRT ? 28.0f : 48.0f;
+		const float maxSteps = float(runRT ? HybridSteps : ScreenSteps);
 
 		params.sizeMipFlags = glm::uvec4(m_Width, m_Height, maxHiZMip, ssrFlags);
 		params.traceParams = glm::vec4(m_DepthThickness, 0.0f, maxSteps, mostDetailMip);

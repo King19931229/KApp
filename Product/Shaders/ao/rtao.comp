@@ -43,10 +43,10 @@ layout(binding = BINDING_GBUFFER_RT1) uniform sampler2D gbuffer1Image;
 //----------------------------------------------------------------------------
 // Tracing a ray and returning the weight based on the distance of the hit
 //
-float TraceRay(in rayQueryEXT rayQuery, in vec3 origin, in vec3 direction, inout uint seed, in out float dis)
+float TraceRay(in rayQueryEXT rayQuery, in vec3 origin, in vec3 direction, inout uint seed, in out float dis, bool distanceBased)
 {
 	uint flags = gl_RayFlagsNoneEXT;
-	if(rtao_distance_based == 0)
+	if (!distanceBased)
 		flags = gl_RayFlagsTerminateOnFirstHitEXT;
 
 	rayQueryInitializeEXT(rayQuery, topLevelAS, flags, 0xFF, origin, 0.0f, direction, rtao_radius);
@@ -59,13 +59,28 @@ float TraceRay(in rayQueryEXT rayQuery, in vec3 origin, in vec3 direction, inout
 	{
 		dis = rayQueryGetIntersectionTEXT(rayQuery, true);
 		// Got an intersection == Shadow
-		if(rtao_distance_based == 0)
+		if (!distanceBased)
 			return 1;
 		else
 			return 1 - (dis / rtao_radius);
 	}
 
 	return 0;
+}
+
+float SampleAO(vec3 origin, vec3 tangent, vec3 bitangent, vec3 normal, inout uint seed, inout float dis, bool distanceBased)
+{
+	// Cosine sampling
+	float r1        = RND(seed);
+	float r2        = RND(seed);
+	float sq        = sqrt(1.0 - r2);
+	float phi       = 2 * M_PI * r1;
+	vec3  direction = vec3(cos(phi) * sq, sin(phi) * sq, sqrt(r2));
+	direction       = direction.x * tangent + direction.y * bitangent + direction.z * normal;
+	// Initializes a ray query object but does not start traversal
+	rayQueryEXT rayQuery;
+
+	return TraceRay(rayQuery, origin, direction, seed, dis, distanceBased);
 }
 
 void ComputeValues(vec2 p, in out vec4 normalDepth, in out vec3 origin)
@@ -150,27 +165,24 @@ void main()
 		vec3 n, tangent, bitangent;
 		ComputeDefaultBasis(normalDepth.rgb, tangent, bitangent);
 
-		// Sampling hemiphere n-time
-		for(int i = 0; i < rtao_samples; i++)
+#ifdef RTAO_SINGLE_SAMPLE
+		// Keep runtime edits to the sample count and attenuation mode effective.
+		if (rtao_samples == 1 && rtao_distance_based != 0)
 		{
-			// Cosine sampling
-			float r1        = RND(seed);
-			float r2        = RND(seed);
-			float sq        = sqrt(1.0 - r2);
-			float phi       = 2 * M_PI * r1;
-			vec3  direction = vec3(cos(phi) * sq, sin(phi) * sq, sqrt(r2));
-			direction       = direction.x * tangent + direction.y * bitangent + direction.z * normalDepth.rgb;
-			// Initializes a ray query object but does not start traversal
-			rayQueryEXT rayQuery;
-
-			float dis = 0.0;
-			occlusion += TraceRay(rayQuery, origin, direction, seed, dis);
-			hitDistance += dis;
+			occlusion = 1.0 - SampleAO(origin, tangent, bitangent, normalDepth.rgb, seed, hitDistance, true);
 		}
-
-		// Computing occlusion
-		hitDistance = hitDistance / rtao_samples;
-		occlusion = 1 - (occlusion / rtao_samples);
+		else
+#endif
+		{
+			for (int i = 0; i < rtao_samples; ++i)
+			{
+				float dis = 0.0;
+				occlusion += SampleAO(origin, tangent, bitangent, normalDepth.rgb, seed, dis, rtao_distance_based != 0);
+				hitDistance += dis;
+			}
+			hitDistance /= rtao_samples;
+			occlusion = 1.0 - occlusion / rtao_samples;
+		}
 		occlusion = clamp(occlusion, 0, 1);
 	}
 	else

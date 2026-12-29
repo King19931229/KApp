@@ -71,3 +71,4 @@ PIXEL_FORMAT(ASTC_12x12_SRGB,    12, 12, 16, ASTC, true)
 // Append new formats here to preserve existing resource values.
 PIXEL_FORMAT(R8G8B8_SRGB,          1, 1,  3, NONE, true)
 PIXEL_FORMAT(R8G8B8A8_SRGB,        1, 1,  4, NONE, true)
+PIXEL_FORMAT(R11G11B10_FLOAT,      1, 1,  4, NONE, false)

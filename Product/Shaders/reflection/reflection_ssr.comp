@@ -159,9 +159,16 @@ void main()
 		return;
 	}
 
-	int maxStepCount = int(max(ssrParams.traceParams.z, 12.0));
 	int maxHiZMip = int(ssrParams.sizeMipFlags.z);
+#ifdef SSR_THICKNESS
+	const float configuredThickness = SSR_THICKNESS;
+	int maxStepCount = (flags & REFLECTION_SSR_FLAG_HYBRID) != 0u ? SSR_HYBRID_STEPS : SSR_SCREEN_STEPS;
+	const int mostDetailMip = 0;
+#else
+	float configuredThickness = ssrParams.traceParams.x;
+	int maxStepCount = int(max(ssrParams.traceParams.z, 12.0));
 	int mostDetailMip = clamp(int(ssrParams.traceParams.w), 0, maxHiZMip);
+#endif
 
 	int stepCount = 0;
 	int currentMip = mostDetailMip;
@@ -251,8 +258,8 @@ void main()
 	float signedBehind = surfaceVSPos.z - hitVSPos.z;
 	bool isHybrid = (flags & REFLECTION_SSR_FLAG_HYBRID) != 0u;
 	float depthThickness = isHybrid
-		? max(min(ssrParams.traceParams.x, 0.12), abs(surfaceVSPos.z) * 0.012)
-		: max(ssrParams.traceParams.x, abs(surfaceVSPos.z) * 0.025);
+		? max(min(configuredThickness, 0.12), abs(surfaceVSPos.z) * 0.012)
+		: max(configuredThickness, abs(surfaceVSPos.z) * 0.025);
 	float frontTol = max(0.02, abs(surfaceVSPos.z) * 0.005);
 	if (signedBehind < -frontTol || signedBehind > depthThickness)
 	{

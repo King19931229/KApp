@@ -1,4 +1,6 @@
 #include "KVulkanRenderDevice.h"
+#include "KVulkanPipelineCache.h"
+#include "Internal/KRenderOptimizations.h"
 
 #include "KVulkanShader.h"
 #include "KVulkanBuffer.h"
@@ -86,29 +88,13 @@ const char* DEVICE_RAYTRACE_EXTENSIONS[] =
 	VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
 	VK_KHR_RAY_QUERY_EXTENSION_NAME,
 	VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
-	// Required by VK_KHR_ray_tracing_pipeline
+};
+
+// Vulkan 1.1 dependencies shared by KHR ray tracing and EXT mesh shaders.
+const char* DEVICE_SPIRV_14_EXTENSIONS[] =
+{
 	VK_KHR_SPIRV_1_4_EXTENSION_NAME,
-	// Required by relaxed block layout
-	VK_KHR_RELAXED_BLOCK_LAYOUT_EXTENSION_NAME,
-	// Required by VK_KHR_spirv_1_4
-	VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME,
-	VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME
-};
-
-const char* DEVICE_NV_MESHSHADER_EXTENSIONS[] =
-{
-	VK_NV_MESH_SHADER_EXTENSION_NAME,
-#ifndef VK_API_VERSION_1_2
-	VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME
-#endif
-};
-
-const char* DEVICE_KHR_MESHSHADER_EXTENSIONS[] =
-{
-	VK_EXT_MESH_SHADER_EXTENSION_NAME,
-#ifndef VK_API_VERSION_1_2
-	VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME
-#endif
+	VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME
 };
 
 const char* SHADER_DEBUG_MESHSHADER_EXTENSIONS[] =
@@ -314,7 +300,11 @@ bool KVulkanRenderDevice::FindQueue(PhysicalDevice& device, VkQueueFlags bits, c
 
 bool KVulkanRenderDevice::CheckDeviceSuitable(PhysicalDevice& device)
 {
-	if (!device.queueComplete)
+	const auto& features = device.supportedFeatures;
+	const auto& indexing = features.descriptorIndexing;
+	if (device.deviceProperties.apiVersion < VK_API_VERSION_1_1 || !device.queueComplete || !features.bufferDeviceAddress.bufferDeviceAddress ||
+		!indexing.shaderSampledImageArrayNonUniformIndexing || !indexing.runtimeDescriptorArray ||
+		!indexing.descriptorBindingVariableDescriptorCount)
 		return false;
 
 	if (!CheckExtentionsSupported(device))
@@ -502,6 +492,7 @@ void KVulkanRenderDevice::QuerySupportedProperties(PhysicalDevice& device)
 		}
 	};
 
+	appendProperty(properties.accelerationStructure, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR, supportsExtension(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME));
 	appendProperty(properties.rayTracingPipeline, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR, supportsExtension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME));
 	appendProperty(properties.nvMeshShader, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_NV, supportsExtension(VK_NV_MESH_SHADER_EXTENSION_NAME));
 	appendProperty(properties.extMeshShader, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_PROPERTIES_EXT, supportsExtension(VK_EXT_MESH_SHADER_EXTENSION_NAME));
@@ -510,6 +501,7 @@ void KVulkanRenderDevice::QuerySupportedProperties(PhysicalDevice& device)
 	device.deviceProperties = properties2.properties;
 
 	// Unlink the query chain after retrieving the property values.
+	properties.accelerationStructure.pNext = nullptr;
 	properties.rayTracingPipeline.pNext = nullptr;
 	properties.nvMeshShader.pNext = nullptr;
 	properties.extMeshShader.pNext = nullptr;
@@ -986,6 +978,19 @@ bool KVulkanRenderDevice::CreateLogicalDevice()
 			extensionNames.push_back(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);
 		}
 
+		if (m_PhysicalDevice.deviceProperties.apiVersion < VK_API_VERSION_1_2)
+		{
+			const auto& features = m_PhysicalDevice.supportedFeatures;
+			extensionNames.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
+			extensionNames.push_back(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
+			if (m_PhysicalDevice.supportRaytraceExtension || m_PhysicalDevice.supportKHRMeshShaderExtension)
+				extensionNames.insert(extensionNames.end(), std::begin(DEVICE_SPIRV_14_EXTENSIONS), std::end(DEVICE_SPIRV_14_EXTENSIONS));
+			if (m_PhysicalDevice.supportNVMeshShaderExtension || m_PhysicalDevice.supportKHRMeshShaderExtension)
+				extensionNames.push_back(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME);
+			if (features.timelineSemaphore.timelineSemaphore) extensionNames.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+			if (features.storage8Bit.uniformAndStorageBuffer8BitAccess) extensionNames.push_back(VK_KHR_8BIT_STORAGE_EXTENSION_NAME);
+		}
+
 		if (m_PhysicalDevice.supportNVAftermatchExtension)
 		{
 			extensionNames.insert(extensionNames.end(), DEVICE_NV_AFTERMATCH_EXTENSIONS, DEVICE_NV_AFTERMATCH_EXTENSIONS + ARRAY_SIZE(DEVICE_NV_AFTERMATCH_EXTENSIONS));
@@ -1003,12 +1008,12 @@ bool KVulkanRenderDevice::CreateLogicalDevice()
 
 		if (m_PhysicalDevice.supportNVMeshShaderExtension)
 		{
-			extensionNames.insert(extensionNames.end(), DEVICE_NV_MESHSHADER_EXTENSIONS, DEVICE_NV_MESHSHADER_EXTENSIONS + ARRAY_SIZE(DEVICE_NV_MESHSHADER_EXTENSIONS));
+			extensionNames.push_back(VK_NV_MESH_SHADER_EXTENSION_NAME);
 		}
 
 		if (m_PhysicalDevice.supportKHRMeshShaderExtension)
 		{
-			extensionNames.insert(extensionNames.end(), DEVICE_KHR_MESHSHADER_EXTENSIONS, DEVICE_KHR_MESHSHADER_EXTENSIONS + ARRAY_SIZE(DEVICE_KHR_MESHSHADER_EXTENSIONS));
+			extensionNames.push_back(VK_EXT_MESH_SHADER_EXTENSION_NAME);
 			m_Properties.meshShaderSupport = true;
 		}
 		else
@@ -1031,6 +1036,27 @@ bool KVulkanRenderDevice::CreateLogicalDevice()
 		extensionNames.insert(extensionNames.end(), SHADER_DEBUG_MESHSHADER_EXTENSIONS, SHADER_DEBUG_MESHSHADER_EXTENSIONS + ARRAY_SIZE(SHADER_DEBUG_MESHSHADER_EXTENSIONS));
 
 		// 填充VkDeviceCreateInfo
+		VkPhysicalDeviceFeatures2 optional = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+		VkPhysicalDeviceScalarBlockLayoutFeatures scalar = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES };
+		if (m_PhysicalDevice.deviceProperties.apiVersion >= VK_API_VERSION_1_2)
+		{
+			// PhysicalStorageBuffer references in rt_opacity.h use layout(scalar).
+			optional.pNext = &scalar;
+		}
+#ifdef VK_KHR_dynamic_rendering
+		VkPhysicalDeviceDynamicRenderingFeaturesKHR dynamic = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR };
+		const auto& extensions = m_PhysicalDevice.supportedExtensions;
+		if (optional.pNext && KRenderOptimizations::Get().dynamicHiZ &&
+			std::find(extensions.begin(), extensions.end(), VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME) != extensions.end())
+		{
+			dynamic.pNext = optional.pNext;
+			optional.pNext = &dynamic;
+		}
+#endif
+		vkGetPhysicalDeviceFeatures2(m_PhysicalDevice.device, &optional);
+#ifdef VK_KHR_dynamic_rendering
+		if (dynamic.dynamicRendering) extensionNames.push_back(VK_KHR_DYNAMIC_RENDERING_EXTENSION_NAME);
+#endif
 		VkDeviceCreateInfo createInfo = {};
 
 		createInfo.sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO;
@@ -1045,6 +1071,18 @@ bool KVulkanRenderDevice::CreateLogicalDevice()
 		VkPhysicalDeviceFeatures2 physicalDeviceFeatures2 = {};
 
 		void* pNextChain = GetEnabledFeatures();
+		if (scalar.scalarBlockLayout)
+		{
+			scalar.pNext = pNextChain;
+			pNextChain = &scalar;
+		}
+#ifdef VK_KHR_dynamic_rendering
+		if (dynamic.dynamicRendering)
+		{
+			dynamic.pNext = pNextChain;
+			pNextChain = &dynamic;
+		}
+#endif
 		// If a pNext(Chain) has been passed, we need to add it to the device creation info
 		if (pNextChain)
 		{
@@ -1069,6 +1107,13 @@ bool KVulkanRenderDevice::CreateLogicalDevice()
 
 		if (VK_CHECK_OOM(vkCreateDevice(m_PhysicalDevice.device, &createInfo, nullptr, &m_Device)) == VK_SUCCESS)
 		{
+#ifdef VK_KHR_dynamic_rendering
+			if (dynamic.dynamicRendering)
+			{
+				KVulkanGlobal::beginRendering = reinterpret_cast<PFN_vkCmdBeginRenderingKHR>(vkGetDeviceProcAddr(m_Device, "vkCmdBeginRenderingKHR"));
+				KVulkanGlobal::endRendering = reinterpret_cast<PFN_vkCmdEndRenderingKHR>(vkGetDeviceProcAddr(m_Device, "vkCmdEndRenderingKHR"));
+			}
+#endif
 			KVulkanHelper::DebugUtilsSetObjectName(m_Device, (uint64_t)m_Device, VK_OBJECT_TYPE_DEVICE, "VulkanDevice");
 			return true;
 		}
@@ -1080,9 +1125,30 @@ bool KVulkanRenderDevice::CreateLogicalDevice()
 
 bool KVulkanRenderDevice::CreatePipelineCache()
 {
-	VkPipelineCacheCreateInfo pipelineCacheCreateInfo = {};
-	pipelineCacheCreateInfo.sType = VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO;
-	VK_ASSERT_RESULT(vkCreatePipelineCache(m_Device, &pipelineCacheCreateInfo, nullptr, &m_PipelineCache));
+#ifdef _WIN32
+	if (!KRenderOptimizations::Get().pipelineCache) return true;
+
+	const auto bytes = KVulkanPipelineCache::Load(m_PhysicalDevice.deviceProperties);
+	VkPipelineCacheCreateInfo info = { VK_STRUCTURE_TYPE_PIPELINE_CACHE_CREATE_INFO };
+	info.initialDataSize = bytes.size();
+	info.pInitialData = bytes.empty() ? nullptr : bytes.data();
+	VkResult result = vkCreatePipelineCache(m_Device, &info, nullptr, &m_PipelineCache);
+	if (result != VK_SUCCESS && !bytes.empty())
+	{
+		info.initialDataSize = 0;
+		info.pInitialData = nullptr;
+		result = vkCreatePipelineCache(m_Device, &info, nullptr, &m_PipelineCache);
+	}
+	if (result != VK_SUCCESS)
+	{
+		m_PipelineCache = VK_NULL_HANDLE;
+		KG_LOGW(LM_RENDER, "Pipeline cache unavailable (%d), using driver defaults", int(result));
+	}
+	else
+	{
+		KG_LOG(LM_RENDER, "Vulkan pipeline cache initial bytes: %zu", info.initialDataSize);
+	}
+#endif
 	return true;
 }
 
@@ -1432,6 +1498,13 @@ bool KVulkanRenderDevice::UnInit()
 
 	if (m_PipelineCache != VK_NULL_HANDLE)
 	{
+		KVulkanGlobal::pipelineCache = VK_NULL_HANDLE;
+#ifdef _WIN32
+		if (!KVulkanPipelineCache::Save(m_Device, m_PipelineCache, m_PhysicalDevice.deviceProperties))
+		{
+			KG_LOGW(LM_RENDER, "Could not persist Vulkan pipeline cache");
+		}
+#endif
 		vkDestroyPipelineCache(m_Device, m_PipelineCache, nullptr);
 		m_PipelineCache = VK_NULL_HANDLE;
 	}
@@ -1442,6 +1515,7 @@ bool KVulkanRenderDevice::UnInit()
 		m_GraphicCommandPool = VK_NULL_HANDLE;
 	}
 
+	ReportComputeProfile();
 	m_DescriptorManager.UnInit();
 	m_BufferManager.UnInit();
 	UnInitHeapAllocator();
@@ -1493,35 +1567,22 @@ bool KVulkanRenderDevice::CheckExtentionsSupported(PhysicalDevice& device)
 		}
 	}
 
-	device.supportRaytraceExtension = KRenderGlobal::EnableRayTrace;
-	for (const char* requiredExt : DEVICE_RAYTRACE_EXTENSIONS)
+	const auto& features = device.supportedFeatures;
+	const auto supports = [&device](const char* name)
 	{
-		if (std::find(device.supportedExtensions.begin(), device.supportedExtensions.end(), requiredExt) == device.supportedExtensions.end())
-		{
-			device.supportRaytraceExtension = false;
-			break;
-		}
-	}
-
-	device.supportNVMeshShaderExtension = true;
-	for (const char* requiredExt : DEVICE_NV_MESHSHADER_EXTENSIONS)
-	{
-		if (std::find(device.supportedExtensions.begin(), device.supportedExtensions.end(), requiredExt) == device.supportedExtensions.end())
-		{
-			device.supportNVMeshShaderExtension = false;
-			break;
-		}
-	}
-
-	device.supportKHRMeshShaderExtension = true;
-	for (const char* requiredExt : DEVICE_KHR_MESHSHADER_EXTENSIONS)
-	{
-		if (std::find(device.supportedExtensions.begin(), device.supportedExtensions.end(), requiredExt) == device.supportedExtensions.end())
-		{
-			device.supportKHRMeshShaderExtension = false;
-			break;
-		}
-	}
+		return std::find(device.supportedExtensions.begin(), device.supportedExtensions.end(), name) != device.supportedExtensions.end();
+	};
+	const bool core12 = device.deviceProperties.apiVersion >= VK_API_VERSION_1_2;
+	const bool spirv14 = core12 || std::all_of(std::begin(DEVICE_SPIRV_14_EXTENSIONS), std::end(DEVICE_SPIRV_14_EXTENSIONS), supports);
+	device.supportRaytraceExtension = KRenderGlobal::EnableRayTrace && spirv14 && features.rayTracingPipeline.rayTracingPipeline &&
+		features.accelerationStructure.accelerationStructure && features.rayQuery.rayQuery &&
+		std::all_of(std::begin(DEVICE_RAYTRACE_EXTENSIONS), std::end(DEVICE_RAYTRACE_EXTENSIONS), supports);
+	const bool meshTypes = features.shaderFloat16Int8.shaderFloat16 && features.shaderFloat16Int8.shaderInt8 &&
+		(core12 || supports(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME));
+	device.supportNVMeshShaderExtension = meshTypes && features.nvMeshShader.meshShader && features.nvMeshShader.taskShader &&
+		supports(VK_NV_MESH_SHADER_EXTENSION_NAME);
+	device.supportKHRMeshShaderExtension = meshTypes && spirv14 && features.extMeshShader.meshShader && features.extMeshShader.taskShader &&
+		supports(VK_EXT_MESH_SHADER_EXTENSION_NAME);
 
 	device.supportDebugMarker = true;
 #ifndef VK_USE_DEBUG_UTILS_AS_DEBUG_MARKER
@@ -1535,12 +1596,13 @@ bool KVulkanRenderDevice::CheckExtentionsSupported(PhysicalDevice& device)
 	}
 #endif
 
-	return true;
+	return device.suitable;
 }
 
 bool KVulkanRenderDevice::InitDeviceGlobal()
 {
 	KVulkanGlobal::device = m_Device;
+	KVulkanGlobal::pipelineCache = m_PipelineCache;
 	KVulkanGlobal::supportRaytrace = m_PhysicalDevice.supportRaytraceExtension;
 	KVulkanGlobal::supportNVMeshShader = m_PhysicalDevice.supportNVMeshShaderExtension;
 	KVulkanGlobal::supportKHRMeshShader = m_PhysicalDevice.supportKHRMeshShaderExtension;
@@ -1603,13 +1665,15 @@ bool KVulkanRenderDevice::InitDeviceGlobal()
 	KRenderGlobal::SupportCustomBorderColor = m_PhysicalDevice.supportedFeatures.customBorderColor.customBorderColors
 		&& m_PhysicalDevice.supportedFeatures.customBorderColor.customBorderColorWithoutFormat;
 
+	KVulkanGlobal::scratchAddressAlignment = std::max<uint32_t>(1u, m_PhysicalDevice.supportedProperties.accelerationStructure.minAccelerationStructureScratchOffsetAlignment);
 	KVulkanGlobal::rayTracingPipelineProperties = m_PhysicalDevice.supportedProperties.rayTracingPipeline;
 	KVulkanGlobal::accelerationStructureFeatures = m_PhysicalDevice.supportedFeatures.accelerationStructure;
 	KVulkanGlobal::nvMeshShaderProperties = m_PhysicalDevice.supportedProperties.nvMeshShader;
 	KVulkanGlobal::extMeshShaderProperties = m_PhysicalDevice.supportedProperties.extMeshShader;
 
 	// Function pointers for ray tracing
-	KVulkanGlobal::vkGetBufferDeviceAddressKHR = reinterpret_cast<PFN_vkGetBufferDeviceAddressKHR>(vkGetDeviceProcAddr(m_Device, "vkGetBufferDeviceAddressKHR"));
+	KVulkanGlobal::vkGetBufferDeviceAddressKHR = reinterpret_cast<PFN_vkGetBufferDeviceAddressKHR>(vkGetDeviceProcAddr(m_Device,
+		m_PhysicalDevice.deviceProperties.apiVersion >= VK_API_VERSION_1_2 ? "vkGetBufferDeviceAddress" : "vkGetBufferDeviceAddressKHR"));
 	KVulkanGlobal::vkCmdBuildAccelerationStructuresKHR = reinterpret_cast<PFN_vkCmdBuildAccelerationStructuresKHR>(vkGetDeviceProcAddr(m_Device, "vkCmdBuildAccelerationStructuresKHR"));
 	KVulkanGlobal::vkBuildAccelerationStructuresKHR = reinterpret_cast<PFN_vkBuildAccelerationStructuresKHR>(vkGetDeviceProcAddr(m_Device, "vkBuildAccelerationStructuresKHR"));
 	KVulkanGlobal::vkCreateAccelerationStructureKHR = reinterpret_cast<PFN_vkCreateAccelerationStructureKHR>(vkGetDeviceProcAddr(m_Device, "vkCreateAccelerationStructureKHR"));
@@ -1687,6 +1751,10 @@ bool KVulkanRenderDevice::UnInitDeviceGlobal()
 	KVulkanGlobal::supportDebugMarker = false;
 	KVulkanGlobal::instance = VK_NULL_HANDLE;
 	KVulkanGlobal::device = VK_NULL_HANDLE;
+#ifdef VK_KHR_dynamic_rendering
+	KVulkanGlobal::beginRendering = nullptr;
+	KVulkanGlobal::endRendering = nullptr;
+#endif
 	KVulkanGlobal::physicalDevice = VK_NULL_HANDLE;
 	KVulkanGlobal::graphicsCommandPool = VK_NULL_HANDLE;
 

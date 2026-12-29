@@ -51,7 +51,14 @@ public:
 class KVulkanCommandBuffer : public KCommandBufferBase
 {
 	friend class KVulkanCommandPool;
+	friend class KVulkanComputePipeline;
+	// Only the last dispatch's published ranges are eligible. Raw recording invalidates them.
+	std::vector<VkImageMemoryBarrier> m_VisibleImages;
+	std::vector<VkBufferMemoryBarrier> m_VisibleBuffers;
+	bool ComputeReadVisible(const VkImageMemoryBarrier& read) const;
+	bool ComputeReadVisible(const VkBufferMemoryBarrier& read) const;
 	std::unique_ptr<class KVulkanPassTimer> m_Timer;
+	bool m_DynamicRendering = false;
 protected:
 	VkCommandBuffer m_CommandBuffer;
 	VkCommandPool m_ParentPool;

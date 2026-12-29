@@ -246,13 +246,12 @@ bool KTemporalAntiAliasing::Execute(KRHICommandList& commandList, const KViewFra
 	m_LastUseFrame = KRenderGlobal::CurrentFrameNum;
 	const auto readStages = PIPELINE_STAGE_COMPUTE_SHADER | PIPELINE_STAGE_FRAGMENT_SHADER;
 	commandList.BeginDebugMarker("TAA", glm::vec4(0.3f, 0.7f, 1.0f, 1.0f));
+	// Invalid history is gated in resolve.comp, but its sampled descriptors still need a valid layout.
 	if (m_NeedsInitialTransition)
 	{
-		for (uint32_t i = 0; i < 2; ++i)
-			for (auto target : { m_Resources.color[i], m_Resources.depth[i] })
-				commandList.Transition(target->GetFrameBuffer(), PIPELINE_STAGE_TOP_OF_PIPE, readStages,
-					IMAGE_LAYOUT_UNDEFINED, IMAGE_LAYOUT_SHADER_READ_ONLY);
-		m_NeedsInitialTransition = false;
+		for (auto target : { m_Resources.color[m_ReadIndex], m_Resources.depth[m_ReadIndex] })
+			commandList.Transition(target->GetFrameBuffer(), PIPELINE_STAGE_TOP_OF_PIPE, readStages,
+				IMAGE_LAYOUT_UNDEFINED, IMAGE_LAYOUT_SHADER_READ_ONLY);
 	}
 	commandList.Transition(m_Resources.diagnostics->GetFrameBuffer(),
 		m_DiagnosticsNeedInitialTransition ? PIPELINE_STAGE_TOP_OF_PIPE : readStages,
@@ -268,8 +267,9 @@ bool KTemporalAntiAliasing::Execute(KRHICommandList& commandList, const KViewFra
 		IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
 	m_OutputIndex = 1 - m_ReadIndex;
 	for (auto target : { m_Resources.color[m_OutputIndex], m_Resources.depth[m_OutputIndex] })
-		commandList.Transition(target->GetFrameBuffer(), readStages, PIPELINE_STAGE_COMPUTE_SHADER,
-			IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_GENERAL);
+		commandList.Transition(target->GetFrameBuffer(), m_NeedsInitialTransition ? PIPELINE_STAGE_TOP_OF_PIPE : readStages,
+			PIPELINE_STAGE_COMPUTE_SHADER, m_NeedsInitialTransition ? IMAGE_LAYOUT_UNDEFINED : IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_GENERAL);
+	m_NeedsInitialTransition = false;
 	struct Params { glm::vec4 resolve; glm::vec4 debug; } params;
 	const float dt = std::isfinite(m_FrameDeltaTime) && m_FrameDeltaTime > 0.0f ? std::min(m_FrameDeltaTime, 0.25f) : 1.0f / 60.0f;
 	const float baseWeight = std::max(0.01f, std::min(1.0f, m_MinCurrentWeight));

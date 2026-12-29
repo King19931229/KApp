@@ -58,13 +58,11 @@ protected:
 	{
 		VkBuffer buffer;
 		KVulkanHeapAllocator::AllocInfo allocInfo;
-		void* mapped;
 		VkStridedDeviceAddressRegionKHR stridedDeviceAddressRegion;
 
 		ShaderBindingTable()
 		{
 			buffer = VK_NULL_HANDEL;
-			mapped = nullptr;
 			ZERO_MEMORY(stridedDeviceAddressRegion);
 		}
 	};
@@ -111,7 +109,7 @@ protected:
 	void CreateCommandBuffers();
 	void DestroyCommandBuffers();
 
-	void CreateShaderBindingTable(ShaderBindingTable& shaderBindingTable, uint32_t handleCount);
+	void CreateShaderBindingTable(ShaderBindingTable& shaderBindingTable, const uint8_t* handle);
 	void DestroyShaderBindingTable(ShaderBindingTable& shaderBindingTable);
 	void UpdateCameraDescriptor(VkDescriptorSet set);
 public:

@@ -12,6 +12,7 @@
 #include "Internal/KRenderGlobal.h"
 #include "Internal/Vulkan/KVulkanGlobal.h"
 #include "KBase/Publish/KNumerical.h"
+#include "KBase/Interface/IKLog.h"
 
 KVulkanRayTracePipeline::KVulkanRayTracePipeline()
 	: m_StorageRT(nullptr)
@@ -201,47 +202,20 @@ void KVulkanRayTracePipeline::DestroyDescriptorSet()
 	}
 }
 
-void KVulkanRayTracePipeline::CreateShaderBindingTable(ShaderBindingTable& shaderBindingTable, uint32_t handleCount)
+void KVulkanRayTracePipeline::CreateShaderBindingTable(ShaderBindingTable& shaderBindingTable, const uint8_t* handle)
 {
-	VkBufferCreateInfo bufferCreateInfo = {};
-	bufferCreateInfo.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO;
-	bufferCreateInfo.size = static_cast<VkDeviceSize>(KVulkanGlobal::rayTracingPipelineProperties.shaderGroupHandleSize) * handleCount;
-	bufferCreateInfo.usage = VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
-	KVulkanInitializer::SetupResourceSharing(bufferCreateInfo);
-	VK_ASSERT_RESULT(vkCreateBuffer(KVulkanGlobal::device, &bufferCreateInfo, nullptr, &shaderBindingTable.buffer));
-
-	VkMemoryRequirements memoryRequirements = {};
-	vkGetBufferMemoryRequirements(KVulkanGlobal::device, shaderBindingTable.buffer, &memoryRequirements);
-
-	// Find memory requirements
-	VkMemoryRequirements2			memReqs = { VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2 };
-	VkMemoryDedicatedRequirements	dedicatedRegs = { VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS };
-	VkBufferMemoryRequirementsInfo2	bufferReqs = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_REQUIREMENTS_INFO_2 };
-
-	memReqs.pNext = &dedicatedRegs;
-	bufferReqs.buffer = shaderBindingTable.buffer;
-
-	vkGetBufferMemoryRequirements2(KVulkanGlobal::device, &bufferReqs, &memReqs);
-
-	memoryRequirements = memReqs.memoryRequirements;
-
-	uint32_t memoryTypeIndex = 0;
-	ASSERT_RESULT(KVulkanHelper::FindMemoryType(KVulkanGlobal::physicalDevice,
-		memoryRequirements.memoryTypeBits,
-		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
-		memoryTypeIndex));
-
-	ASSERT_RESULT(KVulkanHeapAllocator::Alloc(memoryRequirements.size, memoryRequirements.alignment, memoryTypeIndex, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, bufferCreateInfo.usage, dedicatedRegs.requiresDedicatedAllocation, shaderBindingTable.allocInfo));
-	VK_ASSERT_RESULT(vkBindBufferMemory(KVulkanGlobal::device, shaderBindingTable.buffer, shaderBindingTable.allocInfo.vkMemroy, shaderBindingTable.allocInfo.vkOffset));
-
-	const uint32_t handleSizeAligned = KNumerical::AlignedSize(KVulkanGlobal::rayTracingPipelineProperties.shaderGroupHandleSize,
-		KVulkanGlobal::rayTracingPipelineProperties.shaderGroupHandleAlignment);
-	VkStridedDeviceAddressRegionKHR stridedDeviceAddressRegionKHR = {};
-	KVulkanHelper::GetBufferDeviceAddress(shaderBindingTable.buffer, stridedDeviceAddressRegionKHR.deviceAddress);
-	stridedDeviceAddressRegionKHR.stride = handleSizeAligned;
-	stridedDeviceAddressRegionKHR.size = static_cast<VkDeviceSize>(handleCount) * handleSizeAligned;
-
-	shaderBindingTable.stridedDeviceAddressRegion = stridedDeviceAddressRegionKHR;
+	const auto& props = KVulkanGlobal::rayTracingPipelineProperties;
+	const VkDeviceSize stride = KNumerical::AlignedSize(props.shaderGroupHandleSize, props.shaderGroupHandleAlignment);
+	const VkDeviceSize alignment = props.shaderGroupBaseAlignment;
+	KVulkanInitializer::CreateVkBuffer(stride + alignment - 1,
+		VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, shaderBindingTable.buffer, shaderBindingTable.allocInfo);
+	VkDeviceAddress base = 0;
+	ASSERT_RESULT(KVulkanHelper::GetBufferDeviceAddress(shaderBindingTable.buffer, base));
+	const VkDeviceAddress address = KNumerical::AlignedSize(base, alignment);
+	shaderBindingTable.stridedDeviceAddressRegion = { address, stride, stride };
+	auto* record = static_cast<uint8_t*>(shaderBindingTable.allocInfo.pMapped) + (address - base);
+	memcpy(record, handle, props.shaderGroupHandleSize);
 }
 
 void KVulkanRayTracePipeline::DestroyShaderBindingTable(ShaderBindingTable& shaderBindingTable)
@@ -250,7 +224,7 @@ void KVulkanRayTracePipeline::DestroyShaderBindingTable(ShaderBindingTable& shad
 	{
 		vkDestroyBuffer(KVulkanGlobal::device, shaderBindingTable.buffer, nullptr);
 		KVulkanHeapAllocator::Free(shaderBindingTable.allocInfo);
-		shaderBindingTable.mapped = nullptr;
+		shaderBindingTable.stridedDeviceAddressRegion = {};
 		shaderBindingTable.buffer = VK_NULL_HANDEL;
 	}
 }
@@ -325,67 +299,31 @@ bool KVulkanRayTracePipeline::CreateShaderBindingTables()
 	rayTracingPipelineCI.groupCount = static_cast<uint32_t>(m_ShaderGroups.size());
 	rayTracingPipelineCI.pGroups = m_ShaderGroups.data();
 	rayTracingPipelineCI.maxPipelineRayRecursionDepth = 4;
+	if (rayTracingPipelineCI.maxPipelineRayRecursionDepth > KVulkanGlobal::rayTracingPipelineProperties.maxRayRecursionDepth)
+	{
+		KG_LOGE(LM_RENDER, "Ray tracing pipeline requires recursion depth %u, device supports %u",
+			rayTracingPipelineCI.maxPipelineRayRecursionDepth, KVulkanGlobal::rayTracingPipelineProperties.maxRayRecursionDepth);
+		return false;
+	}
 	rayTracingPipelineCI.layout = m_Pipeline.layout;
 	if (VK_CHECK_OOM(KVulkanGlobal::vkCreateRayTracingPipelinesKHR(KVulkanGlobal::device, VK_NULL_HANDLE, VK_NULL_HANDLE, 1, &rayTracingPipelineCI, nullptr, &m_Pipeline.pipeline)) != VK_SUCCESS) return false;
 
 	const uint32_t handleSize = KVulkanGlobal::rayTracingPipelineProperties.shaderGroupHandleSize;
-	const uint32_t handleSizeAligned = KNumerical::AlignedSize(KVulkanGlobal::rayTracingPipelineProperties.shaderGroupHandleSize, KVulkanGlobal::rayTracingPipelineProperties.shaderGroupHandleAlignment);
 	const uint32_t groupCount = static_cast<uint32_t>(m_ShaderGroups.size());
-	const uint32_t sbtSize = groupCount * handleSizeAligned;
+	const uint32_t sbtSize = groupCount * handleSize;
 
 	std::vector<uint8_t> shaderHandleStorage(sbtSize);
 	if (VK_CHECK_OOM(KVulkanGlobal::vkGetRayTracingShaderGroupHandlesKHR(KVulkanGlobal::device, m_Pipeline.pipeline, 0, groupCount, sbtSize, shaderHandleStorage.data())) != VK_SUCCESS) return false;
 
-	CreateShaderBindingTable(m_ShaderBindingTables.raygen, 1);
-	CreateShaderBindingTable(m_ShaderBindingTables.miss, 1);
-	CreateShaderBindingTable(m_ShaderBindingTables.hit, 1);
-
-	// Copy handles
-	uint32_t handleIndex = 0;
-	{
-		if (m_ShaderBindingTables.raygen.allocInfo.pMapped)
-		{
-			m_ShaderBindingTables.raygen.mapped = m_ShaderBindingTables.raygen.allocInfo.pMapped;
-			memcpy(m_ShaderBindingTables.raygen.mapped, shaderHandleStorage.data() + (VkDeviceSize)handleSizeAligned * handleIndex, (VkDeviceSize)handleSize);
-		}
-		else
-		{
-			VK_CHECK_OOM(vkMapMemory(KVulkanGlobal::device, m_ShaderBindingTables.raygen.allocInfo.vkMemroy, m_ShaderBindingTables.raygen.allocInfo.vkOffset, VK_WHOLE_SIZE, 0, &m_ShaderBindingTables.raygen.mapped));
-			memcpy(m_ShaderBindingTables.raygen.mapped, shaderHandleStorage.data() + (VkDeviceSize)handleSizeAligned * handleIndex, (VkDeviceSize)handleSize);
-			vkUnmapMemory(KVulkanGlobal::device, m_ShaderBindingTables.raygen.allocInfo.vkMemroy);
-		}
-		++handleIndex;
-	}
+	// vkGetRayTracingShaderGroupHandlesKHR returns tightly packed handles in group order.
+	const uint8_t* handle = shaderHandleStorage.data();
+	CreateShaderBindingTable(m_ShaderBindingTables.raygen, handle);
 	if (m_MissShader.shader)
 	{
-		if (m_ShaderBindingTables.miss.allocInfo.pMapped)
-		{
-			m_ShaderBindingTables.miss.mapped = m_ShaderBindingTables.miss.allocInfo.pMapped;
-			memcpy(m_ShaderBindingTables.miss.mapped, shaderHandleStorage.data() + (VkDeviceSize)handleSizeAligned * handleIndex, (VkDeviceSize)handleSize);
-		}
-		else
-		{
-			VK_CHECK_OOM(vkMapMemory(KVulkanGlobal::device, m_ShaderBindingTables.miss.allocInfo.vkMemroy, m_ShaderBindingTables.miss.allocInfo.vkOffset, VK_WHOLE_SIZE, 0, &m_ShaderBindingTables.miss.mapped));
-			memcpy(m_ShaderBindingTables.miss.mapped, shaderHandleStorage.data() + (VkDeviceSize)handleSizeAligned * handleIndex, (VkDeviceSize)handleSize);
-			vkUnmapMemory(KVulkanGlobal::device, m_ShaderBindingTables.miss.allocInfo.vkMemroy);
-		}
-		++handleIndex;
+		handle += handleSize;
+		CreateShaderBindingTable(m_ShaderBindingTables.miss, handle);
 	}
-	if (m_ClosestHitShader.shader)
-	{
-		if (m_ShaderBindingTables.hit.allocInfo.pMapped)
-		{
-			m_ShaderBindingTables.hit.mapped = m_ShaderBindingTables.hit.allocInfo.pMapped;
-			memcpy(m_ShaderBindingTables.hit.mapped, shaderHandleStorage.data() + (VkDeviceSize)handleSizeAligned * handleIndex, (VkDeviceSize)handleSize);
-		}
-		else
-		{
-			VK_CHECK_OOM(vkMapMemory(KVulkanGlobal::device, m_ShaderBindingTables.hit.allocInfo.vkMemroy, m_ShaderBindingTables.hit.allocInfo.vkOffset, VK_WHOLE_SIZE, 0, &m_ShaderBindingTables.hit.mapped));
-			memcpy(m_ShaderBindingTables.hit.mapped, shaderHandleStorage.data() + (VkDeviceSize)handleSizeAligned * handleIndex, (VkDeviceSize)handleSize);
-			vkUnmapMemory(KVulkanGlobal::device, m_ShaderBindingTables.hit.allocInfo.vkMemroy);
-		}
-		++handleIndex;
-	}
+	if (m_ClosestHitShader.shader) CreateShaderBindingTable(m_ShaderBindingTables.hit, handle + handleSize);
 	return true;
 }
 
