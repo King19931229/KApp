@@ -1,3 +1,4 @@
+#include "Internal/KRenderOptimizations.h"
 #include "KSDFGI.h"
 #include "Internal/KConstantGlobal.h"
 #include "Internal/KRenderGlobal.h"
@@ -281,7 +282,7 @@ bool KSDFGI::Init(KGlobalSDFClipmap* sdfClipmap, uint32_t width, uint32_t height
 		m_InjectPipelines[curr]->BindStorageBuffer(12, KRenderGlobal::LightManager.GetLightDataBuffer(), COMPUTE_RESOURCE_IN, true);
 		m_InjectPipelines[curr]->BindStorageBuffer(13, KRenderGlobal::LightManager.GetShadowAtlasDataBuffer(), COMPUTE_RESOURCE_IN, true);
 		m_InjectPipelines[curr]->BindSampler(14, KRenderGlobal::LightManager.GetShadowAtlasTarget()->GetFrameBuffer(),
-			KRenderGlobal::LightManager.GetShadowAtlasSampler(), false);
+			KRenderGlobal::LightManager.GetShadowAtlasSampler(), true);
 		m_InjectPipelines[curr]->BindStorageBuffer(15, KRenderGlobal::LightManager.GetClusterLightGridBuffer(), COMPUTE_RESOURCE_IN, false);
 		m_InjectPipelines[curr]->BindStorageBuffer(16, KRenderGlobal::LightManager.GetClusterLightIndicesBuffer(), COMPUTE_RESOURCE_IN, false);
 	}
@@ -450,45 +451,61 @@ bool KSDFGI::RebuildSDFTracePipelines(uint32_t sdfSlot)
 	for (uint32_t curr = 0; curr < 2; ++curr)
 	{
 		const uint32_t prev = 1u - curr;
-		SAFE_UNINIT(m_TracePipelines[sdfSlot][curr]);
-		if (!KRenderGlobal::RenderDevice->CreateComputePipeline(m_TracePipelines[sdfSlot][curr]))
+		auto initTrace = [&](IKComputePipelinePtr& tp, const KShaderCompileEnvironment& compileEnv, const char* label)
 		{
+			SAFE_UNINIT(tp);
+			if (!KRenderGlobal::RenderDevice->CreateComputePipeline(tp)) return false;
+			tp->BindSamplers(0, sdfVolumes, sdfSamplers, false);
+			tp->BindUniformBuffer(1, m_SDFClipmap->GetQueryUniformBuffer());
+			tp->BindSamplers(2, radImages, radSamplers, false);
+			tp->BindUniformBuffer(3, m_UniformBuffer);
+			tp->BindSampler(4, m_BoundGBuffer0, gbClosest, true);
+			tp->BindSampler(5, specSkyFB, specSkySampler, false);
+			tp->BindUniformBuffer(6, cameraUBO);
+			tp->BindStorageImage(7, rawFB, PF_R16G16B16A16_FLOAT, COMPUTE_RESOURCE_OUT, 0, true);
+			tp->BindStorageImage(8, m_NormalDepthTargets[curr]->GetFrameBuffer(), PF_R16G16B16A16_FLOAT, COMPUTE_RESOURCE_OUT, 0, true);
+			tp->BindStorageBuffer(9, m_ResolveDispatchArgsBuffer, COMPUTE_RESOURCE_IN, false);
+			tp->BindSampler(10, m_BoundHiZMinBuffer, m_BoundHiZSampler, true);
+			tp->BindSampler(11, m_BoundGBuffer2, gbClosest, true);
+			tp->BindSampler(12, m_BoundGBuffer3, gbClosest, true);
+			tp->BindSampler(13, m_BoundGBuffer4, gbClosest, true);
+			tp->BindSampler(14, m_BoundShadowMask, gbClosest, true);
+			tp->BindSampler(15, m_HistoryTargets[prev]->GetFrameBuffer(), ptSampler, true);
+			tp->BindStorageBuffer(16, KRenderGlobal::LightManager.GetLightDataBuffer(), COMPUTE_RESOURCE_IN, true);
+			tp->BindStorageBuffer(17, KRenderGlobal::LightManager.GetShadowAtlasDataBuffer(), COMPUTE_RESOURCE_IN, true);
+			tp->BindSampler(18, KRenderGlobal::LightManager.GetShadowAtlasTarget()->GetFrameBuffer(),
+				KRenderGlobal::LightManager.GetShadowAtlasSampler(), true);
+			tp->BindStorageBuffer(19, KRenderGlobal::LightManager.GetClusterLightGridBuffer(), COMPUTE_RESOURCE_IN, false);
+			tp->BindStorageBuffer(20, KRenderGlobal::LightManager.GetClusterLightIndicesBuffer(), COMPUTE_RESOURCE_IN, false);
+			tp->BindStorageBuffer(21, m_ReSTIRBuffers[curr], COMPUTE_RESOURCE_OUT, true);
+			tp->BindStorageBuffer(22, m_ReSTIRBuffers[prev], COMPUTE_RESOURCE_IN, true);
+			tp->BindSampler(23, m_NormalDepthTargets[prev]->GetFrameBuffer(), ptSampler, true);
+			tp->BindSampler(24, m_BoundGBuffer1, gbClosest, true);
+			if (!tp->Init("sdf/sdfgi_trace.comp", compileEnv, false))
+			{
+				SAFE_UNINIT(tp);
+				return false;
+			}
+			tp->SetDebugName((label + slotTag + std::to_string(curr)).c_str());
+			return true;
+		};
+		if (!initTrace(m_TracePipelines[sdfSlot][curr], env, "SDFGI_Trace_"))
+		{
+			for (auto& pipeline : m_TracePipelines[sdfSlot]) SAFE_UNINIT(pipeline);
+			for (auto& pipeline : m_DefaultTracePipelines[sdfSlot]) SAFE_UNINIT(pipeline);
 			return false;
 		}
-		auto& tp = m_TracePipelines[sdfSlot][curr];
-		tp->BindSamplers(0, sdfVolumes, sdfSamplers, false);
-		tp->BindUniformBuffer(1, m_SDFClipmap->GetQueryUniformBuffer());
-		tp->BindSamplers(2, radImages, radSamplers, false);
-		tp->BindUniformBuffer(3, m_UniformBuffer);
-		tp->BindSampler(4, m_BoundGBuffer0, gbClosest, true);
-		tp->BindSampler(5, specSkyFB, specSkySampler, false);
-		tp->BindUniformBuffer(6, cameraUBO);
-		tp->BindStorageImage(7, rawFB, PF_R16G16B16A16_FLOAT, COMPUTE_RESOURCE_OUT, 0, true);
-		tp->BindStorageImage(8, m_NormalDepthTargets[curr]->GetFrameBuffer(), PF_R16G16B16A16_FLOAT, COMPUTE_RESOURCE_OUT, 0, true);
-		tp->BindStorageBuffer(9, m_ResolveDispatchArgsBuffer, COMPUTE_RESOURCE_IN, false);
-		tp->BindSampler(10, m_BoundHiZMinBuffer, m_BoundHiZSampler, true);
-		tp->BindSampler(11, m_BoundGBuffer2, gbClosest, true);
-		tp->BindSampler(12, m_BoundGBuffer3, gbClosest, true);
-		tp->BindSampler(13, m_BoundGBuffer4, gbClosest, true);
-		tp->BindSampler(14, m_BoundShadowMask, gbClosest, true);
-		tp->BindSampler(15, m_HistoryTargets[prev]->GetFrameBuffer(), ptSampler, true);
-		tp->BindStorageBuffer(16, KRenderGlobal::LightManager.GetLightDataBuffer(), COMPUTE_RESOURCE_IN, true);
-		tp->BindStorageBuffer(17, KRenderGlobal::LightManager.GetShadowAtlasDataBuffer(), COMPUTE_RESOURCE_IN, true);
-		tp->BindSampler(18, KRenderGlobal::LightManager.GetShadowAtlasTarget()->GetFrameBuffer(),
-			KRenderGlobal::LightManager.GetShadowAtlasSampler(), false);
-		tp->BindStorageBuffer(19, KRenderGlobal::LightManager.GetClusterLightGridBuffer(), COMPUTE_RESOURCE_IN, false);
-		tp->BindStorageBuffer(20, KRenderGlobal::LightManager.GetClusterLightIndicesBuffer(), COMPUTE_RESOURCE_IN, false);
-		tp->BindStorageBuffer(21, m_ReSTIRBuffers[curr], COMPUTE_RESOURCE_OUT, true);
-		tp->BindStorageBuffer(22, m_ReSTIRBuffers[prev], COMPUTE_RESOURCE_IN, true);
-		tp->BindSampler(23, m_NormalDepthTargets[prev]->GetFrameBuffer(), ptSampler, true);
-		tp->BindSampler(24, m_BoundGBuffer1, gbClosest, true);
-		if (!tp->Init("sdf/sdfgi_trace.comp", env, false))
+
+		auto& specialized = m_DefaultTracePipelines[sdfSlot][curr];
+		SAFE_UNINIT(specialized);
+		if (KRenderOptimizations::Get().specializeGI)
 		{
-			SAFE_UNINIT(m_TracePipelines[sdfSlot][0]);
-			SAFE_UNINIT(m_TracePipelines[sdfSlot][1]);
-			return false;
+			KShaderCompileEnvironment variant = env;
+			variant.macros.push_back({ "SDFGI_DEFAULT_RAYS", m_TraceScale >= 4 ? "1u" : "2u" });
+			variant.macros.push_back({ "SDFGI_DEFAULT_STEPS", m_TraceScale >= 4 ? "28u" : "36u" });
+			m_DefaultTraceScale[sdfSlot] = m_TraceScale;
+			initTrace(specialized, variant, "SDFGI_DefaultTrace_");
 		}
-		tp->SetDebugName(("SDFGI_Trace_" + slotTag + std::to_string(curr)).c_str());
 
 		SAFE_UNINIT(m_ReSTIRSpatialPipelines[sdfSlot][curr]);
 		if (!KRenderGlobal::RenderDevice->CreateComputePipeline(m_ReSTIRSpatialPipelines[sdfSlot][curr]))
@@ -616,6 +633,8 @@ void KSDFGI::UnInit()
 	for (uint32_t i = 0; i < 2; ++i)
 	{
 		SAFE_UNINIT(m_InjectPipelines[i]);
+		SAFE_UNINIT(m_DefaultTracePipelines[0][i]);
+		SAFE_UNINIT(m_DefaultTracePipelines[1][i]);
 		SAFE_UNINIT(m_TracePipelines[0][i]);
 		SAFE_UNINIT(m_TracePipelines[1][i]);
 		SAFE_UNINIT(m_ReSTIRSpatialPipelines[0][i]);
@@ -852,24 +871,26 @@ bool KSDFGI::BindScreenTargetsToPipelines()
 		m_InjectPipelines[curr]->BindSampler(3, gb4, gbClosest, dynamic);
 		m_InjectPipelines[curr]->BindSampler(4, effectiveShadowMask, gbClosest, dynamic);
 		m_InjectPipelines[curr]->BindSampler(11, prevHist, ptSampler, dynamic);
+		m_InjectPipelines[curr]->BindSampler(17, prevND, ptSampler, dynamic);
 
 		for (uint32_t sdfSlot = 0; sdfSlot < 2; ++sdfSlot)
 		{
-			if (m_TracePipelines[sdfSlot][curr])
+			for (const auto& trace : { m_TracePipelines[sdfSlot][curr], m_DefaultTracePipelines[sdfSlot][curr] })
 			{
-				m_TracePipelines[sdfSlot][curr]->BindSampler(4, gb0, gbClosest, dynamic);
-				m_TracePipelines[sdfSlot][curr]->BindStorageImage(7, rawFB, PF_R16G16B16A16_FLOAT, COMPUTE_RESOURCE_OUT, 0, dynamic);
-				m_TracePipelines[sdfSlot][curr]->BindStorageImage(8, currND, PF_R16G16B16A16_FLOAT, COMPUTE_RESOURCE_OUT, 0, dynamic);
-				m_TracePipelines[sdfSlot][curr]->BindSampler(10, hiZMinFB, hiZSampler, dynamic);
-				m_TracePipelines[sdfSlot][curr]->BindSampler(11, gb2, gbClosest, dynamic);
-				m_TracePipelines[sdfSlot][curr]->BindSampler(12, gb3, gbClosest, dynamic);
-				m_TracePipelines[sdfSlot][curr]->BindSampler(13, gb4, gbClosest, dynamic);
-				m_TracePipelines[sdfSlot][curr]->BindSampler(14, effectiveShadowMask, gbClosest, dynamic);
-				m_TracePipelines[sdfSlot][curr]->BindSampler(15, prevHist, ptSampler, dynamic);
-				m_TracePipelines[sdfSlot][curr]->BindStorageBuffer(21, m_ReSTIRBuffers[curr], COMPUTE_RESOURCE_OUT, dynamic);
-				m_TracePipelines[sdfSlot][curr]->BindStorageBuffer(22, m_ReSTIRBuffers[prev], COMPUTE_RESOURCE_IN, dynamic);
-				m_TracePipelines[sdfSlot][curr]->BindSampler(23, prevND, ptSampler, dynamic);
-				m_TracePipelines[sdfSlot][curr]->BindSampler(24, gb1, gbClosest, dynamic);
+				if (!trace) continue;
+				trace->BindSampler(4, gb0, gbClosest, dynamic);
+				trace->BindStorageImage(7, rawFB, PF_R16G16B16A16_FLOAT, COMPUTE_RESOURCE_OUT, 0, dynamic);
+				trace->BindStorageImage(8, currND, PF_R16G16B16A16_FLOAT, COMPUTE_RESOURCE_OUT, 0, dynamic);
+				trace->BindSampler(10, hiZMinFB, hiZSampler, dynamic);
+				trace->BindSampler(11, gb2, gbClosest, dynamic);
+				trace->BindSampler(12, gb3, gbClosest, dynamic);
+				trace->BindSampler(13, gb4, gbClosest, dynamic);
+				trace->BindSampler(14, effectiveShadowMask, gbClosest, dynamic);
+				trace->BindSampler(15, prevHist, ptSampler, dynamic);
+				trace->BindStorageBuffer(21, m_ReSTIRBuffers[curr], COMPUTE_RESOURCE_OUT, dynamic);
+				trace->BindStorageBuffer(22, m_ReSTIRBuffers[prev], COMPUTE_RESOURCE_IN, dynamic);
+				trace->BindSampler(23, prevND, ptSampler, dynamic);
+				trace->BindSampler(24, gb1, gbClosest, dynamic);
 			}
 			if (m_ReSTIRSpatialPipelines[sdfSlot][curr])
 			{
@@ -963,7 +984,15 @@ void KSDFGI::Resize(uint32_t width, uint32_t height)
 	{
 		KRenderGlobal::RenderDevice->Wait();
 	}
+	const bool wasQuarterResolution = m_TraceScale >= 4u;
 	if (!RecreateScreenTargets(width, height) || !BindScreenTargetsToPipelines())
+	{
+		UnInit();
+		return;
+	}
+	// Rebuild only when the compiled ray/step budget changes, after the device wait above.
+	if (KRenderOptimizations::Get().specializeGI && wasQuarterResolution != (m_TraceScale >= 4u) &&
+		(!RebuildSDFTracePipelines(0) || (m_SDFClipmap->HasFloodResources() && !RebuildSDFTracePipelines(1))))
 	{
 		UnInit();
 	}
@@ -1143,12 +1172,28 @@ void KSDFGI::Execute(KRHICommandList& commandList, const KCamera* camera, uint64
 
 	const uint64_t sdfRev = m_SDFClipmap->GetSDFResourceRevision();
 	const bool revChanged = (m_BoundSDFResourceRevision != sdfRev);
-	const bool needSlot1 = m_SDFClipmap->HasFloodResources() && (!m_TraceBoundsPipelines[1] || !m_TracePipelines[1][0]);
+	const bool needSlot1 = m_SDFClipmap->HasFloodResources() &&
+		(!m_TraceBoundsPipelines[1] || !m_TracePipelines[1][0] || !m_TracePipelines[1][1] ||
+		 !m_ReSTIRSpatialPipelines[1][0] || !m_ReSTIRSpatialPipelines[1][1]);
 	if (revChanged || needSlot1)
 	{
 		commandList.Flush(RHICommandFlush::FlushRHIThread);
 		if (revChanged && !RebuildSDFTracePipelines(0u)) return;
-		if (m_SDFClipmap->HasFloodResources() && !RebuildSDFTracePipelines(1u)) return;
+		if (m_SDFClipmap->HasFloodResources())
+		{
+			if (!RebuildSDFTracePipelines(1u)) return;
+		}
+		else if (revChanged)
+		{
+			SAFE_UNINIT(m_TraceBoundsPipelines[1]);
+			for (uint32_t i = 0; i < 2; ++i)
+			{
+				SAFE_UNINIT(m_TracePipelines[1][i]);
+				SAFE_UNINIT(m_DefaultTracePipelines[1][i]);
+				SAFE_UNINIT(m_ReSTIRSpatialPipelines[1][i]);
+			}
+			m_DefaultTraceScale[1] = 0u;
+		}
 		m_BoundSDFResourceRevision = sdfRev;
 	}
 
@@ -1410,7 +1455,11 @@ void KSDFGI::Execute(KRHICommandList& commandList, const KCamera* camera, uint64
 			commandList.Execute(m_TraceBoundsPipelines[sdfSlot], groups, groups, groups * m_LevelCount);
 			commandList.PipelineMemoryBarrier(PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_COMPUTE_SHADER);
 		}
-		commandList.Execute(m_TracePipelines[sdfSlot][currSlot], halfGX, halfGY, 1u);
+		// Resize or a runtime quality edit must never silently change the GI budget.
+		const auto& specialized = m_DefaultTracePipelines[sdfSlot][currSlot];
+		const bool useDefault = specialized && m_EnableReSTIR && m_RaysPerPixel == 4u &&
+			m_MaxTraceSteps == 36u && (m_DefaultTraceScale[sdfSlot] >= 4u) == (m_TraceScale >= 4u);
+		commandList.Execute(useDefault ? specialized : m_TracePipelines[sdfSlot][currSlot], halfGX, halfGY, 1u);
 		commandList.PipelineMemoryBarrier(PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_COMPUTE_SHADER);
 		commandList.EndDebugMarker();
 	}

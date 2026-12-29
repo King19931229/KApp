@@ -196,9 +196,15 @@ void BuildSunHorizontalBasis(vec3 sunDir, out vec3 sunForward, out vec3 sunRight
 	sunRight = normalize(cross(vec3(0.0, 1.0, 0.0), sunForward));
 }
 
-// Non-linear horizon-concentrated Sky-View LUT UV mapping with dynamic half-texel horizon clamp
-// to completely eliminate ground/sky bilinear bleeding across v = 0.5 (Hillaire 2020 Sec. 5.3).
-vec2 WorldDirToSkyViewUV(vec3 worldDir, vec3 sunDir, float lutHeight)
+// True planet limb latitude below local horizontal (radians, <= 0) for Hillaire 2020 Sec. 5.3.
+float ComputeSkyHorizonLat(float viewHeight, float bottomR)
+{
+	return -acos(clamp(bottomR / max(viewHeight, bottomR), 0.0, 1.0));
+}
+
+// Non-linear horizon-concentrated Sky-View LUT UV mapping with dynamic half-texel split aligned
+// to the true planet limb latitude (eliminates sky/ground bilinear bleeding at every altitude).
+vec2 WorldDirToSkyViewUV(vec3 worldDir, vec3 sunDir, float lutHeight, float viewHeight, float bottomR)
 {
 	vec3 d = normalize(worldDir);
 	vec3 sunForward, sunRight;
@@ -213,14 +219,24 @@ vec2 WorldDirToSkyViewUV(vec3 worldDir, vec3 sunDir, float lutHeight)
 	float vSpan = max(0.5 - 2.0 * halfTexelV, 1e-4);
 
 	float lat = asin(clamp(d.y, -1.0, 1.0)); // [-PI/2, PI/2]
-	float s = sqrt(abs(lat) / (0.5 * SKY_PI));
-	float v = (d.y >= 0.0)
-		? ((0.5 + halfTexelV) + s * vSpan)
-		: ((0.5 - halfTexelV) - s * vSpan);
+	float horizonLat = ComputeSkyHorizonLat(viewHeight, bottomR);
+	float v;
+	if (lat >= horizonLat)
+	{
+		float skyRange = max(0.5 * SKY_PI - horizonLat, 1e-4);
+		float s = sqrt(clamp((lat - horizonLat) / skyRange, 0.0, 1.0));
+		v = (0.5 + halfTexelV) + s * vSpan;
+	}
+	else
+	{
+		float groundRange = max(0.5 * SKY_PI + horizonLat, 1e-4);
+		float s = sqrt(clamp((horizonLat - lat) / groundRange, 0.0, 1.0));
+		v = (0.5 - halfTexelV) - s * vSpan;
+	}
 	return vec2(u, v);
 }
 
-vec3 SkyViewUVToWorldDir(vec2 uv, vec3 sunDir, float lutHeight)
+vec3 SkyViewUVToWorldDir(vec2 uv, vec3 sunDir, float lutHeight, float viewHeight, float bottomR)
 {
 	vec3 sunForward, sunRight;
 	BuildSunHorizontalBasis(sunDir, sunForward, sunRight);
@@ -229,16 +245,21 @@ vec3 SkyViewUVToWorldDir(vec2 uv, vec3 sunDir, float lutHeight)
 	float vSpan = max(0.5 - 2.0 * halfTexelV, 1e-4);
 
 	float lon = (uv.x - 0.5) * SKY_TWO_PI;
+	float horizonLat = ComputeSkyHorizonLat(viewHeight, bottomR);
 	float lat;
 	if (uv.y >= 0.5)
 	{
+		float skyRange = max(0.5 * SKY_PI - horizonLat, 1e-4);
 		float s = clamp((uv.y - (0.5 + halfTexelV)) / vSpan, 0.0, 1.0);
-		lat = (s * s) * (0.5 * SKY_PI);
+		// Slight +1e-4 rad guard ensures horizon sky row never intersects the planet sphere
+		lat = min(horizonLat + 1e-4 + (s * s) * skyRange, 0.5 * SKY_PI);
 	}
 	else
 	{
+		float groundRange = max(0.5 * SKY_PI + horizonLat, 1e-4);
 		float s = clamp(((0.5 - halfTexelV) - uv.y) / vSpan, 0.0, 1.0);
-		lat = -(s * s) * (0.5 * SKY_PI);
+		// Slight -1e-4 rad guard ensures horizon ground row always hits the planet sphere
+		lat = max(horizonLat - 1e-4 - (s * s) * groundRange, -0.5 * SKY_PI);
 	}
 	float cosLat = cos(lat);
 	float sinLat = sin(lat);
@@ -339,13 +360,12 @@ vec3 EvaluateNightSky(vec3 worldDir, AtmosphereParams atmo, bool includeStarsAnd
 		return vec3(0.0);
 	}
 
-	float upMask = clamp(d.y, 0.0, 1.0);
-	float downMask = clamp(-d.y, 0.0, 1.0);
-	// Sky zenith deep blue, horizon airglow, and subtle darkened ground hemisphere for coherent night IBL
-	vec3 zenithTint = atmo.nightParams.rgb * mix(0.60, 1.15, pow(upMask, 0.55));
-	float horizonGlow = exp(-abs(d.y) * 8.5);
-	vec3 nightCol = zenithTint + atmo.nightParams.rgb * (0.42 * horizonGlow);
-	nightCol *= mix(1.0, 0.28, smoothstep(0.0, 0.25, downMask));
+	// C-infinity / C1-smooth night sky gradient across d.y = 0 (eliminates sharp equatorial horizon crease under night auto-exposure)
+	float zenithBlend = smoothstep(-0.15, 0.85, d.y);
+	vec3 zenithTint = atmo.nightParams.rgb * mix(0.60, 1.15, zenithBlend);
+	float horizonGlow = exp(-d.y * d.y * 42.0);
+	vec3 nightCol = zenithTint + atmo.nightParams.rgb * (0.38 * horizonGlow);
+	nightCol *= mix(1.0, 0.28, smoothstep(0.06, -0.28, d.y));
 
 	if (includeStarsAndMoon && d.y > 0.0)
 	{

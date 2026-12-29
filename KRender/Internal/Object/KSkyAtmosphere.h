@@ -99,7 +99,7 @@ protected:
 	float m_BottomRadiusKm = 6360.0f;
 	float m_TopRadiusKm = 6460.0f;
 	float m_CameraAltitudeKm = 0.1f;
-	float m_WorldUnitsPerKm = 1000.0f;
+	float m_WorldUnitsPerKm = 100000.0f; // KApp engine scale: 1 world unit = 1 cm (100,000 cm = 1 km)
 	float m_MultiScatterFactor = 1.0f;
 
 	// Sun & Sky Radiance
@@ -110,7 +110,7 @@ protected:
 	float m_DirectSunIntensity = 3.0f;
 
 	// Aerial Perspective
-	bool m_AerialPerspectiveEnable = true;
+	bool m_AerialPerspectiveEnable = false;
 	float m_AerialMaxDistanceKm = 32.0f;
 	float m_AerialDistanceScale = 1.0f;
 

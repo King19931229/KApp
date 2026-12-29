@@ -162,6 +162,305 @@ namespace
 
 		return false;
 	}
+
+	// Target upper bound for calibrated HDR skybox luminance (scene-referred linear units),
+	// matching KSkyAtmosphere Clear Day (~0.25-0.45) and calibrated cubemaps (pisa/gcanyon).
+	// Skyboxes below this ceiling keep scale = 1.0 (never amplified); over-bright uncalibrated HDRIs
+	// (e.g. uffizi_cube.ktx with sky ~2.85 or physical cd/m^2 .hdr panoramas) are brought into range.
+	constexpr float kTargetMaxSkyMeanLum = 0.55f;
+
+	bool IsHDRFloatColorFormat(PixelFormat format)
+	{
+		switch (format)
+		{
+		case PF_R16G16B16_FLOAT:
+		case PF_R16G16B16A16_FLOAT:
+		case PF_R32G32B32_FLOAT:
+		case PF_R32G32B32A32_FLOAT:
+			return true;
+		default:
+			return false;
+		}
+	}
+
+	size_t GetHDRFloatPixelBytes(PixelFormat format)
+	{
+		switch (format)
+		{
+		case PF_R16G16B16_FLOAT:     return 6u;
+		case PF_R16G16B16A16_FLOAT:  return 8u;
+		case PF_R32G32B32_FLOAT:     return 12u;
+		case PF_R32G32B32A32_FLOAT:  return 16u;
+		default:                     return 0u;
+		}
+	}
+
+	float ReadHDRFloatPixelLum(const uint8_t* data, size_t pixelIdx, PixelFormat format)
+	{
+		float r = 0.0f, g = 0.0f, b = 0.0f;
+		if (format == PF_R16G16B16_FLOAT || format == PF_R16G16B16A16_FLOAT)
+		{
+			const size_t stride = (format == PF_R16G16B16A16_FLOAT) ? 4u : 3u;
+			const uint16_t* p = reinterpret_cast<const uint16_t*>(data) + pixelIdx * stride;
+			r = glm::unpackHalf1x16(p[0]);
+			g = glm::unpackHalf1x16(p[1]);
+			b = glm::unpackHalf1x16(p[2]);
+		}
+		else if (format == PF_R32G32B32_FLOAT || format == PF_R32G32B32A32_FLOAT)
+		{
+			const size_t stride = (format == PF_R32G32B32A32_FLOAT) ? 4u : 3u;
+			const float* p = reinterpret_cast<const float*>(data) + pixelIdx * stride;
+			r = p[0];
+			g = p[1];
+			b = p[2];
+		}
+		if (!std::isfinite(r) || r < 0.0f) r = 0.0f;
+		if (!std::isfinite(g) || g < 0.0f) g = 0.0f;
+		if (!std::isfinite(b) || b < 0.0f) b = 0.0f;
+		return 0.2126f * r + 0.7152f * g + 0.0722f * b;
+	}
+
+	// Trimmed mean excluding top 5% firefly pixels so tiny extreme sun discs (e.g. 88.5 in papermill
+	// or 5000+ in .hdr) do not over-darken the ambient sky dome while CompressEnvFireflies handles peaks.
+	float ComputeTrimmedMeanLum(std::vector<float>& lums)
+	{
+		if (lums.empty()) return 0.0f;
+		const size_t keepCount = std::max<size_t>(1u, (lums.size() * 95u) / 100u);
+		if (keepCount < lums.size())
+		{
+			std::nth_element(lums.begin(), lums.begin() + keepCount, lums.end());
+		}
+		double sum = 0.0;
+		for (size_t i = 0; i < keepCount; ++i)
+		{
+			sum += static_cast<double>(lums[i]);
+		}
+		return static_cast<float>(sum / static_cast<double>(keepCount));
+	}
+
+	bool SampleSubImageTrimmedMean(const KCodecResult& decoded, const KSubImageInfo& sub, bool upperHalfOnly, float& outLum)
+	{
+		outLum = 0.0f;
+		if (!decoded.pData || !IsHDRFloatColorFormat(decoded.eFormat))
+		{
+			return false;
+		}
+		const size_t pixelBytes = GetHDRFloatPixelBytes(decoded.eFormat);
+		const size_t totalBytes = decoded.pData->GetSize();
+		if (pixelBytes == 0u || sub.uWidth == 0u || sub.uHeight == 0u)
+		{
+			return false;
+		}
+		const size_t requiredBytes = static_cast<size_t>(sub.uWidth) * static_cast<size_t>(sub.uHeight) * pixelBytes;
+		if (sub.uOffset > totalBytes || requiredBytes > totalBytes - sub.uOffset)
+		{
+			return false;
+		}
+
+		const uint8_t* faceData = decoded.pData->GetData() + sub.uOffset;
+		const uint32_t maxY = upperHalfOnly ? std::max<uint32_t>(1u, sub.uHeight / 2u) : sub.uHeight;
+		const uint32_t stepX = std::max<uint32_t>(1u, sub.uWidth / 64u);
+		const uint32_t stepY = std::max<uint32_t>(1u, maxY / 64u);
+
+		std::vector<float> lums;
+		lums.reserve(((sub.uWidth + stepX - 1u) / stepX) * ((maxY + stepY - 1u) / stepY));
+		for (uint32_t y = 0; y < maxY; y += stepY)
+		{
+			const size_t rowBase = static_cast<size_t>(y) * static_cast<size_t>(sub.uWidth);
+			for (uint32_t x = 0; x < sub.uWidth; x += stepX)
+			{
+				lums.push_back(ReadHDRFloatPixelLum(faceData, rowBase + static_cast<size_t>(x), decoded.eFormat));
+			}
+		}
+		outLum = ComputeTrimmedMeanLum(lums);
+		return !lums.empty();
+	}
+
+	float ComputeCubemapAutoExposure(const KCodecResult& decoded)
+	{
+		if (!decoded.pData || !IsHDRFloatColorFormat(decoded.eFormat))
+		{
+			return 1.0f;
+		}
+
+		float faceLums[6] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+		bool faceValid[6] = { false, false, false, false, false, false };
+		const KSubImageInfoList& subs = decoded.pData->GetSubImageInfo();
+		for (const KSubImageInfo& sub : subs)
+		{
+			if (sub.uMipmapIndex == 0u && sub.uSliceIndex == 0u && sub.uFaceIndex < 6u && !faceValid[sub.uFaceIndex])
+			{
+				if (SampleSubImageTrimmedMean(decoded, sub, false, faceLums[sub.uFaceIndex]))
+				{
+					faceValid[sub.uFaceIndex] = true;
+				}
+			}
+		}
+
+		double sumAll = 0.0;
+		uint32_t validCount = 0u;
+		for (uint32_t f = 0; f < 6u; ++f)
+		{
+			if (faceValid[f])
+			{
+				sumAll += static_cast<double>(faceLums[f]);
+				++validCount;
+			}
+		}
+		if (validCount == 0u)
+		{
+			return 1.0f;
+		}
+
+		const float meanAll = static_cast<float>(sumAll / static_cast<double>(validCount));
+		// Check both +Y (face 2) and -Y (face 3) because KTX cubemaps sampled via CUBEMAP_UVW(-dir) map world +Y to face 3.
+		const float skyPoleLum = std::max(faceValid[2] ? faceLums[2] : 0.0f, faceValid[3] ? faceLums[3] : 0.0f);
+		const float refLum = std::max(meanAll, 0.75f * skyPoleLum);
+		if (refLum > kTargetMaxSkyMeanLum && std::isfinite(refLum))
+		{
+			return glm::clamp(kTargetMaxSkyMeanLum / refLum, 1e-4f, 1.0f);
+		}
+		return 1.0f;
+	}
+
+	float ComputeEquirectAutoExposure(const KCodecResult& decoded)
+	{
+		if (!decoded.pData || !IsHDRFloatColorFormat(decoded.eFormat))
+		{
+			return 1.0f;
+		}
+		const KSubImageInfoList& subs = decoded.pData->GetSubImageInfo();
+		KSubImageInfo mip0;
+		bool foundMip0 = false;
+		for (const KSubImageInfo& sub : subs)
+		{
+			if (sub.uMipmapIndex == 0u && sub.uSliceIndex == 0u && sub.uFaceIndex == 0u)
+			{
+				mip0 = sub;
+				foundMip0 = true;
+				break;
+			}
+		}
+		if (!foundMip0)
+		{
+			mip0.uWidth = decoded.uWidth;
+			mip0.uHeight = decoded.uHeight;
+			mip0.uOffset = 0u;
+			mip0.uSize = decoded.pData->GetSize();
+		}
+
+		float meanAll = 0.0f;
+		float meanUpper = 0.0f;
+		if (!SampleSubImageTrimmedMean(decoded, mip0, false, meanAll))
+		{
+			return 1.0f;
+		}
+		SampleSubImageTrimmedMean(decoded, mip0, true, meanUpper);
+		const float refLum = std::max(meanAll, 0.75f * meanUpper);
+		if (refLum > kTargetMaxSkyMeanLum && std::isfinite(refLum))
+		{
+			return glm::clamp(kTargetMaxSkyMeanLum / refLum, 1e-4f, 1.0f);
+		}
+		return 1.0f;
+	}
+
+	// Shared 2D skybox loader: decodes once to downcast R32G32B32A32_FLOAT -> R16G16B16A16_FLOAT
+	// (guaranteeing linear filtering & hardware blit mipmaps across all Vulkan GPUs) and extracts HDR luminance stats.
+	bool Init2DSkyTextureFromFile(
+		IKTexturePtr& tex,
+		const std::string& path,
+		bool generateMipmap,
+		bool computeEquirectExposure,
+		float& outStat,
+		bool& outIsHDRFloat,
+		std::string& outError)
+	{
+		outStat = computeEquirectExposure ? 1.0f : 0.0f;
+		outIsHDRFloat = false;
+		outError.clear();
+		if (!tex)
+		{
+			return false;
+		}
+
+		bool memoryReady = false;
+		if (IKCodecPtr codec = KCodec::GetCodec(path.c_str()))
+		{
+			KCodecResult decoded;
+			if (codec->Codec(path.c_str(), true, decoded))
+			{
+				if (decoded.bCubemap || decoded.b3DTexture)
+				{
+					outError = "Not a 2D image (use Cubemap mode instead): " + path;
+					return false;
+				}
+				outIsHDRFloat = IsHDRFloatColorFormat(decoded.eFormat);
+				if (outIsHDRFloat)
+				{
+					if (computeEquirectExposure)
+					{
+						outStat = ComputeEquirectAutoExposure(decoded);
+					}
+					else if (decoded.pData)
+					{
+						KSubImageInfo mip0;
+						mip0.uWidth = decoded.uWidth;
+						mip0.uHeight = decoded.uHeight;
+						mip0.uOffset = 0u;
+						mip0.uSize = decoded.pData->GetSize();
+						for (const KSubImageInfo& sub : decoded.pData->GetSubImageInfo())
+						{
+							if (sub.uMipmapIndex == 0u && sub.uSliceIndex == 0u && sub.uFaceIndex == 0u)
+							{
+								mip0 = sub;
+								break;
+							}
+						}
+						SampleSubImageTrimmedMean(decoded, mip0, false, outStat);
+					}
+				}
+				if (decoded.eFormat == PF_R32G32B32A32_FLOAT && decoded.pData && decoded.uWidth > 0 && decoded.uHeight > 0)
+				{
+					const size_t pixelCount = static_cast<size_t>(decoded.uWidth) * static_cast<size_t>(decoded.uHeight);
+					const float* src = reinterpret_cast<const float*>(decoded.pData->GetData());
+					if (src && decoded.pData->GetSize() >= pixelCount * 4u * sizeof(float))
+					{
+						std::vector<uint16_t> halfBuf(pixelCount * 4u);
+						for (size_t i = 0; i < pixelCount * 4u; ++i)
+						{
+							float v = src[i];
+							if (!std::isfinite(v)) v = 0.0f;
+							v = glm::clamp(v, 0.0f, 65000.0f);
+							halfBuf[i] = glm::packHalf1x16(v);
+						}
+						memoryReady = tex->InitMemoryFromData(halfBuf.data(), path,
+							decoded.uWidth, decoded.uHeight, 1, PF_R16G16B16A16_FLOAT, false, generateMipmap, false);
+					}
+				}
+			}
+		}
+
+		if (!memoryReady)
+		{
+			if (!tex->InitMemoryFromFile(path, generateMipmap, false))
+			{
+				outError = "Failed to decode 2D sky texture: " + path;
+				return false;
+			}
+		}
+
+		if (tex->GetTextureType() != TT_TEXTURE_2D)
+		{
+			outError = "Not a 2D image (use Cubemap mode instead): " + path;
+			return false;
+		}
+		if (!tex->InitDevice(false) || !tex->GetFrameBuffer())
+		{
+			outError = "Failed to upload 2D sky texture to GPU: " + path;
+			return false;
+		}
+		return true;
+	}
 }
 
 KSkyBox::KSkyBox()
@@ -177,11 +476,87 @@ bool KSkyBox::IsLDRUnormFormat(PixelFormat format)
 {
 	switch (format)
 	{
+	// Uncompressed LDR UNORM color formats (not hardware sRGB)
 	case PF_R8G8B8_UNORM:
 	case PF_R8G8B8A8_UNORM:
+	case PF_R4G4B4A4_UNORM:
+	case PF_R5G5B5A1_UNORM:
+	// Compressed LDR UNORM color formats (hardware *_SRGB formats return false to avoid double gamma decode)
+	case PF_ETC1_R8G8B8_UNORM:
+	case PF_ETC2_R8G8B8_UNORM:
+	case PF_ETC2_R8G8B8A1_UNORM:
+	case PF_ETC2_R8G8B8A8_UNORM:
+	case PF_BC1_RGB_UNORM:
+	case PF_BC1_RGBA_UNORM:
+	case PF_BC2_UNORM:
+	case PF_BC3_UNORM:
+	case PF_BC7_UNORM:
+	case PF_ASTC_4x4_UNORM:
+	case PF_ASTC_5x4_UNORM:
+	case PF_ASTC_5x5_UNORM:
+	case PF_ASTC_6x5_UNORM:
+	case PF_ASTC_6x6_UNORM:
+	case PF_ASTC_8x5_UNORM:
+	case PF_ASTC_8x6_UNORM:
+	case PF_ASTC_8x8_UNORM:
+	case PF_ASTC_10x5_UNORM:
+	case PF_ASTC_10x6_UNORM:
+	case PF_ASTC_10x8_UNORM:
+	case PF_ASTC_10x10_UNORM:
+	case PF_ASTC_12x10_UNORM:
+	case PF_ASTC_12x12_UNORM:
 		return true;
 	default:
 		return false;
+	}
+}
+
+float KSkyBox::GetActiveAutoExposureScale() const
+{
+	if (m_SourceType == SKY_SOURCE_CUBEMAP)
+	{
+		return m_CubeAutoExposure;
+	}
+	if (m_SourceType == SKY_SOURCE_EQUIRECT)
+	{
+		return m_EquirectAutoExposure;
+	}
+	if (m_SourceType == SKY_SOURCE_SIX_FACE)
+	{
+		return m_SixFaceAutoExposure;
+	}
+	return 1.0f;
+}
+
+void KSkyBox::RecomputeSixFaceAutoExposure()
+{
+	double sumAll = 0.0;
+	uint32_t validHDR = 0u;
+	for (uint32_t i = 0; i < 6u; ++i)
+	{
+		if (m_SourceSixFaces[i] && m_SixFaceIsHDR[i])
+		{
+			sumAll += static_cast<double>(m_SixFaceHDRLum[i]);
+			++validHDR;
+		}
+	}
+	if (validHDR == 0u)
+	{
+		m_SixFaceAutoExposure = 1.0f;
+		return;
+	}
+	const float meanAll = static_cast<float>(sumAll / static_cast<double>(validHDR));
+	const float skyPole = std::max(
+		(m_SourceSixFaces[2] && m_SixFaceIsHDR[2]) ? m_SixFaceHDRLum[2] : 0.0f,
+		(m_SourceSixFaces[3] && m_SixFaceIsHDR[3]) ? m_SixFaceHDRLum[3] : 0.0f);
+	const float refLum = std::max(meanAll, 0.75f * skyPole);
+	if (refLum > kTargetMaxSkyMeanLum && std::isfinite(refLum))
+	{
+		m_SixFaceAutoExposure = glm::clamp(kTargetMaxSkyMeanLum / refLum, 1e-4f, 1.0f);
+	}
+	else
+	{
+		m_SixFaceAutoExposure = 1.0f;
 	}
 }
 
@@ -341,13 +716,14 @@ bool KSkyBox::PreparePipelines()
 		SAFE_UNINIT(pipeline);
 		device->CreatePipeline(pipeline);
 		if (!pipeline) return false;
-		pipeline->SetVertexBinding(ms_VertexFormats, ARRAY_SIZE(ms_VertexFormats));
+		static const VertexFormat kQuadFormats[] = { VF_SCREENQUAD_POS };
+		pipeline->SetVertexBinding(kQuadFormats, ARRAY_SIZE(kQuadFormats));
 		pipeline->SetPrimitiveTopology(PT_TRIANGLE_LIST);
 		pipeline->SetBlendEnable(false);
 		pipeline->SetCullMode(CM_NONE);
 		pipeline->SetFrontFace(FF_COUNTER_CLOCKWISE);
 		pipeline->SetPolygonMode(PM_FILL);
-		pipeline->SetDepthFunc(CF_LESS_OR_EQUAL, true, true);
+		pipeline->SetDepthFunc(CF_LESS_OR_EQUAL, false, true);
 		pipeline->SetShader(ST_VERTEX, *m_VertexShader);
 		pipeline->SetShader(ST_FRAGMENT, *fs);
 		pipeline->SetConstantBuffer(SHADER_BINDING_CAMERA, ST_VERTEX, cameraBuffer);
@@ -457,6 +833,25 @@ bool KSkyBox::LoadCubemapInternal(const std::string& path)
 	m_SourceCubeSampler = std::move(newSampler);
 	m_CubemapPath = path;
 	m_CubemapBindingDirty = true;
+
+	// Calibrate over-bright uncalibrated HDR cubemaps (e.g. uffizi_cube.ktx) into scene-referred range
+	m_CubeAutoExposure = 1.0f;
+	if (IsHDRFloatColorFormat(m_SourceCubeTex->GetTextureFormat()))
+	{
+		if (IKCodecPtr codec = KCodec::GetCodec(path.c_str()))
+		{
+			KCodecResult decoded;
+			if (codec->Codec(path.c_str(), true, decoded))
+			{
+				m_CubeAutoExposure = ComputeCubemapAutoExposure(decoded);
+				if (m_CubeAutoExposure < 0.999f)
+				{
+					KG_LOG(LM_RENDER, "KSkyBox: Auto-calibrated HDR cubemap '%s' exposure scale=%.3f", path.c_str(), m_CubeAutoExposure);
+				}
+			}
+		}
+	}
+
 	m_LastStatus = "Loaded cubemap: " + path;
 	return true;
 }
@@ -470,71 +865,13 @@ bool KSkyBox::LoadEquirectInternal(const std::string& path)
 
 	IKTexturePtr newTex;
 	KRenderGlobal::RenderDevice->CreateTexture(newTex);
-	if (!newTex)
-	{
-		return false;
-	}
-
-	// Decode via codec first so 32-bit float HDRIs (.hdr/.exr) can be packed to RGBA16F.
-	// Vulkan guarantees linear filtering & hardware blit mipmap generation on R16G16B16A16_SFLOAT
-	// across all GPUs (unlike R32G32B32A32_SFLOAT) and cuts 4K/8K HDRI VRAM usage in half.
-	bool memoryReady = false;
-	if (IKCodecPtr codec = KCodec::GetCodec(path.c_str()))
-	{
-		KCodecResult decoded;
-		if (codec->Codec(path.c_str(), true, decoded))
-		{
-			if (decoded.bCubemap || decoded.b3DTexture)
-			{
-				SAFE_UNINIT(newTex);
-				m_LastStatus = "Not a 2D image (use Cubemap mode instead): " + path;
-				KG_LOGW(LM_RENDER, "%s", m_LastStatus.c_str());
-				return false;
-			}
-			if (decoded.eFormat == PF_R32G32B32A32_FLOAT && decoded.pData && decoded.uWidth > 0 && decoded.uHeight > 0)
-			{
-				const size_t pixelCount = static_cast<size_t>(decoded.uWidth) * static_cast<size_t>(decoded.uHeight);
-				const float* src = reinterpret_cast<const float*>(decoded.pData->GetData());
-				if (src && decoded.pData->GetSize() >= pixelCount * 4u * sizeof(float))
-				{
-					std::vector<uint16_t> halfBuf(pixelCount * 4u);
-					for (size_t i = 0; i < pixelCount * 4u; ++i)
-					{
-						float v = src[i];
-						if (!std::isfinite(v)) v = 0.0f;
-						v = glm::clamp(v, 0.0f, 65000.0f);
-						halfBuf[i] = glm::packHalf1x16(v);
-					}
-					memoryReady = newTex->InitMemoryFromData(halfBuf.data(), path,
-						decoded.uWidth, decoded.uHeight, 1, PF_R16G16B16A16_FLOAT, false, true, false);
-				}
-			}
-		}
-	}
-
-	if (!memoryReady)
-	{
-		if (!newTex->InitMemoryFromFile(path, true, false))
-		{
-			SAFE_UNINIT(newTex);
-			m_LastStatus = "Failed to decode 2D panorama: " + path;
-			KG_LOGW(LM_RENDER, "%s", m_LastStatus.c_str());
-			return false;
-		}
-	}
-
-	if (newTex->GetTextureType() != TT_TEXTURE_2D)
+	float autoExposure = 1.0f;
+	bool isHDR = false;
+	std::string errMsg;
+	if (!Init2DSkyTextureFromFile(newTex, path, true, true, autoExposure, isHDR, errMsg))
 	{
 		SAFE_UNINIT(newTex);
-		m_LastStatus = "Not a 2D image (use Cubemap mode instead): " + path;
-		KG_LOGW(LM_RENDER, "%s", m_LastStatus.c_str());
-		return false;
-	}
-
-	if (!newTex->InitDevice(false) || !newTex->GetFrameBuffer())
-	{
-		SAFE_UNINIT(newTex);
-		m_LastStatus = "Failed to upload 2D panorama to GPU: " + path;
+		m_LastStatus = errMsg.empty() ? ("Failed to load 2D panorama: " + path) : errMsg;
 		KG_LOGW(LM_RENDER, "%s", m_LastStatus.c_str());
 		return false;
 	}
@@ -559,6 +896,11 @@ bool KSkyBox::LoadEquirectInternal(const std::string& path)
 	m_SourceEquirectTex = std::move(newTex);
 	m_SourceEquirectSampler = std::move(newSampler);
 	m_EquirectPath = path;
+	m_EquirectAutoExposure = autoExposure;
+	if (m_EquirectAutoExposure < 0.999f)
+	{
+		KG_LOG(LM_RENDER, "KSkyBox: Auto-calibrated HDR equirect '%s' exposure scale=%.3f", path.c_str(), m_EquirectAutoExposure);
+	}
 	m_EquirectBindingDirty = true;
 	m_LastStatus = "Loaded equirectangular sky: " + path;
 	return true;
@@ -573,27 +915,14 @@ bool KSkyBox::LoadSixFaceInternal(uint32_t faceIndex, const std::string& path)
 
 	IKTexturePtr newTex;
 	KRenderGlobal::RenderDevice->CreateTexture(newTex);
-	if (!newTex || !newTex->InitMemoryFromFile(path, false, false))
+	float faceLum = 0.0f;
+	bool isHDR = false;
+	std::string errMsg;
+	if (!Init2DSkyTextureFromFile(newTex, path, false, false, faceLum, isHDR, errMsg))
 	{
 		SAFE_UNINIT(newTex);
-		m_LastStatus = std::string("Failed to decode face ") + kSixFaceLabels[faceIndex] + ": " + path;
-		KG_LOGW(LM_RENDER, "%s", m_LastStatus.c_str());
-		return false;
-	}
-
-	if (newTex->GetTextureType() != TT_TEXTURE_2D)
-	{
-		SAFE_UNINIT(newTex);
-		m_LastStatus = std::string("Face ") + kSixFaceLabels[faceIndex] + " must be a 2D image: " + path;
-		KG_LOGW(LM_RENDER, "%s", m_LastStatus.c_str());
-		return false;
-	}
-
-	if (!newTex->InitDevice(false) || !newTex->GetFrameBuffer())
-	{
-		SAFE_UNINIT(newTex);
-		m_LastStatus = std::string("Failed to upload face ") + kSixFaceLabels[faceIndex] + ": " + path;
-		KG_LOGW(LM_RENDER, "%s", m_LastStatus.c_str());
+		m_LastStatus = std::string("Failed to load face ") + kSixFaceLabels[faceIndex] + ": " + path;
+		KG_LOGW(LM_RENDER, "%s (%s)", m_LastStatus.c_str(), errMsg.c_str());
 		return false;
 	}
 
@@ -601,6 +930,9 @@ bool KSkyBox::LoadSixFaceInternal(uint32_t faceIndex, const std::string& path)
 	RetireResource(m_SourceSixFaces[faceIndex], emptySampler);
 	m_SourceSixFaces[faceIndex] = std::move(newTex);
 	m_SixFacePaths[faceIndex] = path;
+	m_SixFaceHDRLum[faceIndex] = faceLum;
+	m_SixFaceIsHDR[faceIndex] = isHDR;
+	RecomputeSixFaceAutoExposure();
 	m_SixFaceBindingDirty = true;
 	m_LastStatus = std::string("Loaded face ") + kSixFaceLabels[faceIndex] + ": " + path;
 	return true;
@@ -616,6 +948,8 @@ void KSkyBox::ClearSixFaceSlot(uint32_t faceIndex)
 		m_SixFaceBindingDirty = true;
 	}
 	m_SixFacePaths[faceIndex].clear();
+	m_SixFaceHDRLum[faceIndex] = 0.0f;
+	m_SixFaceIsHDR[faceIndex] = false;
 }
 
 bool KSkyBox::Init(IKRenderDevice* renderDevice, const char* cubeTexPath)
@@ -701,7 +1035,7 @@ bool KSkyBox::Init(IKRenderDevice* renderDevice, const char* cubeTexPath)
 			m_SourceCubeTex->GetFrameBuffer(),
 			m_SourceCubeSampler,
 			glm::radians(m_YawDegrees),
-			m_Intensity,
+			GetEffectiveIntensity(),
 			ResolveSRGBToLinear());
 		m_IBLDirty = false;
 	}
@@ -759,6 +1093,11 @@ bool KSkyBox::UnInit()
 	m_CubemapBindingDirty = false;
 	m_EquirectBindingDirty = false;
 	m_SixFaceBindingDirty = false;
+	m_CubeAutoExposure = 1.0f;
+	m_EquirectAutoExposure = 1.0f;
+	m_SixFaceAutoExposure = 1.0f;
+	m_SixFaceHDRLum.fill(0.0f);
+	m_SixFaceIsHDR.fill(false);
 	return true;
 }
 
@@ -915,15 +1254,16 @@ bool KSkyBox::SetSixFacePaths(const std::array<std::string, 6>& paths)
 
 	// Stage-load all candidate faces first so a complete failure never wipes an existing valid 6-face skybox
 	std::array<IKTexturePtr, 6> stagedFaces;
+	std::array<float, 6> stagedLums = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+	std::array<bool, 6> stagedHDR = { false, false, false, false, false, false };
 	uint32_t loadedCount = 0;
 	for (uint32_t i = 0; i < 6; ++i)
 	{
 		if (paths[i].empty()) continue;
 		IKTexturePtr tex;
 		KRenderGlobal::RenderDevice->CreateTexture(tex);
-		if (tex && tex->InitMemoryFromFile(paths[i], false, false) &&
-			tex->GetTextureType() == TT_TEXTURE_2D &&
-			tex->InitDevice(false) && tex->GetFrameBuffer())
+		std::string errMsg;
+		if (Init2DSkyTextureFromFile(tex, paths[i], false, false, stagedLums[i], stagedHDR[i], errMsg))
 		{
 			stagedFaces[i] = std::move(tex);
 			++loadedCount;
@@ -949,12 +1289,19 @@ bool KSkyBox::SetSixFacePaths(const std::array<std::string, 6>& paths)
 			RetireResource(m_SourceSixFaces[i], emptySampler);
 			m_SourceSixFaces[i] = std::move(stagedFaces[i]);
 			m_SixFacePaths[i] = paths[i];
+			m_SixFaceHDRLum[i] = stagedLums[i];
+			m_SixFaceIsHDR[i] = stagedHDR[i];
 			m_SixFaceBindingDirty = true;
 		}
 		else
 		{
 			ClearSixFaceSlot(i);
 		}
+	}
+	RecomputeSixFaceAutoExposure();
+	if (m_SixFaceAutoExposure < 0.999f)
+	{
+		KG_LOG(LM_RENDER, "KSkyBox: Auto-calibrated HDR 6-face skybox exposure scale=%.3f", m_SixFaceAutoExposure);
 	}
 
 	m_SourceType = SKY_SOURCE_SIX_FACE;
@@ -1103,18 +1450,19 @@ void KSkyBox::Update(KRHICommandList& commandList, const KCamera* camera)
 	if (m_IBLDirty)
 	{
 		const float yawRad = glm::radians(m_YawDegrees);
+		const float effectiveIntensity = GetEffectiveIntensity();
 		const bool srgbToLin = ResolveSRGBToLinear();
 		bool updated = false;
 
 		if (m_SourceType == SKY_SOURCE_CUBEMAP && m_SourceCubeTex && m_SourceCubeSampler)
 		{
 			updated = KRenderGlobal::CubeMap.UpdateFromCubemap(commandList,
-				m_SourceCubeTex->GetFrameBuffer(), m_SourceCubeSampler, yawRad, m_Intensity, srgbToLin, false);
+				m_SourceCubeTex->GetFrameBuffer(), m_SourceCubeSampler, yawRad, effectiveIntensity, srgbToLin, false);
 		}
 		else if (m_SourceType == SKY_SOURCE_EQUIRECT && m_SourceEquirectTex && m_SourceEquirectSampler)
 		{
 			updated = KRenderGlobal::CubeMap.UpdateFromEquirect(commandList,
-				m_SourceEquirectTex->GetFrameBuffer(), m_SourceEquirectSampler, yawRad, m_Intensity, srgbToLin, false);
+				m_SourceEquirectTex->GetFrameBuffer(), m_SourceEquirectSampler, yawRad, effectiveIntensity, srgbToLin, false);
 		}
 		else if (m_SourceType == SKY_SOURCE_SIX_FACE)
 		{
@@ -1131,14 +1479,34 @@ void KSkyBox::Update(KRHICommandList& commandList, const KCamera* camera)
 			if (anyValid)
 			{
 				updated = KRenderGlobal::CubeMap.UpdateFromSixFaces(commandList,
-					faceFBs, m_SourceSixFaceSampler, yawRad, m_Intensity, srgbToLin, false);
+					faceFBs, m_SourceSixFaceSampler, yawRad, effectiveIntensity, srgbToLin, false);
 			}
 		}
 
 		m_IBLDirty = false;
-		if (updated && m_HardEnvironmentSwitch)
+		if (updated)
 		{
-			NotifyDownstreamEnvironmentSwitch();
+			if (m_HardEnvironmentSwitch)
+			{
+				NotifyDownstreamEnvironmentSwitch();
+			}
+			else
+			{
+				// Live parameter tweak (intensity / yaw / sRGB toggle): flush GI caches immediately
+				// so SDFGI temporal EMA / 3D radiance cache never retain stale sky energy.
+				if (KRenderGlobal::SDFGI.IsActive())
+				{
+					KRenderGlobal::SDFGI.RequestFullRadianceClear();
+				}
+				if (KRenderGlobal::Voxilzer.IsInit())
+				{
+					KRenderGlobal::Voxilzer.MarkDirty();
+				}
+				if (KRenderGlobal::ClipmapVoxilzer.IsInit())
+				{
+					KRenderGlobal::ClipmapVoxilzer.MarkDirty();
+				}
+			}
 		}
 		m_HardEnvironmentSwitch = false;
 	}
@@ -1150,7 +1518,9 @@ bool KSkyBox::Render(IKRenderPassPtr renderPass, KRHICommandList& commandList)
 
 	if (m_SkyMode == SKY_MODE_ATMOSPHERE)
 	{
-		return KRenderGlobal::SkyAtmosphere.RenderSky(renderPass, commandList, m_VertexData, m_IndexData);
+		return KRenderGlobal::SkyAtmosphere.RenderSky(renderPass, commandList,
+			KRenderGlobal::QuadDataProvider.GetVertexData(),
+			KRenderGlobal::QuadDataProvider.GetIndexData());
 	}
 
 	IKPipelinePtr activePipeline = m_CubemapPipeline;
@@ -1166,7 +1536,7 @@ bool KSkyBox::Render(IKRenderPassPtr renderPass, KRHICommandList& commandList)
 	if (!activePipeline) return false;
 
 	SkyBoxParamsUBO ubo;
-	ubo.params = glm::vec4(glm::radians(m_YawDegrees), m_Intensity, ResolveSRGBToLinear() ? 1.0f : 0.0f, 0.0f);
+	ubo.params = glm::vec4(glm::radians(m_YawDegrees), GetEffectiveIntensity(), ResolveSRGBToLinear() ? 1.0f : 0.0f, 0.0f);
 
 	KDynamicConstantBufferUsage objectUsage;
 	objectUsage.binding = SHADER_BINDING_OBJECT;
@@ -1177,8 +1547,8 @@ bool KSkyBox::Render(IKRenderPassPtr renderPass, KRHICommandList& commandList)
 	}
 
 	KRenderCommand command;
-	command.vertexData = &m_VertexData;
-	command.indexData = &m_IndexData;
+	command.vertexData = &KRenderGlobal::QuadDataProvider.GetVertexData();
+	command.indexData = &KRenderGlobal::QuadDataProvider.GetIndexData();
 	command.pipeline = activePipeline;
 	if (!command.pipeline->GetHandle(renderPass, command.pipelineHandle))
 	{

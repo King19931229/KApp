@@ -120,6 +120,7 @@ protected:
 	uint32_t m_Width = 1;
 	uint32_t m_Height = 1;
 	uint32_t m_ShadowAtlasSize = DEFAULT_SHADOW_ATLAS_SIZE;
+	uint32_t m_ShadowAtlasAllocatedSize = 0;
 
 	// Render-thread owned entity registry (independent of Octree bounds)
 	std::vector<IKEntity*> m_LightEntities;
@@ -224,6 +225,7 @@ protected:
 
 	bool InitBuffers();
 	bool InitShadowAtlas();
+	bool EnsureShadowAtlasSize(uint32_t targetSize);
 	bool InitClusteredPipelines();
 	bool InitLTCTextures();
 	bool InitDebugDraw();
@@ -248,6 +250,7 @@ public:
 	void ClearRegisteredLights();
 	void MarkDirty(bool bumpRevision = true);
 	void InvalidateLocalShadows();
+	void ReleaseUnusedAtlas();
 
 	// Frame execution entry points
 	void Update(KRHICommandList& commandList, const KCamera* mainCamera);

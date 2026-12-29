@@ -16,7 +16,8 @@ void main()
 {
 	vec3 worldDir = normalize(uvw);
 	vec3 sampleDir = RotateYaw(worldDir, -skyParams.params.x);
-	vec3 col = texture(samplerEnvMap, CUBEMAP_UVW(sampleDir)).rgb;
+	// Explicit mip 0 avoids exposing non-seamless pre-baked mip borders on legacy KTX cubemaps.
+	vec3 col = textureLod(samplerEnvMap, CUBEMAP_UVW(sampleDir), 0.0).rgb;
 	if (skyParams.params.z > 0.5)
 	{
 		col = SkySRGBToLinear(max(col, vec3(0.0)));

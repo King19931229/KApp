@@ -170,6 +170,8 @@ private:
 	std::array<IKComputePipelinePtr, 2> m_InjectPipelines; // [currSlot] reads PrevHistory[1 - currSlot]
 	IKComputePipelinePtr m_ResolvePipeline;
 	IKComputePipelinePtr m_RadianceMipPipeline;
+	std::array<std::array<IKComputePipelinePtr, 2>, 2> m_DefaultTracePipelines;
+	std::array<uint32_t, 2> m_DefaultTraceScale = {};
 	std::array<std::array<IKComputePipelinePtr, 2>, 2> m_TracePipelines; // [sdfSlot][currSlot] (fused trace + ReSTIR temporal)
 	std::array<std::array<IKComputePipelinePtr, 2>, 2> m_ReSTIRSpatialPipelines; // [sdfSlot][currSlot] (read-only Pairwise MIS)
 	std::array<IKComputePipelinePtr, 2> m_TemporalPipelines;

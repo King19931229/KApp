@@ -2574,7 +2574,14 @@ namespace
 			entity->SetName(asset.label);
 			const glm::vec3 extent = bound.GetExtend();
 			const float longestEdge = std::max({ extent.x, extent.y, extent.z });
-			const float scale = longestEdge > 0.0f ? ExampleSceneSize / longestEdge : 0.0f;
+			std::string lowerResPath = asset.resourcePath;
+			std::transform(lowerResPath.begin(), lowerResPath.end(), lowerResPath.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+			const bool isCS2Inferno = (lowerResPath.find("cs2_inferno") != std::string::npos);
+			// CS2 Inferno is authored in meters (178.6m x 45.8m x 190.7m); load at 100x (1 unit = 1 cm)
+			// to match Sponza.scene / Bonza.scene and KCameraMoveController (300 cm/s) without manual scaling.
+			const float scale = isCS2Inferno
+				? 100.0f
+				: (longestEdge > 0.0f ? ExampleSceneSize / longestEdge : 0.0f);
 			if (longestEdge > 0.0f && std::isfinite(scale) && scale > 0.0f)
 			{
 				// Center the entire glTF scene and fit its longest edge to engine units.
@@ -2602,7 +2609,19 @@ namespace
 									KLightDesc desc;
 									desc.type = static_cast<LightType>(imp.type);
 									desc.color = imp.color;
-									desc.intensity = (desc.type == LT_DIRECTIONAL) ? imp.intensity : (imp.intensity * scale * scale);
+									if (desc.type == LT_DIRECTIONAL)
+									{
+										// glTF KHR_lights_punctual directional lights use physical lux (e.g. CS2 Inferno exports 2049 lux),
+										// whereas KApp's scene-referred sun radiance scale is ~1..8 (matching KSkyAtmosphere Clear Day ~3.0).
+										// Normalize physical lux exports (> 20) into engine radiance so Cube Skybox mode does not blow out GI.
+										desc.intensity = (imp.intensity > 20.0f)
+											? glm::clamp(imp.intensity / 600.0f, 1.0f, 8.0f)
+											: imp.intensity;
+									}
+									else
+									{
+										desc.intensity = imp.intensity * scale * scale;
+									}
 									desc.range = std::max(imp.range * scale, 10.0f);
 									desc.innerConeAngle = imp.innerConeAngle;
 									desc.outerConeAngle = imp.outerConeAngle;
@@ -2625,7 +2644,26 @@ namespace
 							}
 						}
 					}
-					FrameScene(*engine.GetRenderCore(), bound);
+					if (isCS2Inferno)
+					{
+						KCamera* cam = engine.GetRenderCore()->GetCamera();
+						if (cam)
+						{
+							cam->SetPerspective(glm::radians(45.0f), cam->GetAspect(), 5.0f, 60000.0f);
+							cam->SetViewMatrix(glm::lookAt(
+								glm::vec3(5492.76f, 686.60f, 6408.22f),
+								glm::vec3(3694.58f, 551.73f, 4010.65f),
+								glm::vec3(0.0f, 1.0f, 0.0f)));
+						}
+						if (auto* ctrl = engine.GetRenderCore()->GetCameraController())
+						{
+							ctrl->SetSpeed(1.5f);
+						}
+					}
+					else
+					{
+						FrameScene(*engine.GetRenderCore(), bound);
+					}
 					engine.Wait();
 					KRenderApplication::RefreshSceneGIAndLights();
 					return true;
@@ -3103,6 +3141,23 @@ int main(int argc, char** argv)
 		}
 		stream->Close();
 		stream = nullptr;
+	}
+	if (startupSceneLoaded)
+	{
+		KAABBBox startupBound;
+		if (GetSceneBound(*engine->GetScene(), startupBound) && !startupBound.IsNull())
+		{
+			const float boundRadius = glm::length(startupBound.GetExtend()) * 0.5f;
+			if (KCamera* cam = engine->GetRenderCore()->GetCamera())
+			{
+				const float requiredFar = boundRadius * 6.0f;
+				if (requiredFar > cam->GetFar())
+				{
+					const float newNear = (boundRadius > 4000.0f) ? std::max(cam->GetNear(), 5.0f) : cam->GetNear();
+					cam->SetPerspective(cam->GetFov(), cam->GetAspect(), newNear, requiredFar);
+				}
+			}
+		}
 	}
 
 	ExampleScenePicker scenePicker(*engine, startupSceneLoaded, startupSceneName);

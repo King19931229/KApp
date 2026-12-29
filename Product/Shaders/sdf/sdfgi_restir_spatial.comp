@@ -113,6 +113,12 @@ void main()
 	float brightestNbLum = 0.0;
 	bool hasBrightestNb = false;
 
+	UnpackedGIReservoir secondSkyNb = canon;
+	vec3 secondSkyNbIrr = vec3(0.0);
+	vec3 secondSkyNbDir = vec3(0.0);
+	float secondSkyNbLum = 0.0;
+	bool hasSecondSkyNb = false;
+
 	vec3 accumNeighborIrr = vec3(0.0);
 	vec3 accumNeighborDir = vec3(0.0);
 	float accumNeighborLum = 0.0;
@@ -224,31 +230,40 @@ void main()
 				accumNeighborLum += nbLum;
 				if (nbLum > brightestNbLum)
 				{
+					if (hasBrightestNb && (brightestNb.flags & SDFGI_RES_FLAG_SKY) != 0u && brightestNbLum > secondSkyNbLum)
+					{
+						secondSkyNbLum = brightestNbLum;
+						secondSkyNbIrr = brightestNbIrr;
+						secondSkyNbDir = brightestNbDir;
+						secondSkyNb = brightestNb;
+						hasSecondSkyNb = true;
+					}
 					brightestNbLum = nbLum;
 					brightestNbIrr = nbIrr;
 					brightestNbDir = dirC_N;
 					brightestNb = nb;
 					hasBrightestNb = true;
 				}
+				else if ((nb.flags & SDFGI_RES_FLAG_SKY) != 0u && nbLum > secondSkyNbLum)
+				{
+					secondSkyNbLum = nbLum;
+					secondSkyNbIrr = nbIrr;
+					secondSkyNbDir = dirC_N;
+					secondSkyNb = nb;
+					hasSecondSkyNb = true;
+				}
 			}
-			mCanonAccum += misC_n;
 		}
-		else if ((nb.flags & SDFGI_RES_FLAG_VALID) != 0u && nb.W > 0.0)
-		{
-			// Return MIS mass to canonical when near-field contact shift fails (< minDist) so arches never lose energy.
-			mCanonAccum += invK;
-		}
-		else
-		{
-			mCanonAccum += misC_n;
-		}
+		// Bitterli 2022 Pairwise MIS strictly requires m_{c,n}(x_c) to depend ONLY on canonical sample c's shiftability c->n,
+		// NEVER on whether neighbor n's independent random sample succeeded n->c (avoids up to +89% partition-of-unity inflation!).
+		mCanonAccum += misC_n;
 	}
 
 	vec3 canonIrr = (pHatCC > 1e-8 && canon.W > 0.0)
 		? (canon.Lo * (canon.W * mCanonAccum))
 		: vec3(0.0);
 
-	// Contrast-gated single 1-Ray SDF Visibility Validation on the dominant neighbor sample:
+	// Contrast-gated SDF Visibility Validation on dominant neighbor (plus secondary sky neighbor inside dark interiors):
 	// Always traces inside dark rooms/shadows (blocking doorway & corner leaks) while skipping redundant marches on
 	// uniformly sunlit outdoor streets where canonical & neighbor already agree!
 	bool brightestVisible = true;
@@ -256,10 +271,10 @@ void main()
 	bool needVisCheck = hasBrightestNb && (
 		((brightestNb.flags & SDFGI_RES_FLAG_SKY) != 0u && canon.skyVis < 0.5 && brightestNbLum > 1e-4) ||
 		(brightestNbLum > max(canonLum * 1.25, 0.015)));
+	uint visSteps = (traceScale.x >= 4) ? 6u : 12u;
+	float skyVisDist = sdfgi.slicePosAndMaxDist.y * ((traceScale.x >= 4) ? 0.20 : 0.35);
 	if (needVisCheck)
 	{
-		uint visSteps = (traceScale.x >= 4) ? 6u : 12u;
-		float skyVisDist = sdfgi.slicePosAndMaxDist.y * ((traceScale.x >= 4) ? 0.20 : 0.35);
 		vec3 selDir;
 		float selDist;
 		if (SDFGI_ReSTIRSampleDir(currPos, brightestNb, selDir, selDist))
@@ -280,10 +295,38 @@ void main()
 		}
 	}
 
+	bool secondSkyVisible = true;
+	if (hasSecondSkyNb && canon.skyVis < 0.5 && secondSkyNbLum > 1e-4)
+	{
+		vec3 selDir2;
+		float selDist2;
+		if (SDFGI_ReSTIRSampleDir(currPos, secondSkyNb, selDir2, selDist2))
+		{
+			secondSkyVisible = !SDF_TraceOcclusionFast(visOrigin, selDir2, 0.5 * localVox, skyVisDist, visSteps, uint(minLevel));
+		}
+		else
+		{
+			secondSkyVisible = false;
+		}
+	}
+
 	float avgSkyVis = clamp(skyVisSum / max(skyVisCount, 1.0), 0.0, 1.0);
-	vec3 outIrr = brightestVisible
-		? (canonIrr + accumNeighborIrr)
-		: (canonIrr + max(accumNeighborIrr - brightestNbIrr, vec3(0.0)));
+	vec3 validNbIrr = accumNeighborIrr;
+	vec3 validNbDir = accumNeighborDir;
+	float validNbLum = accumNeighborLum;
+	if (!brightestVisible)
+	{
+		validNbIrr = max(validNbIrr - brightestNbIrr, vec3(0.0));
+		validNbDir -= brightestNbDir * brightestNbLum;
+		validNbLum = max(validNbLum - brightestNbLum, 0.0);
+	}
+	if (!secondSkyVisible)
+	{
+		validNbIrr = max(validNbIrr - secondSkyNbIrr, vec3(0.0));
+		validNbDir -= secondSkyNbDir * secondSkyNbLum;
+		validNbLum = max(validNbLum - secondSkyNbLum, 0.0);
+	}
+	vec3 outIrr = canonIrr + validNbIrr;
 	if (!SDFGI_IsFinite3(outIrr))
 	{
 		outIrr = vec3(0.0);
@@ -291,9 +334,8 @@ void main()
 	imageStore(RawTraceOutput, halfPx, vec4(max(outIrr, vec3(0.0)), avgSkyVis));
 
 	// Zero-extra-ray L1 Spherical Harmonic dominant incident direction vector (|shDir| <= 1.0 encodes directionality).
-	vec3 totalDir = (validCanonDir ? (dirC * canonLum) : vec3(0.0)) +
-		(brightestVisible ? accumNeighborDir : (accumNeighborDir - brightestNbDir * brightestNbLum));
-	float totalLum = canonLum + (brightestVisible ? accumNeighborLum : max(accumNeighborLum - brightestNbLum, 0.0));
+	vec3 totalDir = (validCanonDir ? (dirC * canonLum) : vec3(0.0)) + validNbDir;
+	float totalLum = canonLum + validNbLum;
 	vec3 shDir = (totalLum > 1e-5) ? (totalDir / totalLum) : vec3(0.0);
 	float shLen = length(shDir);
 	if (shLen > 1.0)

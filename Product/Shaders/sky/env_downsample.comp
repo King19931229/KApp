@@ -27,6 +27,16 @@ void main()
 	vec3 c01 = SanitizeSkyColor(imageLoad(srcMip, ivec3(p01, face)).rgb);
 	vec3 c11 = SanitizeSkyColor(imageLoad(srcMip, ivec3(p11, face)).rgb);
 
-	vec3 avg = 0.25 * (c00 + c10 + c01 + c11);
+	// Cubemap solid-angle texel weighting: dOmega propto (1 + u^2 + v^2)^(-3/2) prevents corner overweighting in coarse mips.
+	vec2 invSrc = 1.0 / max(vec2(srcSize), vec2(1.0));
+	vec2 uv00 = (vec2(p00) + 0.5) * invSrc * 2.0 - 1.0;
+	vec2 uv10 = (vec2(p10) + 0.5) * invSrc * 2.0 - 1.0;
+	vec2 uv01 = (vec2(p01) + 0.5) * invSrc * 2.0 - 1.0;
+	vec2 uv11 = (vec2(p11) + 0.5) * invSrc * 2.0 - 1.0;
+	float w00 = pow(1.0 + dot(uv00, uv00), -1.5);
+	float w10 = pow(1.0 + dot(uv10, uv10), -1.5);
+	float w01 = pow(1.0 + dot(uv01, uv01), -1.5);
+	float w11 = pow(1.0 + dot(uv11, uv11), -1.5);
+	vec3 avg = (c00 * w00 + c10 * w10 + c01 * w01 + c11 * w11) / max(w00 + w10 + w01 + w11, 1e-6);
 	imageStore(dstMip, ivec3(coord, face), vec4(avg, 1.0));
 }

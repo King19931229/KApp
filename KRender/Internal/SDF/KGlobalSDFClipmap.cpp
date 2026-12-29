@@ -625,11 +625,15 @@ bool KGlobalSDFClipmap::RecreateTraceDebugTarget(uint32_t width, uint32_t height
 	m_ViewportWidth = std::max(1u, width);
 	m_ViewportHeight = std::max(1u, height);
 
+	const bool needFullTraceDebug = (m_DebugView >= DV_NORMAL && m_DebugView <= DV_GBUFFER_DIFF);
+	const uint32_t allocW = needFullTraceDebug ? m_ViewportWidth : 1u;
+	const uint32_t allocH = needFullTraceDebug ? m_ViewportHeight : 1u;
+
 	m_TraceDebugDrawer.UnInit();
 	SAFE_UNINIT(m_TraceDebugTarget);
 
 	if (!KRenderGlobal::RenderDevice->CreateRenderTarget(m_TraceDebugTarget) ||
-		!m_TraceDebugTarget->InitFromStorage(m_ViewportWidth, m_ViewportHeight, 1, PF_R8G8B8A8_UNORM))
+		!m_TraceDebugTarget->InitFromStorage(allocW, allocH, 1, PF_R8G8B8A8_UNORM))
 	{
 		return false;
 	}
@@ -1988,6 +1992,24 @@ void KGlobalSDFClipmap::DispatchTraceDebug(KRHICommandList& commandList)
 	if (!m_TraceDebugPipeline[slot] || !m_TraceDebugTarget || !m_Camera)
 	{
 		return;
+	}
+
+	if (m_TraceDebugTarget->GetFrameBuffer()->GetWidth() != m_ViewportWidth ||
+		m_TraceDebugTarget->GetFrameBuffer()->GetHeight() != m_ViewportHeight)
+	{
+		commandList.Flush(RHICommandFlush::FlushRHIThread);
+		if (KRenderGlobal::RenderDevice) KRenderGlobal::RenderDevice->Wait();
+		if (!RecreateTraceDebugTarget(m_ViewportWidth, m_ViewportHeight))
+		{
+			return;
+		}
+		for (uint32_t s = 0u; s < 2u; ++s)
+		{
+			if (m_TraceDebugPipeline[s])
+			{
+				m_TraceDebugPipeline[s]->BindStorageImage(4, m_TraceDebugTarget->GetFrameBuffer(), PF_R8G8B8A8_UNORM, COMPUTE_RESOURCE_OUT, 0, true);
+			}
+		}
 	}
 
 	IKFrameBufferPtr gbuffer0 = KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0)->GetFrameBuffer();

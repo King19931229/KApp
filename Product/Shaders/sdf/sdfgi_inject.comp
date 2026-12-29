@@ -50,6 +50,8 @@ layout(binding = 11) uniform sampler2D PrevHistoryInput;
 #define BINDING_CLUSTER_INDICES_SLOT   16
 #include "shading/light_buffer.h"
 
+layout(binding = 17) uniform sampler2D PrevNormalDepth;
+
 #include "shading/gbuffer.h"
 
 void AccumulateVoxelFace(uint level, uint radDimU, uint maxActiveVoxels, ivec3 physCoord, uint face, uvec3 q)
@@ -183,12 +185,21 @@ void main()
 			{
 				ivec2 halfSize = ivec2(sdfgi.screenAndHalfSize.zw);
 				ivec2 prevHalfPx = clamp(ivec2(prevUV * vec2(halfSize)), ivec2(0), halfSize - ivec2(1));
-				vec4 prevH = texelFetch(PrevHistoryInput, prevHalfPx, 0);
-				if (prevH.a > 0.5 && SDFGI_IsFinite3(prevH.rgb))
+				vec4 prevND = texelFetch(PrevNormalDepth, prevHalfPx, 0);
+				float prevNear = camera.prevParameters.x;
+				float prevFar = camera.prevParameters.y;
+				float prevViewZ = -(camera.prevView * vec4(worldPos, 1.0)).z;
+				float expectedPrevDepth = (prevViewZ - prevNear) / max(prevFar - prevNear, 1e-4);
+				float depthRel = abs(prevND.w - expectedPrevDepth) / max(expectedPrevDepth, 1e-4);
+				if (prevND.w < 0.9999 && dot(N, prevND.xyz) >= 0.65 && depthRel <= 0.10)
 				{
-					vec3 F0 = mix(vec3(0.04), albedo, metallic);
-					vec3 prevIrr = clamp(prevH.rgb, vec3(0.0), vec3(64.0));
-					multiBounce = (vec3(1.0) - F0) * (1.0 - metallic) * albedo * prevIrr * (multiBounceWeight * DecodeAO(material));
+					vec4 prevH = texelFetch(PrevHistoryInput, prevHalfPx, 0);
+					if (prevH.a > 0.5 && SDFGI_IsFinite3(prevH.rgb))
+					{
+						vec3 F0 = mix(vec3(0.04), albedo, metallic);
+						vec3 prevIrr = clamp(prevH.rgb, vec3(0.0), vec3(64.0));
+						multiBounce = (vec3(1.0) - F0) * (1.0 - metallic) * albedo * prevIrr * (multiBounceWeight * DecodeAO(material));
+					}
 				}
 			}
 		}

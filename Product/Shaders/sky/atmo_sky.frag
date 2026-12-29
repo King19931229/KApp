@@ -17,9 +17,10 @@ void main()
 {
 	vec3 worldDir = normalize(uvw);
 	vec3 sunDir = normalize(atmo.sunDirAndIlluminance.xyz);
+	float viewHeight = GetCameraPlanetHeightKm(atmo);
 
 	float skyViewH = float(textureSize(skyViewLUT, 0).y);
-	vec2 skyUV = WorldDirToSkyViewUV(worldDir, sunDir, skyViewH);
+	vec2 skyUV = WorldDirToSkyViewUV(worldDir, sunDir, skyViewH, viewHeight, atmo.planetRadiiAndAlt.x);
 	vec3 radiance = textureLod(skyViewLUT, skyUV, 0.0).rgb;
 
 	// Analytical Sun Disk with physical solar limb darkening & smooth planet-horizon occlusion.
@@ -27,7 +28,6 @@ void main()
 	float cosSun = dot(worldDir, sunDir);
 	float cosRadius = atmo.sunColorAndDisk.w;
 	float angDelta = max(fwidth(cosSun) * 1.25, max((1.0 - cosRadius) * 0.12, 1e-6));
-	float viewHeight = GetCameraPlanetHeightKm(atmo);
 	float horizonVis = PlanetShadowSoft(viewHeight, atmo.planetRadiiAndAlt.x, worldDir.y);
 
 	if (horizonVis > 1e-4 && cosSun > cosRadius - angDelta)

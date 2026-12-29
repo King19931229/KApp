@@ -89,6 +89,13 @@ protected:
 	bool m_ForceSRGBToLinear = false;
 	bool m_ActiveSourceIsLDR = false;
 
+	// Per-source HDR auto-exposure calibration (brings over-bright uncalibrated HDR skyboxes into scene-referred range)
+	float m_CubeAutoExposure = 1.0f;
+	float m_EquirectAutoExposure = 1.0f;
+	float m_SixFaceAutoExposure = 1.0f;
+	std::array<float, 6> m_SixFaceHDRLum = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+	std::array<bool, 6> m_SixFaceIsHDR = { false, false, false, false, false, false };
+
 	// Runtime dirty flags
 	bool m_Initialized = false;
 	bool m_IBLDirty = true;
@@ -108,6 +115,7 @@ protected:
 	bool LoadSixFaceInternal(uint32_t faceIndex, const std::string& path);
 	void ClearSixFaceSlot(uint32_t faceIndex);
 	void RefreshActiveSourceLDRFlag();
+	void RecomputeSixFaceAutoExposure();
 	void FlushDirtyPipelineBindings(KRHICommandList& commandList);
 	void RetireResource(IKTexturePtr& tex, IKSamplerPtr& sampler);
 	void CollectRetiredResources(bool forceAll = false);
@@ -157,6 +165,8 @@ public:
 	void SetYawDegrees(float deg);
 	float GetIntensity() const { return m_Intensity; }
 	void SetIntensity(float intensity);
+	float GetActiveAutoExposureScale() const;
+	float GetEffectiveIntensity() const { return m_Intensity * GetActiveAutoExposureScale(); }
 	bool GetAutoSRGB() const { return m_AutoSRGB; }
 	void SetAutoSRGB(bool autoSrgb);
 	bool GetForceSRGBToLinear() const { return m_ForceSRGBToLinear; }

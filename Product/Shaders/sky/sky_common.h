@@ -103,6 +103,24 @@ vec3 SanitizeSkyColor(vec3 c)
 	return clamp(c, vec3(0.0), vec3(65000.0));
 }
 
+// Soft-knee HDR firefly compression for IBL/GI environment cubemaps (matches atmo_capture_cube's capped solar highlight):
+// preserves exact linear radiance up to kKnee (4.0) while smoothly compressing extreme HDR spikes toward kCeil (12.0).
+vec3 CompressEnvFireflies(vec3 c)
+{
+	c = SanitizeSkyColor(c);
+	float lum = dot(c, vec3(0.2126, 0.7152, 0.0722));
+	const float kKnee = 4.0;
+	const float kCeil = 12.0;
+	if (lum > kKnee)
+	{
+		float excess = lum - kKnee;
+		float range = kCeil - kKnee;
+		float mappedLum = kKnee + range * (excess / (excess + range));
+		c *= (mappedLum / lum);
+	}
+	return c;
+}
+
 // Approximate sRGB -> linear when loading LDR 8-bit images if needed.
 vec3 SkySRGBToLinear(vec3 srgb)
 {

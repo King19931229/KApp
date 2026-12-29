@@ -228,8 +228,8 @@ void main()
 	// calculate indirect lighting - first bounce onto the voxel texture
 	vec3 wsPosition = VoxelToWorld(position + vec3(0.5));
 	vec4 indirectLighting = CalculateIndirectLighting(wsPosition, normal);
-	// first bounce gi component only
-	indirectLighting *= albedo;
+	// Energy-conserving dielectric diffuse reflectance (matches inject_radiance's 1 - F0)
+	indirectLighting.rgb *= albedo.rgb * 0.96;
 
 	const vec3 faceNormals[] =
 	{
@@ -243,17 +243,14 @@ void main()
 
 	for (uint face = 0; face < 6; ++face)
 	{
-		float weight = dot(faceNormals[face], normal);
-		if (weight < 0)
+		float weight = smoothstep(-0.08, 0.25, dot(faceNormals[face], normal));
+		if (weight <= 0.0)
 			continue;
-		weight *= weight;
 
 		ivec3 faceWritePos = writePos + GetFaceOffset(face);
 		vec4 directLight = imageLoad(voxelRadiance, faceWritePos);
 		// first bounce + direct lighting
 		vec4 radiance = directLight + weight * indirectLighting;
-		// radiance = weight * indirectLighting;
-		// radiance = directLight;
 		radiance.a = directLight.a;
 		imageStore(voxelRadiance, faceWritePos, radiance);
 	}

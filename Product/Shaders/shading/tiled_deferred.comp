@@ -510,7 +510,11 @@ void main()
 
 	vec3 prefilteredColor = textureLod(specularIrradiance, CUBEMAP_UVW(R), roughness * MAX_REFLECTION_LOD).rgb;
 	vec4 ssr = textureLod(ssrMask, screenUV, 0.0);
-	vec3 localSpecEnv = giSample.rgb / max(albedo, vec3(0.04));
+	float albedoLum = max(dot(albedo, vec3(0.2126, 0.7152, 0.0722)), 0.08);
+	vec3 scalarIrr = vec3(dot(giSample.rgb, vec3(0.2126, 0.7152, 0.0722)) / albedoLum);
+	vec3 chanIrr = giSample.rgb / max(albedo, vec3(0.08));
+	float minAlb = min(albedo.r, min(albedo.g, albedo.b));
+	vec3 localSpecEnv = mix(scalarIrr, chanIrr, smoothstep(0.04, 0.16, minAlb));
 	vec3 specEnv = prefilteredColor * skyVis + localSpecEnv * ((1.0 - skyVis) * roughness * roughness);
 	prefilteredColor = mix(specEnv, ssr.rgb, ssr.a);
 	vec2 envBRDF = textureLod(integrateBRDF, vec2(NdotV, roughness), 0.0).rg;

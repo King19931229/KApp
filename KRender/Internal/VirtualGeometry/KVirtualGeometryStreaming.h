@@ -132,6 +132,9 @@ protected:
 	uint32_t m_MaxRootPages;
 	uint32_t m_CurretRootPages;
 	uint32_t m_NumPages;
+	bool m_PageStorageAllocated;
+
+	void EnsurePageStorageAllocated();
 
 	std::unordered_map<KVirtualGeometryStreamingPageDesc, KVirtualGeometryActivePage*> m_CommitedPages;
 	std::unordered_map<KVirtualGeometryStreamingPageDesc, KVirtualGeometryActivePage*> m_CommitingPages;

@@ -452,10 +452,19 @@ bool TraceScreenSpaceContact(
 					if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0))))
 					{
 						ivec2 hitHalf = clamp(ivec2(prevUV * vec2(halfSize)), ivec2(0), halfSize - ivec2(1));
-						vec4 prevH = texelFetch(PrevHistoryInput, hitHalf, 0);
-						if (prevH.a > 0.5 && SDFGI_IsFinite3(prevH.rgb))
+						vec4 prevND = texelFetch(PrevNormalDepth, hitHalf, 0);
+						float prevNear = camera.prevParameters.x;
+						float prevFar = camera.prevParameters.y;
+						float prevViewZ = -(camera.prevView * vec4(hitWorldPos, 1.0)).z;
+						float expectedPrevDepth = (prevViewZ - prevNear) / max(prevFar - prevNear, 1e-4);
+						float depthRel = abs(prevND.w - expectedPrevDepth) / max(expectedPrevDepth, 1e-4);
+						if (prevND.w < 0.9999 && dot(hitN, prevND.xyz) >= 0.65 && depthRel <= 0.10)
 						{
-							multiBounce = hitDiffScale * clamp(prevH.rgb, vec3(0.0), vec3(64.0)) * (multiBounceWeight * DecodeAO(hitMat));
+							vec4 prevH = texelFetch(PrevHistoryInput, hitHalf, 0);
+							if (prevH.a > 0.5 && SDFGI_IsFinite3(prevH.rgb))
+							{
+								multiBounce = hitDiffScale * clamp(prevH.rgb, vec3(0.0), vec3(64.0)) * (multiBounceWeight * DecodeAO(hitMat));
+							}
 						}
 					}
 				}
@@ -496,7 +505,11 @@ void main()
 	float depth = DecodeDepth(gb0);
 	vec3 worldNormal = DecodeNormal(gb0);
 
+#ifdef SDFGI_DEFAULT_RAYS
+	const bool useReSTIR = true;
+#else
 	bool useReSTIR = ((sdfgi.debugAndSlice.w & 8u) != 0u);
+#endif
 	uint idx = uint(halfPx.y * halfSize.x + halfPx.x);
 
 	if (!(depth >= 0.0 && depth < 0.9999) || !SDFGI_IsFinite3(worldNormal) || dot(worldNormal, worldNormal) < 1e-6)
@@ -561,7 +574,11 @@ void main()
 		}
 	}
 
+#ifdef SDFGI_DEFAULT_RAYS
+	const uint rayCount = SDFGI_DEFAULT_RAYS;
+#else
 	uint rayCount = clamp(uint(round(sdfgi.traceConfig.x)), 1u, 16u);
+#endif
 	float vox0 = sdfgi.levelMinAndVoxelSize[0].w;
 	// Keep normalBias compact in world space across L0->L1 so recessed alcoves (e.g. Sponza lion head) never pop out!
 	float biasVox = max(mix(localVoxelSize, vox0, 0.35), 0.78 * localVoxelSize);
@@ -569,7 +586,11 @@ void main()
 	float skyIntensity = max(sdfgi.traceConfig.w, 0.0);
 	float maxTraceDist = max(sdfgi.slicePosAndMaxDist.y, localVoxelSize * 8.0);
 	uint frameIndex = sdfgi.gridAndFrame.z;
+#ifdef SDFGI_DEFAULT_RAYS
+	const uint maxSteps = SDFGI_DEFAULT_STEPS;
+#else
 	uint maxSteps = clamp(sdfgi.gridAndFrame.w, 8u, 256u);
+#endif
 
 	vec3 rayOrigin = worldPos + N * normalBias;
 	// World-space consistent Stage A contact reach, active only where screen-space depth is finer than L0 voxels
@@ -722,7 +743,8 @@ void main()
 					vec3 upProbeDir = normalize(hitN + vec3(0.0, 0.75, 0.0));
 					if (!SDF_TraceOcclusionFast(hit.hitPos + hitN * (1.5 * hitVox), upProbeDir, 0.5 * hitVox, maxTraceDist * 0.30, 8u, hitLvl))
 					{
-						estRad += kNeutralDiffuseAlbedo * SampleDirectionalSky(upProbeDir) * skyIntensity;
+						float hemiSkyFrac = 0.5 * clamp(0.5 + 0.5 * hitN.y, 0.15, 1.0);
+						estRad += kNeutralDiffuseScale * SampleDirectionalSky(upProbeDir) * (skyIntensity * hemiSkyFrac);
 					}
 				}
 				hitRad = estRad;
@@ -806,15 +828,37 @@ void main()
 						UnpackedGIReservoir prev = SDFGI_UnpackReservoir(PrevReservoirs[prevIdx]);
 						if (prev.M > 0.0)
 						{
-							// Check temporal shift validity (prevents stale behind-surface / near-zero-distance reuse during sprints).
+							// Check temporal shift validity (prevents stale behind-surface, below-horizon sky, or invalid-Jacobian reuse).
 							vec3 dirP = vec3(0.0, 1.0, 0.0);
 							float distP = 0.0;
 							bool prevDirValid = SDFGI_ReSTIRSampleDir(worldPos, prev, dirP, distP);
 							float kMinTempDist = max(0.45 * localVoxelSize, 0.25);
+							float J_p_to_c = 1.0;
 							bool prevGeomValid = true;
-							if ((prev.flags & SDFGI_RES_FLAG_VALID) != 0u && (prev.flags & SDFGI_RES_FLAG_SKY) == 0u)
+							if ((prev.flags & SDFGI_RES_FLAG_VALID) != 0u)
 							{
-								prevGeomValid = prevDirValid && (distP >= kMinTempDist) && (dot(prev.hitNormal, -dirP) >= -0.15);
+								if ((prev.flags & SDFGI_RES_FLAG_SKY) != 0u)
+								{
+									prevGeomValid = prevDirValid &&
+										SDFGI_ReSTIRJacobianCos(prevND.xyz, N, dirP, distP, dirP, distP, prev, kMinTempDist, J_p_to_c);
+								}
+								else
+								{
+									// Reconstruct previous-frame world pos from prevPx & prevND.w via orthonormal transpose(mat3(prevView)).
+									ivec2 prevFullPx = min(prevPx * traceScale + centerOff, fullSize - ivec2(1));
+									vec2 prevTapUV = (vec2(prevFullPx) + 0.5) / vec2(fullSize);
+									float pNear = camera.prevParameters.x;
+									float pFar = camera.prevParameters.y;
+									float prevTapViewZ = max(pNear + prevND.w * (pFar - pNear), 0.1);
+									vec3 prevTapViewPos = vec3(((2.0 * prevTapUV - 1.0) - 2.0 * camera.jitterUV.zw) * projScale * prevTapViewZ, -prevTapViewZ);
+									mat3 prevViewInvRot = transpose(mat3(camera.prevView));
+									vec3 prevTapWorldPos = prevViewInvRot * (prevTapViewPos - camera.prevView[3].xyz);
+									vec3 dirPrevAtPrev;
+									float distPrevAtPrev;
+									prevGeomValid = prevDirValid &&
+										SDFGI_ReSTIRSampleDir(prevTapWorldPos, prev, dirPrevAtPrev, distPrevAtPrev) &&
+										SDFGI_ReSTIRJacobianCos(prevND.xyz, N, dirPrevAtPrev, distPrevAtPrev, dirP, distP, prev, kMinTempDist, J_p_to_c);
+								}
 							}
 
 							if (prevGeomValid)
@@ -885,7 +929,7 @@ void main()
 									? SDFGI_ReSTIRTargetPdf(prev.Lo, N, dirP) : 0.0;
 
 								float wC = pHatC * candRes.W * candRes.M;
-								float wP = pHatP * prev.W * prev.M;
+								float wP = pHatP * (prev.W * J_p_to_c) * prev.M;
 								float wSum = wC + wP;
 								float sumM = candRes.M + prev.M;
 

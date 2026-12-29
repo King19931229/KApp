@@ -92,8 +92,10 @@ protected:
 
 	bool m_Enable;
 	bool m_ScatteringCleared;
+	bool m_ResourcesAllocatedFull;
 
 	void InitializePipeline();
+	void AllocateResources(bool fullSize);
 
 	void UpdateVoxel(KRHICommandList& commandList);
 	void UpdateScattering(KRHICommandList& commandList);

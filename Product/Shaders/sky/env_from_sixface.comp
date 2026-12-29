@@ -45,6 +45,6 @@ void main()
 	{
 		col = SkySRGBToLinear(max(col, vec3(0.0)));
 	}
-	col = SanitizeSkyColor(col * ubo.params.y);
+	col = CompressEnvFireflies(col * ubo.params.y);
 	imageStore(dstEnv, ivec3(coord, int(face)), vec4(col, 1.0));
 }

@@ -113,7 +113,10 @@ protected:
 	RenderComponentObserverFunc m_OnRenderComponentChangedFunc;
 	void OnRenderComponentChanged(IKRenderComponent* renderComponent, bool init);
 
+	bool m_WorkingBuffersAllocated = false;
+
 	bool UpdateInstanceData(KRHICommandList& commandList);
+	void EnsureWorkingBuffersAllocated();
 
 	InstancePtr CreateInstance(IKEntity* entity);
 	InstancePtr GetInstance(IKEntity* entity);

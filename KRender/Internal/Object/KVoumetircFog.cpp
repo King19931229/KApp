@@ -19,6 +19,7 @@ KVolumetricFog::KVolumetricFog()
 	, m_Depth(0)
 	, m_Enable(false)
 	, m_ScatteringCleared(false)
+	, m_ResourcesAllocatedFull(false)
 {
 }
 
@@ -54,8 +55,8 @@ void KVolumetricFog::InitializePipeline()
 		m_VoxelLightInjectPipeline[i]->BindUniformBuffer(CBT_GLOBAL, globalBuffer);
 		m_VoxelLightInjectPipeline[i]->BindUniformBuffer(CBT_STATIC_CASCADED_SHADOW, staticShadowBuffer);
 		m_VoxelLightInjectPipeline[i]->BindUniformBuffer(CBT_DYNAMIC_CASCADED_SHADOW, dynamicShadowBuffer);
-		m_VoxelLightInjectPipeline[i]->BindSampler(VOLUMETRIC_FOG_BINDING_VOXEL_PREV, m_VoxelLightTarget[(i + 1) & 1]->GetFrameBuffer(), *m_VoxelSampler, false);
-		m_VoxelLightInjectPipeline[i]->BindStorageImage(VOLUMETRIC_FOG_BINDING_VOXEL_CURR, m_VoxelLightTarget[i]->GetFrameBuffer(), VOXEL_FORMAT, COMPUTE_RESOURCE_OUT, 0, false);
+		m_VoxelLightInjectPipeline[i]->BindSampler(VOLUMETRIC_FOG_BINDING_VOXEL_PREV, m_VoxelLightTarget[(i + 1) & 1]->GetFrameBuffer(), *m_VoxelSampler, true);
+		m_VoxelLightInjectPipeline[i]->BindStorageImage(VOLUMETRIC_FOG_BINDING_VOXEL_CURR, m_VoxelLightTarget[i]->GetFrameBuffer(), VOXEL_FORMAT, COMPUTE_RESOURCE_OUT, 0, true);
 
 		for (uint32_t cascadedIndex = 0; cascadedIndex < KRenderGlobal::CascadedShadowMap.SHADOW_MAP_MAX_CASCADED; ++cascadedIndex)
 		{
@@ -75,7 +76,7 @@ void KVolumetricFog::InitializePipeline()
 		{
 			m_VoxelLightInjectPipeline[i]->BindStorageBuffer(SBT_LIGHT_DATA, KRenderGlobal::LightManager.GetLightDataBuffer(), COMPUTE_RESOURCE_IN, true);
 			m_VoxelLightInjectPipeline[i]->BindStorageBuffer(SBT_SHADOW_ATLAS_DATA, KRenderGlobal::LightManager.GetShadowAtlasDataBuffer(), COMPUTE_RESOURCE_IN, true);
-			m_VoxelLightInjectPipeline[i]->BindSampler(SHADER_BINDING_TEXTURE12, KRenderGlobal::LightManager.GetShadowAtlasTarget()->GetFrameBuffer(), KRenderGlobal::LightManager.GetShadowAtlasSampler(), false);
+			m_VoxelLightInjectPipeline[i]->BindSampler(SHADER_BINDING_TEXTURE12, KRenderGlobal::LightManager.GetShadowAtlasTarget()->GetFrameBuffer(), KRenderGlobal::LightManager.GetShadowAtlasSampler(), true);
 		}
 
 		m_VoxelLightInjectPipeline[i]->Init("volumetricfog/inject_light.comp", KShaderCompileEnvironment(), KRenderGlobal::EnableAsyncShaderCompile);
@@ -84,8 +85,8 @@ void KVolumetricFog::InitializePipeline()
 	for (uint32_t i = 0; i < 2; ++i)
 	{
 		m_RayMatchPipeline[i]->BindDynamicUniformBuffer(SHADER_BINDING_OBJECT);
-		m_RayMatchPipeline[i]->BindSampler(VOLUMETRIC_FOG_BINDING_VOXEL_CURR, m_VoxelLightTarget[i]->GetFrameBuffer(), *m_VoxelSampler, false);
-		m_RayMatchPipeline[i]->BindStorageImage(VOLUMETRIC_FOG_BINDING_VOXEL_RESULT, m_RayMatchResultTarget->GetFrameBuffer(), VOXEL_FORMAT, COMPUTE_RESOURCE_OUT, 0, false);
+		m_RayMatchPipeline[i]->BindSampler(VOLUMETRIC_FOG_BINDING_VOXEL_CURR, m_VoxelLightTarget[i]->GetFrameBuffer(), *m_VoxelSampler, true);
+		m_RayMatchPipeline[i]->BindStorageImage(VOLUMETRIC_FOG_BINDING_VOXEL_RESULT, m_RayMatchResultTarget->GetFrameBuffer(), VOXEL_FORMAT, COMPUTE_RESOURCE_OUT, 0, true);
 		m_RayMatchPipeline[i]->Init("volumetricfog/raymatch.comp", KShaderCompileEnvironment(), KRenderGlobal::EnableAsyncShaderCompile);
 	}
 
@@ -102,7 +103,7 @@ void KVolumetricFog::InitializePipeline()
 	m_ScatteringPipeline->SetDepthFunc(CF_LESS_OR_EQUAL, true, true);
 
 	m_ScatteringPipeline->SetSampler(VOLUMETRIC_FOG_BINDING_GBUFFER_RT0, KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0)->GetFrameBuffer(), KRenderGlobal::GBuffer.GetSampler(), true);
-	m_ScatteringPipeline->SetSampler(VOLUMETRIC_FOG_BINDING_VOXEL_RESULT, m_RayMatchResultTarget->GetFrameBuffer(), *m_VoxelSampler, false);
+	m_ScatteringPipeline->SetSampler(VOLUMETRIC_FOG_BINDING_VOXEL_RESULT, m_RayMatchResultTarget->GetFrameBuffer(), *m_VoxelSampler, true);
 	m_ScatteringPipeline->SetConstantBuffer(CBT_CAMERA, ST_VERTEX | ST_FRAGMENT, cameraBuffer);
 
 	m_ScatteringPipeline->Init();
@@ -121,20 +122,73 @@ void KVolumetricFog::InitializePipeline()
 	KRenderGlobal::ImmediateCommandList.EndRecord();
 }
 
+void KVolumetricFog::AllocateResources(bool fullSize)
+{
+	const uint32_t gx = fullSize ? std::max(m_GridX, 1u) : 1u;
+	const uint32_t gy = fullSize ? std::max(m_GridY, 1u) : 1u;
+	const uint32_t gz = fullSize ? std::max(m_GridZ, 1u) : 1u;
+	const uint32_t sw = fullSize ? std::max(m_Width, 1u) : 1u;
+	const uint32_t sh = fullSize ? std::max(m_Height, 1u) : 1u;
+
+	for (uint32_t i = 0; i < 2; ++i)
+	{
+		if (m_VoxelLightTarget[i])
+		{
+			m_VoxelLightTarget[i]->InitFromStorage3D(gx, gy, gz, 1, VOXEL_FORMAT);
+		}
+	}
+	if (m_RayMatchResultTarget)
+	{
+		m_RayMatchResultTarget->InitFromStorage3D(gx, gy, gz, 1, VOXEL_FORMAT);
+	}
+	if (m_ScatteringTarget && m_ScatteringPass)
+	{
+		m_ScatteringTarget->UnInit();
+		ASSERT_RESULT(m_ScatteringTarget->InitFromColor(sw, sh, 1, 1, PF_R8G8B8A8_UNORM));
+
+		m_ScatteringPass->UnInit();
+		m_ScatteringPass->SetColorAttachment(0, m_ScatteringTarget->GetFrameBuffer());
+		m_ScatteringPass->SetOpColor(0, LO_CLEAR, SO_STORE);
+		m_ScatteringPass->SetClearColor(0, { 0.0f, 0.0f, 0.0f, 1.0f });
+		ASSERT_RESULT(m_ScatteringPass->Init());
+		m_ScatteringCleared = false;
+	}
+	m_ResourcesAllocatedFull = fullSize;
+	m_PrevData.inited = false;
+}
+
 void KVolumetricFog::Resize(uint32_t width, uint32_t height)
 {
 	m_Width = width;
 	m_Height = height;
 
-	m_ScatteringTarget->UnInit();
-	ASSERT_RESULT(m_ScatteringTarget->InitFromColor(width, height, 1, 1, PF_R8G8B8A8_UNORM));
+	if (m_Enable)
+	{
+		const uint32_t sw = std::max(width, 1u);
+		const uint32_t sh = std::max(height, 1u);
+		if (!m_ResourcesAllocatedFull)
+		{
+			AllocateResources(true);
+		}
+		else if (m_ScatteringTarget && m_ScatteringPass)
+		{
+			m_ScatteringTarget->UnInit();
+			ASSERT_RESULT(m_ScatteringTarget->InitFromColor(sw, sh, 1, 1, PF_R8G8B8A8_UNORM));
 
-	m_ScatteringPass->UnInit();
-	m_ScatteringPass->SetColorAttachment(0, m_ScatteringTarget->GetFrameBuffer());
-	m_ScatteringPass->SetOpColor(0, LO_CLEAR, SO_STORE);
-	m_ScatteringPass->SetClearColor(0, { 0.0f, 0.0f, 0.0f, 1.0f });
-	ASSERT_RESULT(m_ScatteringPass->Init());
-	m_ScatteringCleared = false;
+			m_ScatteringPass->UnInit();
+			m_ScatteringPass->SetColorAttachment(0, m_ScatteringTarget->GetFrameBuffer());
+			m_ScatteringPass->SetOpColor(0, LO_CLEAR, SO_STORE);
+			m_ScatteringPass->SetClearColor(0, { 0.0f, 0.0f, 0.0f, 1.0f });
+			ASSERT_RESULT(m_ScatteringPass->Init());
+			m_ScatteringCleared = false;
+		}
+	}
+	else if (!m_ScatteringTarget || !m_ScatteringTarget->GetFrameBuffer() ||
+		m_ScatteringTarget->GetFrameBuffer()->GetWidth() != 1u ||
+		m_ScatteringTarget->GetFrameBuffer()->GetHeight() != 1u)
+	{
+		AllocateResources(false);
+	}
 }
 
 bool KVolumetricFog::Init(uint32_t gridX, uint32_t gridY, uint32_t gridZ, float depth, uint32_t width, uint32_t height, const KCamera* camera)
@@ -144,6 +198,8 @@ bool KVolumetricFog::Init(uint32_t gridX, uint32_t gridY, uint32_t gridZ, float 
 	m_GridX = gridX;
 	m_GridY = gridY;
 	m_GridZ = gridZ;
+	m_Width = width;
+	m_Height = height;
 	m_Depth = depth;
 	m_MainCamera = camera;
 
@@ -158,11 +214,9 @@ bool KVolumetricFog::Init(uint32_t gridX, uint32_t gridY, uint32_t gridZ, float 
 	for (uint32_t i = 0; i < 2; ++i)
 	{
 		KRenderGlobal::RenderDevice->CreateRenderTarget(m_VoxelLightTarget[i]);
-		m_VoxelLightTarget[i]->InitFromStorage3D(m_GridX, m_GridY, m_GridZ, 1, VOXEL_FORMAT);
 	}
 
 	KRenderGlobal::RenderDevice->CreateRenderTarget(m_RayMatchResultTarget);
-	m_RayMatchResultTarget->InitFromStorage3D(m_GridX, m_GridY, m_GridZ, 1, VOXEL_FORMAT);
 
 	for (uint32_t i = 0; i < 2; ++i)
 	{
@@ -175,7 +229,7 @@ bool KVolumetricFog::Init(uint32_t gridX, uint32_t gridY, uint32_t gridZ, float 
 	KRenderGlobal::RenderDevice->CreateRenderTarget(m_ScatteringTarget);
 	KRenderGlobal::RenderDevice->CreateRenderPass(m_ScatteringPass);
 
-	Resize(width, height);
+	AllocateResources(m_Enable);
 	InitializePipeline();
 
 	m_PrevData.inited = false;
@@ -199,6 +253,7 @@ bool KVolumetricFog::UnInit()
 	m_MainCamera = nullptr;
 	m_PrevData.inited = false;
 	m_ScatteringCleared = false;
+	m_ResourcesAllocatedFull = false;
 	m_QuadVS.Release();
 	m_ScatteringFS.Release();
 	m_VoxelSampler.Release();
@@ -306,6 +361,12 @@ bool KVolumetricFog::Execute(KRHICommandList& commandList)
 
 	if (m_Enable)
 	{
+		if (!m_ResourcesAllocatedFull)
+		{
+			commandList.Flush(RHICommandFlush::FlushRHIThread);
+			if (KRenderGlobal::RenderDevice) KRenderGlobal::RenderDevice->Wait();
+			AllocateResources(true);
+		}
 		UpdateVoxel(commandList);
 		commandList.Transition(m_RayMatchResultTarget->GetFrameBuffer(), PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_GENERAL, IMAGE_LAYOUT_GENERAL);
 		UpdateScattering(commandList);
@@ -313,6 +374,13 @@ bool KVolumetricFog::Execute(KRHICommandList& commandList)
 	}
 	else
 	{
+		if (m_ResourcesAllocatedFull)
+		{
+			commandList.Flush(RHICommandFlush::FlushRHIThread);
+			if (KRenderGlobal::RenderDevice) KRenderGlobal::RenderDevice->Wait();
+			AllocateResources(false);
+			if (KRenderGlobal::RenderDevice) KRenderGlobal::RenderDevice->ReleaseUnusedMemory();
+		}
 		m_PrevData.inited = false;
 		if (!m_ScatteringCleared)
 		{

@@ -113,31 +113,27 @@ bool KVirtualGeometryScene::Init(IKRenderScene* scene, const KCamera* camera)
 			m_QueueStateBuffer->InitDevice(false, false);
 			m_QueueStateBuffer->SetDebugName(VIRTUAL_GEOMETRY_SCENE_QUEUE_STATE);
 
-			std::vector<glm::uvec4> emptyCandidateNodeData;
-			emptyCandidateNodeData.resize(2 * MAX_CANDIDATE_NODE);
-			memset(emptyCandidateNodeData.data(), -1, 2 * MAX_CANDIDATE_NODE * sizeof(glm::uvec4));
+			// Lazy-allocate the 480 MiB virtual-geometry working buffers on first VirtualGeometry
+			// instance (AddInstance / Execute) so non-VG scenes do not pin 480 MiB of dead VRAM.
+			const glm::uvec4 dummySentinel(0xFFFFFFFFu);
 
 			KRenderGlobal::RenderDevice->CreateStorageBuffer(m_CandidateNodeBuffer);
-			m_CandidateNodeBuffer->InitMemory(2 * MAX_CANDIDATE_NODE * sizeof(glm::uvec4), emptyCandidateNodeData.data());
+			m_CandidateNodeBuffer->InitMemory(sizeof(glm::uvec4), &dummySentinel);
 			m_CandidateNodeBuffer->InitDevice(false, false);
 			m_CandidateNodeBuffer->SetDebugName(VIRTUAL_GEOMETRY_SCENE_CANDIDATE_NODE);
 
-			std::vector<glm::uvec4> emptyBatchClusterData;
-			emptyBatchClusterData.resize(2 * MAX_CANDIDATE_CLUSTERS);
-			memset(emptyBatchClusterData.data(), -1, 2 * MAX_CANDIDATE_CLUSTERS * sizeof(glm::uvec4));
-
 			KRenderGlobal::RenderDevice->CreateStorageBuffer(m_CandidateClusterBuffer);
-			m_CandidateClusterBuffer->InitMemory(2 * MAX_CANDIDATE_CLUSTERS * sizeof(glm::uvec4), emptyBatchClusterData.data());
+			m_CandidateClusterBuffer->InitMemory(sizeof(glm::uvec4), &dummySentinel);
 			m_CandidateClusterBuffer->InitDevice(false, false);
 			m_CandidateClusterBuffer->SetDebugName(VIRTUAL_GEOMETRY_SCENE_CANDIDATE_CLUSTER);
 
 			KRenderGlobal::RenderDevice->CreateStorageBuffer(m_SelectedClusterBuffer);
-			m_SelectedClusterBuffer->InitMemory(2 * MAX_CANDIDATE_CLUSTERS * sizeof(glm::uvec4), emptyBatchClusterData.data());
+			m_SelectedClusterBuffer->InitMemory(sizeof(glm::uvec4), &dummySentinel);
 			m_SelectedClusterBuffer->InitDevice(false, false);
 			m_SelectedClusterBuffer->SetDebugName(VIRTUAL_GEOMETRY_SCENE_SELECTED_CLUSTER);
 
 			KRenderGlobal::RenderDevice->CreateStorageBuffer(m_ExtraDebugBuffer);
-			m_ExtraDebugBuffer->InitMemory(2 * MAX_CANDIDATE_CLUSTERS * sizeof(glm::uvec4), emptyBatchClusterData.data());
+			m_ExtraDebugBuffer->InitMemory(sizeof(glm::uvec4), &dummySentinel);
 			m_ExtraDebugBuffer->InitDevice(false, false);
 			m_ExtraDebugBuffer->SetDebugName(VIRTUAL_GEOMETRY_SCENE_BINDING_EXTRA_DEBUG_INFO);
 
@@ -166,12 +162,12 @@ bool KVirtualGeometryScene::Init(IKRenderScene* scene, const KCamera* camera)
 			m_IndirectMeshBuffer->InitDevice(true, false);
 			m_IndirectMeshBuffer->SetDebugName(VIRTUAL_GEOMETRY_SCENE_INDIRECT_MESH_ARGS);
 
-			std::vector<glm::uvec4> emptyBinningBatchData;
-			emptyBinningBatchData.resize(MAX_CANDIDATE_CLUSTERS);
+			const glm::uvec4 dummyZero(0u);
 			KRenderGlobal::RenderDevice->CreateStorageBuffer(m_BinningDataBuffer);
-			m_BinningDataBuffer->InitMemory(emptyBinningBatchData.size() * sizeof(glm::uvec4), emptyBinningBatchData.data());
+			m_BinningDataBuffer->InitMemory(sizeof(glm::uvec4), &dummyZero);
 			m_BinningDataBuffer->InitDevice(false, false);
 			m_BinningDataBuffer->SetDebugName(VIRTUAL_GEOMETRY_SCENE_BINNING_DATA);
+			m_WorkingBuffersAllocated = false;
 
 			uint32_t emptyBinningHeader[] = { 0, 0, 0, 0 };
 			KRenderGlobal::RenderDevice->CreateStorageBuffer(m_BinningHeaderBuffer);
@@ -422,6 +418,7 @@ bool KVirtualGeometryScene::UnInit()
 		m_Scene = nullptr;
 	}
 
+	m_WorkingBuffersAllocated = false;
 	m_Camera = nullptr;
 
 	SAFE_UNINIT(m_GlobalDataBuffer);
@@ -1143,10 +1140,57 @@ KVirtualGeometryScene::InstancePtr KVirtualGeometryScene::GetInstance(IKEntity* 
 	return nullptr;
 }
 
+void KVirtualGeometryScene::EnsureWorkingBuffersAllocated()
+{
+	if (m_WorkingBuffersAllocated || !m_CandidateNodeBuffer)
+	{
+		return;
+	}
+	FLUSH_PENDING_RENDER_JOB();
+
+	std::vector<glm::uvec4> emptyCandidateNodeData(2 * MAX_CANDIDATE_NODE);
+	memset(emptyCandidateNodeData.data(), -1, 2 * MAX_CANDIDATE_NODE * sizeof(glm::uvec4));
+	m_CandidateNodeBuffer->UnInit();
+	m_CandidateNodeBuffer->InitMemory(2 * MAX_CANDIDATE_NODE * sizeof(glm::uvec4), emptyCandidateNodeData.data());
+	m_CandidateNodeBuffer->InitDevice(false, false);
+	m_CandidateNodeBuffer->SetDebugName(VIRTUAL_GEOMETRY_SCENE_CANDIDATE_NODE);
+
+	std::vector<glm::uvec4> emptyBatchClusterData(2 * MAX_CANDIDATE_CLUSTERS);
+	memset(emptyBatchClusterData.data(), -1, 2 * MAX_CANDIDATE_CLUSTERS * sizeof(glm::uvec4));
+
+	m_CandidateClusterBuffer->UnInit();
+	m_CandidateClusterBuffer->InitMemory(2 * MAX_CANDIDATE_CLUSTERS * sizeof(glm::uvec4), emptyBatchClusterData.data());
+	m_CandidateClusterBuffer->InitDevice(false, false);
+	m_CandidateClusterBuffer->SetDebugName(VIRTUAL_GEOMETRY_SCENE_CANDIDATE_CLUSTER);
+
+	m_SelectedClusterBuffer->UnInit();
+	m_SelectedClusterBuffer->InitMemory(2 * MAX_CANDIDATE_CLUSTERS * sizeof(glm::uvec4), emptyBatchClusterData.data());
+	m_SelectedClusterBuffer->InitDevice(false, false);
+	m_SelectedClusterBuffer->SetDebugName(VIRTUAL_GEOMETRY_SCENE_SELECTED_CLUSTER);
+
+	m_ExtraDebugBuffer->UnInit();
+	m_ExtraDebugBuffer->InitMemory(2 * MAX_CANDIDATE_CLUSTERS * sizeof(glm::uvec4), emptyBatchClusterData.data());
+	m_ExtraDebugBuffer->InitDevice(false, false);
+	m_ExtraDebugBuffer->SetDebugName(VIRTUAL_GEOMETRY_SCENE_BINDING_EXTRA_DEBUG_INFO);
+
+	std::vector<glm::uvec4> emptyBinningBatchData(MAX_CANDIDATE_CLUSTERS);
+	m_BinningDataBuffer->UnInit();
+	m_BinningDataBuffer->InitMemory(emptyBinningBatchData.size() * sizeof(glm::uvec4), emptyBinningBatchData.data());
+	m_BinningDataBuffer->InitDevice(false, false);
+	m_BinningDataBuffer->SetDebugName(VIRTUAL_GEOMETRY_SCENE_BINNING_DATA);
+
+	if (m_DebugPipeline)
+	{
+		m_DebugPipeline->Reload(false);
+	}
+	m_WorkingBuffersAllocated = true;
+}
+
 bool KVirtualGeometryScene::AddInstance(IKEntity* entity, const glm::mat4& transform, KVirtualGeometryResourceRef resource)
 {
 	if (entity)
 	{
+		EnsureWorkingBuffersAllocated();
 		InstancePtr instance = CreateInstance(entity);
 		instance->prevTransform = transform;
 		instance->transform = transform;

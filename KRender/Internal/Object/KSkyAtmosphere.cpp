@@ -221,7 +221,7 @@ bool KSkyAtmosphere::InitPipelines(IKRenderDevice* device)
 		return false;
 	}
 
-	static const VertexFormat kFormats[] = { VF_POINT_NORMAL_UV };
+	static const VertexFormat kFormats[] = { VF_SCREENQUAD_POS };
 	device->CreatePipeline(m_SkyRenderPipeline);
 	if (!m_SkyRenderPipeline) return false;
 	m_SkyRenderPipeline->SetVertexBinding(kFormats, ARRAY_SIZE(kFormats));
@@ -230,7 +230,7 @@ bool KSkyAtmosphere::InitPipelines(IKRenderDevice* device)
 	m_SkyRenderPipeline->SetCullMode(CM_NONE);
 	m_SkyRenderPipeline->SetFrontFace(FF_COUNTER_CLOCKWISE);
 	m_SkyRenderPipeline->SetPolygonMode(PM_FILL);
-	m_SkyRenderPipeline->SetDepthFunc(CF_LESS_OR_EQUAL, true, true);
+	m_SkyRenderPipeline->SetDepthFunc(CF_LESS_OR_EQUAL, false, true);
 	m_SkyRenderPipeline->SetShader(ST_VERTEX, *m_SkyVS);
 	m_SkyRenderPipeline->SetShader(ST_FRAGMENT, *m_SkyFS);
 	m_SkyRenderPipeline->SetConstantBuffer(SHADER_BINDING_CAMERA, ST_VERTEX, cameraBuffer);

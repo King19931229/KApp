@@ -1647,94 +1647,186 @@ bool KGLTFLoader::LoadLights(const char* pszFile, std::vector<KMeshRawData::Ligh
 		return false;
 	}
 
-	std::string parentFolder;
-	KFileTool::ParentFolder(pszFile, parentFolder);
-
-	tinygltf::Model gltfModel;
-	tinygltf::TinyGLTF loader;
-	loader.SetImageLoader([](tinygltf::Image*, const int, std::string*, std::string*, int, int, const unsigned char*, int, void*) { return true; }, nullptr);
-	tinygltf::FsCallbacks fsCallbacks = {};
-	fsCallbacks.FileExists = [](const std::string& absFilename, void*) -> bool {
-		IKFileSystemPtr fs = KFileSystem::Manager->GetFileSystem(FSD_RESOURCE);
-		return fs && fs->IsFileExist(absFilename);
-	};
-	fsCallbacks.ExpandFilePath = [](const std::string& path, void*) -> std::string { return path; };
-	fsCallbacks.ReadWholeFile = [](std::vector<unsigned char>* out, std::string* err, const std::string& filepath, void*) -> bool {
-		IKFileSystemPtr fs = KFileSystem::Manager->GetFileSystem(FSD_RESOURCE);
-		IKDataStreamPtr s = nullptr;
-		if (!fs || !fs->Open(filepath, IT_MEMORY, s) || !s) { if (err) *err = "failed to open"; return false; }
-		out->resize(s->GetSize());
-		if (!out->empty()) s->Read(out->data(), out->size());
-		return true;
-	};
-	fsCallbacks.WriteWholeFile = [](std::string*, const std::string&, const std::vector<unsigned char>&, void*) -> bool { return false; };
-	loader.SetFsCallbacks(fsCallbacks);
-
-	std::string err, warn;
 	const bool binary = IsBinary(pszFile);
 	std::vector<unsigned char> raw(stream->GetSize());
 	if (!raw.empty()) stream->Read(raw.data(), raw.size());
-	bool loaded = binary
-		? loader.LoadBinaryFromMemory(&gltfModel, &err, &warn, raw.data(), static_cast<unsigned int>(raw.size()), parentFolder)
-		: loader.LoadASCIIFromString(&gltfModel, &err, &warn, reinterpret_cast<const char*>(raw.data()), static_cast<unsigned int>(raw.size()), parentFolder);
-	if (!loaded || gltfModel.lights.empty() || gltfModel.scenes.empty())
+
+	// KHR_lights_punctual lives strictly in the glTF JSON chunk — parse JSON directly with
+	// nlohmann::json so we NEVER open or load massive external .bin geometry files (e.g. 723 MB Inferno.bin).
+	const unsigned char* jsonBegin = raw.data();
+	size_t jsonLen = raw.size();
+	if (binary)
+	{
+		if (raw.size() < 20) return false;
+		uint32_t chunkLen = 0;
+		std::memcpy(&chunkLen, raw.data() + 12, sizeof(uint32_t));
+		jsonBegin = raw.data() + 20;
+		jsonLen = std::min<size_t>(chunkLen, raw.size() - 20);
+	}
+
+	static const char kLightsTag[] = "KHR_lights_punctual";
+	const size_t kTagLen = sizeof(kLightsTag) - 1;
+	if (jsonLen < kTagLen)
+	{
+		return false;
+	}
+	const char* jsonStr = reinterpret_cast<const char*>(jsonBegin);
+	if (std::search(jsonStr, jsonStr + jsonLen, kLightsTag, kLightsTag + kTagLen) == jsonStr + jsonLen)
 	{
 		return false;
 	}
 
+	nlohmann::json doc = nlohmann::json::parse(jsonStr, jsonStr + jsonLen, nullptr, false);
+	if (doc.is_discarded() || !doc.is_object())
+	{
+		return false;
+	}
+
+	auto extIt = doc.find("extensions");
+	if (extIt == doc.end() || !extIt->is_object()) return false;
+	auto khrIt = extIt->find("KHR_lights_punctual");
+	if (khrIt == extIt->end() || !khrIt->is_object()) return false;
+	auto lightsIt = khrIt->find("lights");
+	if (lightsIt == khrIt->end() || !lightsIt->is_array() || lightsIt->empty()) return false;
+	auto nodesIt = doc.find("nodes");
+	auto scenesIt = doc.find("scenes");
+	if (nodesIt == doc.end() || !nodesIt->is_array() || scenesIt == doc.end() || !scenesIt->is_array() || scenesIt->empty())
+	{
+		return false;
+	}
+
+	const nlohmann::json& jLights = *lightsIt;
+	const nlohmann::json& jNodes = *nodesIt;
+
+	auto buildNodeLocalMatrix = [](const nlohmann::json& jNode) -> glm::mat4
+	{
+		auto matIt = jNode.find("matrix");
+		if (matIt != jNode.end() && matIt->is_array() && matIt->size() == 16)
+		{
+			glm::mat4 m(1.0f);
+			float* dst = glm::value_ptr(m);
+			for (size_t i = 0; i < 16; ++i)
+			{
+				dst[i] = (*matIt)[i].is_number() ? (*matIt)[i].get<float>() : (i % 5 == 0 ? 1.0f : 0.0f);
+			}
+			return m;
+		}
+		glm::vec3 t(0.0f);
+		glm::quat r(1.0f, 0.0f, 0.0f, 0.0f);
+		glm::vec3 s(1.0f);
+		auto tIt = jNode.find("translation");
+		if (tIt != jNode.end() && tIt->is_array() && tIt->size() >= 3)
+		{
+			t = glm::vec3((*tIt)[0].get<float>(), (*tIt)[1].get<float>(), (*tIt)[2].get<float>());
+		}
+		auto rIt = jNode.find("rotation");
+		if (rIt != jNode.end() && rIt->is_array() && rIt->size() >= 4)
+		{
+			// glTF quaternion order is (x, y, z, w); glm::quat constructor is (w, x, y, z)
+			r = glm::quat((*rIt)[3].get<float>(), (*rIt)[0].get<float>(), (*rIt)[1].get<float>(), (*rIt)[2].get<float>());
+		}
+		auto sIt = jNode.find("scale");
+		if (sIt != jNode.end() && sIt->is_array() && sIt->size() >= 3)
+		{
+			s = glm::vec3((*sIt)[0].get<float>(), (*sIt)[1].get<float>(), (*sIt)[2].get<float>());
+		}
+		return glm::translate(glm::mat4(1.0f), t) * glm::mat4_cast(r) * glm::scale(glm::mat4(1.0f), s);
+	};
+
 	std::function<void(int, const glm::mat4&)> visitNode = [&](int nodeIdx, const glm::mat4& parentMat)
 	{
-		if (nodeIdx < 0 || static_cast<size_t>(nodeIdx) >= gltfModel.nodes.size()) return;
-		const tinygltf::Node& node = gltfModel.nodes[nodeIdx];
-		Node temp;
-		LoadNodeTransform(temp, node);
-		glm::mat4 worldMat = parentMat * temp.LocalMatrix();
+		if (nodeIdx < 0 || static_cast<size_t>(nodeIdx) >= jNodes.size()) return;
+		const nlohmann::json& jNode = jNodes[static_cast<size_t>(nodeIdx)];
+		if (!jNode.is_object()) return;
 
-		auto extIt = node.extensions.find("KHR_lights_punctual");
-		if (extIt != node.extensions.end() && extIt->second.Has("light"))
+		const glm::mat4 worldMat = parentMat * buildNodeLocalMatrix(jNode);
+
+		auto nExtIt = jNode.find("extensions");
+		if (nExtIt != jNode.end() && nExtIt->is_object())
 		{
-			const tinygltf::Value& idxVal = extIt->second.Get("light");
-			if (idxVal.IsInt())
+			auto nKhrIt = nExtIt->find("KHR_lights_punctual");
+			if (nKhrIt != nExtIt->end() && nKhrIt->is_object())
 			{
-				int lIdx = idxVal.Get<int>();
-				if (lIdx >= 0 && static_cast<size_t>(lIdx) < gltfModel.lights.size())
+				auto lIdxIt = nKhrIt->find("light");
+				if (lIdxIt != nKhrIt->end() && lIdxIt->is_number_integer())
 				{
-					const tinygltf::Light& gl = gltfModel.lights[lIdx];
-					KMeshRawData::Light imported;
-					imported.name = !gl.name.empty() ? gl.name : (!node.name.empty() ? node.name : ("Light_" + std::to_string(lIdx)));
-					if (gl.type == "directional") imported.type = 0;
-					else if (gl.type == "spot") imported.type = 2;
-					else imported.type = 1;
-					if (gl.color.size() >= 3)
+					const int lIdx = lIdxIt->get<int>();
+					if (lIdx >= 0 && static_cast<size_t>(lIdx) < jLights.size() && jLights[static_cast<size_t>(lIdx)].is_object())
 					{
-						imported.color = glm::vec3(static_cast<float>(gl.color[0]), static_cast<float>(gl.color[1]), static_cast<float>(gl.color[2]));
+						const nlohmann::json& gl = jLights[static_cast<size_t>(lIdx)];
+						KMeshRawData::Light imported;
+						std::string lName = gl.value("name", std::string());
+						if (lName.empty()) lName = jNode.value("name", std::string());
+						imported.name = !lName.empty() ? lName : ("Light_" + std::to_string(lIdx));
+
+						const std::string lType = gl.value("type", std::string("point"));
+						if (lType == "directional") imported.type = 0;
+						else if (lType == "spot") imported.type = 2;
+						else imported.type = 1;
+
+						auto cIt = gl.find("color");
+						if (cIt != gl.end() && cIt->is_array() && cIt->size() >= 3)
+						{
+							imported.color = glm::vec3((*cIt)[0].get<float>(), (*cIt)[1].get<float>(), (*cIt)[2].get<float>());
+						}
+						const float intensity = gl.value("intensity", 1.0f);
+						const float range = gl.value("range", 0.0f);
+						imported.intensity = (intensity > 0.0f) ? intensity : 1.0f;
+						imported.range = (range > 0.0f) ? range : 200.0f;
+
+						if (imported.type == 2)
+						{
+							constexpr float kRadToDeg = 57.2957795f;
+							float outerRad = 0.0f;
+							float innerRad = 0.0f;
+							auto spotIt = gl.find("spot");
+							if (spotIt != gl.end() && spotIt->is_object())
+							{
+								outerRad = spotIt->value("outerConeAngle", 0.0f);
+								innerRad = spotIt->value("innerConeAngle", 0.0f);
+							}
+							const float outerDeg = (outerRad > 0.0f) ? (outerRad * kRadToDeg) : 45.0f;
+							const float innerDeg = (innerRad >= 0.0f) ? (innerRad * kRadToDeg) : 0.0f;
+							imported.outerConeAngle = glm::clamp(outerDeg, 1.0f, 89.0f);
+							imported.innerConeAngle = glm::clamp(innerDeg, 0.0f, imported.outerConeAngle);
+						}
+						imported.worldMatrix = worldMat;
+						outLights.push_back(std::move(imported));
 					}
-					imported.intensity = (gl.intensity > 0.0) ? static_cast<float>(gl.intensity) : 1.0f;
-					imported.range = (gl.range > 0.0) ? static_cast<float>(gl.range) : 200.0f;
-					if (imported.type == 2)
-					{
-						constexpr float kRadToDeg = 57.2957795f;
-						float outerDeg = (gl.spot.outerConeAngle > 0.0) ? static_cast<float>(gl.spot.outerConeAngle) * kRadToDeg : 45.0f;
-						float innerDeg = (gl.spot.innerConeAngle >= 0.0) ? static_cast<float>(gl.spot.innerConeAngle) * kRadToDeg : 0.0f;
-						imported.outerConeAngle = glm::clamp(outerDeg, 1.0f, 89.0f);
-						imported.innerConeAngle = glm::clamp(innerDeg, 0.0f, imported.outerConeAngle);
-					}
-					imported.worldMatrix = worldMat;
-					outLights.push_back(std::move(imported));
 				}
 			}
 		}
 
-		for (int childIdx : node.children)
+		auto chIt = jNode.find("children");
+		if (chIt != jNode.end() && chIt->is_array())
 		{
-			visitNode(childIdx, worldMat);
+			for (const auto& child : *chIt)
+			{
+				if (child.is_number_integer())
+				{
+					visitNode(child.get<int>(), worldMat);
+				}
+			}
 		}
 	};
 
-	const tinygltf::Scene& scene = gltfModel.scenes[gltfModel.defaultScene > -1 ? gltfModel.defaultScene : 0];
-	for (int rootNode : scene.nodes)
+	int defaultScene = doc.value("scene", 0);
+	if (defaultScene < 0 || static_cast<size_t>(defaultScene) >= scenesIt->size()) defaultScene = 0;
+	const nlohmann::json& jScene = (*scenesIt)[static_cast<size_t>(defaultScene)];
+	if (jScene.is_object())
 	{
-		visitNode(rootNode, glm::mat4(1.0f));
+		auto snIt = jScene.find("nodes");
+		if (snIt != jScene.end() && snIt->is_array())
+		{
+			for (const auto& rootNode : *snIt)
+			{
+				if (rootNode.is_number_integer())
+				{
+					visitNode(rootNode.get<int>(), glm::mat4(1.0f));
+				}
+			}
+		}
 	}
+
 	return !outLights.empty();
 }

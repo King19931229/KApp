@@ -10,6 +10,7 @@ KVirtualGeometryStreamingManager::KVirtualGeometryStreamingManager()
 	, m_MaxRootPages(0)
 	, m_CurretRootPages(0)
 	, m_NumPages(0)
+	, m_PageStorageAllocated(false)
 {
 }
 
@@ -29,10 +30,13 @@ void KVirtualGeometryStreamingManager::Init(uint32_t maxStreamingPages, uint32_t
 	m_StreamingDataBuffer->InitDevice();
 	m_StreamingDataBuffer->SetDebugName(VIRTUAL_GEOMETRY_STREAMING_DATA);
 
+	// Lazy-allocate full streaming page pool on first AddGeometry() so non-VG scenes do not pin 64+ MiB.
+	const uint32_t dummyPageWord[4] = { 0, 0, 0, 0 };
 	KRenderGlobal::RenderDevice->CreateStorageBuffer(m_PageDataBuffer);
 	m_PageDataBuffer->SetDebugName(VIRTUAL_GEOMETRY_PAGE_STORAGE);
-	m_PageDataBuffer->InitMemory(uint64_t(KVirtualGeometryDefine::MAX_STREAMING_PAGE_SIZE) * m_MaxStreamingPages + uint64_t(KVirtualGeometryDefine::MAX_ROOT_PAGE_SIZE) * m_MaxRootPages, nullptr);
+	m_PageDataBuffer->InitMemory(sizeof(dummyPageWord), dummyPageWord);
 	m_PageDataBuffer->InitDevice(false, false);
+	m_PageStorageAllocated = false;
 
 	m_Pages.resize(m_NumPages);
 
@@ -762,9 +766,27 @@ bool KVirtualGeometryStreamingManager::Reload()
 	return true;
 }
 
+void KVirtualGeometryStreamingManager::EnsurePageStorageAllocated()
+{
+	if (m_PageStorageAllocated || !m_PageDataBuffer)
+	{
+		return;
+	}
+	FLUSH_PENDING_RENDER_JOB();
+	const uint64_t pageBufferSize =
+		uint64_t(KVirtualGeometryDefine::MAX_STREAMING_PAGE_SIZE) * m_MaxStreamingPages +
+		uint64_t(KVirtualGeometryDefine::MAX_ROOT_PAGE_SIZE) * m_MaxRootPages;
+	m_PageDataBuffer->UnInit();
+	m_PageDataBuffer->InitMemory(std::max<uint64_t>(pageBufferSize, 16ull), nullptr);
+	m_PageDataBuffer->InitDevice(false, false);
+	m_PageDataBuffer->SetDebugName(VIRTUAL_GEOMETRY_PAGE_STORAGE);
+	m_PageStorageAllocated = true;
+}
+
 uint32_t KVirtualGeometryStreamingManager::AddGeometry(const KVirtualGeometryPages& pages, const KVirtualGeometryPageStorages& storages,
 	const KVirtualGeomertyFixup& fixup, const KVirtualGeomertyPageDependencies& dependencies, const KVirtualGeomertyPageClustersData& data)
 {
+	EnsurePageStorageAllocated();
 	uint32_t numRootPage = pages.numRootPage;
 	if (m_CurretRootPages + pages.numRootPage > m_MaxRootPages)
 	{

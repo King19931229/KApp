@@ -3421,7 +3421,7 @@ void KRenderImGui::DrawSkyAtmosphereControls()
 			}
 			BeginPropertyRow("World Units / km");
 			float unitScale = atmo.GetWorldUnitsPerKm();
-			if (ImGui::SliderFloat("##atmo_unit_scale", &unitScale, 10.0f, 10000.0f, "%.0f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp))
+			if (ImGui::SliderFloat("##atmo_unit_scale", &unitScale, 10.0f, 100000.0f, "%.0f", ImGuiSliderFlags_Logarithmic | ImGuiSliderFlags_AlwaysClamp))
 			{
 				atmo.SetWorldUnitsPerKm(unitScale);
 			}

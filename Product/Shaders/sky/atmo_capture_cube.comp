@@ -24,14 +24,14 @@ void main()
 	vec3 cubeDir = CubeFaceUVToDir(face, uv);
 	vec3 worldDir = CubeDirToWorldDir(cubeDir);
 	vec3 sunDir = normalize(atmo.sunDirAndIlluminance.xyz);
+	float viewHeight = GetCameraPlanetHeightKm(atmo);
 
 	float skyViewH = float(textureSize(skyViewLUT, 0).y);
-	vec2 skyUV = WorldDirToSkyViewUV(worldDir, sunDir, skyViewH);
+	vec2 skyUV = WorldDirToSkyViewUV(worldDir, sunDir, skyViewH, viewHeight, atmo.planetRadiiAndAlt.x);
 	vec3 radiance = textureLod(skyViewLUT, skyUV, 0.0).rgb;
 
 	// Inject a soft, energy-capped solar highlight into the env cubemap for crisp specular/RTR reflections
 	// without double-counting direct sun energy or creating specular IBL fireflies.
-	float viewHeight = GetCameraPlanetHeightKm(atmo);
 	float horizonVis = PlanetShadowSoft(viewHeight, atmo.planetRadiiAndAlt.x, worldDir.y);
 	if (horizonVis > 1e-4)
 	{

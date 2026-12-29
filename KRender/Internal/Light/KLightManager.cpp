@@ -246,6 +246,7 @@ bool KLightManager::UnInit()
 	m_LastClusterWidth = 0;
 	m_LastClusterHeight = 0;
 	m_AtlasCleared = false;
+	m_ShadowAtlasAllocatedSize = 0;
 	m_ClusterAABBsDirty = true;
 	m_ForceRedrawLocalShadows = true;
 	m_HasSceneDirectionalLight = false;
@@ -358,6 +359,87 @@ bool KLightManager::InitBuffers()
 	return true;
 }
 
+bool KLightManager::EnsureShadowAtlasSize(uint32_t targetSize)
+{
+	IKRenderDevice* device = KRenderGlobal::RenderDevice;
+	if (!device || !m_ShadowAtlasTarget || targetSize == 0)
+	{
+		return false;
+	}
+	if (m_ShadowAtlasAllocatedSize == targetSize && m_ShadowAtlasClearPass && m_ShadowAtlasLoadPass)
+	{
+		return true;
+	}
+
+	// Drain any pending RHI thread commands and in-flight GPU work before recreating VkImage/VkImageView in place.
+	if (m_ShadowAtlasAllocatedSize > 0)
+	{
+		KRenderGlobal::Renderer.GetRHICommandList().Flush(RHICommandFlush::FlushRHIThread);
+		device->Wait();
+	}
+
+	if (!m_ShadowAtlasTarget->InitFromDepthStencil(targetSize, targetSize, 1, false))
+	{
+		return false;
+	}
+	m_ShadowAtlasTarget->GetFrameBuffer()->SetDebugName(targetSize > 1u ? "LocalShadowAtlas" : "LocalShadowAtlasDummy");
+
+	if (!m_ShadowAtlasClearPass)
+	{
+		ASSERT_RESULT(device->CreateRenderPass(m_ShadowAtlasClearPass));
+	}
+	else
+	{
+		m_ShadowAtlasClearPass->UnInit();
+	}
+	m_ShadowAtlasClearPass->SetDepthStencilAttachment(m_ShadowAtlasTarget->GetFrameBuffer());
+	m_ShadowAtlasClearPass->SetOpDepthStencil(LO_CLEAR, SO_STORE, LO_DONT_CARE, SO_DONT_CARE);
+	m_ShadowAtlasClearPass->SetClearDepthStencil({ 1.0f, 0 });
+	if (!m_ShadowAtlasClearPass->Init())
+	{
+		return false;
+	}
+
+	if (!m_ShadowAtlasLoadPass)
+	{
+		ASSERT_RESULT(device->CreateRenderPass(m_ShadowAtlasLoadPass));
+	}
+	else
+	{
+		m_ShadowAtlasLoadPass->UnInit();
+	}
+	m_ShadowAtlasLoadPass->SetDepthStencilAttachment(m_ShadowAtlasTarget->GetFrameBuffer());
+	m_ShadowAtlasLoadPass->SetOpDepthStencil(LO_LOAD, SO_STORE, LO_DONT_CARE, SO_DONT_CARE);
+	m_ShadowAtlasLoadPass->SetClearDepthStencil({ 1.0f, 0 });
+	if (!m_ShadowAtlasLoadPass->Init())
+	{
+		return false;
+	}
+
+	const bool shrunk = (m_ShadowAtlasAllocatedSize > 1u && targetSize == 1u);
+	m_ShadowAtlasAllocatedSize = targetSize;
+	m_AtlasCleared = false;
+	m_ForceRedrawLocalShadows = true;
+	m_LastTileSignatures.clear();
+	if (shrunk)
+	{
+		device->ReleaseUnusedMemory();
+	}
+	return true;
+}
+
+void KLightManager::ReleaseUnusedAtlas()
+{
+	if (!m_Initialized || !m_ShadowAtlasTarget)
+	{
+		return;
+	}
+	if (m_ShadowAtlasAllocatedSize > 1u && (!m_EnableLocalShadows || m_ShadowTileRequests.empty()))
+	{
+		EnsureShadowAtlasSize(1u);
+	}
+}
+
 bool KLightManager::InitShadowAtlas()
 {
 	IKRenderDevice* device = KRenderGlobal::RenderDevice;
@@ -372,20 +454,9 @@ bool KLightManager::InitShadowAtlas()
 	m_ShadowAtlasSampler->Init(0, 0);
 
 	ASSERT_RESULT(device->CreateRenderTarget(m_ShadowAtlasTarget));
-	ASSERT_RESULT(m_ShadowAtlasTarget->InitFromDepthStencil(m_ShadowAtlasSize, m_ShadowAtlasSize, 1, false));
-	m_ShadowAtlasTarget->GetFrameBuffer()->SetDebugName("LocalShadowAtlas");
-
-	ASSERT_RESULT(device->CreateRenderPass(m_ShadowAtlasClearPass));
-	m_ShadowAtlasClearPass->SetDepthStencilAttachment(m_ShadowAtlasTarget->GetFrameBuffer());
-	m_ShadowAtlasClearPass->SetOpDepthStencil(LO_CLEAR, SO_STORE, LO_DONT_CARE, SO_DONT_CARE);
-	m_ShadowAtlasClearPass->SetClearDepthStencil({ 1.0f, 0 });
-	ASSERT_RESULT(m_ShadowAtlasClearPass->Init());
-
-	ASSERT_RESULT(device->CreateRenderPass(m_ShadowAtlasLoadPass));
-	m_ShadowAtlasLoadPass->SetDepthStencilAttachment(m_ShadowAtlasTarget->GetFrameBuffer());
-	m_ShadowAtlasLoadPass->SetOpDepthStencil(LO_LOAD, SO_STORE, LO_DONT_CARE, SO_DONT_CARE);
-	m_ShadowAtlasLoadPass->SetClearDepthStencil({ 1.0f, 0 });
-	ASSERT_RESULT(m_ShadowAtlasLoadPass->Init());
+	// Lazy-allocate: start with a 1x1 dummy depth target (4 KB) so scenes without local
+	// shadow-casting lights (e.g. CS2 Inferno) do not pin 64 MiB of VRAM at startup.
+	ASSERT_RESULT(EnsureShadowAtlasSize(1u));
 
 	// Acquire local shadow shaders; per-vertex-format pipelines are cached lazily in GetOrCreateLocalShadowPipeline().
 	if (KRenderGlobal::ShaderManager.Acquire(ST_VERTEX, "shadow/local_shadow.vert", m_LocalShadowVS, false) &&
@@ -1288,6 +1359,20 @@ void KLightManager::UpdateLocalShadows(KRHICommandList& commandList, IKRenderSce
 	}
 
 	m_Stats.renderedShadowTiles = 0;
+
+	const bool needFullAtlas = m_EnableLocalShadows && !m_ShadowTileRequests.empty();
+	if (needFullAtlas && m_ShadowAtlasAllocatedSize != m_ShadowAtlasSize)
+	{
+		if (!EnsureShadowAtlasSize(m_ShadowAtlasSize))
+		{
+			KG_LOGW(LM_RENDER, "Failed to allocate %ux%u LocalShadowAtlas; skipping local shadow pass.", m_ShadowAtlasSize, m_ShadowAtlasSize);
+			return;
+		}
+	}
+	else if (!needFullAtlas && m_ShadowAtlasAllocatedSize > 1u)
+	{
+		EnsureShadowAtlasSize(1u);
+	}
 
 	const bool needInitialClear = !m_AtlasCleared;
 	bool anyDirtyTile = false;

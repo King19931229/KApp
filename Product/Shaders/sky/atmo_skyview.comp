@@ -21,10 +21,10 @@ void main()
 
 	vec2 uv = (vec2(coord) + 0.5) / vec2(size);
 	vec3 sunDir = normalize(atmo.sunDirAndIlluminance.xyz);
-	vec3 rd = SkyViewUVToWorldDir(uv, sunDir, float(size.y));
 
 	AtmospherePrecomp pre = BuildAtmospherePrecomp(atmo);
 	float viewHeight = GetCameraPlanetHeightKm(atmo);
+	vec3 rd = SkyViewUVToWorldDir(uv, sunDir, float(size.y), viewHeight, pre.bottomR);
 	vec3 ro = vec3(0.0, viewHeight, 0.0);
 
 	float tAtmo = RaySphereIntersectNearest(ro, rd, pre.topR);

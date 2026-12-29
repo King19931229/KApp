@@ -847,6 +847,7 @@ void KRenderCore::CollectUnusedResources()
 		KRenderGlobal::GPUScene.ReleaseEmptyResources();
 		KRenderGlobal::RayTraceManager.ReleaseEmptyResources();
 		KRenderGlobal::Renderer.RemoveUnreferenced();
+		KRenderGlobal::LightManager.ReleaseUnusedAtlas();
 		if (m_Device)
 		{
 			m_Device->ReleaseUnusedMemory();

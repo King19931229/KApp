@@ -235,7 +235,7 @@ namespace KRenderUtil
 				pipeline->SetSampler(SHADER_BINDING_TEXTURE20,
 					KRenderGlobal::LightManager.GetShadowAtlasTarget()->GetFrameBuffer(),
 					KRenderGlobal::LightManager.GetShadowAtlasSampler(),
-					false);
+					true);
 				if (KRenderGlobal::LightManager.GetLTC1Texture() && KRenderGlobal::LightManager.GetLTC2Texture())
 				{
 					pipeline->SetSampler(SHADER_BINDING_TEXTURE21,

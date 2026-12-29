@@ -151,10 +151,11 @@ bool SDFGI_ReSTIRSampleDir(vec3 shadePos, UnpackedGIReservoir res, out vec3 dirT
 	return true;
 }
 
-// Cosine-measure shift Jacobian J_cos(src -> dst) = (cosTheta_dst / cosTheta_src) * (r_src^2 / r_dst^2).
-// Consumes precomputed (dirSrc, distSrc, dirDst, distDst) from SDFGI_ReSTIRSampleDir (zero redundant sqrts!).
-// Treats coarse GlobalSDF voxel hits as isotropic radiance surfels (avoiding noisy sub-voxel SDF gradient cosPhi
-// rejections on thin neon bars & arches) while preserving exact inverse-square r^2 falloff & receiver cosine foreshortening.
+// Exact reciprocal cosine-measure shift Jacobian J_cos(src -> dst):
+// - Sky samples: J = cosTheta_dst / cosTheta_src
+// - True-normal hits (Stage A screen-space / Stage C SDF): J = (cosTheta_dst / cosTheta_src) * (|cosPhi_dst| / |cosPhi_src|) * (r_src^2 / r_dst^2)
+// - Coarse radiance-cache surfels (SDFGI_RES_FLAG_CACHED, where hitNormal stores -rayDir): J = (cosTheta_dst / cosTheta_src) * (r_src^2 / r_dst^2)
+// Symmetric acceptance [0.4, 2.5] with NO inner clamp guarantees exact reciprocity J(c->n) * J(n->c) == 1.0 for Bitterli 2022 Pairwise MIS!
 bool SDFGI_ReSTIRJacobianCos(
 	vec3 srcN, vec3 dstN,
 	vec3 dirSrc, float distSrc,
@@ -163,14 +164,20 @@ bool SDFGI_ReSTIRJacobianCos(
 {
 	float cosSrc = dot(srcN, dirSrc);
 	float cosDst = dot(dstN, dirDst);
-	if (cosSrc <= 0.02 || cosDst <= 0.02)
+	if (cosSrc <= 0.05 || cosDst <= 0.05)
 	{
 		outJacobian = 0.0;
 		return false;
 	}
 	if ((sampleRes.flags & SDFGI_RES_FLAG_SKY) != 0u)
 	{
-		outJacobian = clamp(max(cosDst, 0.12) / max(cosSrc, 0.12), 0.5, 2.0);
+		float J = cosDst / cosSrc;
+		if (J < 0.4 || J > 2.5)
+		{
+			outJacobian = 0.0;
+			return false;
+		}
+		outJacobian = J;
 		return true;
 	}
 	if (distSrc < minDist || distDst < minDist)
@@ -178,20 +185,34 @@ bool SDFGI_ReSTIRJacobianCos(
 		outJacobian = 0.0;
 		return false;
 	}
-	// Reject only true back-facing hits behind a wall (allows thin neon bars & beveled edges without energy loss).
-	if (dot(sampleRes.hitNormal, -dirSrc) < -0.15 || dot(sampleRes.hitNormal, -dirDst) < -0.15)
-	{
-		outJacobian = 0.0;
-		return false;
-	}
+	float cosPhiSrc = dot(sampleRes.hitNormal, -dirSrc);
+	float cosPhiDst = dot(sampleRes.hitNormal, -dirDst);
 	float rRatio = distSrc / distDst;
-	float J = (max(cosDst, 0.12) / max(cosSrc, 0.12)) * (rRatio * rRatio);
-	if (J < 0.25 || J > 4.0)
+	float J;
+	if ((sampleRes.flags & SDFGI_RES_FLAG_CACHED) == 0u)
+	{
+		if (cosPhiSrc <= 0.05 || cosPhiDst <= 0.05)
+		{
+			outJacobian = 0.0;
+			return false;
+		}
+		J = (cosDst / cosSrc) * (cosPhiDst / cosPhiSrc) * (rRatio * rRatio);
+	}
+	else
+	{
+		if (cosPhiSrc < -0.15 || cosPhiDst < -0.15)
+		{
+			outJacobian = 0.0;
+			return false;
+		}
+		J = (cosDst / cosSrc) * (rRatio * rRatio);
+	}
+	if (J < 0.4 || J > 2.5)
 	{
 		outJacobian = 0.0;
 		return false;
 	}
-	outJacobian = clamp(J, 0.45, 2.22);
+	outJacobian = J;
 	return true;
 }
 

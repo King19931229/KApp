@@ -119,8 +119,12 @@ void main()
 	vec4 giSample = texture(giMask, screenCoord);
 	float skyVis = sdfgiOwnsSky ? clamp(giSample.a, 0.0, 1.0) : 1.0;
 	// Physically consistent specular environment: sky cubemap weighted by ray-traced skyVis,
-	// plus local scene diffuse-bounce radiance for occluded rough surfaces (zero hardcoded floor).
-	vec3 localSpecEnv = giSample.rgb / max(albedo, vec3(0.04));
+	// plus local scene diffuse-bounce radiance for occluded rough surfaces (luma-safe on saturated dielectrics).
+	float albedoLum = max(dot(albedo, vec3(0.2126, 0.7152, 0.0722)), 0.08);
+	vec3 scalarIrr = vec3(dot(giSample.rgb, vec3(0.2126, 0.7152, 0.0722)) / albedoLum);
+	vec3 chanIrr = giSample.rgb / max(albedo, vec3(0.08));
+	float minAlb = min(albedo.r, min(albedo.g, albedo.b));
+	vec3 localSpecEnv = mix(scalarIrr, chanIrr, smoothstep(0.04, 0.16, minAlb));
 	vec3 specEnv = prefilteredColor * skyVis + localSpecEnv * ((1.0 - skyVis) * roughness * roughness);
 	prefilteredColor = mix(specEnv, ssr.rgb, ssr.a);
 
