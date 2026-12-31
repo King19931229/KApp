@@ -21,6 +21,7 @@ layout(local_size_x = GROUP_SIZE, local_size_y = GROUP_SIZE, local_size_z = GROU
 
 layout(binding = VOLUMETRIC_FOG_BINDING_VOXEL_PREV) uniform sampler3D prevVoxel;
 layout(binding = VOLUMETRIC_FOG_BINDING_VOXEL_CURR, VOXEL_FORMAT) uniform writeonly image3D currVoxel;
+layout(binding = VOLUMETRIC_FOG_BINDING_CLOUD_SHADOW) uniform sampler2D cloudShadowMap;
 
 #define LIGHT_ENABLE_SHADOW_ATLAS 1
 #define BINDING_SHADOW_ATLAS_TEX  BINDING_TEXTURE12
@@ -46,7 +47,7 @@ void main()
 
 	vec3 jitter = vec3(0);
 #if ENABLE_JITTER
-	uint seed = TEA(size.y * size.x * coord.z + size.x * coord.y + coord.x, object.frameNum);
+	uint seed = TEA(size.y * size.x * coord.z + size.x * coord.y + coord.x, object.frameMisc.x);
 	jitter.x = (RND(seed) - 0.5f) * 0.999;
 	jitter.y = (RND(seed) - 0.5f) * 0.999;
 	jitter.z = (RND(seed) - 0.5f) * 0.999;
@@ -60,6 +61,10 @@ void main()
 	float density = object.anisotropyDensityScatteringAbsorption.y;
 
 	float visibility = min(CalcDynamicCSM(worldPos).r, CalcStaticCSM(worldPos).r);
+	if (visibility > EPSILON)
+	{
+		visibility *= SampleCloudShadowMap(cloudShadowMap, object.cloudShadow, worldPos);
+	}
 
 	vec3 lighting = vec3(0);
 	uint dirCount = lightHeader.counts.x;

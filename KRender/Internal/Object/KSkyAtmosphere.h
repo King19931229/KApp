@@ -163,7 +163,6 @@ protected:
 
 	bool InitLUTs(IKRenderDevice* device);
 	bool InitPipelines(IKRenderDevice* device);
-	KSkyAtmosphereParamsGPU BuildGPUParams(const KCamera* camera) const;
 	uint64_t ComputeTransmittanceHash() const;
 	uint64_t ComputeMultiScatterHash(uint64_t transmittanceHash) const;
 	uint64_t ComputeSkyViewHash(uint64_t multiScatterHash) const;
@@ -289,4 +288,12 @@ public:
 
 	const glm::vec3& GetSunDirToLight() const { return m_SunDirToLight; }
 	const glm::vec3& GetLastTransmittedSunColor() const { return m_LastTransmittedSunColor; }
+
+	// Read-only LUT / GPU parameter accessors shared with KVolumetricCloud
+	KSkyAtmosphereParamsGPU BuildGPUParams(const KCamera* camera) const;
+	IKRenderTargetPtr GetTransmittanceLUT() const { return m_TransmittanceLUT; }
+	IKRenderTargetPtr GetMultiScatterLUT() const { return m_MultiScatterLUT; }
+	IKRenderTargetPtr GetSkyViewLUT() const { return m_SkyViewLUT; }
+	IKSamplerPtr GetClampSampler() const { return m_ClampSampler; }
+	IKSamplerPtr GetSkyViewSampler() const { return m_SkyViewSampler; }
 };

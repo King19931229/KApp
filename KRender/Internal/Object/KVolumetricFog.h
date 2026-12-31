@@ -4,6 +4,7 @@
 #include "Interface/IKSampler.h"
 #include "Interface/IKShader.h"
 #include "KRender/Publish/KCamera.h"
+#include "Internal/Object/KVolumetricCloud.h"
 #include "Internal/Render/KRHICommandList.h"
 
 class KVolumetricFog
@@ -26,6 +27,8 @@ protected:
 		VOLUMETRIC_FOG_BINDING_DYNAMIC_CSM1,
 		VOLUMETRIC_FOG_BINDING_DYNAMIC_CSM2,
 		VOLUMETRIC_FOG_BINDING_DYNAMIC_CSM3,
+		VOLUMETRIC_FOG_BINDING_SHADOW_ATLAS,
+		VOLUMETRIC_FOG_BINDING_CLOUD_SHADOW,
 	};
 	static constexpr PixelFormat VOXEL_FORMAT = PF_R16G16B16A16_FLOAT;
 	const KCamera* m_MainCamera;
@@ -71,8 +74,10 @@ protected:
 		glm::vec4 anisotropyDensityScatteringAbsorption;
 		glm::vec4 cameraPos;
 
-		uint32_t frameNum;
+		glm::uvec4 frameMisc;
+		KVolumetricCloudShadowGPU cloudShadow;
 	} m_ObjectData;
+	static_assert(sizeof(ObjectData) == 656, "KVolumetricFog::ObjectData std140 ABI mismatch");
 
 	uint32_t m_CurrentVoxelIndex;
 	uint32_t m_GridX;

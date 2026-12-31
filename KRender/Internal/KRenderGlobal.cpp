@@ -41,6 +41,7 @@ namespace KRenderGlobal
 
 	KSkyBox SkyBox;
 	KSkyAtmosphere SkyAtmosphere;
+	KVolumetricCloud VolumetricCloud;
 	KPrefilerCubeMap CubeMap;
 	KWhiteFurnace WhiteFurnace;
 	KGBuffer GBuffer;

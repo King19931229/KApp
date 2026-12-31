@@ -2,6 +2,7 @@
 #define _VOLUMETRIC_FOG_PUBLIC_H_
 
 #include "public.h"
+#include "cloud/cloud_shadow_common.h"
 
 #define GROUP_SIZE 8
 
@@ -19,6 +20,7 @@
 #define VOLUMETRIC_FOG_BINDING_DYNAMIC_CSM1 BINDING_TEXTURE9
 #define VOLUMETRIC_FOG_BINDING_DYNAMIC_CSM2 BINDING_TEXTURE10
 #define VOLUMETRIC_FOG_BINDING_DYNAMIC_CSM3 BINDING_TEXTURE11
+#define VOLUMETRIC_FOG_BINDING_CLOUD_SHADOW BINDING_TEXTURE13
 
 #define VOXEL_FORMAT rgba16f
 
@@ -163,7 +165,8 @@ uniform Object_DYN_UNIFORM
 	vec4 anisotropyDensityScatteringAbsorption;
 	vec4 cameraPos;
 
-	uint frameNum;
+	uvec4 frameMisc;
+	VolumetricCloudShadowParams cloudShadow;
 } object;
 
 #endif

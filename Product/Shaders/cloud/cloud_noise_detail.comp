@@ -1,0 +1,67 @@
+// Generates seamless tilable 32^3 RGBA8 high-frequency 3D detail erosion noise (Inverted Worley FBM)
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(binding = 0, rgba8) uniform writeonly image3D dstDetail3D;
+layout(std140, binding = 1) uniform NoiseGenUBO
+{
+	vec4 seedAndParams; // x=detailSeed
+};
+
+vec3 Hash33(vec3 p, float seed)
+{
+	p = vec3(
+		dot(p, vec3(127.1, 311.7, 74.7)) + seed * 19.37,
+		dot(p, vec3(269.5, 183.3, 246.1)) + seed * 37.91,
+		dot(p, vec3(113.5, 271.9, 124.6)) + seed * 53.19
+	);
+	return fract(sin(p) * 43758.5453123);
+}
+
+float TileWorley3D(vec3 uvw, float freq, float seed)
+{
+	vec3 p = uvw * freq;
+	vec3 id = floor(p);
+	vec3 fd = fract(p);
+
+	float minDist = 10.0;
+	for (int z = -1; z <= 1; ++z)
+	{
+		for (int y = -1; y <= 1; ++y)
+		{
+			for (int x = -1; x <= 1; ++x)
+			{
+				vec3 offset = vec3(float(x), float(y), float(z));
+				vec3 cell = mod(id + offset + freq, freq);
+				vec3 rnd = Hash33(cell, seed);
+				vec3 diff = offset + rnd - fd;
+				minDist = min(minDist, dot(diff, diff));
+			}
+		}
+	}
+	return 1.0 - clamp(sqrt(minDist), 0.0, 1.0);
+}
+
+float WorleyFbm3D(vec3 uvw, float freq, float seed)
+{
+	float w0 = TileWorley3D(uvw, freq, seed);
+	float w1 = TileWorley3D(uvw, freq * 2.0, seed + 11.3);
+	float w2 = TileWorley3D(uvw, freq * 4.0, seed + 23.9);
+	return clamp(w0 * 0.625 + w1 * 0.25 + w2 * 0.125, 0.0, 1.0);
+}
+
+void main()
+{
+	ivec3 size = imageSize(dstDetail3D);
+	ivec3 coord = ivec3(gl_GlobalInvocationID.xyz);
+	if (coord.x >= size.x || coord.y >= size.y || coord.z >= size.z)
+	{
+		return;
+	}
+
+	float seed = seedAndParams.x;
+	vec3 uvw = (vec3(coord) + 0.5) / vec3(size);
+	float d0 = WorleyFbm3D(uvw, 4.0, seed);
+	float d1 = WorleyFbm3D(uvw, 8.0, seed + 7.1);
+	float d2 = WorleyFbm3D(uvw, 16.0, seed + 17.7);
+	imageStore(dstDetail3D, coord, vec4(d0, d1, d2, 1.0));
+}

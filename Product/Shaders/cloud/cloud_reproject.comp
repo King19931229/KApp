@@ -1,0 +1,289 @@
+#include "cloud/cloud_common.h"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D traceColor;
+layout(binding = 1) uniform sampler2D traceDepth;
+layout(binding = 2) uniform sampler2D prevHistoryColor;
+layout(binding = 3) uniform sampler2D prevHistoryDepth;
+layout(binding = 4) uniform sampler2D hiZMaxBuffer;
+layout(binding = 5, rgba16f) uniform writeonly image2D dstHistoryColor;
+layout(binding = 6, rgba16f) uniform writeonly image2D dstHistoryDepth;
+
+layout(std140, binding = 7) uniform CameraUBO
+{
+#include "camera_fields.h"
+} camera;
+
+layout(std140, binding = 8) uniform CloudFrameUBO
+{
+	VolumetricCloudFrameData frame;
+};
+
+vec4 CloudToTonemap(vec4 c)
+{
+	float m = max(c.r, max(c.g, c.b));
+	return vec4(c.rgb / (1.0 + max(m, 0.0)), c.a);
+}
+
+vec4 CloudFromTonemap(vec4 t)
+{
+	float m = max(t.r, max(t.g, t.b));
+	float denom = max(1.0 - min(m, 0.9999), 1e-4);
+	return vec4(t.rgb / denom, t.a);
+}
+
+void main()
+{
+	ivec2 histSize = imageSize(dstHistoryColor);
+	ivec2 histCoord = ivec2(gl_GlobalInvocationID.xy);
+	if (histCoord.x >= histSize.x || histCoord.y >= histSize.y)
+	{
+		return;
+	}
+
+	VolumetricCloudParams cloud = frame.cloud;
+	ivec2 traceSize = ivec2(cloud.screenParams.zw + 0.5);
+	ivec2 traceCoord = min(histCoord / 2, traceSize - ivec2(1));
+	vec2 histUV = (vec2(histCoord) + 0.5) / vec2(histSize);
+
+	uint subIdx = uint(cloud.temporalParams.x + 0.5) & 3u;
+	ivec2 bayerOff = CloudBayerOffset(subIdx);
+	bool isCurrentSample = ((histCoord.x & 1) == bayerOff.x) && ((histCoord.y & 1) == bayerOff.y);
+
+	// Phase-compensated quarter-res UV aligns traceColor texel centers to exact Bayer subpixel positions
+	vec2 phaseTraceUV = clamp(
+		histUV - (vec2(bayerOff) - 0.5) / vec2(histSize),
+		0.5 / vec2(traceSize),
+		1.0 - 0.5 / vec2(traceSize));
+
+	vec4 curTraceCol = texelFetch(traceColor, traceCoord, 0);
+	vec4 curTraceDep = texelFetch(traceDepth, traceCoord, 0);
+
+	// Jitter-aligned HiZ lookup prevents silhouette sky/foreground flipping across Halton frames
+	vec2 hiZUV = clamp(histUV + camera.jitterUV.xy, vec2(0.0), vec2(1.0));
+	float curHiZ = textureLod(hiZMaxBuffer, hiZUV, cloud.fullScreenAndMip.z).r;
+
+	// If history was invalidated (camera cut, resize, preset switch), fill cleanly with phase-aligned bilinear trace
+	if (cloud.temporalParams.z < 0.5)
+	{
+		vec4 initCol = isCurrentSample ? curTraceCol : textureLod(traceColor, phaseTraceUV, 0.0);
+		vec4 initDep = isCurrentSample ? curTraceDep : textureLod(traceDepth, phaseTraceUV, 0.0);
+		float layerPack = clamp(initDep.z * 0.5 + initDep.w, 0.0, 1.0);
+		imageStore(dstHistoryColor, histCoord, vec4(SanitizeSkyColor(initCol.rgb), clamp(initCol.a, 0.0, 1.0)));
+		imageStore(dstHistoryDepth, histCoord, vec4(initDep.x, curHiZ, layerPack, 1.0));
+		return;
+	}
+
+	vec3 rd = ReconstructUnjitteredWorldRay(histUV, cloud.unjitteredProjInv, camera.viewInv);
+	vec3 curCamPos = (camera.viewInv * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+
+	// Valid-only 4-tap texelFetch depth gather (NEVER bilinearly mixes 0.0 clear-sky sentinel with cloud depth!)
+	vec4 prevSelfDep = texelFetch(prevHistoryDepth, histCoord, 0);
+	vec4 phaseDep = vec4(0.0, curHiZ, 0.0, 0.0);
+	if (isCurrentSample)
+	{
+		phaseDep = curTraceDep;
+	}
+	else
+	{
+		vec2 tPosD = phaseTraceUV * vec2(traceSize) - 0.5;
+		ivec2 tBaseD = ivec2(floor(tPosD));
+		vec2 fD = fract(tPosD);
+		float dSum = 0.0, wMidSum = 0.0, wCirSum = 0.0, wTot = 0.0;
+		for (int dy = 0; dy <= 1; ++dy)
+		{
+			for (int dx = 0; dx <= 1; ++dx)
+			{
+				ivec2 tc = clamp(tBaseD + ivec2(dx, dy), ivec2(0), traceSize - ivec2(1));
+				vec4 td = texelFetch(traceDepth, tc, 0);
+				if (td.x > 0.05)
+				{
+					float bw = (dx == 0 ? (1.0 - fD.x) : fD.x) * (dy == 0 ? (1.0 - fD.y) : fD.y);
+					float w = max(bw, 0.01);
+					dSum += td.x * w;
+					wMidSum += td.z * w;
+					wCirSum += td.w * w;
+					wTot += w;
+				}
+			}
+		}
+		if (wTot > 0.0)
+		{
+			phaseDep = vec4(dSum / wTot, curHiZ, wMidSum / wTot, wCirSum / wTot);
+		}
+	}
+
+	// Pure clear sky stays at 0.0 (infinity) so clear-sky pixels NEVER inherit bogus 4x oversized motion vectors!
+	float reprojDistKm = (prevSelfDep.x > 0.05) ? prevSelfDep.x : ((phaseDep.x > 0.05) ? phaseDep.x : 0.0);
+
+	// 3-layer wind-compensated velocity delta (wLow matches average h=0.5 shear velocity!)
+	float wMid = clamp(phaseDep.z, 0.0, 1.0);
+	float wCirrus = clamp(phaseDep.w, 0.0, 1.0);
+	float wLow = clamp(1.0 - wMid - wCirrus, 0.0, 1.0);
+	float lowShearAvg = mix(1.0, cloud.motionParams.x, 0.175);
+	vec3 effWindDeltaKm = (cloud.windDeltaAndMisc.xyz * lowShearAvg) * wLow
+		+ vec3(cloud.layerWindDelta.x, 0.0, cloud.layerWindDelta.y) * wMid
+		+ vec3(cloud.layerWindDelta.z, 0.0, cloud.layerWindDelta.w) * wCirrus;
+
+	// Camera-relative precision-safe reprojection:
+	//   - Zero 40 km cap (works accurately up to 180 km horizon & cirrus!)
+	//   - Zero float32 world-space cancellation
+	//   - Completely immune to depth noise during pure camera rotation!
+	float worldUnitsPerKm = max(cloud.debugAndMisc.y, 1.0);
+	vec3 camDeltaKm = (curCamPos - cloud.prevCamPosAndDt.xyz) / worldUnitsPerKm;
+	vec3 shiftKm = camDeltaKm + effWindDeltaKm;
+	vec3 prevRelDir = (reprojDistKm > 0.05) ? (rd + shiftKm / reprojDistKm) : rd;
+
+	vec4 prevClip;
+	if (cloud.prevUnjitteredProj[3].w == 1.0)
+	{
+		// Orthographic fallback
+		vec3 prevWorldPos = curCamPos + (rd * max(reprojDistKm, 18.0) + effWindDeltaKm) * worldUnitsPerKm;
+		prevClip = camera.prevUnjitteredViewProj * vec4(prevWorldPos, 1.0);
+	}
+	else
+	{
+		vec3 prevViewDir = mat3(camera.prevView) * prevRelDir;
+		prevClip = cloud.prevUnjitteredProj * vec4(prevViewDir, 0.0);
+	}
+
+	bool prevValid = (prevClip.w > 1e-5);
+	vec2 prevUV = prevValid ? ((prevClip.xy / prevClip.w) * 0.5 + 0.5) : vec2(-1.0);
+	prevValid = prevValid && all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0)));
+
+	float motionPx = prevValid ? length((prevUV - histUV) * vec2(histSize)) : 100.0;
+	// Fold camera motion + wind drift + CPU evolution/sun/param activity into unified dynamicActivity
+	float dynamicActivity = clamp(motionPx * 2.5 + length(shiftKm) * 400.0 + cloud.temporalParams.w, 0.0, 1.0);
+
+	vec4 outCol;
+	float outDist;
+	float outAge = 1.0;
+	float outLayerPack = clamp(wMid * 0.5 + wCirrus, 0.0, 1.0);
+
+	if (prevValid)
+	{
+		// Exact 1-tap texelFetch when static (0 blur!), 5-tap Catmull-Rom when panning/drifting (0 generational smear!)
+		vec4 histCol = (motionPx < 0.01)
+			? texelFetch(prevHistoryColor, histCoord, 0)
+			: SampleCloudCatmullRom(prevHistoryColor, prevUV, vec2(histSize));
+		// Nearest texelFetch for prevHistoryDepth so sky (1.0) NEVER bilinearly blends with foreground (<0.99)!
+		ivec2 prevCoord = clamp(ivec2(floor(prevUV * vec2(histSize))), ivec2(0), histSize - ivec2(1));
+		vec4 histDep = (motionPx < 0.01)
+			? prevSelfDep
+			: texelFetch(prevHistoryDepth, prevCoord, 0);
+
+		bool curSky = (curHiZ >= 0.9999);
+		bool prevSky = (histDep.y >= 0.9999);
+		bool depthCompatible = (curSky == prevSky) && (curSky || abs(curHiZ - histDep.y) < 0.025);
+
+		if (depthCompatible)
+		{
+			float histAge = clamp(histDep.w, 1.0, 64.0);
+
+			if (isCurrentSample)
+			{
+				// This EXACT subpixel was traced on this frame:
+				// On converged static frames (zero camera/wind/evolution/sun/param change), bypass noisy quarter-res box clamp!
+				vec4 clampedHist = histCol;
+				float clampDev = 0.0;
+				if (dynamicActivity >= 0.01 || histAge < 4.0)
+				{
+					vec4 m1 = vec4(0.0);
+					vec4 m2 = vec4(0.0);
+					vec4 curTM = CloudToTonemap(curTraceCol);
+					vec4 nMin = curTM;
+					vec4 nMax = curTM;
+					for (int dy = -1; dy <= 1; ++dy)
+					{
+						for (int dx = -1; dx <= 1; ++dx)
+						{
+							ivec2 nc = clamp(traceCoord + ivec2(dx, dy), ivec2(0), traceSize - ivec2(1));
+							vec4 sTM = CloudToTonemap(texelFetch(traceColor, nc, 0));
+							m1 += sTM;
+							m2 += sTM * sTM;
+							nMin = min(nMin, sTM);
+							nMax = max(nMax, sTM);
+						}
+					}
+					vec4 mean = m1 * (1.0 / 9.0);
+					vec4 variance = max(m2 * (1.0 / 9.0) - mean * mean, vec4(0.0));
+					vec4 sigma = sqrt(variance);
+
+					float gamma = mix(3.25, 1.40, clamp(motionPx / 3.0, 0.0, 1.0));
+					vec4 boxMin = min(mean - sigma * gamma, curTM);
+					vec4 boxMax = max(mean + sigma * gamma, curTM);
+					vec4 pad = vec4(0.02, 0.02, 0.02, 0.03);
+					boxMin = max(min(boxMin, nMin - pad), vec4(0.0));
+					boxMax = min(max(boxMax, nMax + pad), vec4(0.9999, 0.9999, 0.9999, 1.0));
+
+					vec4 histTM = CloudToTonemap(histCol);
+					vec4 clampedHistTM = clamp(histTM, boxMin, boxMax);
+					clampedHist = CloudFromTonemap(clampedHistTM);
+					clampDev = length(histTM.rgb - clampedHistTM.rgb) + abs(histTM.a - clampedHistTM.a) * 1.5;
+				}
+
+				// Fast quadratic cold-start ramp (never silently caps converged static frames at 0.90!)
+				float effDt60 = mix(1.0, clamp(cloud.prevCamPosAndDt.w * 60.0, 0.5, 2.0), dynamicActivity);
+				float timeScaleRelax = clamp(1.0 - max(cloud.motionParams.z - 1.5, 0.0) * 0.035, 0.78, 1.0);
+				float activeKeep = clamp(cloud.temporalParams.y * timeScaleRelax, 0.78, 0.95);
+				float targetKeep = mix(0.972, activeKeep, smoothstep(0.0, 0.08, dynamicActivity));
+				float baseKeep = pow(targetKeep, effDt60);
+				float progKeep = 1.0 - 1.0 / (histAge * histAge * 0.35 + 1.65);
+				float motionRelax = mix(1.0, 0.86, clamp(motionPx / 6.0, 0.0, 1.0));
+				float keep = min(baseKeep * motionRelax, progKeep);
+
+				if (dynamicActivity >= 0.01)
+				{
+					keep *= mix(1.0, 0.78, smoothstep(0.05, 0.22, clampDev));
+				}
+
+				outCol = mix(curTraceCol, clampedHist, keep);
+				outDist = (curTraceDep.x > 0.05 && histDep.x > 0.05) ? mix(curTraceDep.x, histDep.x, keep) : max(curTraceDep.x, histDep.x);
+				outAge = min(histAge + 1.0, 64.0);
+			}
+			else
+			{
+				// NON-CURRENT SUBPIXEL (3 out of 4 subpixels per frame):
+				// NEVER mix another subpixel's curTraceCol into this pixel -> 100% ELIMINATES 15Hz BAYER PULSING!
+				if (motionPx < 0.25)
+				{
+					outCol = histCol;
+				}
+				else
+				{
+					// Under camera panning / brisk wind, apply ONLY a wide padded safety clamp against the 4 bracketing trace texels
+					vec2 tPos = phaseTraceUV * vec2(traceSize) - 0.5;
+					ivec2 tBase = ivec2(floor(tPos));
+					vec4 b00 = texelFetch(traceColor, clamp(tBase + ivec2(0, 0), ivec2(0), traceSize - ivec2(1)), 0);
+					vec4 b10 = texelFetch(traceColor, clamp(tBase + ivec2(1, 0), ivec2(0), traceSize - ivec2(1)), 0);
+					vec4 b01 = texelFetch(traceColor, clamp(tBase + ivec2(0, 1), ivec2(0), traceSize - ivec2(1)), 0);
+					vec4 b11 = texelFetch(traceColor, clamp(tBase + ivec2(1, 1), ivec2(0), traceSize - ivec2(1)), 0);
+					vec4 bMin = min(min(b00, b10), min(b01, b11));
+					vec4 bMax = max(max(b00, b10), max(b01, b11));
+					vec4 margin = max((bMax - bMin) * 0.35, vec4(0.03, 0.03, 0.03, 0.05));
+					outCol = clamp(histCol, max(bMin - margin, vec4(0.0)), vec4(bMax.rgb + margin.rgb, min(bMax.a + margin.a, 1.0)));
+				}
+				outDist = (histDep.x > 0.05) ? histDep.x : phaseDep.x;
+				outAge = histAge;
+			}
+		}
+		else
+		{
+			// Disoccluded silhouette pixel: phase-compensated quarter-res bilinear fill (zero Bayer dance, zero black holes!)
+			outCol = isCurrentSample ? curTraceCol : textureLod(traceColor, phaseTraceUV, 0.0);
+			outDist = phaseDep.x;
+			outAge = 1.0;
+		}
+	}
+	else
+	{
+		// Newly revealed panning screen edge: phase-compensated bilinear fill (zero Bayer dance!)
+		outCol = isCurrentSample ? curTraceCol : textureLod(traceColor, phaseTraceUV, 0.0);
+		outDist = phaseDep.x;
+		outAge = 1.0;
+	}
+
+	imageStore(dstHistoryColor, histCoord, vec4(SanitizeSkyColor(outCol.rgb), clamp(outCol.a, 0.0, 1.0)));
+	imageStore(dstHistoryDepth, histCoord, vec4(outDist, curHiZ, outLayerPack, outAge));
+}

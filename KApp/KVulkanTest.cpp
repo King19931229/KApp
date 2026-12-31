@@ -3042,6 +3042,23 @@ int main(int argc, char** argv)
 	commandLine.AddInt("frames", 120, "Number of headless frames");
 	commandLine.AddString("scene", "", "Scene file to load");
 	commandLine.AddString("output", "", "Save the final headless frame as PNG");
+	commandLine.AddString("atmo-tod", "", "Switch to Physical Sky Atmosphere at given 24h Time-of-Day");
+	commandLine.AddInt("cloud-preset", -1, "Enable volumetric clouds with formation preset index (0..7)");
+	commandLine.AddInt("cloud-quality", 1, "Volumetric cloud quality tier (0=Low, 1=Medium<=1.2ms@2K, 2=High)");
+	commandLine.AddInt("cloud-anim", 1, "Animate volumetric cloud motion (0=static, 1=animated)");
+	commandLine.AddString("fixed-dt", "", "Deterministic fixed delta time in seconds for cloud motion (e.g. 0.0166667)");
+	commandLine.AddString("cloud-motion-scale", "1.0", "Volumetric cloud master motion time scale (0..10)");
+	commandLine.AddString("cloud-wind-speed", "", "Override volumetric cloud wind speed in m/s");
+	commandLine.AddString("cam-pan", "", "Smooth camera rotation deg/sec as 'yaw,pitch' (e.g. '15,8')");
+	commandLine.AddString("dump-seq-dir", "", "Directory to dump final consecutive headless frames as frame_000.png..");
+	commandLine.AddInt("dump-seq-count", 0, "Number of final consecutive frames to dump into --dump-seq-dir");
+	commandLine.AddBool("vol-fog", false, false, "Enable VolumetricFog alongside clouds for crepuscular god rays");
+	commandLine.AddBool("sky-view", false, false, "Tilt camera upward toward horizon/sky for cloud inspection");
+	commandLine.AddString("dof-fstop", "", "Override DepthOfField F-Stop (e.g. 1.4)");
+	commandLine.AddString("dof-focal", "", "Override DepthOfField focal length (e.g. 35.0)");
+	commandLine.AddString("dof-focus-uv", "", "Override DepthOfField AutoFocus screen UV as u,v (e.g. 0.5,0.25)");
+	commandLine.AddInt("dof-debug", 0, "DepthOfField debug view index (0=Final, 4=SignedCoC)");
+	commandLine.AddInt("dof-enable", 1, "Enable DepthOfField (0=Off, 1=On)");
 	commandLine.AddBool("help", false, false, "Show command-line help");
 	if (!commandLine.Parse(argc, argv))
 	{
@@ -3273,7 +3290,142 @@ int main(int argc, char** argv)
 		engine->GetRenderCore()->RegisterSecordaryWindow(secordaryWindow);
 	}
 
-	bool success = headless ? KRenderApplication::RunHeadless(*engine->GetRenderCore(), frames, outputPath.c_str()) : engine->Loop();
+	auto ParseFiniteFloat = [](const std::string& str, float fallback) -> float
+	{
+		if (str.empty()) return fallback;
+		try
+		{
+			const float v = std::stof(str);
+			return std::isfinite(v) ? v : fallback;
+		}
+		catch (...)
+		{
+			return fallback;
+		}
+	};
+
+	constexpr float kDefaultCloudAtmoTod = 10.5f;
+	constexpr float kDefaultCloudAtmoAzimuth = 165.0f;
+	constexpr uint32_t kPanWarmupTicks = 20u;
+	constexpr float kPanLookAheadDist = 1000.0f;
+
+	const float atmoTod = ParseFiniteFloat(commandLine.GetString("atmo-tod"), -1.0f);
+	const int cloudPreset = commandLine.GetInt("cloud-preset");
+	const int cloudQuality = commandLine.GetInt("cloud-quality");
+	if (atmoTod >= 0.0f)
+	{
+		KRenderApplication::SetAtmosphereTimeOfDay(atmoTod, kDefaultCloudAtmoAzimuth, false);
+	}
+	const float parsedFixedDt = ParseFiniteFloat(commandLine.GetString("fixed-dt"), 0.0f);
+	if (cloudPreset >= 0)
+	{
+		if (atmoTod < 0.0f)
+		{
+			KRenderApplication::SetAtmosphereTimeOfDay(kDefaultCloudAtmoTod, kDefaultCloudAtmoAzimuth, false);
+		}
+		KRenderApplication::SetVolumetricCloudPreset(true, cloudPreset, cloudQuality, commandLine.GetBool("vol-fog"));
+		const bool cloudAnim = (commandLine.GetInt("cloud-anim") != 0);
+		const float motionScale = ParseFiniteFloat(commandLine.GetString("cloud-motion-scale"), 1.0f);
+		const float windSpeedOverride = ParseFiniteFloat(commandLine.GetString("cloud-wind-speed"), -1.0f);
+		KRenderApplication::SetVolumetricCloudMotion(cloudAnim, parsedFixedDt, motionScale, windSpeedOverride);
+	}
+	if (commandLine.GetBool("sky-view"))
+	{
+		if (!scenePath.empty())
+		{
+			fprintf(stderr, "Warning: --sky-view clears the loaded scene (%s) for unobstructed sky inspection\n", scenePath.c_str());
+		}
+		// Clear scene and lift camera above ground so 100% of upper hemisphere shows open sky + horizon clouds
+		engine->GetScene()->Clear();
+		if (KCamera* cam = engine->GetRenderCore()->GetCamera())
+		{
+			cam->SetPosition(glm::vec3(0.0f, 200.0f, 0.0f));
+			cam->LookAt(glm::vec3(-400.0f, 420.0f, 900.0f), glm::vec3(0.0f, 1.0f, 0.0f));
+		}
+	}
+
+	if (commandLine.Has("dof-fstop") || commandLine.Has("dof-focal") || commandLine.Has("dof-focus-uv") ||
+		commandLine.Has("dof-debug") || commandLine.Has("dof-enable"))
+	{
+		const float fStop = ParseFiniteFloat(commandLine.GetString("dof-fstop"), -1.0f);
+		const float focal = ParseFiniteFloat(commandLine.GetString("dof-focal"), -1.0f);
+		float focusU = -1.0f, focusV = -1.0f;
+		const std::string uvStr = commandLine.GetString("dof-focus-uv");
+		if (!uvStr.empty())
+		{
+			const size_t comma = uvStr.find(',');
+			if (comma != std::string::npos)
+			{
+				focusU = ParseFiniteFloat(uvStr.substr(0, comma), -1.0f);
+				focusV = ParseFiniteFloat(uvStr.substr(comma + 1), -1.0f);
+			}
+		}
+		KRenderApplication::SetDepthOfFieldOptions(
+			commandLine.GetInt("dof-enable") != 0,
+			true,
+			fStop,
+			focal,
+			focusU,
+			focusV,
+			commandLine.GetInt("dof-debug"));
+	}
+
+	float panYawDegSec = 0.0f, panPitchDegSec = 0.0f;
+	const std::string camPanStr = commandLine.GetString("cam-pan");
+	if (!camPanStr.empty())
+	{
+		const size_t comma = camPanStr.find(',');
+		if (comma != std::string::npos)
+		{
+			panYawDegSec = ParseFiniteFloat(camPanStr.substr(0, comma), 0.0f);
+			panPitchDegSec = ParseFiniteFloat(camPanStr.substr(comma + 1), 0.0f);
+		}
+		else
+		{
+			panYawDegSec = ParseFiniteFloat(camPanStr, 0.0f);
+		}
+	}
+	const std::string seqDir = commandLine.GetString("dump-seq-dir");
+	const int seqCount = commandLine.GetInt("dump-seq-count");
+
+	glm::vec3 baseCamPos(0.0f), baseCamFwd(0.0f, 0.0f, 1.0f);
+	if (KCamera* cam = engine->GetRenderCore()->GetCamera())
+	{
+		baseCamPos = cam->GetPosition();
+		const glm::vec3 fwd = cam->GetForward();
+		const float fwdLenSq = glm::dot(fwd, fwd);
+		if (std::isfinite(fwdLenSq) && fwdLenSq > 1e-8f)
+		{
+			baseCamFwd = fwd * glm::inversesqrt(fwdLenSq);
+		}
+	}
+	const float panDt = (parsedFixedDt > 0.0f) ? std::max(0.001f, parsedFixedDt) : (1.0f / 60.0f);
+	const bool doCamPan = (std::abs(panYawDegSec) > 1e-4f || std::abs(panPitchDegSec) > 1e-4f);
+	std::function<void(uint32_t)> panCallback;
+	if (doCamPan)
+	{
+		const float baseYaw = std::atan2(baseCamFwd.x, baseCamFwd.z);
+		const float basePitch = std::asin(glm::clamp(baseCamFwd.y, -0.98f, 0.98f));
+		IKEngine* enginePtr = engine.get();
+		panCallback = [enginePtr, baseCamPos, baseYaw, basePitch, panYawDegSec, panPitchDegSec, panDt, kPanWarmupTicks, kPanLookAheadDist](uint32_t tickIdx)
+		{
+			if (KCamera* cam = enginePtr->GetRenderCore()->GetCamera())
+			{
+				// Start panning after warmup frames so temporal history converges cleanly first
+				const float tSec = (tickIdx > kPanWarmupTicks) ? (static_cast<float>(tickIdx - kPanWarmupTicks) * panDt) : 0.0f;
+				const float yaw = baseYaw + glm::radians(panYawDegSec * tSec);
+				const float pitch = glm::clamp(basePitch + glm::radians(panPitchDegSec * tSec), -1.2f, 1.2f);
+				const glm::vec3 dir(std::sin(yaw) * std::cos(pitch), std::sin(pitch), std::cos(yaw) * std::cos(pitch));
+				cam->SetPosition(baseCamPos);
+				cam->LookAt(baseCamPos + dir * kPanLookAheadDist, glm::vec3(0.0f, 1.0f, 0.0f));
+			}
+		};
+	}
+
+	bool success = headless
+		? KRenderApplication::RunHeadlessSequence(*engine->GetRenderCore(), frames, outputPath.c_str(),
+			seqDir.empty() ? nullptr : seqDir.c_str(), seqCount > 0 ? static_cast<uint32_t>(seqCount) : 0u, panCallback)
+		: engine->Loop();
 	engine->Wait();
 	engine->GetRenderCore()->UnRegisterUIRenderCallback(&sceneUI);
 

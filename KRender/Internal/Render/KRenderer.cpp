@@ -272,6 +272,7 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 			UpdateGlobal();
 			if (mainView)
 			{
+				KRenderGlobal::VolumetricCloud.EnsureNoiseGenerated(m_RHICommandList);
 				KRenderGlobal::SkyBox.Update(m_RHICommandList, m_Camera);
 			}
 			KRenderGlobal::VirtualTextureManager.Update(m_RHICommandList, cullRes, view.selection);
@@ -383,8 +384,9 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 		if (mainView)
 		{
 			KRenderGlobal::GlobalSDFClipmap.UpdatePostGBuffer(m_RHICommandList, m_Camera);
+			KRenderGlobal::VolumetricCloud.UpdateCloudShadowMap(m_RHICommandList, m_Camera);
 		}
-		// Update CSM shadow mask before GI so SDFGI Screen Radiance Injection can read current-frame shadows.
+		// Update CSM shadow mask before GI so SDFGI Screen Radiance Injection reads both CSM & cloud shadows.
 		KRenderGlobal::CascadedShadowMap.UpdateMask(m_RHICommandList);
 
 		const bool tiledOpaqueActive = KRenderGlobal::DeferredRenderer.WillUseTiledDeferred(mainView);
@@ -421,6 +423,10 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 		}
 		{
 			KScopedDrawStatsStage statsStage(m_RHICommandList, postProcessStage);
+			if (mainView)
+			{
+				KRenderGlobal::VolumetricCloud.Execute(m_RHICommandList, m_Camera);
+			}
 			KRenderGlobal::VolumetricFog.Execute(m_RHICommandList);
 			KRenderGlobal::ScreenSpaceReflection.Execute(m_RHICommandList, mainView, cameraOutdate);
 		}
@@ -452,7 +458,7 @@ bool KRenderer::Render(uint32_t chainImageIndex, const IKFencePtr& presentFence)
 		m_RHICommandList.SetMultiThreadPool(&m_RenderJobExecuteThreadPool);
 
 		KFrameProfile::Scope forwardProfile("BuildForward", KRenderGlobal::CurrentFrameNum);
-		KRenderGlobal::DeferredRenderer.SkyPass(m_RHICommandList);
+		KRenderGlobal::DeferredRenderer.SkyPass(m_RHICommandList, mainView);
 		KRenderGlobal::DeferredRenderer.ForwardOpaque(m_RHICommandList, cullRes);
 		// Sorted alpha blends into SceneColor directly. Only normal depth
 		// peeling samples a copy. Preserve the snapshot for custom callbacks.
@@ -563,6 +569,10 @@ bool KRenderer::Init(const KRendererInitContext& initContext)
 	if (!KRenderGlobal::SkyAtmosphere.Init(device))
 	{
 		KG_LOGE(LM_RENDER, "Failed to initialize KSkyAtmosphere");
+	}
+	if (!KRenderGlobal::VolumetricCloud.Init(device, width, height))
+	{
+		KG_LOGE(LM_RENDER, "Failed to initialize KVolumetricCloud");
 	}
 
 	KRenderGlobal::OcclusionBox.Init(device);
@@ -752,6 +762,7 @@ bool KRenderer::UnInit()
 	KRenderGlobal::GlobalSDFClipmap.UnInit();
 	KRenderGlobal::MeshSDFManager.UnInit();
 	KRenderGlobal::VolumetricFog.UnInit();
+	KRenderGlobal::VolumetricCloud.UnInit();
 	KRenderGlobal::LightManager.UnInit();
 	KRenderGlobal::HDRPostProcess.UnInit();
 	KRenderGlobal::DepthOfField.UnInit();
@@ -884,6 +895,7 @@ void KRenderer::InvalidateTemporalHistory()
 	KRenderGlobal::HDRPostProcess.InvalidateExposureHistory();
 	KRenderGlobal::RTAO.InvalidateHistory();
 	KRenderGlobal::SDFGI.InvalidateTemporalHistory();
+	KRenderGlobal::VolumetricCloud.InvalidateHistory();
 	m_CameraOutdate = true;
 }
 
@@ -921,6 +933,7 @@ bool KRenderer::UpdateCamera()
 		{
 			KRenderGlobal::HDRPostProcess.InvalidateExposureHistory();
 			KRenderGlobal::SDFGI.InvalidateTemporalHistory();
+			KRenderGlobal::VolumetricCloud.InvalidateHistory();
 		}
 		KRenderGlobal::VolumetricFog.InvalidateHistory();
 	}
@@ -982,6 +995,7 @@ void KRenderer::OnSwapChainRecreate(uint32_t width, uint32_t height)
 	KRenderGlobal::SkyAtmosphere.Resize(width, height);
 	ResizePeelingResources(width, height);
 	KRenderGlobal::HiZBuffer.Resize(width, height);
+	KRenderGlobal::VolumetricCloud.Resize(width, height);
 	KRenderGlobal::HiZOcclusion.Resize();
 	KRenderGlobal::TemporalAntiAliasing.Resize(width, height);
 	KRenderGlobal::DepthOfField.Resize(width, height);
@@ -1025,6 +1039,7 @@ void KRenderer::DestroyReadyRetiredResources(uint64_t completedFrame)
 {
 	KRenderGlobal::MeshSDFManager.DestroyReadyRetiredResources(completedFrame);
 	KRenderGlobal::SkyBox.DestroyReadyRetiredResources(completedFrame);
+	KRenderGlobal::VolumetricCloud.DestroyReadyRetiredResources(completedFrame);
 	KRenderGlobal::TemporalAntiAliasing.DestroyReadyRetiredResources(completedFrame);
 	KRenderGlobal::ScreenSpaceReflection.DestroyReadyRetiredResources(completedFrame);
 	KRenderGlobal::DepthOfField.DestroyReadyRetiredResources(completedFrame);

@@ -1,0 +1,247 @@
+// Generates seamless tilable 512^2 RGBA8 bespoke meteorological Weather + Mid-Layer + Cirrus Map:
+//   R = Non-uniform Multi-Scale Macro Coverage (power-law clusters + large open sky negative space)
+//   G = High-Dynamic-Range Convective Height / Cloud Type (0.05..1.0 -> eliminates flat horizon shelf!)
+//   B = Wetness / Rain-core Moisture (or Mid-Layer Mackerel Wavelet modulation)
+//   A = Anisotropic Wind-Sheared High-Altitude Cirrus Filaments
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0, rgba8) uniform writeonly image2D dstWeather2D;
+layout(std140, binding = 1) uniform WeatherGenUBO
+{
+	vec4 seedAndPattern; // x=seed, y=patternMode(0..7), z=macroClumping(0..1), w=reserved
+	vec4 randomParams;   // x=domainWarpStrength(0..2), y=clusterChaos(0..1), z=reserved, w=reserved
+};
+
+vec2 Hash22(vec2 p, float seed)
+{
+	p = vec2(dot(p, vec2(127.1, 311.7)) + seed * 19.31, dot(p, vec2(269.5, 183.3)) + seed * 47.17);
+	return fract(sin(p) * 43758.5453123);
+}
+
+float TileValue2D(vec2 uv, float freq, float seed)
+{
+	vec2 p = uv * freq;
+	vec2 i = floor(p);
+	vec2 f = fract(p);
+	vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+
+	float n00 = Hash22(mod(i + vec2(0, 0), freq), seed).x;
+	float n10 = Hash22(mod(i + vec2(1, 0), freq), seed).x;
+	float n01 = Hash22(mod(i + vec2(0, 1), freq), seed).x;
+	float n11 = Hash22(mod(i + vec2(1, 1), freq), seed).x;
+	return mix(mix(n00, n10, u.x), mix(n01, n11, u.x), u.y);
+}
+
+float TileFbm2D(vec2 uv, float baseFreq, float seed, int octaves)
+{
+	float sum = 0.0;
+	float amp = 0.5;
+	float norm = 0.0;
+	float freq = baseFreq;
+	for (int i = 0; i < octaves; ++i)
+	{
+		sum += TileValue2D(uv, freq, seed + float(i) * 7.13) * amp;
+		norm += amp;
+		freq *= 2.0;
+		amp *= 0.5;
+	}
+	return clamp(sum / max(norm, 1e-4), 0.0, 1.0);
+}
+
+float TileRidged2D(vec2 uv, float baseFreq, float seed, int octaves)
+{
+	float sum = 0.0;
+	float amp = 0.5;
+	float norm = 0.0;
+	float freq = baseFreq;
+	for (int i = 0; i < octaves; ++i)
+	{
+		float n = TileValue2D(uv, freq, seed + float(i) * 11.7);
+		float r = 1.0 - abs(n * 2.0 - 1.0);
+		sum += (r * r) * amp;
+		norm += amp;
+		freq *= 2.0;
+		amp *= 0.5;
+	}
+	return clamp(sum / max(norm, 1e-4), 0.0, 1.0);
+}
+
+float TileWorley2D(vec2 uv, float freq, float seed)
+{
+	vec2 p = uv * freq;
+	vec2 id = floor(p);
+	vec2 fd = fract(p);
+	float minD = 10.0;
+	for (int y = -1; y <= 1; ++y)
+	{
+		for (int x = -1; x <= 1; ++x)
+		{
+			vec2 off = vec2(float(x), float(y));
+			vec2 cell = mod(id + off + freq, freq);
+			vec2 rnd = Hash22(cell, seed);
+			vec2 d = off + rnd - fd;
+			minD = min(minD, dot(d, d));
+		}
+	}
+	return 1.0 - clamp(sqrt(minD), 0.0, 1.0);
+}
+
+void main()
+{
+	ivec2 size = imageSize(dstWeather2D);
+	ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+	if (coord.x >= size.x || coord.y >= size.y)
+	{
+		return;
+	}
+
+	float seed = seedAndPattern.x;
+	int mode = int(seedAndPattern.y + 0.5);
+	float clump = clamp(seedAndPattern.z, 0.0, 1.0);
+	float warpStr = clamp(randomParams.x, 0.0, 2.0);
+	float chaos = clamp(randomParams.y, 0.0, 1.0);
+	vec2 uv = (vec2(coord) + 0.5) / vec2(size);
+
+	// Strong multi-scale domain warp controlled by user Domain Warp Strength
+	vec2 warpLarge = vec2(
+		TileFbm2D(uv, 2.0, seed + 11.3, 3) - 0.5,
+		TileFbm2D(uv, 2.0, seed + 29.7, 3) - 0.5
+	) * (0.24 * warpStr);
+	vec2 warpFine = vec2(
+		TileFbm2D(fract(uv + warpLarge), 5.0, seed + 53.1, 3) - 0.5,
+		TileFbm2D(fract(uv + warpLarge), 5.0, seed + 71.9, 3) - 0.5
+	) * (0.08 * warpStr);
+	vec2 wuv = fract(uv + warpLarge + warpFine);
+
+	// Synoptic macro front (freq 1..2): creates huge genuine clear-sky voids next to active weather systems
+	float synoptic = TileFbm2D(fract(uv + warpLarge * 0.7), 1.0, seed + 3.7, 3);
+	float frontMask = smoothstep(mix(0.18, 0.42, clump), mix(0.86, 0.70, clump), synoptic);
+
+	// Power-law multi-scale clusters modulated by user Cluster Scale Chaos
+	float macroBank = TileFbm2D(wuv, 2.0, seed + 17.1, 4);
+	float medClusters = TileWorley2D(wuv, 4.0, seed + 23.9);
+	float smallPuffs = TileWorley2D(wuv, 9.0, seed + 37.3) * TileFbm2D(wuv, 6.0, seed + 43.1, 3);
+	smallPuffs = clamp(smallPuffs * mix(0.55, 1.45, chaos), 0.0, 1.0);
+	medClusters = clamp(mix(macroBank, medClusters, mix(0.45, 1.0, chaos)), 0.0, 1.0);
+
+	float coverage = 0.0;
+	float cloudType = 0.5;
+	float wetness = 0.25;
+
+	if (mode == 0)
+	{
+		// 0: Cumulus Humilis (晴空碎积云) - widely varied sizes + large clear negative space
+		float hero = smoothstep(0.32, 0.85, macroBank) * frontMask;
+		float puffs = smoothstep(0.35, 0.88, medClusters * 0.65 + smallPuffs * 0.55);
+		coverage = clamp(hero * 0.62 + puffs * (0.28 + 0.45 * frontMask), 0.0, 1.0);
+		// Wild height variance: mostly gentle puffs with occasional taller cumulus
+		float rawH = TileFbm2D(wuv, 3.0, seed + 89.2, 4) * 0.6 + medClusters * 0.4;
+		float rawHMask = smoothstep(0.15, 0.90, rawH);
+		cloudType = clamp((rawHMask > 0.0) ? pow(rawHMask, 1.45) : 0.0, 0.05, 0.95);
+		wetness = clamp(coverage * 0.55, 0.0, 1.0);
+	}
+	else if (mode == 1)
+	{
+		// 1: Cumulus Congestus (高耸浓积云) - heroic towering cauliflower castles beside low scattered puffs
+		float coreMask = smoothstep(0.26, 0.86, macroBank * 0.65 + medClusters * 0.55);
+		float convectiveCore = ((coreMask > 0.0) ? pow(coreMask, 1.25) : 0.0) * (0.25 + 0.95 * frontMask);
+		float scattered = smoothstep(0.42, 0.90, smallPuffs) * 0.48;
+		coverage = clamp(max(convectiveCore, scattered), 0.0, 1.0);
+		// High-contrast convective towers: sharp peaks hit 1.0 while neighbors stay at 0.15..0.40
+		float towerPotential = TileWorley2D(wuv, 3.0, seed + 101.7) * 0.65 + TileFbm2D(wuv, 5.0, seed + 113.3, 3) * 0.35;
+		cloudType = clamp(smoothstep(0.20, 0.84, towerPotential) * (0.35 + 0.75 * frontMask), 0.06, 1.0);
+		wetness = clamp(convectiveCore * 0.85, 0.0, 1.0);
+	}
+	else if (mode == 2)
+	{
+		// 2: Cumulonimbus Anvil (雷暴超级单体砧云) - organic sculpted thunderhead spire + sloped flanks (no rectangular blocks!)
+		vec2 stormUV = fract(uv + vec2(0.38, 0.36) + warpLarge * 0.90 + warpFine * 0.85);
+		float supercell = TileWorley2D(stormUV, 2.0, seed + 127.4);
+		float ridge = TileFbm2D(stormUV, 4.0, seed + 131.9, 4);
+		float spireRaw = clamp(supercell * 0.72 + ridge * 0.35, 0.0, 1.0);
+		float spirePeak = (spireRaw > 0.0) ? pow(spireRaw, 1.65) : 0.0;
+		float core = smoothstep(0.24, 0.86, spirePeak);
+		float flankPuffs = smoothstep(0.46, 0.90, medClusters * 0.65 + smallPuffs * 0.55) * 0.45 * frontMask;
+		coverage = clamp(max(core * 1.10, flankPuffs), 0.0, 1.0);
+		// Conical rising peak height: central turret reaches full anvil (0.98) while flanks slope smoothly down to 0.25..0.55!
+		cloudType = clamp(((core > 0.0) ? pow(core, 1.35) : 0.0) * 0.92 + ridge * 0.18 + smallPuffs * 0.15, 0.08, 1.0);
+		wetness = clamp(smoothstep(0.18, 0.76, core) * 0.95 + 0.08, 0.0, 1.0);
+	}
+	else if (mode == 3)
+	{
+		// 3: Stratocumulus Streets (层积云街) - diagonally sheared rolling cloud bands separated by crisp blue channels
+		vec2 streetWarp = vec2(
+			TileFbm2D(uv, 2.0, seed + 141.1, 3) - 0.5,
+			TileFbm2D(uv, 2.0, seed + 157.3, 3) - 0.5
+		) * 0.16;
+		// Integer periodic diagonal shear guarantees 100% seamless tiling!
+		vec2 streetUV = fract(vec2(uv.x * 1.0 + uv.y * 1.0, uv.x * 3.0 - uv.y * 3.0) + streetWarp);
+		float bands = TileFbm2D(streetUV, 2.0, seed + 163.9, 4);
+		float billowBreak = TileWorley2D(wuv, 5.0, seed + 173.1);
+		coverage = clamp(smoothstep(0.20, 0.80, bands * 0.76 + billowBreak * 0.34) * (0.38 + 0.72 * frontMask), 0.0, 1.0);
+		cloudType = clamp(smoothstep(0.15, 0.86, bands * 0.52 + billowBreak * 0.48), 0.12, 0.88);
+		wetness = clamp(bands * 0.65, 0.0, 1.0);
+	}
+	else if (mode == 4)
+	{
+		// 4: Altocumulus Mackerel (高积鱼鳞云) - delicate sparse low puffs + rich rippled mackerel wavelets in B!
+		vec2 ripWarp = vec2(
+			TileFbm2D(uv, 2.0, seed + 181.3, 3) - 0.5,
+			TileFbm2D(uv, 2.0, seed + 193.7, 3) - 0.5
+		) * 0.14;
+		// Integer periodic sheared mackerel ripples
+		vec2 mackUV = fract(vec2(uv.x * 2.0 + uv.y * 1.0, uv.y * 4.0 - uv.x * 2.0) + ripWarp);
+		float ripples = TileWorley2D(mackUV, 4.0, seed + 199.1) * 0.58 + TileRidged2D(mackUV, 3.0, seed + 211.7, 3) * 0.42;
+		float waveMod = 0.5 + 0.5 * sin((uv.y * 6.0 - uv.x * 3.0 + ripWarp.y * 3.0) * 6.2831853);
+		float patchEnv = smoothstep(0.22, 0.74, synoptic * 0.60 + macroBank * 0.50);
+		// Keep low cumulus light & distant so the 5km Altocumulus Mackerel sheet is the unmistakable hero!
+		coverage = clamp(smoothstep(0.56, 0.92, medClusters * 0.65 + smallPuffs * 0.50) * patchEnv * 0.70, 0.0, 1.0);
+		cloudType = clamp(0.16 + 0.36 * smallPuffs, 0.10, 0.55);
+		// Store vibrant fish-scale mackerel ripples in B channel for EvaluateMidAltocumulusLayer
+		wetness = clamp(smoothstep(0.16, 0.82, ripples * (0.62 + 0.38 * waveMod)) * (0.35 + 0.75 * patchEnv), 0.0, 1.0);
+	}
+	else if (mode == 5)
+	{
+		// 5: Stratus Overcast (阴天多层次云) - thick brooding irregular cloud deck with luminous silver breaks
+		float deck = TileFbm2D(wuv, 2.0, seed + 223.1, 5);
+		float breaks = TileFbm2D(wuv, 5.0, seed + 229.7, 4);
+		// Carve organic thin bright gaps so overcast has dramatic mood instead of uniform flat gray
+		coverage = clamp(smoothstep(0.10, 0.72, deck * 0.75 + breaks * 0.35), 0.15, 1.0);
+		cloudType = clamp(0.22 + 0.65 * smoothstep(0.20, 0.85, breaks), 0.15, 0.90);
+		wetness = clamp(smoothstep(0.25, 0.88, deck) * 0.92, 0.15, 1.0);
+	}
+	else if (mode == 6)
+	{
+		// 6: High Cirrus (高空钩卷云) - very sparse tiny horizon puffs, pure showcase for sweeping ice-crystal cirrus
+		float sparse = smoothstep(0.66, 0.94, macroBank * 0.55 + smallPuffs * 0.60) * frontMask;
+		coverage = clamp(sparse, 0.0, 1.0);
+		cloudType = clamp(0.14 + 0.38 * smallPuffs, 0.10, 0.52);
+		wetness = 0.12;
+	}
+	else
+	{
+		// 7: Broken Sunset Layers (多层晚霞复合云) - dramatic asymmetric low cumulus islands + clear corridors + golden mid-ripples
+		float islandMask = smoothstep(0.28, 0.84, macroBank * 0.70 + medClusters * 0.45);
+		float islands = ((islandMask > 0.0) ? pow(islandMask, 1.18) : 0.0) * (0.22 + 0.92 * frontMask);
+		float wisps = smoothstep(0.45, 0.88, smallPuffs) * 0.55;
+		coverage = clamp(max(islands, wisps), 0.0, 1.0);
+		float hVar = TileWorley2D(wuv, 3.0, seed + 241.3) * 0.55 + TileFbm2D(wuv, 4.0, seed + 257.9, 4) * 0.45;
+		cloudType = clamp(smoothstep(0.18, 0.84, hVar), 0.08, 0.98);
+		wetness = clamp(max(islands * 0.70, TileWorley2D(wuv, 6.0, seed + 269.1) * 0.65), 0.0, 1.0);
+	}
+
+	// A: Sweeping Sheared High-Altitude Cirrus Filaments (rich dynamic range, feathery mare's-tail hooks)
+	vec2 cirrusWarp = vec2(
+		TileFbm2D(uv, 2.0, seed + 301.1, 3) - 0.5,
+		TileFbm2D(uv, 2.0, seed + 331.7, 3) - 0.5
+	) * 0.28;
+	vec2 shearedUV = fract(vec2(uv.x * 1.0 + uv.y * 1.0, uv.y * 4.0 - uv.x * 2.0) + cirrusWarp);
+	float cBand = TileFbm2D(fract(uv + cirrusWarp * 0.55), 2.0, seed + 349.1, 3);
+	float cStreak = TileRidged2D(shearedUV, 2.0, seed + 363.3, 4);
+	float cFine = TileFbm2D(fract(vec2(uv.x * 2.0 + uv.y * 2.0, uv.y * 8.0 - uv.x * 4.0) + cirrusWarp * 1.35), 3.0, seed + 397.9, 4);
+	float cirrusBandEnv = (mode == 6) ? smoothstep(0.12, 0.72, cBand) : smoothstep(0.22, 0.76, cBand);
+	float cirrus = clamp((cStreak * 0.64 + cFine * 0.36) * (0.28 + 0.82 * cirrusBandEnv), 0.0, 1.0);
+	cirrus = (mode == 6) ? smoothstep(0.10, 0.68, cirrus) : smoothstep(0.16, 0.72, cirrus);
+
+	imageStore(dstWeather2D, coord, vec4(coverage, cloudType, wetness, cirrus));
+}

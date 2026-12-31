@@ -1209,6 +1209,26 @@ bool KCascadedShadowMap::Init(const KCamera* camera, uint32_t numCascaded, uint3
 				pipeline->SetSampler(binding, shadowTarget->GetFrameBuffer(), m_ShadowSampler);
 			}
 
+			// Bind volumetric cloud shadow map (512^2 RG16F, permanently GENERAL; zero-cost uniform bypass when off)
+			IKRenderTargetPtr cloudShadowRT = KRenderGlobal::VolumetricCloud.IsInitialized()
+				? KRenderGlobal::VolumetricCloud.GetCloudShadowTarget() : nullptr;
+			IKSamplerPtr cloudClampSampler = KRenderGlobal::VolumetricCloud.GetClampSampler();
+			if (cloudShadowRT && cloudShadowRT->GetFrameBuffer() && cloudClampSampler)
+			{
+				pipeline->SetSampler(SHADER_BINDING_TEXTURE5,
+					cloudShadowRT->GetFrameBuffer(),
+					cloudClampSampler,
+					true);
+			}
+			else
+			{
+				IKRenderTargetPtr fallbackTarget = isStatic ? GetStaticTarget(0) : GetDynamicTarget(0);
+				if (fallbackTarget && fallbackTarget->GetFrameBuffer())
+				{
+					pipeline->SetSampler(SHADER_BINDING_TEXTURE5, fallbackTarget->GetFrameBuffer(), m_ShadowSampler, true);
+				}
+			}
+
 			pipeline->Init();
 		}
 
@@ -1637,6 +1657,23 @@ bool KCascadedShadowMap::UpdateMask(KRHICommandList& commandList, bool isStatic,
 	command.pipeline = pipeline;
 	command.pipeline->GetHandle(renderPass, command.pipelineHandle);
 	command.indexDraw = true;
+
+	const KVolumetricCloudShadowGPU cloudShadowGPU = KRenderGlobal::VolumetricCloud.GetShadowGPUParams();
+	KDynamicConstantBufferUsage shadowUsage;
+	shadowUsage.binding = SHADER_BINDING_OBJECT;
+	shadowUsage.range = sizeof(cloudShadowGPU);
+	if (!KRenderGlobal::DynamicConstantBufferManager.Alloc(&cloudShadowGPU, shadowUsage))
+	{
+		static bool s_LoggedAllocFailure = false;
+		if (!s_LoggedAllocFailure)
+		{
+			KG_LOGE(LM_RENDER, "KCascadedShadowMap::UpdateMask failed to allocate cloud shadow dynamic UBO");
+			s_LoggedAllocFailure = true;
+		}
+		commandList.EndRenderPass();
+		return false;
+	}
+	command.dynamicConstantUsages.push_back(shadowUsage);
 
 	commandList.SetViewport(renderPass->GetViewPort());
 	commandList.Render(command);

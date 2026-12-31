@@ -15,6 +15,7 @@
 
 #include "Internal/Object/KSkyBox.h"
 #include "Internal/Object/KSkyAtmosphere.h"
+#include "Internal/Object/KVolumetricCloud.h"
 #include "Internal/Object/KOcclusionBox.h"
 #include "Internal/Object/KPrefiterCubeMap.h"
 #include "Internal/Object/KWhiteFurnace.h"
@@ -104,6 +105,7 @@ namespace KRenderGlobal
 
 	extern KSkyBox SkyBox;
 	extern KSkyAtmosphere SkyAtmosphere;
+	extern KVolumetricCloud VolumetricCloud;
 	extern KPrefilerCubeMap CubeMap;
 	extern KWhiteFurnace WhiteFurnace;
 	extern KGBuffer GBuffer;

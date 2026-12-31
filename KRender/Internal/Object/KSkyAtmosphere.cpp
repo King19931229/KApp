@@ -753,6 +753,9 @@ void KSkyAtmosphere::Update(KRHICommandList& commandList, const KCamera* camera,
 		const uint32_t groups = (KPrefilerCubeMap::ENV_CUBEMAP_SIZE + 7u) / 8u;
 		commandList.Execute(m_CaptureCubePipeline, groups, groups, 6u, &usage);
 
+		// Composite live volumetric clouds onto EnvCubeMap mip0 before IBL prefiltering
+		KRenderGlobal::VolumetricCloud.CompositeIntoEnvCubeMap(commandList, camera);
+
 		// Use reduced sample budget only during continuous ToD animation; full quality on static/preset/manual updates
 		const bool fastMode = !forceIBLRefresh && m_AutoTimeOfDay;
 		KRenderGlobal::CubeMap.GenerateEnvMipmapsAndIBL(commandList, fastMode);
@@ -948,6 +951,7 @@ void KSkyAtmosphere::ApplyPreset(ESkyAtmospherePreset preset)
 	}
 
 	MarkAllDirty();
+	KRenderGlobal::VolumetricCloud.OnAtmospherePresetApplied(preset);
 	if (m_Initialized && KRenderGlobal::SkyBox.GetSkyMode() == SKY_MODE_ATMOSPHERE)
 	{
 		// Trigger full-quality IBL refresh and downstream GI/exposure reset on preset change

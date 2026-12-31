@@ -1,6 +1,7 @@
 #include "KRenderImGui.h"
 #include "KRenderGlobal.h"
 #include "KBase/Interface/IKJson.h"
+#include "KBase/Interface/IKLog.h"
 #include "Internal/Vulkan/KVulkanGlobal.h"
 #include "imgui.h"
 #include "imgui_internal.h"
@@ -100,7 +101,7 @@ namespace
 	constexpr PanelDescriptor kPanels[KRenderImGui::PANEL_COUNT] =
 	{
 		{ KRenderImGui::PANEL_LIGHTS,           "Lights",            "Lights & Local Shadows",    KRenderImGui::CAT_LIGHTING, "light sun directional point spot area shadow tile tiled 2.5d heatmap clustered wireframe fallback" },
-		{ KRenderImGui::PANEL_SKY,              "Sky",               "Sky & Atmosphere",          KRenderImGui::CAT_LIGHTING, "sky skybox cubemap equirect panorama hdri sixface atmosphere sun time of day tod sunset night stars moon aerial perspective ibl" },
+		{ KRenderImGui::PANEL_SKY,              "Sky",               "Sky & Atmosphere",          KRenderImGui::CAT_LIGHTING, "sky skybox cubemap equirect panorama hdri sixface atmosphere sun time of day tod sunset night stars moon aerial perspective ibl cloud volumetric cumulus cirrus anvil mackerel seed random warp chaos" },
 		{ KRenderImGui::PANEL_CSM,              "CSM",               "Cascaded Shadow Map (CSM)", KRenderImGui::CAT_LIGHTING, "csm cascade shadow map depth bias slope fix scene texel minimize draw" },
 		{ KRenderImGui::PANEL_VOLUMETRIC_FOG,   "VolumetricFog",     "Volumetric Fog",            KRenderImGui::CAT_LIGHTING, "fog volumetric atmosphere start depth anisotropy density scattering" },
 		{ KRenderImGui::PANEL_GLOBAL_SDF,       "GlobalSDF",         "Global SDF",                KRenderImGui::CAT_GI,       "sdf global clipmap preset quality precision leak resolution voxel level range extent mesh flood seed iteration slice trace brick bake rebuild" },
@@ -2631,18 +2632,35 @@ void KRenderImGui::DrawPanelContents(PanelId id)
 				BeginPropertyRow("Smooth Time");
 				ImGui::SliderFloat("##dof_af_smooth", &af.smoothTime, 0.0f, 2.0f, "%.2f s");
 				BeginPropertyRow("Start Thr (1/d)", "Minimum inverse-distance delta before refocusing begins.");
-				ImGui::InputFloat("##dof_af_start", &af.startThreshold, 0.0001f, 0.001f, "%.6f");
+				if (ImGui::InputFloat("##dof_af_start", &af.startThreshold, 0.00005f, 0.0005f, "%.6f"))
+				{
+					af.startThreshold = std::max(af.startThreshold, af.snapThreshold + 1e-6f);
+				}
 				BeginPropertyRow("Snap Thr (1/d)", "Inverse-distance delta threshold for immediate focus snap.");
-				ImGui::InputFloat("##dof_af_snap", &af.snapThreshold, 0.00005f, 0.0005f, "%.6f");
+				if (ImGui::InputFloat("##dof_af_snap", &af.snapThreshold, 0.00001f, 0.0001f, "%.6f"))
+				{
+					af.snapThreshold = std::max(af.snapThreshold, 1e-6f);
+					if (af.startThreshold <= af.snapThreshold)
+					{
+						af.startThreshold = af.snapThreshold + 1e-6f;
+					}
+				}
 				BeginPropertyRow("Min Focus Dist");
 				if (ImGui::SliderFloat("##dof_af_min", &af.minFocusDistance, 0.0f, 1000.0f, "%.1f m", ImGuiSliderFlags_Logarithmic))
 				{
-					af.maxFocusDistance = std::max(af.maxFocusDistance, af.minFocusDistance + 0.1f);
+					if (af.maxFocusDistance > 0.0f)
+					{
+						af.maxFocusDistance = std::max(af.maxFocusDistance, af.minFocusDistance + 0.1f);
+					}
 				}
-				BeginPropertyRow("Max Focus Dist");
-				if (ImGui::SliderFloat("##dof_af_max", &af.maxFocusDistance, 1.0f, 10000.0f, "%.1f m", ImGuiSliderFlags_Logarithmic))
+				BeginPropertyRow("Max Focus Dist", "0 = Auto (Camera Far / Sky & Distant Clouds).");
+				const char* maxFocusFmt = (af.maxFocusDistance <= 0.0f) ? "Auto (Far/Sky)" : "%.1f m";
+				if (ImGui::SliderFloat("##dof_af_max", &af.maxFocusDistance, 0.0f, 100000.0f, maxFocusFmt, ImGuiSliderFlags_Logarithmic))
 				{
-					af.minFocusDistance = std::min(af.minFocusDistance, af.maxFocusDistance);
+					if (af.maxFocusDistance > 0.0f)
+					{
+						af.minFocusDistance = std::min(af.minFocusDistance, af.maxFocusDistance);
+					}
 				}
 			}
 
@@ -2951,6 +2969,10 @@ void KRenderImGui::DrawSkyPanel()
 		KRenderGlobal::CubeMap.Reload();
 		sky.Reload();
 		atmo.Reload();
+		if (!KRenderGlobal::VolumetricCloud.Reload())
+		{
+			KG_LOGW(LM_RENDER, "KVolumetricCloud::Reload failed during shader reload");
+		}
 		sky.RequestIBLRefresh(true);
 	}
 	ImGui::SameLine();
@@ -3452,6 +3474,251 @@ void KRenderImGui::DrawSkyAtmosphereControls()
 		}
 		ImGui::TreePop();
 	}
+
+	DrawVolumetricCloudControls();
+}
+
+void KRenderImGui::DrawVolumetricCloudControls()
+{
+	auto& cloud = KRenderGlobal::VolumetricCloud;
+
+	if (!ImGui::TreeNodeEx("Volumetric Clouds (2K <=1.2ms)", ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		return;
+	}
+
+	bool enable = cloud.GetEnable();
+	if (PropertyCheckbox("Enable Volumetric Clouds", &enable, "Real-time Nubis/Hillaire volumetric clouds + high-altitude cirrus + ground/fog cloud shadows."))
+	{
+		cloud.SetEnable(enable);
+	}
+
+	ImGui::BeginDisabled(!cloud.GetEnable());
+
+	auto cloudSlider = [&](const char* label, const char* id, float value, float minV, float maxV, const char* fmt, auto setter, const char* tooltip = nullptr)
+	{
+		BeginPropertyRow(label, tooltip);
+		if (ImGui::SliderFloat(id, &value, minV, maxV, fmt, ImGuiSliderFlags_AlwaysClamp))
+		{
+			setter(value);
+		}
+	};
+
+	static const char* kQualityNames[CLOUD_QUALITY_COUNT] = {
+		"Low (Ultra Fast ~0.4ms)",
+		"Medium (<=1.2ms @ 2K)",
+		"High (Cinematic)"
+	};
+	static const char* kPresetNames[CLOUD_PRESET_COUNT] = {
+		"Cumulus Humilis (Fair Scattered)",
+		"Cumulus Congestus (Towering Billows)",
+		"Cumulonimbus Anvil (Supercell Tower)",
+		"Stratocumulus Streets (Wind Lanes)",
+		"Altocumulus Mackerel (Rippled Patches)",
+		"Stratus Overcast (Brooding Storm)",
+		"High Cirrus (Wispy Mares' Tails)",
+		"Broken Sunset Layers (3-Tier Sky)"
+	};
+	static const char* kPatternNames[CLOUD_PRESET_COUNT] = {
+		"Scattered Clusters",
+		"Convective Towers",
+		"Isolated Supercell",
+		"Rolling Cloud Streets",
+		"Mackerel Wavelets",
+		"Undulating Overcast",
+		"Sparse Horizon Puffs",
+		"Broken Multi-Layer"
+	};
+	static const char* kDebugNames[CLOUD_DEBUG_COUNT] = {
+		"Final Composite",
+		"Clouds Only",
+		"Transmittance",
+		"Weather Map (R:Cov G:Type A:Cirrus)",
+		"Cloud Shadow Map (512x512)"
+	};
+
+	if (BeginPropertyGrid("CloudCoreGrid"))
+	{
+		BeginPropertyRow("Quality Budget", "Caps internal trace/history grid to stay within the <=1.2 ms @ 2K GPU budget.");
+		int qual = static_cast<int>(cloud.GetQuality());
+		if (ImGui::Combo("##cloud_qual", &qual, kQualityNames, CLOUD_QUALITY_COUNT))
+		{
+			cloud.SetQuality(static_cast<EVolumetricCloudQuality>(qual));
+		}
+
+		BeginPropertyRow("Cloud Formation", "Select from 8 distinct meteorological cloud formations (changes macro weather pattern, 3D vertical shaping, and multi-layer balance).");
+		const int activePreset = cloud.GetActivePreset();
+		const char* presetPreview = (activePreset >= 0 && activePreset < CLOUD_PRESET_COUNT) ? kPresetNames[activePreset] : "Custom";
+		if (ImGui::BeginCombo("##cloud_preset", presetPreview))
+		{
+			for (int i = 0; i < CLOUD_PRESET_COUNT; ++i)
+			{
+				const bool selected = (activePreset == i);
+				if (ImGui::Selectable(kPresetNames[i], selected))
+				{
+					cloud.ApplyPreset(static_cast<EVolumetricCloudPreset>(i));
+				}
+				if (selected) ImGui::SetItemDefaultFocus();
+			}
+			ImGui::EndCombo();
+		}
+
+		BeginPropertyRow("Weather Pattern", "Macro 2D weather layout generator (independent of fine-tuned sliders).");
+		int patternMode = cloud.GetWeatherPatternMode();
+		if (ImGui::Combo("##cloud_pattern", &patternMode, kPatternNames, CLOUD_PRESET_COUNT))
+		{
+			cloud.SetWeatherPatternMode(patternMode);
+		}
+
+		BeginPropertyRow("Debug View");
+		int dbg = static_cast<int>(cloud.GetDebugView());
+		if (ImGui::Combo("##cloud_dbg", &dbg, kDebugNames, CLOUD_DEBUG_COUNT))
+		{
+			cloud.SetDebugView(static_cast<EVolumetricCloudDebugView>(dbg));
+		}
+		EndPropertyGrid();
+	}
+
+	ImGui::TextDisabled("Grid: History %ux%u | Trace %ux%u (2x2 Bayer)",
+		cloud.GetHistoryWidth(), cloud.GetHistoryHeight(),
+		cloud.GetTraceWidth(), cloud.GetTraceHeight());
+
+	bool syncIBL = cloud.GetSyncCloudsToIBL();
+	if (PropertyCheckbox("Sync Clouds to IBL & Reflections", &syncIBL, "Composite volumetric clouds into EnvCubeMap so reflections & SDFGI respond to cloud cover."))
+	{
+		cloud.SetSyncCloudsToIBL(syncIBL);
+	}
+
+	if (BeginPropertyGrid("CloudShapeGrid"))
+	{
+		cloudSlider("Coverage", "##cloud_cov", cloud.GetCoverage(), 0.0f, 1.0f, "%.2f", [&](float v) { cloud.SetCoverage(v); });
+		cloudSlider("Cloud Type", "##cloud_type", cloud.GetCloudType(), 0.0f, 1.0f, "%.2f", [&](float v) { cloud.SetCloudType(v); }, "0 = Flat Stratus, 0.5 = Stratocumulus, 1 = Towering Cumulus.");
+		cloudSlider("Density", "##cloud_dens", cloud.GetDensityScale(), 0.005f, 0.25f, "%.3f", [&](float v) { cloud.SetDensityScale(v); });
+		cloudSlider("Edge Erosion", "##cloud_eros", cloud.GetErosionStrength(), 0.0f, 0.85f, "%.2f", [&](float v) { cloud.SetErosionStrength(v); });
+		cloudSlider("Curl Turbulence", "##cloud_curl", cloud.GetCurlStrength(), 0.0f, 0.60f, "%.2f", [&](float v) { cloud.SetCurlStrength(v); });
+		cloudSlider("Anvil Top Spread", "##cloud_anvil", cloud.GetAnvilFactor(), 0.0f, 1.0f, "%.2f", [&](float v) { cloud.SetAnvilFactor(v); }, "Cumulonimbus upper-level anvil spread near the cloud ceiling.");
+		cloudSlider("Macro Clumping", "##cloud_clump", cloud.GetMacroClumping(), 0.0f, 1.0f, "%.2f", [&](float v) { cloud.SetMacroClumping(v); }, "Higher values create large clear-sky voids beside dense organic cloud clusters.");
+		cloudSlider("Height Variation", "##cloud_hvar", cloud.GetHeightVariation(), 0.0f, 1.0f, "%.2f", [&](float v) { cloud.SetHeightVariation(v); }, "Randomizes per-cloud ceiling height so clouds never form a uniform flat shelf.");
+		cloudSlider("Billow Crispness", "##cloud_crisp", cloud.GetBillowCrispness(), 0.0f, 1.0f, "%.2f", [&](float v) { cloud.SetBillowCrispness(v); }, "Sharpens cauliflower ridges and multi-scale volumetric carving.");
+		cloudSlider("Wind Shear Lean", "##cloud_shear", cloud.GetWindShearLean(), 0.0f, 2.0f, "%.2f", [&](float v) { cloud.SetWindShearLean(v); }, "Downwind vertical tilt of convective cloud towers.");
+		cloudSlider("Mid Altocumulus", "##cloud_midcov", cloud.GetMidLayerCoverage(), 0.0f, 1.0f, "%.2f", [&](float v) { cloud.SetMidLayerCoverage(v); }, "Mid-altitude rippled altocumulus / mackerel sheet coverage (~5.5 km).");
+		cloudSlider("Bottom Altitude", "##cloud_bot", cloud.GetBottomAltitudeKm(), 0.2f, 12.0f, "%.2f km", [&](float v) { cloud.SetBottomAltitudeKm(v); });
+		cloudSlider("Top Altitude", "##cloud_top", cloud.GetTopAltitudeKm(), cloud.GetBottomAltitudeKm() + 0.5f, 18.0f, "%.2f km", [&](float v) { cloud.SetTopAltitudeKm(v); });
+		EndPropertyGrid();
+	}
+
+	if (ImGui::TreeNodeEx("Randomness & Procedural Noise", ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		if (ImGui::Button("Randomize Sky Seeds")) cloud.RandomizeSeeds();
+		HelpTooltip("Roll fresh random seeds for Weather2D, 3D Shape, 3D Detail, 2D Curl, and spatial offset.");
+		ImGui::SameLine();
+		if (ImGui::Button("Reset Seeds")) cloud.ResetRandomDefaults();
+		HelpTooltip("Restore default procedural seeds, domain warp, cluster chaos, and zero spatial offset.");
+
+		if (BeginPropertyGrid("CloudRandomGrid"))
+		{
+			cloudSlider("Weather Seed", "##cloud_seed_w", cloud.GetWeatherSeed(), 0.0f, 1000.0f, "%.1f", [&](float v) { cloud.SetWeatherSeed(v); }, "Random seed for 2D macro cloud layout, synoptic fronts, and cirrus bands.");
+			cloudSlider("3D Shape Seed", "##cloud_seed_s", cloud.GetShapeNoiseSeed(), 0.0f, 1000.0f, "%.1f", [&](float v) { cloud.SetShapeNoiseSeed(v); }, "Random seed for the 128^3 Perlin-Worley 3D cauliflower cloud skeleton.");
+			cloudSlider("3D Detail Seed", "##cloud_seed_d", cloud.GetDetailNoiseSeed(), 0.0f, 1000.0f, "%.1f", [&](float v) { cloud.SetDetailNoiseSeed(v); }, "Random seed for the 32^3 high-frequency Worley edge-erosion detail noise.");
+			cloudSlider("2D Curl Seed", "##cloud_seed_c", cloud.GetCurlNoiseSeed(), 0.0f, 1000.0f, "%.1f", [&](float v) { cloud.SetCurlNoiseSeed(v); }, "Random seed for the 128^2 divergence-free curl turbulence field.");
+			cloudSlider("Domain Warp", "##cloud_dwarp", cloud.GetDomainWarpStrength(), 0.0f, 2.0f, "%.2f", [&](float v) { cloud.SetDomainWarpStrength(v); }, "Controls multi-scale weather domain warping (0 = calm, 2 = wildly organic fronts).");
+			cloudSlider("Cluster Chaos", "##cloud_chaos", cloud.GetClusterChaos(), 0.0f, 1.0f, "%.2f", [&](float v) { cloud.SetClusterChaos(v); }, "Balances giant uniform cloud banks vs chaotic multi-scale clusters & detached puffs.");
+			BeginPropertyRow("Sky Offset X/Z", "Manually shift the cloud field in world km to frame any formation in front of camera.");
+			glm::vec2 wOff = cloud.GetWeatherOffsetKm();
+			if (ImGui::DragFloat2("##cloud_woff", &wOff.x, 0.5f, -120.0f, 120.0f, "%.1f km"))
+			{
+				cloud.SetWeatherOffsetKm(wOff);
+			}
+			cloudSlider("Weather Tile Scale", "##cloud_wscale", cloud.GetWeatherScaleKm(), 8.0f, 160.0f, "%.0f km", [&](float v) { cloud.SetWeatherScaleKm(v); }, "World size of one macro weather map tile.");
+			cloudSlider("3D Shape Scale", "##cloud_sscale", cloud.GetShapeScaleKm(), 1.0f, 24.0f, "%.2f km", [&](float v) { cloud.SetShapeScaleKm(v); }, "World repeat scale of primary 3D Perlin-Worley cauliflower domes.");
+			cloudSlider("3D Detail Scale", "##cloud_dscale", cloud.GetDetailScaleKm(), 0.20f, 4.0f, "%.2f km", [&](float v) { cloud.SetDetailScaleKm(v); }, "World repeat scale of fine 3D Worley wispy edge erosion.");
+			EndPropertyGrid();
+		}
+		ImGui::TreePop();
+	}
+
+	if (ImGui::TreeNode("Lighting & Multi-Scattering"))
+	{
+		if (BeginPropertyGrid("CloudLightGrid"))
+		{
+			cloudSlider("Silver Lining g", "##cloud_sl", cloud.GetSilverLiningG(), 0.10f, 0.96f, "%.2f", [&](float v) { cloud.SetSilverLiningG(v); });
+			cloudSlider("Back-Scatter g", "##cloud_bs", cloud.GetBackScatterG(), -0.85f, 0.0f, "%.2f", [&](float v) { cloud.SetBackScatterG(v); });
+			cloudSlider("Multi-Scatter Energy", "##cloud_msa", cloud.GetMultiScatterAtten(), 0.10f, 0.90f, "%.2f", [&](float v) { cloud.SetMultiScatterAtten(v); });
+			cloudSlider("Multi-Scatter Ext", "##cloud_mse", cloud.GetMultiScatterExt(), 0.10f, 0.90f, "%.2f", [&](float v) { cloud.SetMultiScatterExt(v); });
+			cloudSlider("Ambient Sky Light", "##cloud_amb", cloud.GetAmbientIntensity(), 0.0f, 3.0f, "%.2f", [&](float v) { cloud.SetAmbientIntensity(v); });
+			cloudSlider("Ground Bounce", "##cloud_gb", cloud.GetGroundBounceScale(), 0.0f, 1.5f, "%.2f", [&](float v) { cloud.SetGroundBounceScale(v); });
+			cloudSlider("Powder Contrast", "##cloud_pow", cloud.GetPowderStrength(), 0.0f, 1.0f, "%.2f", [&](float v) { cloud.SetPowderStrength(v); });
+			cloudSlider("Rain Core Darkening", "##cloud_wet", cloud.GetWetnessDarkening(), 0.0f, 0.85f, "%.2f", [&](float v) { cloud.SetWetnessDarkening(v); });
+			EndPropertyGrid();
+		}
+		ImGui::TreePop();
+	}
+
+	if (ImGui::TreeNodeEx("Dynamic Motion & Evolution", ImGuiTreeNodeFlags_DefaultOpen))
+	{
+		bool animWind = cloud.GetAnimateWind();
+		if (PropertyCheckbox("Animate Cloud Motion", &animWind, "Master toggle for live wind advection, convective updraft boiling, curl swirling, and weather evolution."))
+		{
+			cloud.SetAnimateWind(animWind);
+		}
+
+		ImGui::BeginDisabled(!cloud.GetAnimateWind());
+		if (BeginPropertyGrid("CloudMotionGrid"))
+		{
+			cloudSlider("Motion Time Scale", "##cloud_mscale", cloud.GetMotionTimeScale(), 0.0f, 10.0f, "%.2fx", [&](float v) { cloud.SetMotionTimeScale(v); }, "Master speed / cinematic time-lapse multiplier (0 = frozen, 1 = real-time, 10 = time-lapse).");
+			cloudSlider("Wind Speed", "##cloud_wind", cloud.GetWindSpeedMps(), 0.0f, 120.0f, "%.1f m/s", [&](float v) { cloud.SetWindSpeedMps(v); }, "Horizontal advection speed of the primary cumulus layer.");
+			cloudSlider("Wind Direction", "##cloud_wind_ang", cloud.GetWindAngleDeg(), 0.0f, 360.0f, "%.0f deg", [&](float v) { cloud.SetWindAngleDeg(v); }, "Primary wind azimuth angle.");
+			cloudSlider("Updraft Boil Speed", "##cloud_updraft", cloud.GetUpdraftSpeedMps(), -15.0f, 30.0f, "%.1f m/s", [&](float v) { cloud.SetUpdraftSpeedMps(v); }, "Vertical convective rise speed causing cumulus turrets to visibly billow & boil upward.");
+			cloudSlider("Detail Morph Speed", "##cloud_dmorph", cloud.GetDetailMorphSpeed(), 0.0f, 3.0f, "%.2f", [&](float v) { cloud.SetDetailMorphSpeed(v); }, "Internal 3D cauliflower wisp evolution & fraying speed.");
+			cloudSlider("Curl Swirl Speed", "##cloud_cswirl", cloud.GetCurlEvolutionSpeed(), 0.0f, 3.0f, "%.2f", [&](float v) { cloud.SetCurlEvolutionSpeed(v); }, "Speed of animated 2D curl turbulence eddies twisting cloud edges.");
+			cloudSlider("Weather Evolution", "##cloud_wevol", cloud.GetWeatherEvolutionSpeed(), 0.0f, 2.0f, "%.2f", [&](float v) { cloud.SetWeatherEvolutionSpeed(v); }, "Slow synoptic pressure wave causing cloud banks to form & dissipate over time.");
+			cloudSlider("Altitude Shear Speed", "##cloud_shmul", cloud.GetWindShearSpeedMul(), 0.5f, 3.0f, "%.2fx", [&](float v) { cloud.SetWindShearSpeedMul(v); }, "Upper-cloud wind speed multiplier relative to cloud base.");
+			cloudSlider("Altitude Shear Angle", "##cloud_shang", cloud.GetWindShearAngleDeg(), -90.0f, 90.0f, "%.0f deg", [&](float v) { cloud.SetWindShearAngleDeg(v); }, "Ekman wind-direction veering with altitude.");
+			cloudSlider("Mid-Layer Wind Mul", "##cloud_mmul", cloud.GetMidLayerWindMul(), 0.0f, 4.0f, "%.2fx", [&](float v) { cloud.SetMidLayerWindMul(v); }, "Drift speed multiplier for ~5.5 km Altocumulus / Mackerel layer.");
+			cloudSlider("Cirrus Jet-Stream Mul", "##cloud_cmul", cloud.GetCirrusWindMul(), 0.0f, 5.0f, "%.2fx", [&](float v) { cloud.SetCirrusWindMul(v); }, "Drift speed multiplier for ~9 km High Cirrus ice-crystal layer.");
+			EndPropertyGrid();
+		}
+		ImGui::EndDisabled();
+		ImGui::TreePop();
+	}
+
+	if (ImGui::TreeNode("High-Altitude Cirrus & Temporal"))
+	{
+		if (BeginPropertyGrid("CloudCirrusWindGrid"))
+		{
+			cloudSlider("Cirrus Coverage", "##cloud_ccov", cloud.GetCirrusCoverage(), 0.0f, 1.0f, "%.2f", [&](float v) { cloud.SetCirrusCoverage(v); });
+			cloudSlider("Cirrus Density", "##cloud_cdens", cloud.GetCirrusDensity(), 0.0f, 1.5f, "%.2f", [&](float v) { cloud.SetCirrusDensity(v); });
+			cloudSlider("Cirrus Altitude", "##cloud_calt", cloud.GetCirrusAltitudeKm(), 5.0f, 18.0f, "%.1f km", [&](float v) { cloud.SetCirrusAltitudeKm(v); });
+			cloudSlider("Cirrus Scale", "##cloud_cscale", cloud.GetCirrusScaleKm(), 8.0f, 100.0f, "%.0f km", [&](float v) { cloud.SetCirrusScaleKm(v); });
+			cloudSlider("Temporal Stability", "##cloud_tblend", cloud.GetTemporalBlend(), 0.0f, 0.97f, "%.3f", [&](float v) { cloud.SetTemporalBlend(v); });
+			EndPropertyGrid();
+		}
+		ImGui::TreePop();
+	}
+
+	if (ImGui::TreeNode("Cloud Shadows (Ground, SDFGI & God Rays)"))
+	{
+		bool shEn = cloud.GetCloudShadowEnable();
+		if (PropertyCheckbox("Enable Cloud Shadows", &shEn, "Project 512x512 texel-snapped cloud shadows onto terrain, SDFGI bounce lighting, and VolumetricFog god rays."))
+		{
+			cloud.SetCloudShadowEnable(shEn);
+		}
+		ImGui::BeginDisabled(!cloud.GetCloudShadowEnable());
+		if (BeginPropertyGrid("CloudShadowGrid"))
+		{
+			cloudSlider("Shadow Strength", "##cloud_sh_str", cloud.GetCloudShadowStrength(), 0.0f, 1.0f, "%.2f", [&](float v) { cloud.SetCloudShadowStrength(v); });
+			cloudSlider("Coverage Radius", "##cloud_sh_rad", cloud.GetCloudShadowRadiusKm(), 1.0f, 24.0f, "%.1f km", [&](float v) { cloud.SetCloudShadowRadiusKm(v); }, "Half-extent of the orthographic cloud shadow map around camera.");
+			cloudSlider("Penumbra Softness", "##cloud_sh_soft", cloud.GetCloudShadowSoftness(), 0.0f, 1.0f, "%.2f", [&](float v) { cloud.SetCloudShadowSoftness(v); });
+			cloudSlider("Shadow Contrast", "##cloud_sh_con", cloud.GetCloudShadowContrast(), 0.4f, 2.5f, "%.2f", [&](float v) { cloud.SetCloudShadowContrast(v); });
+			cloudSlider("Ambient Shadow Floor", "##cloud_sh_floor", cloud.GetCloudShadowMinFloor(), 0.0f, 0.75f, "%.2f", [&](float v) { cloud.SetCloudShadowMinFloor(v); });
+			EndPropertyGrid();
+		}
+		ImGui::EndDisabled();
+		ImGui::TreePop();
+	}
+
+	ImGui::EndDisabled();
+	ImGui::TreePop();
 }
 
 void KRenderImGui::Run()

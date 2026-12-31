@@ -887,13 +887,17 @@ void KDeferredRenderer::Foreground(KRHICommandList& commandList, bool stableDept
 	commandList.EndDebugMarker();
 }
 
-void KDeferredRenderer::SkyPass(KRHICommandList& commandList)
+void KDeferredRenderer::SkyPass(KRHICommandList& commandList, bool mainView)
 {
 	commandList.BeginDebugMarker(GDeferredRenderStageDescription[DRS_STATE_SKY].debugMarker, glm::vec4(1));
 	commandList.BeginRenderPass(m_RenderPass[DRS_STATE_SKY], SUBPASS_CONTENTS_INLINE, m_DrawStatsStages[DRS_STATE_SKY]);
 	commandList.SetViewport(m_RenderPass[DRS_STATE_SKY]->GetViewPort());
 
 	KRenderGlobal::SkyBox.Render(m_RenderPass[DRS_STATE_SKY], commandList);
+	if (mainView && m_DebugOption == DRD_NONE)
+	{
+		KRenderGlobal::VolumetricCloud.Composite(m_RenderPass[DRS_STATE_SKY], commandList);
+	}
 
 	commandList.EndRenderPass();
 	commandList.EndDebugMarker();

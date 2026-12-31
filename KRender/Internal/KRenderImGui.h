@@ -82,6 +82,7 @@ protected:
 	void DrawSkyPanel();
 	void DrawSkyBoxControls();
 	void DrawSkyAtmosphereControls();
+	void DrawVolumetricCloudControls();
 	void DrawPopoutButton(PanelId id);
 	bool GetPanelEnabled(PanelId id, bool& hasState) const;
 	const char* GetPanelStatusBadge(PanelId id, bool& highlight) const;

@@ -540,6 +540,9 @@
     <ClInclude Include="Internal\Object\KSkyAtmosphere.h">
       <Filter>Internal\Object</Filter>
     </ClInclude>
+    <ClInclude Include="Internal\Object\KVolumetricCloud.h">
+      <Filter>Internal\Object</Filter>
+    </ClInclude>
     <ClInclude Include="Internal\Object\KQuadDataProvider.h">
       <Filter>Internal\Object</Filter>
     </ClInclude>
@@ -720,6 +723,9 @@
       <Filter>Internal\Object</Filter>
     </ClCompile>
     <ClCompile Include="Internal\Object\KSkyAtmosphere.cpp">
+      <Filter>Internal\Object</Filter>
+    </ClCompile>
+    <ClCompile Include="Internal\Object\KVolumetricCloud.cpp">
       <Filter>Internal\Object</Filter>
     </ClCompile>
     <ClCompile Include="Internal\Asset\KSubMesh.cpp">

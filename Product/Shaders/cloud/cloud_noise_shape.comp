@@ -1,0 +1,123 @@
+// Generates seamless tilable 128^3 RGBA8 3D base cloud shape noise:
+//   R = Perlin-Worley (macro billowy volume)
+//   G/B/A = 3-frequency Inverted Worley FBM (cauliflower skeleton)
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(binding = 0, rgba8) uniform writeonly image3D dstShape3D;
+layout(std140, binding = 1) uniform NoiseGenUBO
+{
+	vec4 seedAndParams; // x=shapeSeed
+};
+
+vec3 Hash33(vec3 p, float seed)
+{
+	p = vec3(
+		dot(p, vec3(127.1, 311.7, 74.7)) + seed * 17.13,
+		dot(p, vec3(269.5, 183.3, 246.1)) + seed * 31.71,
+		dot(p, vec3(113.5, 271.9, 124.6)) + seed * 47.29
+	);
+	return fract(sin(p) * 43758.5453123);
+}
+
+vec3 Grad33(vec3 p, float seed)
+{
+	vec3 g = Hash33(p, seed) * 2.0 - 1.0;
+	return (dot(g, g) < 1e-6) ? vec3(0.0, 1.0, 0.0) : normalize(g);
+}
+
+float TilePerlin3D(vec3 uvw, float freq, float seed)
+{
+	vec3 p = uvw * freq;
+	vec3 i = floor(p);
+	vec3 f = fract(p);
+	vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+
+	float n000 = dot(Grad33(mod(i + vec3(0, 0, 0), freq), seed), f - vec3(0, 0, 0));
+	float n100 = dot(Grad33(mod(i + vec3(1, 0, 0), freq), seed), f - vec3(1, 0, 0));
+	float n010 = dot(Grad33(mod(i + vec3(0, 1, 0), freq), seed), f - vec3(0, 1, 0));
+	float n110 = dot(Grad33(mod(i + vec3(1, 1, 0), freq), seed), f - vec3(1, 1, 0));
+	float n001 = dot(Grad33(mod(i + vec3(0, 0, 1), freq), seed), f - vec3(0, 0, 1));
+	float n101 = dot(Grad33(mod(i + vec3(1, 0, 1), freq), seed), f - vec3(1, 0, 1));
+	float n011 = dot(Grad33(mod(i + vec3(0, 1, 1), freq), seed), f - vec3(0, 1, 1));
+	float n111 = dot(Grad33(mod(i + vec3(1, 1, 1), freq), seed), f - vec3(1, 1, 1));
+
+	float nx00 = mix(n000, n100, u.x);
+	float nx10 = mix(n010, n110, u.x);
+	float nx01 = mix(n001, n101, u.x);
+	float nx11 = mix(n011, n111, u.x);
+	float nxy0 = mix(nx00, nx10, u.y);
+	float nxy1 = mix(nx01, nx11, u.y);
+	return mix(nxy0, nxy1, u.z) * 0.5 + 0.5;
+}
+
+float TilePerlinFbm(vec3 uvw, float baseFreq, float seed)
+{
+	float sum = 0.0;
+	float amp = 0.5;
+	float freq = baseFreq;
+	float norm = 0.0;
+	for (int i = 0; i < 4; ++i)
+	{
+		sum += TilePerlin3D(uvw, freq, seed + float(i) * 5.3) * amp;
+		norm += amp;
+		freq *= 2.0;
+		amp *= 0.5;
+	}
+	return clamp(sum / norm, 0.0, 1.0);
+}
+
+float TileWorley3D(vec3 uvw, float freq, float seed)
+{
+	vec3 p = uvw * freq;
+	vec3 id = floor(p);
+	vec3 fd = fract(p);
+
+	float minDist = 10.0;
+	for (int z = -1; z <= 1; ++z)
+	{
+		for (int y = -1; y <= 1; ++y)
+		{
+			for (int x = -1; x <= 1; ++x)
+			{
+				vec3 offset = vec3(float(x), float(y), float(z));
+				vec3 cell = mod(id + offset + freq, freq);
+				vec3 rnd = Hash33(cell, seed);
+				vec3 diff = offset + rnd - fd;
+				minDist = min(minDist, dot(diff, diff));
+			}
+		}
+	}
+	return 1.0 - clamp(sqrt(minDist), 0.0, 1.0);
+}
+
+float WorleyFbm3D(vec3 uvw, float freq, float seed)
+{
+	float w0 = TileWorley3D(uvw, freq, seed);
+	float w1 = TileWorley3D(uvw, freq * 2.0, seed + 13.7);
+	float w2 = TileWorley3D(uvw, freq * 4.0, seed + 29.3);
+	return clamp(w0 * 0.625 + w1 * 0.25 + w2 * 0.125, 0.0, 1.0);
+}
+
+void main()
+{
+	ivec3 size = imageSize(dstShape3D);
+	ivec3 coord = ivec3(gl_GlobalInvocationID.xyz);
+	if (coord.x >= size.x || coord.y >= size.y || coord.z >= size.z)
+	{
+		return;
+	}
+
+	float seed = seedAndParams.x;
+	vec3 uvw = (vec3(coord) + 0.5) / vec3(size);
+
+	float pfbm = TilePerlinFbm(uvw, 4.0, seed);
+	float w0 = WorleyFbm3D(uvw, 4.0, seed + 3.1);
+	float w1 = WorleyFbm3D(uvw, 8.0, seed + 19.7);
+	float w2 = WorleyFbm3D(uvw, 16.0, seed + 41.3);
+
+	// Schneider / Nubis Perlin-Worley remap
+	float perlinWorley = clamp(mix(w0, pfbm, 0.45) + (pfbm - 0.5) * 0.35, 0.0, 1.0);
+	perlinWorley = clamp((perlinWorley - (1.0 - w0) * 0.35) / max(1.0 - (1.0 - w0) * 0.35, 1e-4), 0.0, 1.0);
+
+	imageStore(dstShape3D, coord, vec4(perlinWorley, w0, w1, w2));
+}

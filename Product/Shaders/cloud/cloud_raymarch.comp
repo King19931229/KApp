@@ -1,0 +1,293 @@
+#include "cloud/cloud_common.h"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler3D shape3D;
+layout(binding = 1) uniform sampler3D detail3D;
+layout(binding = 2) uniform sampler2D curl2D;
+layout(binding = 3) uniform sampler2D weather2D;
+layout(binding = 4) uniform sampler2D transmittanceLUT;
+layout(binding = 5) uniform sampler2D skyViewLUT;
+layout(binding = 6) uniform sampler2D hiZMaxBuffer;
+layout(binding = 7, rgba16f) uniform writeonly image2D dstTraceColor;
+layout(binding = 8, rgba16f) uniform writeonly image2D dstTraceDepth;
+
+layout(std140, binding = 9) uniform CameraUBO
+{
+#include "camera_fields.h"
+} camera;
+
+layout(std140, binding = 10) uniform CloudFrameUBO
+{
+	VolumetricCloudFrameData frame;
+};
+
+// Flicker-free L2-hot light march: exact geometric intervals + tiny static spatial dither (ZERO per-frame random light sparkle!)
+float TraceLightOpticalDepth(vec3 pKm, vec3 lightDir, float rBot, float invThick,
+	VolumetricCloudParams cloud, float staticDither)
+{
+	int lightSteps = int(cloud.marchParams.y + 0.5);
+	// Sculptural shadow extinction calibration: bright creamy sunlit billows + rich 3D shadowed crevices
+	const float shadowScale = 0.78;
+	float prevD = 0.0;
+	float curD = 0.14;
+	float opticalDepth = 0.0;
+
+	for (int i = 0; i < lightSteps; ++i)
+	{
+		float dtSeg = curD - prevD;
+		float sampleD = prevD + dtSeg * (0.5 + staticDither * 0.08);
+		vec3 sp = pKm + lightDir * sampleD;
+		float sh = (length(sp) - rBot) * invThick;
+		if (sh > 1.02 || sh < -0.02)
+		{
+			break;
+		}
+		float shClamped = clamp(sh, 0.0, 1.0);
+		vec4 w = SampleCloudWeather(sp, cloud, weather2D);
+		float baseD = SampleCloudBaseDensity(sp, shClamped, w, cloud, shape3D, 1.0);
+		if (baseD > 0.001)
+		{
+			float moisture = mix(0.85, 1.35, w.b);
+			float sigmaKm = baseD * cloud.shapeParams.z * moisture * (1000.0 * shadowScale);
+			opticalDepth += sigmaKm * dtSeg;
+		}
+		prevD = curD;
+		curD *= 2.15;
+	}
+
+	// Smooth macro overhanging cone weight (eliminates hard opticalDepth < 3.2 popping!)
+	float farW = smoothstep(4.4, 2.0, opticalDepth);
+	if (farW > 0.005)
+	{
+		vec3 farP = pKm + lightDir * 2.5;
+		float farH = (length(farP) - rBot) * invThick;
+		if (farH > 0.0 && farH < 1.0)
+		{
+			vec4 wFar = SampleCloudWeather(farP, cloud, weather2D);
+			float baseFar = SampleCloudBaseDensity(farP, farH, wFar, cloud, shape3D, 1.0);
+			opticalDepth += baseFar * cloud.shapeParams.z * (1000.0 * shadowScale) * (0.42 * farW);
+		}
+	}
+
+	return opticalDepth;
+}
+
+void AccumulateLayerHit(float hitDist, float prevT, float curT,
+	inout float weightedDistSum, inout float weightSum, inout float layerWeightSum)
+{
+	if (hitDist > 0.0 && curT < prevT)
+	{
+		float w = prevT - curT;
+		weightedDistSum += hitDist * w;
+		weightSum += w;
+		layerWeightSum += w;
+	}
+}
+
+void main()
+{
+	ivec2 traceSize = imageSize(dstTraceColor);
+	ivec2 traceCoord = ivec2(gl_GlobalInvocationID.xy);
+	if (traceCoord.x >= traceSize.x || traceCoord.y >= traceSize.y)
+	{
+		return;
+	}
+
+	AtmosphereParams atmo = frame.atmo;
+	VolumetricCloudParams cloud = frame.cloud;
+
+	ivec2 histSize = ivec2(cloud.screenParams.xy + 0.5);
+	uint subIdx = uint(cloud.temporalParams.x + 0.5) & 3u;
+	ivec2 bayerOff = CloudBayerOffset(subIdx);
+	ivec2 histCoord = min(traceCoord * 2 + bayerOff, histSize - ivec2(1));
+	vec2 uv = (vec2(histCoord) + 0.5) / vec2(histSize);
+	vec3 rd = ReconstructUnjitteredWorldRay(uv, cloud.unjitteredProjInv, camera.viewInv);
+
+	// HiZMaxBuffer is built from jittered hardware depth: offset UV by +camera.jitterUV.xy for exact alignment!
+	vec2 hiZUV = clamp(uv + camera.jitterUV.xy, vec2(0.0), vec2(1.0));
+	float hiZDepth = textureLod(hiZMaxBuffer, hiZUV, cloud.fullScreenAndMip.z).r;
+	bool isSky = (hiZDepth >= 0.9999);
+
+	float worldUnitsPerKm = max(cloud.debugAndMisc.y, 1.0);
+	float sceneDistKm = 1e6;
+	if (!isSky)
+	{
+		vec4 sceneViewH = camera.projInv * vec4(hiZUV * 2.0 - 1.0, hiZDepth, 1.0);
+		vec3 sceneViewP = sceneViewH.xyz / max(abs(sceneViewH.w), 1e-8);
+		sceneDistKm = length(sceneViewP) / worldUnitsPerKm;
+	}
+
+	float rGround = cloud.layerParams.w;
+	float rBot = rGround + cloud.layerParams.x;
+	float rTop = rGround + cloud.layerParams.y;
+	float invThick = cloud.layerParams.z;
+
+	vec3 camWorldPos = (camera.viewInv * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+	float camPlanetHeight = GetCameraPlanetHeightKm(atmo);
+	vec3 ro = vec3(camWorldPos.x / worldUnitsPerKm, camPlanetHeight, camWorldPos.z / worldUnitsPerKm);
+
+	float maxRayDist = min(cloud.marchParams.z, sceneDistKm);
+
+	float tStart = 0.0;
+	float tEnd = 0.0;
+	bool hitShell = (cloud.shapeParams.x > 0.002) &&
+		ComputeCloudShellInterval(ro, rd, rGround, rBot, rTop, maxRayDist, tStart, tEnd);
+
+	bool hasCirrus = (cloud.cirrusParams.x > 0.005 && cloud.cirrusParams.w > 0.005);
+	bool hasMidLayer = (cloud.morphParams.w > 0.01);
+
+	// Fast 0-step early-out for indoor / occluded foreground pixels or below-horizon rays
+	if (!hitShell && ((!hasCirrus && !hasMidLayer) || !isSky))
+	{
+		imageStore(dstTraceColor, traceCoord, vec4(0.0, 0.0, 0.0, 1.0));
+		imageStore(dstTraceDepth, traceCoord, vec4(0.0, hiZDepth, 0.0, 0.0));
+		return;
+	}
+
+	CloudRayLighting L = BuildCloudRayLighting(rd, atmo, cloud, transmittanceLUT, skyViewLUT);
+	float cosTheta = dot(rd, L.lightDir);
+
+	vec3 radiance = vec3(0.0);
+	float transmittance = 1.0;
+	float weightedDistSum = 0.0;
+	float weightSum = 0.0;
+	float wMidSum = 0.0;
+	float wCirrusSum = 0.0;
+
+	// Evaluate upper cloud layers in front-to-back order relative to camera altitude
+	float midAltKm = clamp(cloud.layerParams.y + 0.85, 4.6, 7.2);
+	bool camAboveCirrus = (camPlanetHeight > rGround + cloud.cirrusParams.y);
+	bool camAboveMid = (camPlanetHeight > rGround + midAltKm);
+	if (camAboveCirrus && hasCirrus)
+	{
+		float prevT = transmittance;
+		float cHit = EvaluateCirrusLayer(ro, rd, sceneDistKm, atmo, cloud, L, weather2D, radiance, transmittance);
+		AccumulateLayerHit(cHit, prevT, transmittance, weightedDistSum, weightSum, wCirrusSum);
+	}
+	if (camAboveMid && hasMidLayer && transmittance > 0.02)
+	{
+		float prevT = transmittance;
+		float mHit = EvaluateMidAltocumulusLayer(ro, rd, sceneDistKm, atmo, cloud, L, weather2D, curl2D, radiance, transmittance);
+		AccumulateLayerHit(mHit, prevT, transmittance, weightedDistSum, weightSum, wMidSum);
+	}
+
+	if (hitShell)
+	{
+		// Adaptive step march with 1-fine-step weather-entry backstep so coarse air skip never skips a sunlit front
+		int maxSteps = int(cloud.marchParams.x + 0.5);
+		float span = tEnd - tStart;
+
+		float baseFineDt = clamp(span / float(maxSteps) * 0.85, 0.045, 0.165);
+		float baseIGN = CloudIGNBase(vec2(histCoord));
+		float staticDither = baseIGN - 0.5;
+		float viewJitter = CloudTemporalJitter(vec2(histCoord), cloud.motionParams.w);
+
+		float t = tStart + viewJitter * baseFineDt;
+		bool lastWasCoarse = false;
+
+		for (int i = 0; i < maxSteps && t < tEnd; ++i)
+		{
+			float distGrow = 1.0 + (t - tStart) * 0.014;
+			float dtFine = min(baseFineDt * distGrow, 0.23);
+			float dtCoarse = min(dtFine * 2.0, 0.46);
+
+			vec3 p = ro + rd * t;
+			float pLen = length(p);
+			float h = clamp((pLen - rBot) * invThick, 0.0, 1.0);
+
+			// Cheap-first empty weather skip: 1 L2-hot Weather2D sample -> use dtCoarse ONLY in empty clear air!
+			vec4 weather = SampleCloudWeather(p, cloud, weather2D);
+			float approxCov = CloudRemap(weather.r, 1.0 - cloud.shapeParams.x, 1.0, 0.0, 1.0);
+
+			if (approxCov > 0.002)
+			{
+				// Weather-entry 1-fine-step backstep ensures coarse air skip NEVER leaps over a sunlit cauliflower front!
+				if (lastWasCoarse)
+				{
+					t = max(tStart, t - dtFine);
+					p = ro + rd * t;
+					h = clamp((length(p) - rBot) * invThick, 0.0, 1.0);
+					weather = SampleCloudWeather(p, cloud, weather2D);
+					lastWasCoarse = false;
+				}
+
+				float density = SampleCloudFullDensity(p, h, t, weather, cloud, shape3D, detail3D, curl2D);
+				if (density > 0.00015)
+				{
+					float sigmaKm = density * 1000.0;
+					float stepDt = min(dtFine, tEnd - t);
+					float farSoften = mix(1.0, 0.80, smoothstep(26.0, 68.0, t));
+					float stepOD = sigmaKm * stepDt * farSoften;
+					float stepTrans = exp(-stepOD);
+
+					float lightW = smoothstep(0.001, 0.005, stepOD);
+					float approxOD = density * 28.0;
+					float lightOD = (lightW > 0.001)
+						? mix(approxOD, TraceLightOpticalDepth(p, L.lightDir, rBot, invThick, cloud, staticDither), lightW)
+						: approxOD;
+					float ms = EvaluateCloudMultiScatter(lightOD, L.phaseOctaves, cloud, cosTheta);
+
+					float wetAlbedo = mix(1.0, 1.0 - cloud.ambientParams.w, weather.b);
+					vec3 directLight = EvalAltitudeDirectLight(L, h) * (ms * wetAlbedo);
+
+					float ambientAO = mix(0.36, 1.0, smoothstep(0.0, 0.80, h));
+					ambientAO *= exp(-density * 4.2 * (1.0 - h * 0.85));
+					vec3 ambientLight = mix(L.groundBounce, L.skyAmbientTop, clamp(0.18 + 0.82 * h, 0.0, 1.0)) * ambientAO * wetAlbedo;
+
+					radiance += transmittance * (directLight + ambientLight) * (1.0 - stepTrans);
+
+					float wStep = transmittance * (1.0 - stepTrans);
+					weightedDistSum += t * wStep;
+					weightSum += wStep;
+
+					transmittance *= stepTrans;
+					if (transmittance < 0.02)
+					{
+						transmittance = 0.0;
+						break;
+					}
+				}
+				t += dtFine;
+			}
+			else
+			{
+				t += dtCoarse;
+				lastWasCoarse = true;
+			}
+		}
+	}
+
+	// Below mid-layer / cirrus: evaluate any remaining upper layers behind the cumulus shell
+	if (!camAboveMid && hasMidLayer && transmittance > 0.02)
+	{
+		float prevT = transmittance;
+		float mHit = EvaluateMidAltocumulusLayer(ro, rd, sceneDistKm, atmo, cloud, L, weather2D, curl2D, radiance, transmittance);
+		AccumulateLayerHit(mHit, prevT, transmittance, weightedDistSum, weightSum, wMidSum);
+	}
+	if (!camAboveCirrus && hasCirrus && transmittance > 0.02)
+	{
+		float prevT = transmittance;
+		float cHit = EvaluateCirrusLayer(ro, rd, sceneDistKm, atmo, cloud, L, weather2D, radiance, transmittance);
+		AccumulateLayerHit(cHit, prevT, transmittance, weightedDistSum, weightSum, wCirrusSum);
+	}
+
+	float avgCloudDistKm = (weightSum > 1e-4) ? (weightedDistSum / weightSum) : 0.0;
+	float wMidFrac = (weightSum > 1e-4) ? clamp(wMidSum / weightSum, 0.0, 1.0) : 0.0;
+	float wCirrusFrac = (weightSum > 1e-4) ? clamp(wCirrusSum / weightSum, 0.0, 1.0) : 0.0;
+
+	// Horizon aerial perspective blending
+	if (weightSum > 1e-4)
+	{
+		float aerialDist = clamp(avgCloudDistKm, 0.0, cloud.marchParams.z);
+		float aerialTrans = exp(-aerialDist * 0.018);
+		vec3 horizonHaze = L.skyAmbientHorizon * (1.0 - transmittance);
+		radiance = mix(horizonHaze, radiance, aerialTrans);
+		float farAlphaFade = mix(1.0, aerialTrans, smoothstep(32.0, cloud.marchParams.z, aerialDist));
+		transmittance = mix(1.0, transmittance, farAlphaFade);
+		radiance *= farAlphaFade;
+	}
+
+	imageStore(dstTraceColor, traceCoord, vec4(SanitizeSkyColor(radiance), clamp(transmittance, 0.0, 1.0)));
+	imageStore(dstTraceDepth, traceCoord, vec4(avgCloudDistKm, hiZDepth, wMidFrac, wCirrusFrac));
+}

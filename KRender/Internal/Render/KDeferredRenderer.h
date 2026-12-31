@@ -82,7 +82,7 @@ public:
 	void CopyOpaqueColor(KRHICommandList& commandList);
 	inline bool HasForwardTransparentCallbacks() const { return !m_RenderCallFuncs[DRS_STAGE_FORWARD_TRANSPRANT].empty(); }
 	void ForwardTransprant(KRHICommandList& commandList, const std::vector<IKEntity*>& cullRes, bool hasTransparentEntities = true);
-	void SkyPass(KRHICommandList& commandList);
+	void SkyPass(KRHICommandList& commandList, bool mainView = true);
 	void PostProcessResult(KRHICommandList& commandList, IKRenderTargetPtr processResult = nullptr);
 	void DebugObject(KRHICommandList& commandList, const std::vector<IKEntity*>& cullRes, bool stableDepth = false);
 	void Foreground(KRHICommandList& commandList, bool stableDepth = false);

@@ -58,6 +58,7 @@ namespace KRenderApplication
 			bool realtimeIBLUpdate = true;
 			float directSunIntensity = 3.0f;
 			float skyLuminanceScale = 8.0f;
+			bool cloudEnable = true;
 		};
 		SavedAtmosphereState s_SavedAtmosphere;
 	}
@@ -76,6 +77,7 @@ namespace KRenderApplication
 			bool atmoDrivePrimarySun = true;
 			float atmoDirectSunIntensity = 3.0f;
 			float atmoSkyLuminanceScale = 8.0f;
+			bool cloudEnable = true;
 		};
 		static SavedState s_Saved;
 
@@ -95,10 +97,12 @@ namespace KRenderApplication
 					s_Saved.atmoDrivePrimarySun = KRenderGlobal::SkyAtmosphere.GetDrivePrimarySun();
 					s_Saved.atmoDirectSunIntensity = KRenderGlobal::SkyAtmosphere.GetDirectSunIntensity();
 					s_Saved.atmoSkyLuminanceScale = KRenderGlobal::SkyAtmosphere.GetSkyLuminanceScale();
+					s_Saved.cloudEnable = KRenderGlobal::VolumetricCloud.GetEnable();
 				}
 				KRenderGlobal::SkyAtmosphere.SetDrivePrimarySun(false);
 				KRenderGlobal::SkyAtmosphere.SetDirectSunIntensity(0.0f);
 				KRenderGlobal::SkyAtmosphere.SetSkyLuminanceScale(0.0f);
+				KRenderGlobal::VolumetricCloud.SetEnable(false);
 				KRenderGlobal::LightManager.SetDefaultSunIntensity(0.0f);
 				KRenderGlobal::LightManager.SetEnableLocalShadows(true);
 				KRenderGlobal::LightManager.SetEnableClusteredCulling(true);
@@ -112,6 +116,7 @@ namespace KRenderApplication
 					KRenderGlobal::SkyAtmosphere.SetDrivePrimarySun(s_Saved.atmoDrivePrimarySun);
 					KRenderGlobal::SkyAtmosphere.SetDirectSunIntensity(s_Saved.atmoDirectSunIntensity);
 					KRenderGlobal::SkyAtmosphere.SetSkyLuminanceScale(s_Saved.atmoSkyLuminanceScale);
+					KRenderGlobal::VolumetricCloud.SetEnable(s_Saved.cloudEnable);
 					KRenderGlobal::LightManager.SetDefaultSunColor(s_Saved.defaultSunColor);
 					KRenderGlobal::LightManager.SetDefaultSunIntensity(s_Saved.defaultSunIntensity);
 					KRenderGlobal::LightManager.SetEnableLocalShadows(s_Saved.enableLocalShadows);
@@ -133,6 +138,7 @@ namespace KRenderApplication
 					atmo.SetRealtimeIBLUpdate(s_SavedAtmosphere.realtimeIBLUpdate);
 					atmo.SetDirectSunIntensity(s_SavedAtmosphere.directSunIntensity);
 					atmo.SetSkyLuminanceScale(s_SavedAtmosphere.skyLuminanceScale);
+					KRenderGlobal::VolumetricCloud.SetEnable(s_SavedAtmosphere.cloudEnable);
 					KRenderGlobal::SkyBox.SetSkyMode(s_SavedAtmosphere.skyMode);
 					s_SavedAtmosphere.overridden = false;
 				}
@@ -182,7 +188,10 @@ namespace KRenderApplication
 				s_SavedAtmosphere.realtimeIBLUpdate = atmo.GetRealtimeIBLUpdate();
 				s_SavedAtmosphere.directSunIntensity = atmo.GetDirectSunIntensity();
 				s_SavedAtmosphere.skyLuminanceScale = atmo.GetSkyLuminanceScale();
+				s_SavedAtmosphere.cloudEnable = KRenderGlobal::VolumetricCloud.GetEnable();
 			}
+			// Keep deterministic clear-sky baseline for GI/Reflection regression suites
+			KRenderGlobal::VolumetricCloud.SetEnable(false);
 			KRenderGlobal::SkyBox.SetSkyMode(SKY_MODE_ATMOSPHERE);
 			atmo.SetUseTimeOfDay(true);
 			atmo.SetAutoTimeOfDay(false);
@@ -199,6 +208,80 @@ namespace KRenderApplication
 				KRenderGlobal::GIMethod = KRenderGlobal::SDF_GI;
 				KRenderGlobal::GlobalSDFClipmap.GetEnable() = true;
 				KRenderGlobal::SDFGI.GetEnable() = true;
+			}
+		});
+		FLUSH_RENDER_COMMAND();
+	}
+
+	void SetVolumetricCloudPreset(bool enable, int preset, int quality, bool enableVolumetricFog)
+	{
+		ENQUEUE_RENDER_COMMAND(SetVolumetricCloudPreset)([enable, preset, quality, enableVolumetricFog]()
+		{
+			auto& cloud = KRenderGlobal::VolumetricCloud;
+			if (quality >= 0 && quality < CLOUD_QUALITY_COUNT)
+			{
+				cloud.SetQuality(static_cast<EVolumetricCloudQuality>(quality));
+			}
+			if (preset >= 0 && preset < CLOUD_PRESET_COUNT)
+			{
+				cloud.ApplyPreset(static_cast<EVolumetricCloudPreset>(preset));
+			}
+			cloud.SetEnable(enable);
+			if (enableVolumetricFog)
+			{
+				KRenderGlobal::VolumetricFog.GetEnable() = true;
+				KRenderGlobal::VolumetricFog.GetDensity() = 0.035f;
+				KRenderGlobal::VolumetricFog.GetAnisotropy() = 0.72f;
+			}
+		});
+		FLUSH_RENDER_COMMAND();
+	}
+
+	void SetVolumetricCloudMotion(bool animate, float fixedDtSec, float timeScale, float windSpeedMps)
+	{
+		ENQUEUE_RENDER_COMMAND(SetVolumetricCloudMotion)([animate, fixedDtSec, timeScale, windSpeedMps]()
+		{
+			auto& cloud = KRenderGlobal::VolumetricCloud;
+			cloud.SetAnimateWind(animate);
+			if (std::isfinite(fixedDtSec) && fixedDtSec >= 0.0f)
+			{
+				cloud.SetFixedDeltaTimeSec(fixedDtSec);
+			}
+			if (std::isfinite(timeScale) && timeScale >= 0.0f)
+			{
+				cloud.SetMotionTimeScale(timeScale);
+			}
+			if (std::isfinite(windSpeedMps) && windSpeedMps >= 0.0f)
+			{
+				cloud.SetWindSpeedMps(windSpeedMps);
+			}
+		});
+		FLUSH_RENDER_COMMAND();
+	}
+
+	void SetDepthOfFieldOptions(bool enable, bool autoFocus, float fStop, float focalLength, float focusU, float focusV, int debugView)
+	{
+		ENQUEUE_RENDER_COMMAND(SetDepthOfFieldOptions)([enable, autoFocus, fStop, focalLength, focusU, focusV, debugView]()
+		{
+			auto& dof = KRenderGlobal::DepthOfField;
+			dof.GetEnable() = enable;
+			dof.SetFocusMode(autoFocus ? KDOFFocusMode::AutoFocusGPU : KDOFFocusMode::Manual);
+			if (std::isfinite(fStop) && fStop > 0.0f)
+			{
+				dof.GetFStop() = glm::clamp(fStop, 0.5f, 128.0f);
+			}
+			if (std::isfinite(focalLength) && focalLength > 0.0f)
+			{
+				dof.GetFocalLength() = glm::clamp(focalLength, 1.0f, 500.0f);
+			}
+			auto& af = dof.GetAutoFocusSettings();
+			if (std::isfinite(focusU) && std::isfinite(focusV) && focusU >= 0.0f && focusV >= 0.0f)
+			{
+				af.focusUV = glm::vec2(glm::clamp(focusU, 0.0f, 1.0f), glm::clamp(focusV, 0.0f, 1.0f));
+			}
+			if (debugView >= 0 && debugView < KDepthOfField::DV_COUNT)
+			{
+				dof.GetDebugView() = debugView;
 			}
 		});
 		FLUSH_RENDER_COMMAND();
@@ -257,6 +340,13 @@ namespace KRenderApplication
 
 	bool RunHeadless(IKRenderCore& core, uint32_t frames, const char* output, const std::function<void()>& beforeTick)
 	{
+		return RunHeadlessSequence(core, frames, output, nullptr, 0,
+			beforeTick ? std::function<void(uint32_t)>([&](uint32_t) { beforeTick(); }) : std::function<void(uint32_t)>());
+	}
+
+	bool RunHeadlessSequence(IKRenderCore& core, uint32_t frames, const char* output,
+		const char* seqDir, uint32_t seqCount, const std::function<void(uint32_t)>& beforeTick)
+	{
 		IKRenderWindow* window = core.GetMainWindow();
 		if (!core.IsInit() || !frames || !window || window->GetType() != RENDER_WINDOW_HEADLESS) return false;
 		IKSwapChain* swapChain = window->GetSwapChain();
@@ -275,31 +365,8 @@ namespace KRenderApplication
 		ENQUEUE_RENDER_COMMAND(RegisterHeadlessPresent)([&]() { registered = swapChain->RegisterPostPresentCallback(&presented); });
 		FLUSH_RENDER_COMMAND();
 		if (!registered) return false;
-		bool success = true;
-		while (completed < frames)
-		{
-			FLUSH_RENDER_COMMAND();
-			GetTaskGraphManager()->ProcessTaskUntilIdle(NamedThread::GAME_THREAD);
-			if (beforeTick) beforeTick();
-			if (!core.Tick()) { success = false; break; }
-			// Publish this frame's Present callback without waiting for GPU completion.
-			ENQUEUE_RENDER_COMMAND(FlushHeadlessFrame)([]()
-			{
-				KRenderGlobal::Renderer.GetRHICommandList().Flush(RHICommandFlush::FlushRHIThread);
-			});
-			FLUSH_RENDER_COMMAND();
-			if (core.TickShouldEnd()) { success = false; break; }
-		}
-		GetTaskGraphManager()->ProcessTaskUntilIdle(NamedThread::GAME_THREAD);
-		core.Wait();
-		ENQUEUE_RENDER_COMMAND(UnregisterHeadlessPresent)([&]() { swapChain->UnRegisterPostPresentCallback(&presented); });
-		FLUSH_RENDER_COMMAND();
-		if (!success)
-		{
-			KG_LOGE(LM_RENDER, "Headless rendering ended after %u of %u frames", completed.load(), frames);
-			return false;
-		}
-		if (output && *output)
+
+		auto captureCurrentFrame = [&](const char* path) -> bool
 		{
 			KCodecResult image;
 			bool captured = false;
@@ -325,12 +392,67 @@ namespace KRenderApplication
 				readback->UnInit();
 			});
 			FLUSH_RENDER_COMMAND();
-			IKCodecPtr codec = KCodec::GetCodec(output);
-			if (!captured || !codec || !codec->Save(image, output))
+			IKCodecPtr codec = KCodec::GetCodec(path);
+			if (!captured || !codec || !codec->Save(image, path))
 			{
-				KG_LOGE(LM_RENDER, "Cannot save headless output: %s", output);
+				KG_LOGE(LM_RENDER, "Cannot save headless output: %s", path);
 				return false;
 			}
+			return true;
+		};
+
+		const bool dumpSeq = (seqDir && *seqDir && seqCount > 0);
+		if (dumpSeq)
+		{
+			KFileTool::CreateFolder(seqDir);
+		}
+		const uint32_t seqStartFrame = (dumpSeq && frames > seqCount) ? (frames - seqCount) : 0;
+
+		bool success = true;
+		uint32_t tickIndex = 0;
+		uint32_t lastCapturedFrame = 0;
+		while (completed < frames)
+		{
+			FLUSH_RENDER_COMMAND();
+			GetTaskGraphManager()->ProcessTaskUntilIdle(NamedThread::GAME_THREAD);
+			if (beforeTick) beforeTick(tickIndex);
+			if (!core.Tick()) { success = false; break; }
+			++tickIndex;
+			// Publish this frame's Present callback without waiting for GPU completion.
+			ENQUEUE_RENDER_COMMAND(FlushHeadlessFrame)([]()
+			{
+				KRenderGlobal::Renderer.GetRHICommandList().Flush(RHICommandFlush::FlushRHIThread);
+			});
+			FLUSH_RENDER_COMMAND();
+			if (dumpSeq && tickIndex > seqStartFrame)
+			{
+				// Drain GPU synchronously during the sequence capture window so no frame is skipped.
+				core.Wait();
+				const uint32_t curCompleted = completed.load();
+				if (curCompleted > seqStartFrame && curCompleted <= frames && curCompleted != lastCapturedFrame)
+				{
+					lastCapturedFrame = curCompleted;
+					const uint32_t idx = curCompleted - seqStartFrame - 1u;
+					char suffix[32];
+					std::snprintf(suffix, sizeof(suffix), "/frame_%03u.png", idx);
+					const std::string seqPath = std::string(seqDir) + suffix;
+					if (!captureCurrentFrame(seqPath.c_str())) { success = false; break; }
+				}
+			}
+			if (core.TickShouldEnd()) { success = false; break; }
+		}
+		GetTaskGraphManager()->ProcessTaskUntilIdle(NamedThread::GAME_THREAD);
+		core.Wait();
+		ENQUEUE_RENDER_COMMAND(UnregisterHeadlessPresent)([&]() { swapChain->UnRegisterPostPresentCallback(&presented); });
+		FLUSH_RENDER_COMMAND();
+		if (!success)
+		{
+			KG_LOGE(LM_RENDER, "Headless rendering ended after %u of %u frames", completed.load(), frames);
+			return false;
+		}
+		if (output && *output)
+		{
+			if (!captureCurrentFrame(output)) return false;
 		}
 		if (frames > warmup && finish > start)
 		{

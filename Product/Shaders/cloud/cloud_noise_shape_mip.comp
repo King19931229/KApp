@@ -1,0 +1,29 @@
+// Downsamples 128^3 Shape3D mip 0 -> 64^3 mip 1 (L2-cache-hot volume for sun/shadow light marches)
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout(binding = 0, rgba8) uniform readonly image3D srcShapeMip0;
+layout(binding = 1, rgba8) uniform writeonly image3D dstShapeMip1;
+
+void main()
+{
+	ivec3 dstSize = imageSize(dstShapeMip1);
+	ivec3 coord = ivec3(gl_GlobalInvocationID.xyz);
+	if (coord.x >= dstSize.x || coord.y >= dstSize.y || coord.z >= dstSize.z)
+	{
+		return;
+	}
+
+	ivec3 base = coord * 2;
+	vec4 sum = vec4(0.0);
+	for (int z = 0; z < 2; ++z)
+	{
+		for (int y = 0; y < 2; ++y)
+		{
+			for (int x = 0; x < 2; ++x)
+			{
+				sum += imageLoad(srcShapeMip0, base + ivec3(x, y, z));
+			}
+		}
+	}
+	imageStore(dstShapeMip1, coord, sum * 0.125);
+}

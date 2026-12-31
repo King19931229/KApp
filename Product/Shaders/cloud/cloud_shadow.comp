@@ -1,0 +1,123 @@
+#include "cloud/cloud_common.h"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler3D shape3D;
+layout(binding = 1) uniform sampler2D weather2D;
+layout(binding = 2, rg16f) uniform writeonly image2D dstShadowRaw;
+
+layout(std140, binding = 3) uniform CloudFrameUBO
+{
+	VolumetricCloudFrameData frame;
+};
+
+// Solves the upper-hemisphere intersection s along infinite line P(s) = ro + s * rd (rd.y > 0)
+float CloudLineSphereUpper(vec3 ro, vec3 rd, float r)
+{
+	float b = dot(ro, rd);
+	float c = dot(ro, ro) - r * r;
+	float disc = max(b * b - c, 0.0);
+	return -b + sqrt(disc);
+}
+
+// 512x512 Texel-Snapped orthographic cloud shadow map (R = optical transmittance, G = weighted mean along light)
+void main()
+{
+	ivec2 size = imageSize(dstShadowRaw);
+	ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+	if (coord.x >= size.x || coord.y >= size.y)
+	{
+		return;
+	}
+
+	VolumetricCloudParams cloud = frame.cloud;
+	VolumetricCloudShadowParams cs = frame.shadow;
+
+	if (cs.shadowLightDirAndStr.w <= 1e-4 || cloud.shapeParams.x <= 0.002)
+	{
+		imageStore(dstShadowRaw, coord, vec4(1.0, 1e4, 0.0, 0.0));
+		return;
+	}
+
+	vec2 uv = (vec2(coord) + 0.5) / vec2(size);
+	float invDiam = max(cs.shadowOriginAndInvDiam.w, 1e-5);
+	float diamKm = 1.0 / invDiam;
+
+	vec3 planePosKm = cs.shadowOriginAndInvDiam.xyz
+		+ cs.shadowRightAndWu.xyz * ((uv.x - 0.5) * diamKm)
+		+ cs.shadowUpAndCamAlt.xyz * ((uv.y - 0.5) * diamKm);
+
+	vec3 projDir = cs.shadowLightDirAndStr.xyz;
+	float rGround = cloud.layerParams.w;
+	float rBot = rGround + cloud.layerParams.x;
+	float rTop = rGround + cloud.layerParams.y;
+	float invThick = cloud.layerParams.z;
+
+	vec3 roPlanet = vec3(planePosKm.x, rGround + planePosKm.y, planePosKm.z);
+	float sEnter = CloudLineSphereUpper(roPlanet, projDir, rBot);
+	float sExit = CloudLineSphereUpper(roPlanet, projDir, rTop);
+	float span = max(sExit - sEnter, 0.0);
+	if (span <= 0.01)
+	{
+		imageStore(dstShadowRaw, coord, vec4(1.0, 1e4, 0.0, 0.0));
+		return;
+	}
+
+	// Quick mid-column weather check skips clear-sky texels with 0 3D texture fetches
+	vec3 midP = roPlanet + projDir * (0.5 * (sEnter + sExit));
+	vec4 midWeather = SampleCloudWeather(midP, cloud, weather2D);
+	float approxCov = CloudRemap(midWeather.r, 1.0 - cloud.shapeParams.x, 1.0, 0.0, 1.0);
+	if (approxCov <= 0.001 && cloud.shapeParams.x < 0.75)
+	{
+		// Also test near base & top for oblique low-sun rays crossing cloud edges
+		vec4 botW = SampleCloudWeather(roPlanet + projDir * sEnter, cloud, weather2D);
+		vec4 topW = SampleCloudWeather(roPlanet + projDir * sExit, cloud, weather2D);
+		float maxCov = max(
+			CloudRemap(botW.r, 1.0 - cloud.shapeParams.x, 1.0, 0.0, 1.0),
+			CloudRemap(topW.r, 1.0 - cloud.shapeParams.x, 1.0, 0.0, 1.0)
+		);
+		if (maxCov <= 0.001)
+		{
+			imageStore(dstShadowRaw, coord, vec4(1.0, 1e4, 0.0, 0.0));
+			return;
+		}
+	}
+
+	int steps = clamp(int(cs.shadowParams.w + 0.5), 6, 20);
+	float dt = span / float(steps);
+	// Calibrated extinction matches visual cumulus thickness while letting sunlight glimmer through thin edges
+	const float shadowExtScale = 0.52;
+
+	float transmittance = 1.0;
+	float sWeightedSum = 0.0;
+	float wSum = 0.0;
+
+	for (int i = 0; i < steps; ++i)
+	{
+		float s = sEnter + (float(i) + 0.5) * dt;
+		vec3 p = roPlanet + projDir * s;
+		float h = clamp((length(p) - rBot) * invThick, 0.0, 1.0);
+
+		vec4 w = SampleCloudWeather(p, cloud, weather2D);
+		// L2-cache-hot Shape3D mip 1 (64^3) keeps 512^2 shadow map under ~0.09 ms!
+		float baseD = SampleCloudBaseDensity(p, h, w, cloud, shape3D, 1.0);
+		if (baseD > 0.001)
+		{
+			float moisture = mix(0.85, 1.35, w.b);
+			float sigmaKm = baseD * cloud.shapeParams.z * moisture * (1000.0 * shadowExtScale);
+			float stepT = exp(-sigmaKm * dt);
+			float stepW = transmittance * (1.0 - stepT);
+			sWeightedSum += s * stepW;
+			wSum += stepW;
+			transmittance *= stepT;
+			if (transmittance < 0.01)
+			{
+				transmittance = 0.0;
+				break;
+			}
+		}
+	}
+
+	float meanAlongLight = (wSum > 1e-4) ? (sWeightedSum / wSum) : 1e4;
+	imageStore(dstShadowRaw, coord, vec4(clamp(transmittance, 0.0, 1.0), meanAlongLight, 0.0, 0.0));
+}

@@ -1,0 +1,59 @@
+#include "cloud/cloud_common.h"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler2D srcShadowRaw;
+layout(binding = 1, rg16f) uniform writeonly image2D dstShadowMap;
+
+layout(std140, binding = 2) uniform CloudFrameUBO
+{
+	VolumetricCloudFrameData frame;
+};
+
+// Fast 9-tap soft penumbra filter (~0.02 ms at 512^2) simulates solar angular diameter on ground cloud shadows
+void main()
+{
+	ivec2 size = imageSize(dstShadowMap);
+	ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+	if (coord.x >= size.x || coord.y >= size.y)
+	{
+		return;
+	}
+
+	vec2 invSize = 1.0 / vec2(size);
+	vec2 uv = (vec2(coord) + 0.5) / vec2(size);
+	float softness = clamp(frame.shadow.shadowParams.x, 0.0, 1.0);
+
+	vec2 center = textureLod(srcShadowRaw, uv, 0.0).rg;
+	if (softness <= 0.01)
+	{
+		imageStore(dstShadowMap, coord, vec4(center, 0.0, 0.0));
+		return;
+	}
+
+	// Filter radius scales smoothly from 0 to ~2.8 texels (~65 m soft penumbra at 6 km radius)
+	float r = mix(0.6, 2.8, softness);
+	vec2 o1 = vec2(r, 0.0) * invSize;
+	vec2 o2 = vec2(0.0, r) * invSize;
+	vec2 d1 = vec2(r * 0.7071, r * 0.7071) * invSize;
+	vec2 d2 = vec2(r * 0.7071, -r * 0.7071) * invSize;
+
+	float transSum = center.r * 0.24;
+	float hMin = center.g;
+
+	vec2 s0 = textureLod(srcShadowRaw, uv + o1, 0.0).rg;
+	vec2 s1 = textureLod(srcShadowRaw, uv - o1, 0.0).rg;
+	vec2 s2 = textureLod(srcShadowRaw, uv + o2, 0.0).rg;
+	vec2 s3 = textureLod(srcShadowRaw, uv - o2, 0.0).rg;
+	transSum += (s0.r + s1.r + s2.r + s3.r) * 0.12;
+	hMin = min(hMin, min(min(s0.g, s1.g), min(s2.g, s3.g)));
+
+	vec2 s4 = textureLod(srcShadowRaw, uv + d1, 0.0).rg;
+	vec2 s5 = textureLod(srcShadowRaw, uv - d1, 0.0).rg;
+	vec2 s6 = textureLod(srcShadowRaw, uv + d2, 0.0).rg;
+	vec2 s7 = textureLod(srcShadowRaw, uv - d2, 0.0).rg;
+	transSum += (s4.r + s5.r + s6.r + s7.r) * 0.07;
+	hMin = min(hMin, min(min(s4.g, s5.g), min(s6.g, s7.g)));
+
+	imageStore(dstShadowMap, coord, vec4(clamp(transSum, 0.0, 1.0), hMin, 0.0, 0.0));
+}

@@ -1,0 +1,138 @@
+#include "cloud/cloud_common.h"
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(binding = 0) uniform sampler3D shape3D;
+layout(binding = 1) uniform sampler2D weather2D;
+layout(binding = 2) uniform sampler2D transmittanceLUT;
+layout(binding = 3) uniform sampler2D skyViewLUT;
+layout(binding = 4, rgba16f) uniform imageCube dstEnvCube;
+
+layout(std140, binding = 5) uniform CloudFrameUBO
+{
+	VolumetricCloudFrameData frame;
+};
+
+// Lightweight 16-step cloud + cirrus overlay directly onto Unified EnvCubeMap mip0
+// so specular/SSR/RTR reflections and SDFGI sky lighting see live clouds & overcast attenuation.
+void main()
+{
+	ivec2 dstSize = imageSize(dstEnvCube).xy;
+	ivec2 coord = ivec2(gl_GlobalInvocationID.xy);
+	uint face = gl_GlobalInvocationID.z;
+	if (coord.x >= dstSize.x || coord.y >= dstSize.y || face >= 6u)
+	{
+		return;
+	}
+
+	vec2 uv = (vec2(coord) + 0.5) / vec2(dstSize);
+	vec3 cubeDir = CubeFaceUVToDir(face, uv);
+	vec3 rd = CubeDirToWorldDir(cubeDir);
+
+	AtmosphereParams atmo = frame.atmo;
+	VolumetricCloudParams cloud = frame.cloud;
+
+	float rGround = cloud.layerParams.w;
+	float rBot = rGround + cloud.layerParams.x;
+	float rTop = rGround + cloud.layerParams.y;
+	float invThick = cloud.layerParams.z;
+	float camPlanetHeight = GetCameraPlanetHeightKm(atmo);
+	vec3 ro = vec3(0.0, camPlanetHeight, 0.0);
+
+	float tStart = 0.0;
+	float tEnd = 0.0;
+	bool hitShell = (cloud.shapeParams.x > 0.002) &&
+		ComputeCloudShellInterval(ro, rd, rGround, rBot, rTop, min(cloud.marchParams.z, 75.0), tStart, tEnd);
+	bool hasCirrus = (cloud.cirrusParams.x > 0.005 && cloud.cirrusParams.w > 0.005);
+	if (!hitShell && !hasCirrus)
+	{
+		return;
+	}
+
+	CloudRayLighting L = BuildCloudRayLighting(rd, atmo, cloud, transmittanceLUT, skyViewLUT);
+	float cosTheta = dot(rd, L.lightDir);
+
+	vec3 radiance = vec3(0.0);
+	float transmittance = 1.0;
+	float weightedDistSum = 0.0;
+	float weightSum = 0.0;
+
+	if (hitShell)
+	{
+		const int kEnvSteps = 16;
+		float dt = (tEnd - tStart) / float(kEnvSteps);
+		float t = tStart + 0.5 * dt;
+
+		for (int i = 0; i < kEnvSteps; ++i)
+		{
+			vec3 p = ro + rd * t;
+			float h = clamp((length(p) - rBot) * invThick, 0.0, 1.0);
+			vec4 weather = SampleCloudWeather(p, cloud, weather2D);
+			float baseD = SampleCloudBaseDensity(p, h, weather, cloud, shape3D, 1.0);
+
+			if (baseD > 0.002)
+			{
+				float moisture = mix(0.85, 1.35, weather.b);
+				float density = baseD * cloud.shapeParams.z * moisture;
+				float sigmaKm = density * 1000.0;
+				float stepTrans = exp(-sigmaKm * dt);
+
+				// Fast 3-step light march on mip 1 for IBL cloud self-shadowing (exact segment-length integration)
+				float lightOD = 0.0;
+				float prevD = 0.0;
+				float curD = 0.22;
+				for (int j = 0; j < 3; ++j)
+				{
+					float dtSeg = curD - prevD;
+					vec3 sp = p + L.lightDir * (prevD + 0.5 * dtSeg);
+					float sh = (length(sp) - rBot) * invThick;
+					if (sh > 1.0 || sh < 0.0) break;
+					vec4 sw = SampleCloudWeather(sp, cloud, weather2D);
+					float sd = SampleCloudBaseDensity(sp, sh, sw, cloud, shape3D, 1.0);
+					lightOD += sd * cloud.shapeParams.z * (1000.0 * 0.42) * dtSeg;
+					prevD = curD;
+					curD *= 2.2;
+				}
+
+				float ms = EvaluateCloudMultiScatter(lightOD, L.phaseOctaves, cloud, cosTheta);
+				float wetAlbedo = mix(1.0, 1.0 - cloud.ambientParams.w, weather.b);
+				vec3 directLight = EvalAltitudeDirectLight(L, h) * (ms * wetAlbedo);
+
+				float ambientAO = mix(0.54, 1.0, smoothstep(0.0, 0.75, h));
+				vec3 ambientLight = mix(L.groundBounce, L.skyAmbientTop, clamp(0.22 + 0.78 * h, 0.0, 1.0)) * ambientAO * wetAlbedo;
+
+				radiance += transmittance * (directLight + ambientLight) * (1.0 - stepTrans);
+
+				float wStep = transmittance * (1.0 - stepTrans);
+				weightedDistSum += t * wStep;
+				weightSum += wStep;
+				transmittance *= stepTrans;
+				if (transmittance < 0.02)
+				{
+					transmittance = 0.0;
+					break;
+				}
+			}
+			t += dt;
+		}
+	}
+
+	if (hasCirrus && transmittance > 0.02)
+	{
+		EvaluateCirrusLayer(ro, rd, 120.0, atmo, cloud, L, weather2D, radiance, transmittance);
+	}
+
+	if (weightSum > 1e-4)
+	{
+		float avgDist = weightedDistSum / weightSum;
+		float aerialTrans = exp(-avgDist * 0.0115);
+		radiance = mix(L.skyAmbientHorizon * (1.0 - transmittance), radiance, aerialTrans);
+	}
+
+	if (transmittance < 0.999 || dot(radiance, radiance) > 1e-8)
+	{
+		vec4 existingSky = imageLoad(dstEnvCube, ivec3(coord, int(face)));
+		vec3 finalRad = SanitizeSkyColor(existingSky.rgb * transmittance + radiance);
+		imageStore(dstEnvCube, ivec3(coord, int(face)), vec4(finalRad, 1.0));
+	}
+}

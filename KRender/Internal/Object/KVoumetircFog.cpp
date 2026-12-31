@@ -2,6 +2,7 @@
 #include "Interface/IKRenderTarget.h"
 #include "Interface/IKComputePipeline.h"
 #include "Internal/KRenderGlobal.h"
+#include "KBase/Interface/IKLog.h"
 
 KVolumetricFog::KVolumetricFog()
 	: m_MainCamera(nullptr)
@@ -77,6 +78,24 @@ void KVolumetricFog::InitializePipeline()
 			m_VoxelLightInjectPipeline[i]->BindStorageBuffer(SBT_LIGHT_DATA, KRenderGlobal::LightManager.GetLightDataBuffer(), COMPUTE_RESOURCE_IN, true);
 			m_VoxelLightInjectPipeline[i]->BindStorageBuffer(SBT_SHADOW_ATLAS_DATA, KRenderGlobal::LightManager.GetShadowAtlasDataBuffer(), COMPUTE_RESOURCE_IN, true);
 			m_VoxelLightInjectPipeline[i]->BindSampler(SHADER_BINDING_TEXTURE12, KRenderGlobal::LightManager.GetShadowAtlasTarget()->GetFrameBuffer(), KRenderGlobal::LightManager.GetShadowAtlasSampler(), true);
+		}
+
+		IKRenderTargetPtr cloudShadowRT = KRenderGlobal::VolumetricCloud.IsInitialized()
+			? KRenderGlobal::VolumetricCloud.GetCloudShadowTarget() : nullptr;
+		IKSamplerPtr cloudClampSampler = KRenderGlobal::VolumetricCloud.GetClampSampler();
+		if (cloudShadowRT && cloudShadowRT->GetFrameBuffer() && cloudClampSampler)
+		{
+			m_VoxelLightInjectPipeline[i]->BindSampler(VOLUMETRIC_FOG_BINDING_CLOUD_SHADOW,
+				cloudShadowRT->GetFrameBuffer(),
+				cloudClampSampler, true);
+		}
+		else if (IKRenderTargetPtr fallbackRT = KRenderGlobal::CascadedShadowMap.GetShadowMapTarget(0, true))
+		{
+			if (fallbackRT->GetFrameBuffer())
+			{
+				m_VoxelLightInjectPipeline[i]->BindSampler(VOLUMETRIC_FOG_BINDING_CLOUD_SHADOW,
+					fallbackRT->GetFrameBuffer(), csmSampler, true);
+			}
 		}
 
 		m_VoxelLightInjectPipeline[i]->Init("volumetricfog/inject_light.comp", KShaderCompileEnvironment(), KRenderGlobal::EnableAsyncShaderCompile);
@@ -266,7 +285,8 @@ void KVolumetricFog::UpdateVoxel(KRHICommandList& commandList)
 	camera.SetNear(camera.GetNear() + std::max(0.1f, m_Start));
 	camera.SetFar(camera.GetNear() + m_Depth);
 
-	m_ObjectData.frameNum = static_cast<uint32_t>(KRenderGlobal::CurrentFrameNum);
+	m_ObjectData.frameMisc = glm::uvec4(static_cast<uint32_t>(KRenderGlobal::CurrentFrameNum), 0u, 0u, 0u);
+	m_ObjectData.cloudShadow = KRenderGlobal::VolumetricCloud.GetShadowGPUParams();
 
 	m_ObjectData.view = camera.GetViewMatrix();
 	m_ObjectData.proj = camera.GetProjectiveMatrix();
@@ -299,9 +319,14 @@ void KVolumetricFog::UpdateVoxel(KRHICommandList& commandList)
 		KDynamicConstantBufferUsage objectUsage;
 		objectUsage.binding = SHADER_BINDING_OBJECT;
 		objectUsage.range = sizeof(m_ObjectData);
-		KRenderGlobal::DynamicConstantBufferManager.Alloc(&m_ObjectData, objectUsage);
-
-		commandList.Execute(m_VoxelLightInjectPipeline[m_CurrentVoxelIndex], group.x, group.y, group.z, &objectUsage);
+		if (KRenderGlobal::DynamicConstantBufferManager.Alloc(&m_ObjectData, objectUsage))
+		{
+			commandList.Execute(m_VoxelLightInjectPipeline[m_CurrentVoxelIndex], group.x, group.y, group.z, &objectUsage);
+		}
+		else
+		{
+			KG_LOGE(LM_RENDER, "KVolumetricFog::UpdateVoxel failed to allocate InjectLight dynamic UBO");
+		}
 		commandList.EndDebugMarker();
 	}
 
@@ -310,9 +335,14 @@ void KVolumetricFog::UpdateVoxel(KRHICommandList& commandList)
 		KDynamicConstantBufferUsage objectUsage;
 		objectUsage.binding = SHADER_BINDING_OBJECT;
 		objectUsage.range = sizeof(m_ObjectData);
-		KRenderGlobal::DynamicConstantBufferManager.Alloc(&m_ObjectData, objectUsage);
-
-		commandList.Execute(m_RayMatchPipeline[m_CurrentVoxelIndex], group.x, group.y, 1, &objectUsage);
+		if (KRenderGlobal::DynamicConstantBufferManager.Alloc(&m_ObjectData, objectUsage))
+		{
+			commandList.Execute(m_RayMatchPipeline[m_CurrentVoxelIndex], group.x, group.y, 1, &objectUsage);
+		}
+		else
+		{
+			KG_LOGE(LM_RENDER, "KVolumetricFog::UpdateVoxel failed to allocate RayMatch dynamic UBO");
+		}
 		commandList.EndDebugMarker();
 	}
 
