@@ -18,32 +18,70 @@ uniform Object_DYN_UNIFORM
 	vec4 opticsParams;
 	// x: pixelsPerUnit, y: workScale, z: float(viewIndex), w: float(resetMode)
 	vec4 viewAndReset;
+	// x: flags (bit 1 = linear view depth), y: cameraFarPlane (> 0)
 	vec4 inputFlags;
 } object;
 
-bool IsBackgroundSample(vec4 gbuffer0Data)
+bool SampleFocusDepth(vec4 gbuffer0Data, float skyDepth, out float outDepth, out bool outIsSky)
 {
+	outDepth = 0.0;
+	outIsSky = false;
 	if (DofUsesViewDepth(object.inputFlags.x))
 	{
-		return !DofFinite(gbuffer0Data.r) || !(gbuffer0Data.r > 0.0);
+		if (!DofFinite(gbuffer0Data.r))
+		{
+			return false;
+		}
+		if (gbuffer0Data.r > 0.0)
+		{
+			outDepth = gbuffer0Data.r;
+			return true;
+		}
+		// TAA writes -1.0 (< 0) for sky & distant volumetric clouds; 0.0 marks invalid/degenerate depth.
+		if (gbuffer0Data.r < 0.0)
+		{
+			outDepth = skyDepth;
+			outIsSky = true;
+			return true;
+		}
+		return false;
 	}
 	if (!DofFinite(gbuffer0Data))
 	{
+		return false;
+	}
+	float linearDepth = DecodeDepth(gbuffer0Data);
+	if (linearDepth < 0.0)
+	{
+		return false;
+	}
+	// BasePass clears GBUFFER_TARGET0 to (0,0,0,1) for sky & distant volumetric clouds, and far-plane
+	// surfaces also sit at linearDepth >= 1 - 1e-4. Treat them as valid far-plane/sky focus samples.
+	if (linearDepth >= (1.0 - 1e-4))
+	{
+		outDepth = skyDepth;
+		outIsSky = true;
 		return true;
 	}
-	// KApp BasePass 将 GBUFFER_TARGET0 清为 (0,0,0,1)，几何体必写归一化法线；
-	// 同时检查法线长度与线性深度边界，可靠过滤天空及未写入像素。
+	// Non-sky samples with zero normal (e.g. uninitialized (0,0,0,0)) are invalid and discarded.
 	float normalLenSq = dot(gbuffer0Data.xyz, gbuffer0Data.xyz);
 	if (!(normalLenSq > 1e-4))
 	{
-		return true;
+		return false;
 	}
-	float linearDepth = DecodeDepth(gbuffer0Data);
-	if (linearDepth < 0.0 || linearDepth >= (1.0 - 1e-4))
+	float d = -LinearDepthToViewZ(camera.proj, linearDepth);
+	if (!DofFinite(d) || !(d > 0.0))
 	{
-		return true;
+		return false;
 	}
-	return false;
+	outDepth = d;
+	return true;
+}
+
+float FocusDistanceToU(float distance, float minFocus, float maxFocus, float minU, float maxU)
+{
+	float clampedDist = clamp(distance, minFocus, maxFocus);
+	return (clampedDist >= maxFocus) ? minU : clamp(1.0 / clampedDist, minU, maxU);
 }
 
 // 前提：1 <= count <= 25，且所有输入都是有效有限正深度。
@@ -97,7 +135,7 @@ void UpdateFocusU(
 		focusState = DOF_AUTOFOCUS_STATE_TRACKING;
 	}
 
-	// 已进入 Focusing：绝不再检查启动死区。
+	// 已进入 TRACKING：绝不再检查启动死区。
 	if (error <= snapThreshold)
 	{
 		focusU = targetU;
@@ -134,12 +172,22 @@ void main()
 	}
 	uint resetMode = uint(round(object.viewAndReset.w));
 
+	float minFocus = object.opticsParams.x;
+	float maxFocus = max(minFocus, object.opticsParams.y);
+	float skyDepth = (DofFinite(object.inputFlags.y) && object.inputFlags.y > 0.0)
+		? max(minFocus, object.inputFlags.y)
+		: maxFocus;
+	float minU = 1.0 / maxFocus;
+	float maxU = 1.0 / minFocus;
+	float initialManualU = FocusDistanceToU(object.controlParams.w, minFocus, maxFocus, minU, maxU);
+
 	ivec2 size = textureSize(gbuffer0, 0);
 	ivec2 center = clamp(ivec2(object.sampleAndTime.xy * vec2(size)), ivec2(0), size - ivec2(1));
 	int stride = max(1, int(round(object.sampleAndTime.z * float(size.y) / 1080.0)));
 
 	float depths[25];
 	int validCount = 0;
+	int skyCount = 0;
 	for (int dy = -2; dy <= 2; ++dy)
 	{
 		for (int dx = -2; dx <= 2; ++dx)
@@ -151,25 +199,19 @@ void main()
 				continue;
 			}
 			vec4 gbuffer0Data = texelFetch(gbuffer0, coord, 0);
-			if (IsBackgroundSample(gbuffer0Data))
-			{
-				continue;
-			}
-			float d = DofViewDepth(gbuffer0Data, object.inputFlags.x);
-			if (!DofFinite(d) || !(d > 0.0))
+			float d = 0.0;
+			bool isSky = false;
+			if (!SampleFocusDepth(gbuffer0Data, skyDepth, d, isSky))
 			{
 				continue;
 			}
 			depths[validCount++] = d;
+			if (isSky)
+			{
+				++skyCount;
+			}
 		}
 	}
-
-	float minFocus = object.opticsParams.x;
-	float maxFocus = max(minFocus, object.opticsParams.y);
-	float minU = 1.0 / maxFocus;
-	float maxU = 1.0 / minFocus;
-	float initialManualS = clamp(object.controlParams.w, minFocus, maxFocus);
-	float initialManualU = clamp(1.0 / initialManualS, minU, maxU);
 
 	float focusU = autoFocusBuffer.views[viewIndex].focusU;
 	uint focusState = autoFocusBuffer.views[viewIndex].focusState;
@@ -181,8 +223,7 @@ void main()
 		if (validCount > 0)
 		{
 			float rawFocus = SelectMedian(depths, validCount);
-			float targetS = clamp(rawFocus, minFocus, maxFocus);
-			focusU = clamp(1.0 / targetS, minU, maxU);
+			focusU = FocusDistanceToU(rawFocus, minFocus, maxFocus, minU, maxU);
 		}
 		else
 		{
@@ -212,21 +253,30 @@ void main()
 		if (validCount > 0)
 		{
 			float rawFocus = SelectMedian(depths, validCount);
-			float targetS = clamp(rawFocus, minFocus, maxFocus);
-			float targetU = clamp(1.0 / targetS, minU, maxU);
+			bool targetIsSky = (skyCount > 0) && (rawFocus >= skyDepth);
+			float targetU = FocusDistanceToU(rawFocus, minFocus, maxFocus, minU, maxU);
+			float startThreshold = object.controlParams.y;
+			float snapThreshold = object.controlParams.z;
+			if (targetIsSky)
+			{
+				// Allow focusing onto distant clouds & sky from any finite distance without
+				// getting trapped by a reciprocal-distance dead-zone near farPlane.
+				snapThreshold = min(snapThreshold, max(minU * 0.25, 1e-7));
+				startThreshold = min(startThreshold, snapThreshold);
+			}
 			UpdateFocusU(
 				focusU,
 				focusState,
 				targetU,
 				object.sampleAndTime.w,
 				object.controlParams.x,
-				object.controlParams.y,
-				object.controlParams.z);
+				startThreshold,
+				snapThreshold);
 		}
 	}
 
 	focusU = clamp(focusU, minU, maxU);
-	float effectiveFocusDistance = 1.0 / focusU;
+	float effectiveFocusDistance = (focusU <= minU) ? maxFocus : (1.0 / focusU);
 	float focalLength = object.opticsParams.z;
 	float apertureTimesFocal = object.opticsParams.w;
 	float pixelsPerUnit = object.viewAndReset.x;

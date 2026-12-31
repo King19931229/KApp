@@ -17,11 +17,11 @@ struct KDOFAutoFocusSettings
 {
 	glm::vec2 focusUV = glm::vec2(0.5f, 0.5f);
 	float sampleStride1080P = 8.0f;
-	float smoothTime = 0.2f;       // 秒；<= 0 时立即对焦
-	float startThreshold = 0.001f; // 启动死区（倒数距离单位 worldUnit^-1）
-	float snapThreshold = 0.0001f; // 停止/吸附阈值（须满足 startThreshold > snapThreshold > 0）
-	float minFocusDistance = 0.0f; // 0 表示仅由 max(cameraNear+margin, focalLength+margin) 约束
-	float maxFocusDistance = 5000.0f;
+	float smoothTime = 0.2f;        // 秒；<= 0 时立即对焦
+	float startThreshold = 0.0001f; // 启动死区（倒数距离单位 worldUnit^-1）
+	float snapThreshold = 0.00002f; // 停止/吸附阈值（须满足 startThreshold > snapThreshold > 0）
+	float minFocusDistance = 0.0f;  // 0 表示仅由 max(cameraNear+margin, focalLength+margin) 约束
+	float maxFocusDistance = 0.0f;  // 0 表示自动使用 cameraFar（支持准确对焦到远处云与天空）
 };
 
 class KDepthOfField

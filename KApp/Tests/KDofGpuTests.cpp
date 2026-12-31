@@ -808,8 +808,8 @@ static void RunAutoFocusChecks(IKCommandPoolPtr& pool, KCamera* camera, VkQueryP
 			Require(st.lastValidCount == 25u && std::abs(st.dofParams.x - expected) < 0.1f, "AF-1b 13/12 majority mismatch");
 		}
 
-		// 1c. Even valid count (10 valid + 15 sky) -> lower median (5th smallest = 12.0, NOT avg(12,30)=21)
-		FillImage(depth, W, H, glm::vec4(0.0f, 0.0f, 0.0f, 1.0f));
+		// 1c. Even valid count (10 valid + 15 invalid zero-normal) -> lower median (5th smallest = 12.0, NOT avg(12,30)=21)
+		FillImage(depth, W, H, glm::vec4(0.0f, 0.0f, 0.0f, 0.0f));
 		const float evenVals[10] = {60.0f, 8.0f, 30.0f, 4.0f, 70.0f, 12.0f, 50.0f, 6.0f, 40.0f, 10.0f};
 		for (int i = 0; i < 10; ++i)
 			PackPixel(depth, W, cx - 2 + (i % 5), cy - 2 + (i / 5), glm::vec4(0.0f, 0.0f, 1.0f, DepthToLinear(evenVals[i], nearP, farP)));
@@ -827,45 +827,45 @@ static void RunAutoFocusChecks(IKCommandPoolPtr& pool, KCamera* camera, VkQueryP
 		Require(probe.ReadAutoFocusView(0, st), "AF-1d readback failed");
 		Require(st.lastValidCount == 9u && std::abs(st.dofParams.x - 25.0f) < 0.1f, "AF-1d edge UV out-of-bounds skip failed");
 
-		// --- AF-2: Sky / invalid filtering + validCount==0 preserves state & updates optics ---
+		// --- AF-2: Invalid filtering + validCount==0 preserves state & updates optics; sky/clouds focus to farPlane ---
 		af.focusUV = glm::vec2(0.5f, 0.5f);
 		FillImage(depth, W, H, glm::vec4(0.0f, 0.0f, 1.0f, DepthToLinear(20.0f, nearP, farP)));
-		PackPixel(depth, W, cx - 1, cy, glm::vec4(0.0f, 0.0f, 0.0f, 1.0f));                  // sky clear
-		PackPixel(depth, W, cx + 1, cy, glm::vec4(0.0f, 0.0f, 0.0f, 0.0f));                  // legacy zero normal
-		PackPixel(depth, W, cx, cy - 1, glm::vec4(0.0f, 0.0f, 1.0f, std::nanf("")));         // NaN
-		PackPixel(depth, W, cx, cy + 1, glm::vec4(0.0f, 0.0f, 1.0f, std::numeric_limits<float>::infinity())); // Inf
-		PackPixel(depth, W, cx + 1, cy + 1, glm::vec4(0.0f, 0.0f, 1.0f, -0.25f));            // negative linear depth
+		PackPixel(depth, W, cx - 1, cy, glm::vec4(0.0f, 0.0f, 0.0f, 1.0f));                  // sky/cloud clear (valid far-plane sample!)
+		PackPixel(depth, W, cx + 1, cy, glm::vec4(0.0f, 0.0f, 0.0f, 0.0f));                  // legacy zero normal (invalid)
+		PackPixel(depth, W, cx, cy - 1, glm::vec4(0.0f, 0.0f, 1.0f, std::nanf("")));         // NaN (invalid)
+		PackPixel(depth, W, cx, cy + 1, glm::vec4(0.0f, 0.0f, 1.0f, std::numeric_limits<float>::infinity())); // Inf (invalid)
+		PackPixel(depth, W, cx + 1, cy + 1, glm::vec4(0.0f, 0.0f, 1.0f, -0.25f));            // negative linear depth (invalid)
 		UploadBytes(KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0), depth.data(), depth.size() * sizeof(uint16_t));
 		ExecuteOnce(probe);
 		Require(probe.ReadAutoFocusView(0, st), "AF-2a readback failed");
-		Require(st.lastValidCount == 20u && std::abs(st.dofParams.x - 20.0f) < 0.1f, "AF-2a sky/invalid filtering failed");
+		Require(st.lastValidCount == 21u && std::abs(st.dofParams.x - 20.0f) < 0.1f, "AF-2a invalid filtering + sky validity failed");
 
-		// Enter Tracking (20 -> 50), then feed 100% sky while changing FStop (1 -> 2) and maxFocus (100 -> 15)
+		// Enter Tracking (20 -> 50), then feed 100% invalid depth while changing FStop (1 -> 2) and maxFocus (100 -> 15)
 		af.smoothTime = 0.2f;
 		af.startThreshold = 0.01f;
 		af.snapThreshold = 0.001f;
 		FillImage(depth, W, H, glm::vec4(0.0f, 0.0f, 1.0f, DepthToLinear(50.0f, nearP, farP)));
 		UploadBytes(KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0), depth.data(), depth.size() * sizeof(uint16_t));
 		ExecuteOnce(probe);
-		DofProbe::AutoFocusViewGPUData beforeSky = {};
-		Require(probe.ReadAutoFocusView(0, beforeSky) && beforeSky.focusState == DOF_AUTOFOCUS_STATE_TRACKING,
-			"AF-2b failed to enter Tracking before sky test");
+		DofProbe::AutoFocusViewGPUData beforeInvalid = {};
+		Require(probe.ReadAutoFocusView(0, beforeInvalid) && beforeInvalid.focusState == DOF_AUTOFOCUS_STATE_TRACKING,
+			"AF-2b failed to enter Tracking before invalid-depth test");
 
-		FillImage(depth, W, H, glm::vec4(0.0f, 0.0f, 0.0f, 1.0f)); // 100% sky
+		FillImage(depth, W, H, glm::vec4(0.0f, 0.0f, 0.0f, 0.0f)); // 100% invalid zero-normal
 		UploadBytes(KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0), depth.data(), depth.size() * sizeof(uint16_t));
 		probe.GetFStop() = 2.0f;
 		ExecuteOnce(probe);
-		DofProbe::AutoFocusViewGPUData duringSky = {};
-		Require(probe.ReadAutoFocusView(0, duringSky), "AF-2c readback failed");
-		Require(duringSky.lastValidCount == 0u && duringSky.focusState == DOF_AUTOFOCUS_STATE_TRACKING &&
-			std::abs(duringSky.focusU - beforeSky.focusU) < 1e-6f &&
-			std::abs(duringSky.dofParams.y - beforeSky.dofParams.y * 0.5f) < 1e-4f,
-			"AF-2c sky pause must preserve focus/state while updating FStop-derived opticalCoCScale");
+		DofProbe::AutoFocusViewGPUData duringInvalid = {};
+		Require(probe.ReadAutoFocusView(0, duringInvalid), "AF-2c readback failed");
+		Require(duringInvalid.lastValidCount == 0u && duringInvalid.focusState == DOF_AUTOFOCUS_STATE_TRACKING &&
+			std::abs(duringInvalid.focusU - beforeInvalid.focusU) < 1e-6f &&
+			std::abs(duringInvalid.dofParams.y - beforeInvalid.dofParams.y * 0.5f) < 1e-4f,
+			"AF-2c invalid-depth pause must preserve focus/state while updating FStop-derived opticalCoCScale");
 
 		af.maxFocusDistance = 15.0f; // clamp existing ~21 history down to 15 even with validCount==0
 		ExecuteOnce(probe);
-		Require(probe.ReadAutoFocusView(0, duringSky), "AF-2d readback failed");
-		Require(duringSky.lastValidCount == 0u && std::abs(duringSky.dofParams.x - 15.0f) < 1e-4f,
+		Require(probe.ReadAutoFocusView(0, duringInvalid), "AF-2d readback failed");
+		Require(duringInvalid.lastValidCount == 0u && std::abs(duringInvalid.dofParams.x - 15.0f) < 1e-4f,
 			"AF-2d lens range change must clamp history even during invalid depth");
 
 		// --- AF-3: Reciprocal space 2->10 & 10->2 + 30/60/120 FPS invariance ---
@@ -991,15 +991,15 @@ static void RunAutoFocusChecks(IKCommandPoolPtr& pool, KCamera* camera, VkQueryP
 		ExecuteOnce(probe);
 		Require(probe.ReadAutoFocusView(0, st) && st.focusState == DOF_AUTOFOCUS_STATE_IDLE && std::abs(st.dofParams.x - 40.0f) < 0.1f,
 			"AF-5b CameraCut with valid target must snap immediately and return Idle");
-		// CameraCut with all-sky falls back to clamped manual distance + Idle
-		FillImage(depth, W, H, glm::vec4(0.0f, 0.0f, 0.0f, 1.0f));
+		// CameraCut with all-invalid depth falls back to clamped manual distance + Idle
+		FillImage(depth, W, H, glm::vec4(0.0f, 0.0f, 0.0f, 0.0f));
 		UploadBytes(KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0), depth.data(), depth.size() * sizeof(uint16_t));
 		probe.GetFocusDistance() = 18.0f;
 		probe.NotifyCameraCut(camera);
 		ExecuteOnce(probe);
 		Require(probe.ReadAutoFocusView(0, st) && st.focusState == DOF_AUTOFOCUS_STATE_IDLE && std::abs(st.dofParams.x - 18.0f) < 1e-4f,
 			"AF-5c CameraCut with no valid depth must reset to manual distance + Idle");
-		// AutoFocusGPU -> Manual (change S=32) -> AutoFocusGPU re-seeds from manual S=32 on all-sky
+		// AutoFocusGPU -> Manual (change S=32) -> AutoFocusGPU re-seeds from manual S=32 on all-invalid depth
 		probe.SetFocusMode(KDOFFocusMode::Manual);
 		probe.GetFocusDistance() = 32.0f;
 		ExecuteOnce(probe);
@@ -1072,16 +1072,115 @@ static void RunAutoFocusChecks(IKCommandPoolPtr& pool, KCamera* camera, VkQueryP
 		Require(std::abs(stA.dofParams.x - 5.0f) < 0.1f && std::abs(stB.dofParams.x - 50.0f) < 0.1f,
 			"AF-6 multi-view slots must remain isolated without cross-talk");
 
-		// Resize preserves AutoFocus history
+		// Resize preserves AutoFocus history (all-invalid depth holds slot 0 ~5.0)
 		UploadCamera(camera, 128, 72, nearP, farP);
 		Require(KRenderGlobal::GBuffer.Resize(128, 72) && probe.Resize(128, 72), "AF-6 resize failed");
-		FillImage(depth, 128, 72, glm::vec4(0.0f, 0.0f, 0.0f, 1.0f)); // all sky -> must retain slot 0 (~5.0)
+		FillImage(depth, 128, 72, glm::vec4(0.0f, 0.0f, 0.0f, 0.0f)); // all invalid -> must retain slot 0 (~5.0)
 		FillImage(scene, 128, 72, glm::vec4(0.5f, 0.5f, 0.5f, 1.0f));
 		UploadBytes(KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0), depth.data(), depth.size() * sizeof(uint16_t));
 		UploadBytes(KRenderGlobal::GBuffer.GetSceneColor(), scene.data(), scene.size() * sizeof(uint16_t));
 		ExecuteOnce(probe);
 		Require(probe.ReadAutoFocusView(0, stA) && std::abs(stA.dofParams.x - 5.0f) < 0.1f,
 			"AF-6 Resize must preserve AutoFocus GPU history");
+	}
+
+	// --- AF-8: Distant Clouds & Sky AutoFocus (GBuffer0 sky clear, majority voting, far-range dead-zone bypass, CameraCut) ---
+	{
+		const uint32_t W = 65, H = 37;
+		const float nearP = 1.0f, farP = 30000.0f;
+		Require(KRenderGlobal::GBuffer.Resize(W, H), "AF-8 GBuffer resize failed");
+		UploadCamera(camera, W, H, nearP, farP);
+
+		DofProbe probe;
+		ScopedProbeUnInit guard{probe};
+		Require(probe.Init(W, H, 0.5f), "AF-8 init failed");
+		probe.SetFocusMode(KDOFFocusMode::AutoFocusGPU);
+		probe.GetFStop() = 1.4f;
+		probe.GetFocalLength() = 35.0f;
+		probe.GetFocusDistance() = 1500.0f; // intentionally inside legacy 0.001 startThreshold dead-zone (1/1500 < 0.001)!
+		probe.SetFrameDeltaTime(1.0f / 60.0f);
+		auto& af = probe.GetAutoFocusSettings();
+		Require(af.maxFocusDistance == 0.0f, "AF-8 default maxFocusDistance must be 0 (auto cameraFar for sky/clouds)");
+		af.focusUV = glm::vec2(0.5f, 0.5f);
+		af.smoothTime = 0.2f;
+		af.startThreshold = 0.001f; // even with large user dead-zone, sky target must not stall!
+		af.snapThreshold = 0.0001f;
+
+		std::vector<uint16_t> scene, depth;
+		FillImage(scene, W, H, glm::vec4(0.4f, 0.6f, 0.9f, 1.0f));
+		UploadBytes(KRenderGlobal::GBuffer.GetSceneColor(), scene.data(), scene.size() * sizeof(uint16_t));
+
+		// 8a. All-sky/clouds (0,0,0,1) from S=1500 must enter Tracking and converge bit-exact to farPlane=30000
+		FillImage(depth, W, H, glm::vec4(0.0f, 0.0f, 0.0f, 1.0f));
+		UploadBytes(KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0), depth.data(), depth.size() * sizeof(uint16_t));
+		DofProbe::AutoFocusViewGPUData st = {};
+		ExecuteOnce(probe);
+		Require(probe.ReadAutoFocusView(0, st), "AF-8a initial readback failed");
+		Require(st.lastValidCount == 25u && st.focusState == DOF_AUTOFOCUS_STATE_TRACKING && st.dofParams.x > 1500.0f,
+			"AF-8a aiming at sky/clouds from S=1500 must enter Tracking immediately");
+		for (int f = 0; f < 120; ++f) ExecuteOnce(probe);
+		Require(probe.ReadAutoFocusView(0, st), "AF-8a converged readback failed");
+		Require(st.focusState == DOF_AUTOFOCUS_STATE_IDLE && std::abs(st.dofParams.x - farP) < 1e-2f,
+			"AF-8a sky/clouds AutoFocus must converge bit-exact to camera farPlane");
+
+		// 8b. Majority sky (15 sky + 10 foreground at 200m) -> stays focused on sky;
+		//     majority foreground (15 foreground at 200m + 10 sky) -> refocuses to 200m!
+		const int cx = int(0.5f * W), cy = int(0.5f * H);
+		af.smoothTime = 0.0f;
+		FillImage(depth, W, H, glm::vec4(0.0f, 0.0f, 0.0f, 1.0f));
+		for (int i = 0; i < 10; ++i)
+			PackPixel(depth, W, cx - 2 + (i % 5), cy - 2 + (i / 5), glm::vec4(0.0f, 0.0f, 1.0f, DepthToLinear(200.0f, nearP, farP)));
+		UploadBytes(KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0), depth.data(), depth.size() * sizeof(uint16_t));
+		ExecuteOnce(probe);
+		Require(probe.ReadAutoFocusView(0, st) && st.lastValidCount == 25u && std::abs(st.dofParams.x - farP) < 1e-2f,
+			"AF-8b majority sky/clouds (15/25) must focus on sky");
+
+		for (int i = 10; i < 15; ++i)
+			PackPixel(depth, W, cx - 2 + (i % 5), cy - 2 + (i / 5), glm::vec4(0.0f, 0.0f, 1.0f, DepthToLinear(200.0f, nearP, farP)));
+		UploadBytes(KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0), depth.data(), depth.size() * sizeof(uint16_t));
+		ExecuteOnce(probe);
+		Require(probe.ReadAutoFocusView(0, st) && st.lastValidCount == 25u && std::abs(st.dofParams.x - 200.0f) < 2.0f,
+			"AF-8b majority foreground (15/25) must focus on foreground");
+
+		// 8c. CameraCut aimed at sky/clouds snaps immediately to farPlane (not manual seed!)
+		af.smoothTime = 0.2f;
+		FillImage(depth, W, H, glm::vec4(0.0f, 0.0f, 0.0f, 1.0f));
+		UploadBytes(KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0), depth.data(), depth.size() * sizeof(uint16_t));
+		probe.GetFocusDistance() = 100.0f;
+		probe.NotifyCameraCut(camera);
+		ExecuteOnce(probe);
+		Require(probe.ReadAutoFocusView(0, st) && st.focusState == DOF_AUTOFOCUS_STATE_IDLE && std::abs(st.dofParams.x - farP) < 1e-2f,
+			"AF-8c CameraCut aimed at sky/clouds must snap immediately to camera farPlane");
+
+		// 8d. TAA stableDepth path (DofUsesViewDepth == true): r = -1.0 is sky/clouds (-> farPlane), r = 0.0 is invalid (-> hold)
+		auto ExecuteWithViewDepth = [&](DofProbe& p)
+		{
+			KDepthOfField::Input vd = { KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0),
+				IMAGE_LAYOUT_COLOR_ATTACHMENT, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT };
+			auto cmd = pool->Request(CBL_PRIMARY);
+			KRHICommandList commands;
+			commands.SetCommandBuffer(cmd);
+			commands.BeginRecord();
+			Require(p.Execute(commands, {}, vd), "AF-8d view-depth DOF Execute failed");
+			commands.EndRecord();
+			commands.FlushRecordDone();
+		};
+		probe.GetFocusDistance() = 1500.0f;
+		probe.ResetAutoFocus(false);
+		FillImage(depth, W, H, glm::vec4(-1.0f, 0.0f, 0.0f, 0.0f)); // TAA sky/clouds sentinel (-1.0)
+		UploadBytes(KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0), depth.data(), depth.size() * sizeof(uint16_t));
+		ExecuteWithViewDepth(probe);
+		Require(probe.ReadAutoFocusView(0, st) && st.lastValidCount == 25u && st.focusState == DOF_AUTOFOCUS_STATE_TRACKING,
+			"AF-8d TAA sky sentinel (-1.0) must trigger Tracking");
+		for (int f = 0; f < 120; ++f) ExecuteWithViewDepth(probe);
+		Require(probe.ReadAutoFocusView(0, st) && st.focusState == DOF_AUTOFOCUS_STATE_IDLE && std::abs(st.dofParams.x - farP) < 1e-2f,
+			"AF-8d TAA sky sentinel (-1.0) must converge bit-exact to camera farPlane");
+		// Verify 0.0 in TAA view-depth is treated as invalid (holds focus at farPlane)
+		FillImage(depth, W, H, glm::vec4(0.0f, 0.0f, 0.0f, 0.0f));
+		UploadBytes(KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0), depth.data(), depth.size() * sizeof(uint16_t));
+		ExecuteWithViewDepth(probe);
+		Require(probe.ReadAutoFocusView(0, st) && st.lastValidCount == 0u && std::abs(st.dofParams.x - farP) < 1e-2f,
+			"AF-8d TAA invalid depth (0.0) must be discarded and preserve focus");
 	}
 
 	// --- AF-7: 1080p AutoFocus GPU Timestamp Profile ---

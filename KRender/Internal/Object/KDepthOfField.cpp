@@ -1425,6 +1425,7 @@ bool KDepthOfField::Execute(KRHICommandList& commandList, Input sceneColor, Inpu
 	float pixelsPerUnit = 0.0f;
 	float minFocusF = 0.0f;
 	float maxFocusF = 0.0f;
+	float cameraFarF = 0.0f;
 	float initialManualS = 0.0f;
 	bool useAutoFocus = false;
 
@@ -1439,6 +1440,7 @@ bool KDepthOfField::Execute(KRHICommandList& commandList, Input sceneColor, Inpu
 		const float aspect = camera->GetAspect();
 		const float nearPlane = camera->GetNear();
 		const float farPlane = camera->GetFar();
+		cameraFarF = farPlane;
 		validParams = std::isfinite(fovY) && fovY > 0.0f && fovY < glm::radians(180.0f) &&
 			std::isfinite(aspect) && aspect > 0.0f &&
 			std::isfinite(nearPlane) && std::isfinite(farPlane) &&
@@ -1720,7 +1722,7 @@ bool KDepthOfField::Execute(KRHICommandList& commandList, Input sceneColor, Inpu
 				glm::vec4 viewAndReset;
 				glm::vec4 inputFlags;
 			} afData = {};
-			afData.inputFlags = glm::vec4(objectData.dofParams2.z, 0, 0, 0);
+			afData.inputFlags = glm::vec4(objectData.dofParams2.z, cameraFarF, 0, 0);
 			afData.sampleAndTime = glm::vec4(
 				m_AutoFocusSettings.focusUV.x,
 				m_AutoFocusSettings.focusUV.y,
