@@ -22,8 +22,9 @@ layout(std140, binding = 10) uniform ResolveParams
 	vec4 debug;
 } params;
 
-// A representative may move one texel from the output pixel; its 3x3 support
-// therefore needs a two-texel halo. All invocations load before the bounds exit.
+// A representative may move at most one texel from the output pixel (Halton |jitterPx| < 0.5);
+// its 3x3 support and pixel-centered 5x5 silhouette search therefore fit within a two-texel halo.
+// All invocations load before the bounds exit.
 const int TILE_WIDTH = TAA_GROUP_X + 2 * TAA_TILE_HALO;
 const int TILE_HEIGHT = TAA_GROUP_Y + 2 * TAA_TILE_HALO;
 const int TILE_PIXELS = TILE_WIDTH * TILE_HEIGHT;
@@ -79,6 +80,58 @@ bool SameSurface(float a, float b)
 	return a > 0.0 && b > 0.0 && abs(a - b) <= max(0.01, 0.02 * min(a, b));
 }
 
+vec2 UnjitterMotion(vec2 motionXY)
+{
+	return motionXY + camera.jitterUV.xy - camera.jitterUV.zw;
+}
+
+float ComputeDepthTolerance(float expectedDepth, float motionZ, float depthGradient)
+{
+	float quantization = (camera.prevParameters.y - camera.prevParameters.x) * max(abs(motionZ) * 0.0005, 3e-8);
+	return 0.005 + expectedDepth * 0.03 + quantization + 2.0 * depthGradient;
+}
+
+bool MatchCoMovingNeighborDepth(ivec2 q, float histDepth, vec2 unjitteredMotion, vec2 sizeF, float depthGradient)
+{
+	if (CurrentViewDepth(q) <= 0.0) return false;
+	vec4 qMotion = CurrentMotion(q);
+	if (qMotion.w <= 1.5) return false;
+	float qExpDepth = ExpectedDepth(qMotion);
+	if (qExpDepth <= 0.0) return false;
+	vec2 qUnjMotion = UnjitterMotion(qMotion.xy);
+	if (length((qUnjMotion - unjitteredMotion) * sizeF) >= 1.25) return false;
+	float qTol = max(ComputeDepthTolerance(qExpDepth, qMotion.z, depthGradient), 0.02 * min(histDepth, qExpDepth));
+	return abs(histDepth - qExpDepth) <= qTol;
+}
+
+// Matches a history depth tap against co-moving layers in the 5x5 LDS tile (inner 3x3 first, then outer halo).
+bool MatchAlternatingSilhouetteLayer(ivec2 pixel, float histDepth, vec2 unjitteredMotion, vec2 sizeF,
+	float depthGradient, float coMinD, float coMaxD)
+{
+	if (coMaxD > coMinD && histDepth >= coMinD && histDepth <= coMaxD)
+	{
+		return true;
+	}
+	for (int ny = -1; ny <= 1; ++ny)
+	for (int nx = -1; nx <= 1; ++nx)
+	{
+		if (MatchCoMovingNeighborDepth(pixel + ivec2(nx, ny), histDepth, unjitteredMotion, sizeF, depthGradient))
+		{
+			return true;
+		}
+	}
+	for (int ny = -2; ny <= 2; ++ny)
+	for (int nx = -2; nx <= 2; ++nx)
+	{
+		if (max(abs(nx), abs(ny)) < 2) continue;
+		if (MatchCoMovingNeighborDepth(pixel + ivec2(nx, ny), histDepth, unjitteredMotion, sizeF, depthGradient))
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
 vec3 SampleHistoryCatmullRom(vec2 uv, vec2 texSize, vec3 fallback)
 {
 	vec2 invSize = 1.0 / texSize;
@@ -110,6 +163,23 @@ vec3 SampleHistoryCatmullRom(vec2 uv, vec2 texSize, vec3 fallback)
 	vec3 result = s0.rgb * cw0 + s1.rgb * cw1 + s2.rgb * cw2 + s3.rgb * cw3 + s4.rgb * cw4;
 	float weightSum = cw0 + cw1 + cw2 + cw3 + cw4;
 	return max(result / max(weightSum, 1e-5), vec3(0.0));
+}
+
+vec2 ReprojectSkyUV(vec2 rasterUV, vec2 outputUV, out bool skyReprojValid)
+{
+	if (camera.unjitteredProj[3].w == 1.0)
+	{
+		// The sky view omits translation. Allow rounding from rebuilding the view during a pan.
+		vec3 orientationError = max(abs(camera.view[0].xyz - camera.prevView[0].xyz),
+			max(abs(camera.view[1].xyz - camera.prevView[1].xyz), abs(camera.view[2].xyz - camera.prevView[2].xyz)));
+		skyReprojValid = all(lessThanEqual(orientationError, vec3(1e-5)));
+		return outputUV;
+	}
+	vec4 viewDirection = camera.projInv * vec4(rasterUV * 2.0 - 1.0, 1.0, 1.0);
+	vec3 worldDirection = mat3(camera.viewInv) * viewDirection.xyz;
+	vec4 previous = camera.prevUnjitteredViewProj * vec4(worldDirection, 0.0);
+	skyReprojValid = previous.w > 1e-6;
+	return previous.xy / max(previous.w, 1e-6) * 0.5 + 0.5;
 }
 
 void main()
@@ -162,13 +232,19 @@ void main()
 	float depthGradient = 0.0;
 	bool silhouette = false;
 	float otherDepth = -1.0;
+	bool hasSkyNeighbor = sky;
+	bool hasGeoNeighbor = !sky;
+	bool hasUntrackedGeoNeighbor = false;
+	float geoMinDepth = sky ? 1e30 : representativeDepth;
+	float geoMaxDepth = sky ? 0.0 : representativeDepth;
+	float maxNeighborMotionPx = 0.0;
 	bool hardReactive = reactive >= 0.99;
 	bool needsDepthGradient = params.resolve.z > 0.5 && finiteInput && !hardReactive && !sky && motion.w > 1.5;
 	// Foreground motion dilation never substitutes a different surface's depth/validity.
 	for (int y = -1; y <= 1; ++y)
 	for (int x = -1; x <= 1; ++x)
 	{
-		// The tile loader already clamps the two-texel halo.
+		// Safe within TAA_TILE_HALO=2 because representative is within 1 texel of pixel (|jitterPx| < 0.5).
 		ivec2 p = representative + ivec2(x, y);
 		if (needsDepthGradient)
 		{
@@ -183,40 +259,55 @@ void main()
 			if (SameSurface(d, representativeDepth) && neighborMotion.w > 1.5)
 				depthGradient = max(depthGradient, abs(ExpectedDepth(neighborMotion) - ExpectedDepth(motion)));
 		}
+		// Inspect the pixel-centered 3x3 LDS footprint for subpixel foliage/silhouette layers and local motion.
+		ivec2 q = pixel + ivec2(x, y);
+		float pd = CurrentViewDepth(q);
+		if (pd < 0.0)
+		{
+			hasSkyNeighbor = true;
+		}
+		else if (pd > 0.0)
+		{
+			hasGeoNeighbor = true;
+			geoMinDepth = min(geoMinDepth, pd);
+			geoMaxDepth = max(geoMaxDepth, pd);
+			vec4 qm = CurrentMotion(q);
+			if (qm.w > 1.5)
+			{
+				maxNeighborMotionPx = max(maxNeighborMotionPx, length(UnjitterMotion(qm.xy) * vec2(size)));
+			}
+			else
+			{
+				hasUntrackedGeoNeighbor = true;
+			}
+		}
 		// Soft reactive halo around transparent edges without killing opaque neighbors.
 		float neighborReactive = CurrentReactive(p);
 		reactive = max(reactive, neighborReactive >= 0.99 ? 0.5 : 0.5 * neighborReactive);
 	}
+	bool hasDepthDiscontinuity = (hasSkyNeighbor && hasGeoNeighbor) ||
+		(geoMaxDepth > 0.0 && geoMinDepth < 1e29 && !SameSurface(geoMinDepth, geoMaxDepth));
 	hardReactive = hardReactive || reactive >= 0.99;
 
-	vec2 unjitteredMotion = motion.xy + camera.jitterUV.xy - camera.jitterUV.zw;
+	vec2 unjitteredMotion = UnjitterMotion(motion.xy);
 	vec2 historyUV = outputUV + unjitteredMotion;
 	float expectedDepth = ExpectedDepth(motion);
 	bool historyValid = params.resolve.z > 0.5 && finiteInput && !hardReactive;
 	int rejection = params.resolve.z > 0.5 ? 0 : 1;
 	if (!finiteInput) rejection = 6;
 	if (hardReactive) rejection = 5;
+	bool skyReprojValid = false;
+	vec2 skyHistoryUV = outputUV;
+	if (sky || hasSkyNeighbor)
+	{
+		skyHistoryUV = ReprojectSkyUV(rasterUV, outputUV, skyReprojValid);
+	}
 	if (sky)
 	{
-		if (camera.unjitteredProj[3].w == 1.0)
-		{
-			// The sky view omits translation. Allow rounding from rebuilding the view during a pan.
-			vec3 orientationError = max(abs(camera.view[0].xyz - camera.prevView[0].xyz),
-				max(abs(camera.view[1].xyz - camera.prevView[1].xyz), abs(camera.view[2].xyz - camera.prevView[2].xyz)));
-			historyValid = historyValid && all(lessThanEqual(orientationError, vec3(1e-5)));
-			historyUV = outputUV;
-			unjitteredMotion = vec2(0.0);
-			if (rejection == 0 && !historyValid) rejection = 1;
-		}
-		else
-		{
-			vec4 viewDirection = camera.projInv * vec4(rasterUV * 2.0 - 1.0, 1.0, 1.0);
-			vec3 worldDirection = mat3(camera.viewInv) * viewDirection.xyz;
-			vec4 previous = camera.prevUnjitteredViewProj * vec4(worldDirection, 0.0);
-			historyValid = historyValid && previous.w > 1e-6;
-			historyUV = previous.xy / max(previous.w, 1e-6) * 0.5 + 0.5;
-			unjitteredMotion = historyUV - outputUV;
-		}
+		historyValid = historyValid && skyReprojValid;
+		historyUV = skyHistoryUV;
+		unjitteredMotion = historyUV - outputUV;
+		if (rejection == 0 && !historyValid) rejection = 1;
 	}
 	else
 	{
@@ -227,17 +318,49 @@ void main()
 	if (rejection == 0 && !inside) rejection = 3;
 	historyValid = historyValid && inside;
 
+	vec2 sizeF = vec2(size);
+	float motionPixels = length(unjitteredMotion * sizeF);
+	float skyMotionPixels = skyReprojValid ? length((skyHistoryUV - outputUV) * sizeF) : 1e30;
+	// True disocclusion is physically impossible when neither the camera nor any tracked 3x3 neighbor moved.
+	bool localStatic = (motionPixels < 0.05) && (maxNeighborMotionPx < 0.25) &&
+		!hasUntrackedGeoNeighbor && (!hasSkyNeighbor || (skyReprojValid && skyMotionPixels < 0.05));
+
 	vec3 history = vec3(0.0);
 	float historyCount = 0.0, acceptedWeight = 0.0;
 	float depthError = 0.0;
 	bool previousReactive = false;
+	bool silhouetteMatched = false;
 	if (historyValid)
 	{
-		vec2 historyPosition = historyUV * vec2(size) - 0.5;
+		// Precompute the 3x3 co-moving depth bracket once (reused across all 4 bilinear history taps).
+		float coMinD = 1e30;
+		float coMaxD = 0.0;
+		if (!localStatic && !hardReactive)
+		{
+			for (int ny = -1; ny <= 1; ++ny)
+			for (int nx = -1; nx <= 1; ++nx)
+			{
+				ivec2 q = pixel + ivec2(nx, ny);
+				if (CurrentViewDepth(q) > 0.0)
+				{
+					vec4 qMotion = CurrentMotion(q);
+					if (qMotion.w > 1.5)
+					{
+						float qExpDepth = ExpectedDepth(qMotion);
+						if (qExpDepth > 0.0 && length((UnjitterMotion(qMotion.xy) - unjitteredMotion) * sizeF) < 1.25)
+						{
+							coMinD = min(coMinD, qExpDepth);
+							coMaxD = max(coMaxD, qExpDepth);
+						}
+					}
+				}
+			}
+		}
+
+		vec2 historyPosition = historyUV * sizeF - 0.5;
 		ivec2 historyBase = ivec2(floor(historyPosition));
 		vec2 f = fract(historyPosition);
-		float quantization = (camera.prevParameters.y - camera.prevParameters.x) * max(abs(motion.z) * 0.0005, 3e-8);
-		float tolerance = 0.005 + expectedDepth * 0.03 + quantization + 2.0 * depthGradient;
+		float tolerance = ComputeDepthTolerance(expectedDepth, motion.z, depthGradient);
 		depthError = 1.0;
 		for (int y = 0; y < 2; ++y)
 		for (int x = 0; x < 2; ++x)
@@ -251,10 +374,35 @@ void main()
 			previousReactive = previousReactive || color.a <= 0.0;
 			bool valid = TaaFinite(d) && TaaFinite(color) && color.a > 0.0 &&
 				(sky ? d < 0.0 : (d > 0.0 && abs(d - expectedDepth) <= tolerance));
-			// Subpixel coverage can alternate between two layers moving together.
-			if (!valid && silhouette && reactive == 0.0 && color.a > 0.0 && TaaFinite(color) &&
-				SameSurface(d, otherDepth) && length(unjitteredMotion * vec2(size)) < 0.75)
-				valid = true;
+			// Subpixel coverage on foliage, thin geometry, and sky silhouettes alternates between
+			// co-moving depth layers across jitter phases.
+			if (!valid && !hardReactive && TaaFinite(d) && TaaFinite(color) && color.a > 0.0)
+			{
+				if (localStatic)
+				{
+					// Static pixel + fully tracked static 3x3 neighborhood: any depth difference across
+					// frames is subpixel jitter coverage alternation (thin leaf/needle/wire), not disocclusion.
+					valid = true;
+					silhouetteMatched = true;
+				}
+				else if (d < 0.0)
+				{
+					if (hasSkyNeighbor && skyReprojValid &&
+						length((skyHistoryUV - historyUV) * sizeF) < 1.25)
+					{
+						valid = true;
+						silhouetteMatched = true;
+					}
+				}
+				else if (d > 0.0)
+				{
+					if (MatchAlternatingSilhouetteLayer(pixel, d, unjitteredMotion, sizeF, depthGradient, coMinD, coMaxD))
+					{
+						valid = true;
+						silhouetteMatched = true;
+					}
+				}
+			}
 			if (!valid) continue;
 			float weight = (x == 0 ? 1.0 - f.x : f.x) * (y == 0 ? 1.0 - f.y : f.y);
 			history += weight * color.rgb;
@@ -264,7 +412,6 @@ void main()
 	}
 	if (historyValid && acceptedWeight <= 0.05 && rejection == 0) rejection = previousReactive ? 5 : 4;
 	float currentWeight = 1.0;
-	float motionPixels = length(unjitteredMotion * vec2(size));
 	float motionFactor = clamp(motionPixels / 8.0, 0.0, 1.0);
 	if (acceptedWeight > 0.05)
 	{
@@ -283,17 +430,46 @@ void main()
 		mean /= 9.0;
 		squareMean /= 9.0;
 		vec3 sigma = sqrt(max(vec3(0.0), squareMean - mean * mean));
-		vec3 lower = max(minimum, mean - max(params.resolve.x, 0.0) * sigma);
-		vec3 upper = min(maximum, mean + max(params.resolve.x, 0.0) * sigma);
+		bool isThinOrFoliage = (hasDepthDiscontinuity || silhouette || silhouetteMatched) &&
+			reactive == 0.0 && !previousReactive;
+		float stillness = 1.0 - smoothstep(0.15, 1.5, motionPixels);
+		// On stationary/near-static thin geometry & foliage silhouettes, include the 4 axial ±2 LDS taps
+		// in the clamping envelope so a 0.5px needle/antenna cannot be erased on a single jitter phase.
+		vec3 clipMin = minimum;
+		vec3 clipMax = maximum;
+		if (isThinOrFoliage && stillness > 0.5)
+		{
+			vec3 extMin = minimum;
+			vec3 extMax = maximum;
+			extMin = min(extMin, tileClipColor[TileIndex(pixel + ivec2(-2, 0))]);
+			extMin = min(extMin, tileClipColor[TileIndex(pixel + ivec2( 2, 0))]);
+			extMin = min(extMin, tileClipColor[TileIndex(pixel + ivec2( 0,-2))]);
+			extMin = min(extMin, tileClipColor[TileIndex(pixel + ivec2( 0, 2))]);
+			extMax = max(extMax, tileClipColor[TileIndex(pixel + ivec2(-2, 0))]);
+			extMax = max(extMax, tileClipColor[TileIndex(pixel + ivec2( 2, 0))]);
+			extMax = max(extMax, tileClipColor[TileIndex(pixel + ivec2( 0,-2))]);
+			extMax = max(extMax, tileClipColor[TileIndex(pixel + ivec2( 0, 2))]);
+			float extBlend = smoothstep(0.5, 1.0, stillness);
+			clipMin = mix(minimum, extMin, extBlend);
+			clipMax = mix(maximum, extMax, extBlend);
+		}
+		float baseGamma = max(params.resolve.x, 0.0);
+		// Relax variance clipping toward the local AABB on stationary/slow subpixel silhouettes
+		// and alpha-tested foliage so bimodal leaf/sky edges converge without clipping flicker.
+		float effectiveGamma = isThinOrFoliage ? mix(baseGamma, max(baseGamma, 3.0), stillness) : baseGamma;
+		vec3 lower = max(clipMin, mean - effectiveGamma * sigma);
+		vec3 upper = min(clipMax, mean + effectiveGamma * sigma);
 		history /= acceptedWeight;
 		historyCount /= acceptedWeight;
-		if (acceptedWeight > 0.99 && !previousReactive)
+		if (acceptedWeight > 0.99 && !previousReactive && !silhouetteMatched)
 		{
 			history = SampleHistoryCatmullRom(historyUV, vec2(size), history);
 		}
 		vec3 historyTM = TaaTonemap(history);
 		vec3 clippedTM = clamp(TaaYCoCgToRGB(TaaClipHistory(TaaRGBToYCoCg(historyTM), lower, upper)), vec3(0.0), vec3(0.99999));
-		currentWeight = max(params.resolve.y, 1.0 / (min(historyCount, 63.0) + 1.0));
+		float clipDist = length(clippedTM - historyTM);
+		float baseAccumWeight = 1.0 / (min(historyCount, 63.0) + 1.0);
+		currentWeight = max(params.resolve.y, baseAccumWeight);
 		float movingWeight = 1.0 - pow(0.75, params.resolve.w * 60.0);
 		currentWeight = max(currentWeight, mix(params.resolve.y, movingWeight, motionFactor));
 		if (reactive > 0.0)
@@ -301,52 +477,75 @@ void main()
 			currentWeight = max(currentWeight, reactive * mix(0.25, 0.85, motionFactor));
 		}
 		vec3 currentTM = TaaTonemap(current);
-		// A thin highlight can vanish from the clipping box for one jitter
+		// A thin highlight, wire, or foliage needle can vanish from the clipping box for one jitter
 		// phase. Find the tangent of the edge in the existing shared tile.
 		float contrast = maximum.x - minimum.x;
-		if (!sky && reactive == 0.0 && !previousReactive && (silhouette || contrast > 0.008))
+		if (reactive == 0.0 && !previousReactive && (isThinOrFoliage || (!sky && contrast > 0.008)))
 		{
-			float center = tileClipColor[TileIndex(pixel)].x;
-			vec2 variation = vec2(0.0);
-			for (int side = -1; side <= 1; side += 2)
-			{
-				variation.x += abs(tileClipColor[TileIndex(pixel + ivec2(side, 0))].x - center);
-				variation.y += abs(tileClipColor[TileIndex(pixel + ivec2(0, side))].x - center);
-			}
 			float edge = smoothstep(0.008, 0.04, contrast);
-			float coherence = abs(variation.x - variation.y) / max(variation.x + variation.y, 1e-5);
-			ivec2 along = variation.x < variation.y ? ivec2(1, 0) : ivec2(0, 1);
-			// Filter parallel to the ridge. Keep the normal profile and reject
-			// taps on the background, invalid motion or transparent surfaces.
-			vec3 delta = vec3(0.0);
-			for (int side = -1; side <= 1; side += 2)
+			float ridgeTrust = 0.0;
+			if (!sky)
 			{
-				ivec2 q = pixel + side * along;
-				if (SameSurface(CurrentViewDepth(q), CurrentViewDepth(pixel)) &&
-					CurrentMotion(q).w > 1.5 && CurrentReactive(q) == 0.0)
-					delta += CurrentColor(q).rgb - centerColor.rgb;
-			}
-			currentTM = TaaTonemap(current + 0.28 * edge * coherence * delta *
-				(max(fraction.x, 1.0 - fraction.x) * max(fraction.y, 1.0 - fraction.y)));
-			// Relax clipping only for slow, depth-validated, mature history.
-			float trust = (silhouette ? 1.0 : edge) * smoothstep(0.1, 0.75, acceptedWeight) *
-				(1.0 - smoothstep(1.25, 4.0, motionPixels)) * smoothstep(1.0, 5.0, historyCount);
-			// Allow fast camera motion along a thin, tracked highlight when
-			// both sides agree on motion and the entire history footprint is valid.
-			if (motionPixels > 1.25 && acceptedWeight > 0.99 && historyCount >= 4.0)
-			{
-				vec4 left = CurrentMotion(pixel - along);
-				vec4 right = CurrentMotion(pixel + along);
-				vec2 disagreement = max(abs(left.xy - motion.xy), abs(right.xy - motion.xy));
-				float tracked = 1.0 - smoothstep(0.15, 0.55, length(disagreement * vec2(size)));
-				float ridge = edge * coherence * tracked * (1.0 - smoothstep(5.0, 10.0, motionPixels));
-				if (min(left.w, right.w) > 1.5 && SameSurface(CurrentViewDepth(pixel), representativeDepth))
+				float center = tileClipColor[TileIndex(pixel)].x;
+				vec2 variation = vec2(0.0);
+				for (int side = -1; side <= 1; side += 2)
 				{
-					trust = max(trust, 0.85 * ridge);
-					currentWeight = mix(currentWeight, max(params.resolve.y, 1.0 / (historyCount + 1.0)), ridge);
+					variation.x += abs(tileClipColor[TileIndex(pixel + ivec2(side, 0))].x - center);
+					variation.y += abs(tileClipColor[TileIndex(pixel + ivec2(0, side))].x - center);
+				}
+				float coherence = abs(variation.x - variation.y) / max(variation.x + variation.y, 1e-5);
+				ivec2 along = variation.x < variation.y ? ivec2(1, 0) : ivec2(0, 1);
+				// Filter parallel to the ridge. Keep the normal profile and reject
+				// taps on the background, invalid motion or transparent surfaces.
+				vec3 delta = vec3(0.0);
+				for (int side = -1; side <= 1; side += 2)
+				{
+					ivec2 q = pixel + side * along;
+					if (SameSurface(CurrentViewDepth(q), CurrentViewDepth(pixel)) &&
+						CurrentMotion(q).w > 1.5 && CurrentReactive(q) == 0.0)
+						delta += CurrentColor(q).rgb - centerColor.rgb;
+				}
+				currentTM = TaaTonemap(current + 0.28 * edge * coherence * delta *
+					(max(fraction.x, 1.0 - fraction.x) * max(fraction.y, 1.0 - fraction.y)));
+				// Allow fast camera motion along a thin, tracked highlight when
+				// both sides agree on motion and the entire history footprint is valid.
+				if (motionPixels > 1.25 && acceptedWeight > 0.99 && historyCount >= 4.0)
+				{
+					vec4 left = CurrentMotion(pixel - along);
+					vec4 right = CurrentMotion(pixel + along);
+					vec2 disagreement = max(abs(left.xy - motion.xy), abs(right.xy - motion.xy));
+					float tracked = 1.0 - smoothstep(0.15, 0.55, length(disagreement * sizeF));
+					float ridge = edge * coherence * tracked * (1.0 - smoothstep(5.0, 10.0, motionPixels));
+					if (min(left.w, right.w) > 1.5 && SameSurface(CurrentViewDepth(pixel), representativeDepth))
+					{
+						currentWeight = mix(currentWeight, max(params.resolve.y, 1.0 / (historyCount + 1.0)), ridge);
+						ridgeTrust = 0.85 * ridge;
+					}
 				}
 			}
-			clippedTM += trust * 0.95 * clamp(historyTM - clippedTM, vec3(-0.12), vec3(0.12));
+			// Relax clipping once for slow/static, depth-validated, mature history or tracked moving ridges.
+			float staticRelaxTrust = (isThinOrFoliage ? 1.0 : edge) * smoothstep(0.1, 0.75, acceptedWeight) *
+				(1.0 - smoothstep(1.25, 4.0, motionPixels)) * smoothstep(1.0, 5.0, historyCount);
+			float relaxTrust = max(staticRelaxTrust, ridgeTrust);
+			float maxRelax = isThinOrFoliage ? mix(0.12, localStatic ? 0.65 : 0.45, stillness * smoothstep(4.0, 12.0, historyCount)) : 0.12;
+			clippedTM += relaxTrust * 0.95 * clamp(historyTM - clippedTM, vec3(-maxRelax), vec3(maxRelax));
+		}
+		// Karis / Playdead clip-distance anti-flicker: when a static/near-static subpixel edge or
+		// foliage pixel oscillates across jitter phases while history stays inside the local envelope,
+		// allow accumulation weight to converge past the moving-frame floor so 8-phase jitter vanishes.
+		if (reactive == 0.0 && !previousReactive && (isThinOrFoliage || contrast > 0.06) &&
+			motionPixels < 0.5 && historyCount >= 4.0)
+		{
+			float clipTrust = 1.0 - smoothstep(0.015, 0.12, clipDist);
+			if (localStatic && isThinOrFoliage)
+			{
+				// Prioritize flicker elimination on static subpixel foliage (accepts slower convergence on purely dynamic lighting).
+				clipTrust = max(clipTrust, 0.85 * smoothstep(8.0, 20.0, historyCount));
+			}
+			float staticTrust = (1.0 - smoothstep(0.02, 0.35, motionPixels)) *
+				smoothstep(4.0, 16.0, historyCount) * clipTrust;
+			float convergedWeight = min(currentWeight, baseAccumWeight);
+			currentWeight = mix(currentWeight, convergedWeight, staticTrust);
 		}
 		vec3 resolvedTM = mix(clippedTM, currentTM, clamp(currentWeight, 0.0, 1.0));
 		current = TaaInvTonemap(resolvedTM);
