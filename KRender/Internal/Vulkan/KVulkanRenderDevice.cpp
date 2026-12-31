@@ -543,7 +543,9 @@ void KVulkanRenderDevice::QuerySupportedFeatures(PhysicalDevice& device)
 	appendFeature(features.extMeshShader, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MESH_SHADER_FEATURES_EXT, supportsExtension(VK_EXT_MESH_SHADER_EXTENSION_NAME));
 	appendFeature(features.shaderFloat16Int8, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES, supportsVulkan12 || supportsExtension(VK_KHR_SHADER_FLOAT16_INT8_EXTENSION_NAME));
 	appendFeature(features.diagnosticsConfig, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DIAGNOSTICS_CONFIG_FEATURES_NV, supportsExtension(VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME));
-	appendFeature(features.customBorderColor, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT, supportsExtension(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME));
+	// Only applications requesting non-standard border colors need the extension.
+	if (KRenderOptimizations::Get().customBorderColor)
+		appendFeature(features.customBorderColor, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_CUSTOM_BORDER_COLOR_FEATURES_EXT, supportsExtension(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME));
 
 	vkGetPhysicalDeviceFeatures2(device.device, &features2);
 	device.deviceFeatures = features2.features;
@@ -568,46 +570,51 @@ void* KVulkanRenderDevice::GetEnabledFeatures()
 	const SupportedFeatures& supportedFeatures = m_PhysicalDevice.supportedFeatures;
 	void* pNext = nullptr;
 
-	if (supportedFeatures.timelineSemaphore.timelineSemaphore)
+	// Vulkan 1.2 aggregates these features and forbids duplicate feature structures.
+	if (m_PhysicalDevice.deviceProperties.apiVersion < VK_API_VERSION_1_2)
 	{
-		static VkPhysicalDeviceTimelineSemaphoreFeatures enabledTimelineSemaphoreFeatures = {};
-		enabledTimelineSemaphoreFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
-		enabledTimelineSemaphoreFeatures.timelineSemaphore = VK_TRUE;
-		enabledTimelineSemaphoreFeatures.pNext = pNext;
-		pNext = &enabledTimelineSemaphoreFeatures;
-	}
-	else
-	{
-		KG_LOGW(LM_RENDER, "Physical device does not support timeline semaphore");
-	}
+		if (supportedFeatures.timelineSemaphore.timelineSemaphore)
+		{
+			static VkPhysicalDeviceTimelineSemaphoreFeatures enabledTimelineSemaphoreFeatures = {};
+			enabledTimelineSemaphoreFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES;
+			enabledTimelineSemaphoreFeatures.timelineSemaphore = VK_TRUE;
+			enabledTimelineSemaphoreFeatures.pNext = pNext;
+			pNext = &enabledTimelineSemaphoreFeatures;
+		}
+		else
+		{
+			KG_LOGW(LM_RENDER, "Physical device does not support timeline semaphore");
+		}
 
-	if (supportedFeatures.storage8Bit.uniformAndStorageBuffer8BitAccess)
-	{
-		static VkPhysicalDevice8BitStorageFeatures enabled8BitStorageFeatures = {};
-		enabled8BitStorageFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES;
-		enabled8BitStorageFeatures.uniformAndStorageBuffer8BitAccess = VK_TRUE;
-		enabled8BitStorageFeatures.pNext = pNext;
-		pNext = &enabled8BitStorageFeatures;
-	}
-	else
-	{
-		KG_LOGW(LM_RENDER, "Physical device does not support uniform and storage buffer 8-bit access");
-	}
+		if (supportedFeatures.storage8Bit.uniformAndStorageBuffer8BitAccess)
+		{
+			static VkPhysicalDevice8BitStorageFeatures enabled8BitStorageFeatures = {};
+			enabled8BitStorageFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES;
+			enabled8BitStorageFeatures.uniformAndStorageBuffer8BitAccess = VK_TRUE;
+			enabled8BitStorageFeatures.pNext = pNext;
+			pNext = &enabled8BitStorageFeatures;
+		}
+		else
+		{
+			KG_LOGW(LM_RENDER, "Physical device does not support uniform and storage buffer 8-bit access");
+		}
 
-	// Enable features required for ray tracing using feature chaining via pNext
-	static VkPhysicalDeviceBufferDeviceAddressFeatures enabledBufferDeviceAddresFeatures = {};
-	enabledBufferDeviceAddresFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
-	enabledBufferDeviceAddresFeatures.bufferDeviceAddress = VK_TRUE;
-	enabledBufferDeviceAddresFeatures.pNext = pNext;
-	pNext = &enabledBufferDeviceAddresFeatures;
+		// Enable features required for ray tracing using feature chaining via pNext
+		static VkPhysicalDeviceBufferDeviceAddressFeatures enabledBufferDeviceAddresFeatures = {};
+		enabledBufferDeviceAddresFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES;
+		enabledBufferDeviceAddresFeatures.bufferDeviceAddress = VK_TRUE;
+		enabledBufferDeviceAddresFeatures.pNext = pNext;
+		pNext = &enabledBufferDeviceAddresFeatures;
 
-	static VkPhysicalDeviceDescriptorIndexingFeaturesEXT physicalDeviceDescriptorIndexingFeatures{};
-	physicalDeviceDescriptorIndexingFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES_EXT;
-	physicalDeviceDescriptorIndexingFeatures.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
-	physicalDeviceDescriptorIndexingFeatures.runtimeDescriptorArray = VK_TRUE;
-	physicalDeviceDescriptorIndexingFeatures.descriptorBindingVariableDescriptorCount = VK_TRUE;
-	physicalDeviceDescriptorIndexingFeatures.pNext = pNext;
-	pNext = &physicalDeviceDescriptorIndexingFeatures;
+		static VkPhysicalDeviceDescriptorIndexingFeaturesEXT physicalDeviceDescriptorIndexingFeatures{};
+		physicalDeviceDescriptorIndexingFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES_EXT;
+		physicalDeviceDescriptorIndexingFeatures.shaderSampledImageArrayNonUniformIndexing = VK_TRUE;
+		physicalDeviceDescriptorIndexingFeatures.runtimeDescriptorArray = VK_TRUE;
+		physicalDeviceDescriptorIndexingFeatures.descriptorBindingVariableDescriptorCount = VK_TRUE;
+		physicalDeviceDescriptorIndexingFeatures.pNext = pNext;
+		pNext = &physicalDeviceDescriptorIndexingFeatures;
+
+	}
 
 	if (m_PhysicalDevice.supportRaytraceExtension)
 	{
@@ -650,7 +657,8 @@ void* KVulkanRenderDevice::GetEnabledFeatures()
 		pNext = &meshFeatures;
 	}
 
-	if (m_PhysicalDevice.supportNVMeshShaderExtension || m_PhysicalDevice.supportKHRMeshShaderExtension)
+	if (m_PhysicalDevice.deviceProperties.apiVersion < VK_API_VERSION_1_2 &&
+		(m_PhysicalDevice.supportNVMeshShaderExtension || m_PhysicalDevice.supportKHRMeshShaderExtension))
 	{
 		static VkPhysicalDeviceFloat16Int8FeaturesKHR float16int8Features = {};
 		float16int8Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FLOAT16_INT8_FEATURES_KHR;
@@ -968,12 +976,16 @@ bool KVulkanRenderDevice::CreateLogicalDevice()
 			}), extensionNames.end());
 		}
 
-		if (std::find(m_PhysicalDevice.supportedExtensions.begin(), m_PhysicalDevice.supportedExtensions.end(), VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME) != m_PhysicalDevice.supportedExtensions.end())
+		if (m_PhysicalDevice.supportedFeatures.customBorderColor.customBorderColors &&
+			m_PhysicalDevice.supportedFeatures.customBorderColor.customBorderColorWithoutFormat)
 		{
 			extensionNames.push_back(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME);
 		}
 
-		if (std::find(m_PhysicalDevice.supportedExtensions.begin(), m_PhysicalDevice.supportedExtensions.end(), VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME) != m_PhysicalDevice.supportedExtensions.end())
+		const bool legacyMirrorClamp = m_PhysicalDevice.deviceProperties.apiVersion < VK_API_VERSION_1_2 &&
+			std::find(m_PhysicalDevice.supportedExtensions.begin(), m_PhysicalDevice.supportedExtensions.end(),
+				VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME) != m_PhysicalDevice.supportedExtensions.end();
+		if (legacyMirrorClamp)
 		{
 			extensionNames.push_back(VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME);
 		}
@@ -1037,11 +1049,11 @@ bool KVulkanRenderDevice::CreateLogicalDevice()
 
 		// 填充VkDeviceCreateInfo
 		VkPhysicalDeviceFeatures2 optional = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
-		VkPhysicalDeviceScalarBlockLayoutFeatures scalar = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES };
+		VkPhysicalDeviceVulkan12Features supported12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
 		if (m_PhysicalDevice.deviceProperties.apiVersion >= VK_API_VERSION_1_2)
 		{
 			// PhysicalStorageBuffer references in rt_opacity.h use layout(scalar).
-			optional.pNext = &scalar;
+			optional.pNext = &supported12;
 		}
 #ifdef VK_KHR_dynamic_rendering
 		VkPhysicalDeviceDynamicRenderingFeaturesKHR dynamic = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DYNAMIC_RENDERING_FEATURES_KHR };
@@ -1071,10 +1083,25 @@ bool KVulkanRenderDevice::CreateLogicalDevice()
 		VkPhysicalDeviceFeatures2 physicalDeviceFeatures2 = {};
 
 		void* pNextChain = GetEnabledFeatures();
-		if (scalar.scalarBlockLayout)
+		VkPhysicalDeviceVulkan12Features enabled12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+		if (m_PhysicalDevice.deviceProperties.apiVersion >= VK_API_VERSION_1_2)
 		{
-			scalar.pNext = pNextChain;
-			pNextChain = &scalar;
+			enabled12.samplerMirrorClampToEdge = supported12.samplerMirrorClampToEdge;
+			enabled12.scalarBlockLayout = supported12.scalarBlockLayout;
+			enabled12.timelineSemaphore = supported12.timelineSemaphore;
+			enabled12.uniformAndStorageBuffer8BitAccess = supported12.uniformAndStorageBuffer8BitAccess;
+			enabled12.bufferDeviceAddress = supported12.bufferDeviceAddress;
+			enabled12.descriptorIndexing = supported12.descriptorIndexing;
+			enabled12.shaderSampledImageArrayNonUniformIndexing = supported12.shaderSampledImageArrayNonUniformIndexing;
+			enabled12.runtimeDescriptorArray = supported12.runtimeDescriptorArray;
+			enabled12.descriptorBindingVariableDescriptorCount = supported12.descriptorBindingVariableDescriptorCount;
+			if (m_PhysicalDevice.supportNVMeshShaderExtension || m_PhysicalDevice.supportKHRMeshShaderExtension)
+			{
+				enabled12.shaderFloat16 = supported12.shaderFloat16;
+				enabled12.shaderInt8 = supported12.shaderInt8;
+			}
+			enabled12.pNext = pNextChain;
+			pNextChain = &enabled12;
 		}
 #ifdef VK_KHR_dynamic_rendering
 		if (dynamic.dynamicRendering)
@@ -1107,6 +1134,7 @@ bool KVulkanRenderDevice::CreateLogicalDevice()
 
 		if (VK_CHECK_OOM(vkCreateDevice(m_PhysicalDevice.device, &createInfo, nullptr, &m_Device)) == VK_SUCCESS)
 		{
+			KVulkanGlobal::supportMirrorClamp = legacyMirrorClamp || enabled12.samplerMirrorClampToEdge;
 #ifdef VK_KHR_dynamic_rendering
 			if (dynamic.dynamicRendering)
 			{

@@ -88,6 +88,7 @@ namespace KVulkanGlobal
 
 	std::vector<uint32_t> resourceSharingFamilyIndices;
 	bool deviceReady = false;
+	bool supportMirrorClamp = false;
 	bool supportRaytrace = false;
 	bool supportNVMeshShader = false;
 	bool supportKHRMeshShader = false;

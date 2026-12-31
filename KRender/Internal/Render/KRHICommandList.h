@@ -614,6 +614,7 @@ protected:
 public:
 	KRHIImmediateCommandList();
 	~KRHIImmediateCommandList();
+	void InitializeHistory(IKFrameBufferPtr target, PipelineStages readers);
 
 	void Init();
 	void UnInit();

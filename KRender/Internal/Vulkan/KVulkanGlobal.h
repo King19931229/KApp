@@ -7,6 +7,7 @@
 namespace KVulkanGlobal
 {
 	extern bool deviceReady;
+	extern bool supportMirrorClamp;
 	extern bool supportRaytrace;
 	extern bool supportNVMeshShader;
 	extern bool supportKHRMeshShader;

@@ -79,6 +79,7 @@ bool KSamplerManager::Acquire(const KSamplerDescription& desc, KSamplerRef& ref)
 		KRenderGlobal::RenderDevice->CreateSampler(sampler);
 
 		sampler->SetAddressMode(desc.addressU, desc.addressV, desc.addressW);
+		sampler->SetBorderColor(desc.borderColor);
 		sampler->SetFilterMode(desc.minFilter, desc.magFilter);
 		sampler->SetAnisotropicCount(desc.anisotropicCount);
 		sampler->SetAnisotropic(desc.anisotropic);

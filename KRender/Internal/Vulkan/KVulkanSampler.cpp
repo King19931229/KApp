@@ -6,14 +6,10 @@
 
 static VkBorderColor ToVkBorderColor(const glm::vec4& color)
 {
-	if (color.a <= 0.0f)
-	{
-		return VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
-	}
-	if (color.r == 0.0f && color.g == 0.0f && color.b == 0.0f)
-	{
-		return VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
-	}
+	if (color == glm::vec4(0.0f)) return VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+	if (color == glm::vec4(1.0f)) return VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE;
+	if (color == glm::vec4(0, 0, 0, 1)) return VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+	if (KRenderGlobal::SupportCustomBorderColor) return VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
 	KG_LOGW(LM_RENDER, "Custom border color is not supported, fallback to opaque black");
 	return VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
 }
@@ -84,7 +80,10 @@ bool KVulkanSampler::CreateDevice()
 	}
 
 	VkSamplerCustomBorderColorCreateInfoEXT customBorderColorInfo = {};
-	if (KRenderGlobal::SupportCustomBorderColor)
+	const bool usesBorder = addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER ||
+		addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+	samplerInfo.borderColor = usesBorder ? ToVkBorderColor(m_BorderColor) : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
+	if (samplerInfo.borderColor == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT)
 	{
 		customBorderColorInfo.sType = VK_STRUCTURE_TYPE_SAMPLER_CUSTOM_BORDER_COLOR_CREATE_INFO_EXT;
 		customBorderColorInfo.customBorderColor.float32[0] = m_BorderColor.r;
@@ -93,11 +92,6 @@ bool KVulkanSampler::CreateDevice()
 		customBorderColorInfo.customBorderColor.float32[3] = m_BorderColor.a;
 		customBorderColorInfo.format = VK_FORMAT_UNDEFINED;
 		samplerInfo.pNext = &customBorderColorInfo;
-		samplerInfo.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK;
-	}
-	else
-	{
-		samplerInfo.borderColor = ToVkBorderColor(m_BorderColor);
 	}
 
 	samplerInfo.unnormalizedCoordinates = VK_FALSE;

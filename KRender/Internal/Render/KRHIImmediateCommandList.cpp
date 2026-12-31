@@ -1,4 +1,5 @@
 #include "KRHICommandList.h"
+#include "Interface/IKFrameBuffer.h"
 #include "Internal/KRenderGlobal.h"
 
 KRHIImmediateCommandList::KRHIImmediateCommandList()
@@ -124,6 +125,11 @@ void KRHIImmediateCommandList::TransitionIndirect(IKStorageBufferPtr buf)
 void KRHIImmediateCommandList::PipelineMemoryBarrier(PipelineStages srcStages, PipelineStages dstStages)
 {
 	m_CommandBuffer->PipelineMemoryBarrier(srcStages, dstStages);
+}
+
+void KRHIImmediateCommandList::InitializeHistory(IKFrameBufferPtr target, PipelineStages readers)
+{
+	ASSERT_RESULT(target->InitializeHistory(m_CommandBuffer.get(), readers));
 }
 
 void KRHIImmediateCommandList::Transition(IKFrameBufferPtr buf, PipelineStages srcStages, PipelineStages dstStages, ImageLayout oldLayout, ImageLayout newLayout)

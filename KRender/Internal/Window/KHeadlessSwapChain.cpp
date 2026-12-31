@@ -96,7 +96,7 @@ SwapChainAcquireResult KHeadlessSwapChain::AcquireNextImage(uint32_t& imageIndex
 	// Graphics queue 0 alternates acquire and render. Each wait consumes the
 	// previous signal before the same binary semaphore is signaled again.
 	std::vector<KSemaphoreWaitInfo> waits;
-	if (m_Submitted) waits.push_back({ m_RenderFinished, PIPELINE_STAGE_ALL_COMMANDS });
+	if (m_Submitted) waits.push_back({ m_RenderFinished, PIPELINE_STAGE_TOP_OF_PIPE });
 	if (!m_Queue->Submit(nullptr, waits, { m_ImageAvailable }, nullptr))
 	{
 		SAFE_UNINIT(m_CompletionFence);

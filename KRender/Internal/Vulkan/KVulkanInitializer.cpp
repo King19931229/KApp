@@ -580,8 +580,7 @@ namespace KVulkanInitializer
 		EndSingleTimeCommand(KVulkanGlobal::graphicsCommandPool, commandBuffer);
 	}
 
-	// Only for the synchronous upload/initialization path. Unknown consumers (including
-	// sampled textures) retain the full scope unless the caller supplies explicit stages.
+	// Synchronous uploads can feed graphics, compute and optional ray tracing shaders.
 	static VkPipelineStageFlags InitializationStage(VkImageLayout layout)
 	{
 		switch (layout)
@@ -593,6 +592,17 @@ namespace KVulkanInitializer
 		case VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL: return VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
 		case VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL:
 			return VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT;
+		case VK_IMAGE_LAYOUT_GENERAL:
+		case VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:
+		{
+			VkPipelineStageFlags stages = VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | VK_PIPELINE_STAGE_GEOMETRY_SHADER_BIT |
+				VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+			if (KVulkanGlobal::supportKHRMeshShader || KVulkanGlobal::supportNVMeshShader)
+				stages |= VK_PIPELINE_STAGE_TASK_SHADER_BIT_NV | VK_PIPELINE_STAGE_MESH_SHADER_BIT_NV;
+			if (KVulkanGlobal::supportRaytrace) stages |= VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
+			if (layout == VK_IMAGE_LAYOUT_GENERAL) stages |= VK_PIPELINE_STAGE_TRANSFER_BIT;
+			return stages;
+		}
 		default: return VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 		}
 	}

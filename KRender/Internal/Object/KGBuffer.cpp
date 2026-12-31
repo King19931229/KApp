@@ -110,10 +110,8 @@ bool KGBuffer::Resize(uint32_t width, uint32_t height)
 		ASSERT_RESULT(m_ReflectionHistoryColorTarget->InitFromColor(width, height, 1, 1, PF_R16G16B16A16_FLOAT, true));
 		IKFrameBufferPtr historyColor = m_ReflectionHistoryColorTarget->GetFrameBuffer();
 		historyColor->SetDebugName("ReflectionHistoryColor");
-		// Both reflection descriptors are sampled images even when the history is invalid.
 		KRenderGlobal::ImmediateCommandList.BeginRecord();
-		KRenderGlobal::ImmediateCommandList.Transition(historyColor, PIPELINE_STAGE_TOP_OF_PIPE, PIPELINE_STAGE_COMPUTE_SHADER,
-			IMAGE_LAYOUT_UNDEFINED, IMAGE_LAYOUT_SHADER_READ_ONLY);
+		KRenderGlobal::ImmediateCommandList.InitializeHistory(historyColor, PIPELINE_STAGE_COMPUTE_SHADER);
 		KRenderGlobal::ImmediateCommandList.EndRecord();
 
 		m_Width = width;

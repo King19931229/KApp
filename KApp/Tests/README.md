@@ -140,10 +140,14 @@ right-hand controls. Timings under validation are diagnostic only.
 
 Add `--best-practices` to run the same cases with Vulkan Best Practices enabled. The test
 checks for empty dispatches, invalid image access/layout combinations, unused clear values
-and unconsumed shader inputs. The layer must emit at least one Best Practices diagnostic
-to confirm it is active. Inspect the logs for remaining broad stage masks and first-use
-layout transitions. A sampled history descriptor can require a read-only layout even when
-its shader skips the fetch until history is valid.
+and unconsumed shader inputs. It also checks for broad stage masks, undefined-to-read-only
+transitions and unnecessary extensions. At least one run must show Best Practices activity
+(including verbose messages) to verify that the layer is active.
+
+Standard border colors use core Vulkan. For applications using arbitrary border colors,
+set `KAPP_CUSTOM_BORDER_COLOR=1` before launch. This requests `VK_EXT_custom_border_color`
+when supported and can trigger special-use diagnostics. Unsupported colors fall back to
+opaque black with a warning. The Best Practices suite runs with the extension disabled.
 
 The following environment variables default to enabled. Set a variable to 0 before launching
 the process to disable a path for comparison.

@@ -11,6 +11,7 @@ struct KRenderOptimizations
 		return settings;
 	}
 
+	const bool customBorderColor = Enabled("KAPP_CUSTOM_BORDER_COLOR", false);
 	const bool pipelineCache = Enabled("KAPP_PIPELINE_CACHE");
 	const bool descriptorCache = Enabled("KAPP_COMPUTE_DESCRIPTOR_CACHE");
 	const bool pruneBarriers = Enabled("KAPP_COMPUTE_BARRIER_PRUNING");
@@ -21,7 +22,7 @@ struct KRenderOptimizations
 	const bool specializeAO = Enabled("KAPP_RTAO_SPECIALIZE");
 
 private:
-	static bool Enabled(const char* name)
+	static bool Enabled(const char* name, bool defaultValue = true)
 	{
 #ifdef _WIN32
 		char* value = nullptr;
@@ -30,7 +31,7 @@ private:
 #else
 		const char* value = std::getenv(name);
 #endif
-		const bool enabled = !value || std::strcmp(value, "0") != 0;
+		const bool enabled = value ? std::strcmp(value, "0") != 0 : defaultValue;
 #ifdef _WIN32
 		std::free(value);
 #endif

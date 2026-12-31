@@ -131,6 +131,7 @@ bool KVulkanFrameBuffer::InitColor(VkFormat format, TextureType textureType, uin
 
 	VkImageCreateFlags createFlags = textureType == TT_TEXTURE_CUBE_MAP ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
 	VkImageUsageFlags colorUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+	if (deferredInitialization) colorUsage |= VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 	if (KVulkanHelper::IsFormatSupported(KVulkanGlobal::physicalDevice, m_Format, m_Tiling, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
 	{
 		colorUsage |= VK_IMAGE_USAGE_STORAGE_BIT;
@@ -585,6 +586,20 @@ bool KVulkanFrameBuffer::TransitionLayoutImpl(VkCommandBuffer cmdBuffer, uint32_
 	}
 
 	return true;
+}
+
+bool KVulkanFrameBuffer::InitializeHistory(IKCommandBuffer* cmd, PipelineStages readers)
+{
+	if (!cmd || m_FrameBufferType != FT_COLOR_ATTACHMENT || m_ImageLayout != VK_IMAGE_LAYOUT_UNDEFINED ||
+		m_MSAA != 1 || m_Layers != 1 || m_Mipmaps != 1) return false;
+	if (!Transition(cmd, nullptr, nullptr, 0, 1, PIPELINE_STAGE_TOP_OF_PIPE, PIPELINE_STAGE_TRANSFER,
+		IMAGE_LAYOUT_UNDEFINED, IMAGE_LAYOUT_TRANSFER_DST)) return false;
+	const VkClearColorValue zero = {};
+	const VkImageSubresourceRange range = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1 };
+	vkCmdClearColorImage(static_cast<KVulkanCommandBuffer*>(cmd)->GetVkHandle(), m_Image,
+		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &zero, 1, &range);
+	return Transition(cmd, nullptr, nullptr, 0, 1, PIPELINE_STAGE_TRANSFER, readers,
+		IMAGE_LAYOUT_TRANSFER_DST, IMAGE_LAYOUT_SHADER_READ_ONLY);
 }
 
 bool KVulkanFrameBuffer::Transition(IKCommandBuffer* cmd, IKQueue* srcQueue, IKQueue* dstQueue, uint32_t baseMip, uint32_t numMip, PipelineStages srcStages, PipelineStages dstStages, ImageLayout oldLayout, ImageLayout newLayout)

@@ -1,4 +1,5 @@
 #include "KVulkanHelper.h"
+#include "KBase/Interface/IKLog.h"
 #include "KVulkanGlobal.h"
 #include "KVulkanInitializer.h"
 #include <algorithm>
@@ -367,6 +368,13 @@ namespace KVulkanHelper
 			vkAddressMode = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
 			return true;
 		case AM_MIRROR_CLAMP_TO_EDGE:
+			if (!KVulkanGlobal::supportMirrorClamp)
+			{
+				static std::atomic_flag warned = ATOMIC_FLAG_INIT;
+				if (!warned.test_and_set()) KG_LOGW(LM_RENDER, "Mirror clamp unavailable, using clamp to edge");
+				vkAddressMode = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+				return true;
+			}
 			vkAddressMode = VK_SAMPLER_ADDRESS_MODE_MIRROR_CLAMP_TO_EDGE;
 			return true;
 		case AM_MIRROR_REPEAT:

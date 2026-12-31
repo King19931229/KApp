@@ -1,4 +1,5 @@
 #include "KTemporalAntiAliasing.h"
+#include "Interface/IKFrameBuffer.h"
 #include "Internal/KRenderGlobal.h"
 #include "KBase/Interface/IKLog.h"
 #include "Product/Shaders/taa/resolve_config.h"
@@ -246,12 +247,15 @@ bool KTemporalAntiAliasing::Execute(KRHICommandList& commandList, const KViewFra
 	m_LastUseFrame = KRenderGlobal::CurrentFrameNum;
 	const auto readStages = PIPELINE_STAGE_COMPUTE_SHADER | PIPELINE_STAGE_FRAGMENT_SHADER;
 	commandList.BeginDebugMarker("TAA", glm::vec4(0.3f, 0.7f, 1.0f, 1.0f));
-	// Invalid history is gated in resolve.comp, but its sampled descriptors still need a valid layout.
 	if (m_NeedsInitialTransition)
 	{
 		for (auto target : { m_Resources.color[m_ReadIndex], m_Resources.depth[m_ReadIndex] })
-			commandList.Transition(target->GetFrameBuffer(), PIPELINE_STAGE_TOP_OF_PIPE, readStages,
-				IMAGE_LAYOUT_UNDEFINED, IMAGE_LAYOUT_SHADER_READ_ONLY);
+		{
+			commandList.AddLowLevelRenderJob([image = target->GetFrameBuffer(), readStages](IKCommandBufferPtr cmd)
+			{
+				ASSERT_RESULT(image->InitializeHistory(cmd.get(), readStages));
+			});
+		}
 	}
 	commandList.Transition(m_Resources.diagnostics->GetFrameBuffer(),
 		m_DiagnosticsNeedInitialTransition ? PIPELINE_STAGE_TOP_OF_PIPE : readStages,

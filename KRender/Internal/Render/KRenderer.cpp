@@ -15,7 +15,8 @@ static KSemaphoreWaitInfo ImageAvailableWait(IKSwapChain* swapChain)
 {
 	// Headless rendering shares both the color and depth attachments.
 	const PipelineStages stages = swapChain->GetWindow()->GetType() == RENDER_WINDOW_HEADLESS
-		? PIPELINE_STAGE_ALL_COMMANDS : PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT;
+		? PIPELINE_STAGE_EARLY_FRAGMENT_TESTS | PIPELINE_STAGE_LATE_FRAGMENT_TESTS | PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT
+		: PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT;
 	return { swapChain->GetImageAvailableSemaphore(), stages };
 }
 
