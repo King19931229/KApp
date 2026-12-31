@@ -11,7 +11,7 @@ protected:
 	std::unordered_set<IKPipeline*> m_GraphicsPipelines;
 	std::unordered_set<IKComputePipeline*> m_ComputePipelines;
 
-	size_t ComputeBindingLayoutHash(const KPipelineBinding& binding);
+	size_t ComputeBindingLayoutHash(const KPipelineBinding& binding, KPipelineBindingMode mode);
 	size_t ComputeBindingHash(const KPipelineBinding& binding);
 	size_t ComputeStateHash(const KPipelineState& state);
 public:
@@ -28,7 +28,7 @@ public:
 	bool AddComputePipeline(IKComputePipeline* pipeline);
 	bool RemoveComputePipeline(IKComputePipeline* pipeline);
 		
-	bool AcquireLayout(const KPipelineBinding& binding, KPipelineLayoutRef& ref);
+	bool AcquireLayout(const KPipelineBinding& binding, KPipelineBindingMode mode, KPipelineLayoutRef& ref);
 	bool AcquireHandle(IKPipelineLayout* layout, IKRenderPass* renderPass, const KPipelineState& state, const KPipelineBinding& binding, KPipelineHandleRef& ref, size_t& hash);
 	bool InvalidateHandle(size_t hash);
 };

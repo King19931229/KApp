@@ -126,7 +126,12 @@ void main()
 	ivec2 depthSize = textureSize(HiZMin, 0);
 	vec2 Xi = SpatiotemporalLowDiscrepancy(rayCoord, frameNum);
 
-	vec2 rayUV = ReflectionSourceUV(rayCoord, raygenParams.frame.sizeFrameFlags, gbSize);
+	vec2 centerUV = (vec2(rayCoord) + 0.5) / vec2(rayWidth, rayHeight);
+	ivec2 centerPixel = clamp(ivec2(centerUV * vec2(gbSize)), ivec2(0), gbSize - 1);
+	float minRoughness = max(raygenParams.frame.roughnessParams.w, 0.03);
+	float roughness = ReflectionRoughness(DecodeRoughness(texelFetch(GBuffer3, centerPixel, 0)), minRoughness);
+	bool centerMirror = roughness <= 0.04;
+	vec2 rayUV = centerMirror ? centerUV : ReflectionSourceUV(rayCoord, raygenParams.frame.sizeFrameFlags, gbSize);
 	ivec2 gbPixel = clamp(ivec2(rayUV * vec2(gbSize)), ivec2(0), gbSize - ivec2(1));
 	vec4 g0 = texelFetch(GBuffer0, gbPixel, 0);
 	float linearDepth = DecodeDepth(g0);
@@ -144,9 +149,7 @@ void main()
 	bool hasPreciseDepth;
 	vec3 worldPos = ReflectionDepthPosition(gbPixel, depthPixel, g0, rawDepth, hasPreciseDepth);
 
-	float minRoughness = max(raygenParams.frame.roughnessParams.w, 0.03);
 	float maxRoughness = raygenParams.frame.roughnessParams.y;
-	float roughness = ReflectionRoughness(DecodeRoughness(texelFetch(GBuffer3, gbPixel, 0)), minRoughness);
 	if (roughness >= maxRoughness)
 	{
 		StoreEmptyRayAndSample(rayIndex, REFLECTION_STATE_INVALID_RAY);
@@ -178,8 +181,10 @@ void main()
 	vec3 L;
 	float pdfL;
 
-	if (roughness <= 0.04)
+	if (centerMirror)
 	{
+		worldPos = MirrorPixelPosition(centerUV, worldPos, N_g, cameraPos);
+		V = normalize(cameraPos - worldPos);
 		L = normalize(reflect(-V, N_s));
 		pdfL = 1.0;
 	}
@@ -236,6 +241,7 @@ void main()
 	ray.coneSpreadAngle = 0.0;
 	ray.pixelIndex = uint(gbPixel.y) * uint(gbSize.x) + uint(gbPixel.x);
 	ray.flags = REFLECTION_RAY_FLAG_VALID;
+	if (centerMirror) ray.flags |= REFLECTION_RAY_FLAG_MIRROR;
 	Rays[rayIndex] = EncodeReflectionRay(ray);
 
 	ReflectionSample sampleInit;

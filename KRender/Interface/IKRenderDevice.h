@@ -81,7 +81,7 @@ struct IKRenderDevice
 	virtual bool CreateSampler(IKSamplerPtr& sampler) = 0;
 
 	virtual bool CreateRenderTarget(IKRenderTargetPtr& target) = 0;
-	virtual bool CreatePipeline(IKPipelinePtr& pipeline) = 0;
+	virtual bool CreatePipeline(IKPipelinePtr& pipeline, KPipelineBindingMode preferred = KPipelineBindingMode::DescriptorSets) = 0;
 	virtual bool CreatePipelineLayout(IKPipelineLayoutPtr& pipelineLayout) = 0;
 	virtual bool CreatePipelineHandle(IKPipelineHandlePtr& pipelineHandle) = 0;
 	virtual bool CreateRayTracePipeline(IKRayTracePipelinePtr& raytrace) = 0;

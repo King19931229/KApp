@@ -134,6 +134,10 @@ bool KVulkanBuffer::InitDevice(VkBufferUsageFlags usages, const void* pData, uin
 	ASSERT_RESULT(UnInit());
 	ASSERT_RESULT(m_vkBuffer == VK_NULL_HANDLE);
 
+#ifdef VK_EXT_descriptor_buffer
+	const bool descriptorUniform = (usages & VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT) && KRenderGlobal::SupportDescriptorBuffer;
+	if (descriptorUniform) usages |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+#endif
 	m_Usages = usages;
 	m_BufferSize = bufferSize;
 	m_bHostVisible = hostVisible;
@@ -208,6 +212,14 @@ bool KVulkanBuffer::InitDevice(VkBufferUsageFlags usages, const void* pData, uin
 		KVulkanHelper::DebugUtilsSetObjectName(KVulkanGlobal::device, (uint64_t)m_vkBuffer, VK_OBJECT_TYPE_BUFFER, m_DebugName.c_str());
 	}
 
+#ifdef VK_EXT_descriptor_buffer
+	if (descriptorUniform)
+	{
+		VkBufferDeviceAddressInfo info{ VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO };
+		info.buffer = m_vkBuffer;
+		m_UniformDescriptorAddress = vkGetBufferDeviceAddress(KVulkanGlobal::device, &info);
+	}
+#endif
 	m_UniqueID = ++ms_UniqueIDCounter;
 
 	return true;
@@ -215,6 +227,9 @@ bool KVulkanBuffer::InitDevice(VkBufferUsageFlags usages, const void* pData, uin
 
 bool KVulkanBuffer::UnInit()
 {
+#ifdef VK_EXT_descriptor_buffer
+	m_UniformDescriptorAddress = 0;
+#endif
 	if (m_vkBuffer != VK_NULL_HANDLE)
 	{
 		KVulkanGlobal::InvalidateComputeDescriptors();

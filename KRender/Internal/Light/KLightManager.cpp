@@ -237,6 +237,8 @@ bool KLightManager::UnInit()
 	m_LightUploadSnapshot.reset();
 	m_LightCullUploadSnapshot.reset();
 	m_ShadowTileUploadSnapshot.reset();
+	m_PreviousLocalLights.clear();
+	m_LastFrameLightMotionSignificant = false;
 	m_LightEntities.clear();
 	m_ShadowTileRequests.clear();
 	m_LastTileSignatures.clear();
@@ -1287,6 +1289,50 @@ void KLightManager::RebuildLightBuffers(const KCamera* mainCamera)
 		m_LastLightBufferHash = lightHash;
 		m_LightRevision.fetch_add(1, std::memory_order_release);
 	}
+	bool significantLightMotion = false;
+	if (m_PreviousLocalLights.size() != localCount)
+	{
+		significantLightMotion = true;
+	}
+	else
+	{
+		for (uint32_t i = 0; i < localCount; ++i)
+		{
+			const KGPULight& prev = m_PreviousLocalLights[i];
+			const KGPULight& curr = localLights[i];
+			const float rangeScale = std::max(prev.positionAndRange.w, curr.positionAndRange.w);
+			const float moveThreshold = std::max(0.75f, rangeScale * 0.035f);
+			if (glm::length(glm::vec3(curr.positionAndRange) - glm::vec3(prev.positionAndRange)) > moveThreshold)
+			{
+				significantLightMotion = true;
+				break;
+			}
+
+			const glm::vec3 prevDir = SafeNormalize(glm::vec3(prev.directionAndType), glm::vec3(0.0f));
+			const glm::vec3 currDir = SafeNormalize(glm::vec3(curr.directionAndType), glm::vec3(0.0f));
+			if (glm::length(prevDir) > 0.5f && glm::length(currDir) > 0.5f &&
+				glm::dot(prevDir, currDir) < 0.985f)
+			{
+				significantLightMotion = true;
+				break;
+			}
+
+			const glm::vec3 prevColor(prev.colorAndVolumetric);
+			const glm::vec3 currColor(curr.colorAndVolumetric);
+			const float prevScale = std::max({ prevColor.r, prevColor.g, prevColor.b, 0.0f });
+			const float currScale = std::max({ currColor.r, currColor.g, currColor.b, 0.0f });
+			const glm::vec3 prevHue = (prevScale > 1e-5f) ? (prevColor / prevScale) : glm::vec3(0.0f);
+			const glm::vec3 currHue = (currScale > 1e-5f) ? (currColor / currScale) : glm::vec3(0.0f);
+			if (std::abs(currScale - prevScale) > std::max(0.5f, 0.30f * std::max(currScale, prevScale)) ||
+				(prevScale > 1e-5f && currScale > 1e-5f && glm::length(currHue - prevHue) > 0.35f))
+			{
+				significantLightMotion = true;
+				break;
+			}
+		}
+	}
+	m_LastFrameLightMotionSignificant = significantLightMotion;
+	m_PreviousLocalLights.assign(localLights.begin(), localLights.begin() + localCount);
 
 	m_Stats.totalLights = dirCount + localCount;
 	m_Stats.activeShadowTiles = nextTileIndex;

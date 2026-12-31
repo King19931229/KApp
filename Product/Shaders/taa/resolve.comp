@@ -16,6 +16,7 @@ layout(binding = 7) uniform sampler2D HistoryDepth;
 layout(binding = 8, rgba16f) uniform writeonly image2D OutColor;
 layout(binding = 9, r32f) uniform writeonly image2D OutDepth;
 layout(binding = 11, rgba16f) uniform writeonly image2D OutDiagnostics;
+layout(binding = 12) uniform sampler2D Material;
 layout(std140, binding = 10) uniform ResolveParams
 {
 	vec4 resolve; // gamma, minimum current weight, history valid, dt
@@ -320,6 +321,10 @@ void main()
 
 	vec2 sizeF = vec2(size);
 	float motionPixels = length(unjitteredMotion * sizeF);
+	vec2 material = texelFetch(Material, pixel, 0).xy;
+	bool mirrorInterior = params.debug.y > 0.5 && material.y <= 0.04 && material.x > 0.5 &&
+		!sky && !hasDepthDiscontinuity && !silhouette && reactive == 0.0 && finiteInput;
+	if (mirrorInterior) current = centerColor.rgb;
 	float skyMotionPixels = skyReprojValid ? length((skyHistoryUV - outputUV) * sizeF) : 1e30;
 	// True disocclusion is physically impossible when neither the camera nor any tracked 3x3 neighbor moved.
 	bool localStatic = (motionPixels < 0.05) && (maxNeighborMotionPx < 0.25) &&
@@ -546,6 +551,12 @@ void main()
 				smoothstep(4.0, 16.0, historyCount) * clipTrust;
 			float convergedWeight = min(currentWeight, baseAccumWeight);
 			currentWeight = mix(currentWeight, convergedWeight, staticTrust);
+		}
+		if (mirrorInterior)
+		{
+			currentTM = TaaTonemap(centerColor.rgb);
+			float mismatch = smoothstep(0.02, 0.12, length(historyTM - currentTM));
+			currentWeight = mix(currentWeight, 1.0, mismatch);
 		}
 		vec3 resolvedTM = mix(clippedTM, currentTM, clamp(currentWeight, 0.0, 1.0));
 		current = TaaInvTonemap(resolvedTM);

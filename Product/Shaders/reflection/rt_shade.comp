@@ -79,6 +79,7 @@ layout(binding = 23) uniform sampler2D HiZMin;
 layout(binding = 21) uniform sampler2D GBuffer3;
 layout(binding = 25) uniform sampler2D ReflectionHistoryColor;
 layout(binding = 26) uniform sampler2D GBuffer1;
+layout(binding = 30, rgba16f) uniform readonly image2D PrevHitNormalDepth;
 
 layout(binding = RT_SHADE_SCREEN_GI_BINDING) uniform sampler2D DiffuseGI;
 #ifndef REFLECTION_SCREEN_GI_ONLY
@@ -272,10 +273,18 @@ bool TrySampleSceneColorCache(vec3 worldPos, vec3 geoNormal, out vec3 outRadianc
 	vec2 uv;
 	ivec2 gbPx;
 	if (!TryGetScreenSurface(worldPos, geoNormal, uv, gbPx)) return false;
-	vec2 motion = DecodeMotion(texelFetch(GBuffer1, gbPx, 0));
+	vec4 motionDepth = texelFetch(GBuffer1, gbPx, 0);
+	vec2 motion = DecodeMotion(motionDepth);
 	vec2 prevUV = uv + motion;
 	if (any(lessThan(prevUV, vec2(0.0))) || any(greaterThan(prevUV, vec2(1.0))) ||
 		any(isnan(prevUV)) || any(isinf(prevUV)))
+	{
+		return false;
+	}
+
+	ivec2 prevSize = imageSize(PrevHitNormalDepth);
+	ivec2 prevPixel = min(ivec2(prevUV * vec2(prevSize)), prevSize - 1);
+	if (!ReflectionHistoryMatchesHit(imageLoad(PrevHitNormalDepth, prevPixel), geoNormal, motionDepth))
 	{
 		return false;
 	}

@@ -108,9 +108,10 @@ void main()
 	// Disocclusion-aware SVGF variance boost: freshly uncovered pixels (histConf -> 0) during fast forward/backward
 	// dolly widen their perceptual edge-stopping sigma cleanly to suppress 1-spp grain without blurring converged areas.
 	float roughNorm = smoothstep(0.04, 0.35, roughness);
-	float disoccBoost = mix(2.2, 1.0, histConf);
+	float filterConfidence = max(histConf, centerVarRough.b);
+	float disoccBoost = mix(2.2, 1.0, filterConfidence);
 	float sigmaMult = mix(3.2, 5.6, roughNorm) * disoccBoost;
-	float baseFloor = mix(0.055, 0.18, roughNorm) * mix(1.8, 1.0, histConf);
+	float baseFloor = mix(0.055, 0.18, roughNorm) * mix(1.8, 1.0, filterConfidence);
 	float lumaSigma = max(sigmaMult * stdTm + baseFloor, 0.045);
 
 	const float kW[3] = float[3](0.30, 0.40, 0.30);

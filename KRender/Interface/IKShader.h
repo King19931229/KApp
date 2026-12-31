@@ -155,31 +155,22 @@ struct KShaderInformation
 
 	size_t Hash() const
 	{
-		size_t hash = 0;	
-		for (const auto& value : storageBuffers)
+		size_t hash = 0;
+		// A dynamic uniform and a static uniform may have identical member layouts.
+		auto hashBindings = [&hash](const auto& bindings)
 		{
-			KHash::HashCombine(hash, value.Hash());
-		}
-		for (const auto& value : storageImages)
-		{
-			KHash::HashCombine(hash, value.Hash());
-		}
-		for (const auto& value : constants)
-		{
-			KHash::HashCombine(hash, value.Hash());
-		}
-		for (const auto& value : pushConstants)
-		{
-			KHash::HashCombine(hash, value.Hash());
-		}
-		for (const auto& value : dynamicConstants)
-		{
-			KHash::HashCombine(hash, value.Hash());
-		}
-		for (const auto& value : textures)
-		{
-			KHash::HashCombine(hash, value.Hash());
-		}
+			KHash::HashCombine(hash, bindings.size());
+			for (const auto& binding : bindings)
+			{
+				KHash::HashCombine(hash, binding.Hash());
+			}
+		};
+		hashBindings(storageBuffers);
+		hashBindings(storageImages);
+		hashBindings(constants);
+		hashBindings(pushConstants);
+		hashBindings(dynamicConstants);
+		hashBindings(textures);
 		return hash;
 	}
 };

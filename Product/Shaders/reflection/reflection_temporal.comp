@@ -317,7 +317,7 @@ void LoadSpatialTile(ivec2 fullSize)
 		vec4 g = texelFetch(GBuffer0, gb, 0);
 		float lenSq = dot(g.xyz, g.xyz);
 		bool hasGeo = (DecodeDepth(g) < 0.9999 && lenSq > 1e-6);
-		s_Normal[i] = hasGeo ? vec4(g.xyz * inversesqrt(lenSq), 1.0) : vec4(0.0);
+		s_Normal[i] = hasGeo ? vec4(g.xyz * inversesqrt(lenSq), ReflectionRoughness(DecodeRoughness(texelFetch(GBuffer3, gb, 0)), 0.03)) : vec4(0.0);
 		if (hasGeo && s_Color[i].a > 1e-4)
 		{
 			float raw;
@@ -365,7 +365,7 @@ void main()
 	float currentDepth = DecodeDepth(currentGeometry);
 	float nLenSq = dot(currentGeometry.xyz, currentGeometry.xyz);
 
-	if (temporalParams.sizeAndFlags.w != 0u || currentDepth >= 0.9999 || nLenSq <= 1e-6)
+	if ((temporalParams.sizeAndFlags.w & 1u) != 0u || currentDepth >= 0.9999 || nLenSq <= 1e-6)
 	{
 		imageStore(OutFinalColor, coord, current);
 		imageStore(OutFinalMoments, coord, vec4(SafeSquaredRGB(current.rgb), (current.a > 0.0 ? 1.0 : 0.0) / 255.0));
@@ -375,7 +375,8 @@ void main()
 		return;
 	}
 
-	float roughness = ReflectionRoughness(DecodeRoughness(texelFetch(GBuffer3, gbPixel, 0)), 0.03);
+	ivec2 tileCenter = ivec2(gl_LocalInvocationID.xy) + 1;
+	float roughness = s_Normal[tileCenter.y * int(kTileSide) + tileCenter.x].w;
 	if (current.a <= 1e-4 && roughness >= 0.72)
 	{
 		imageStore(OutFinalColor, coord, vec4(0.0));
@@ -403,7 +404,7 @@ void main()
 	vec3 V_curr = (distToP > 1e-5) ? (toCam / distToP) : vec3(0.0, 0.0, 1.0);
 	// Reconstruct macro geometric normal Ng directly from already-loaded shared-memory world positions
 	// (zero extra HiZMin fetches or viewInv*projInv matrix multiplies).
-	ivec2 locC = ivec2(gl_LocalInvocationID.xy) + 1;
+	ivec2 locC = tileCenter;
 	int slR = locC.y * int(kTileSide) + (locC.x + 1);
 	int slL = locC.y * int(kTileSide) + (locC.x - 1);
 	int slD = (locC.y + 1) * int(kTileSide) + locC.x;
@@ -476,6 +477,7 @@ void main()
 	}
 	vec2 historyOffsetFromGB = uv - gbUV;
 	vec2 surfHistGridUV = surfaceHistoryUV + historyOffsetFromGB;
+	if (roughness <= 0.04) surfHistGridUV += camera.jitterUV.xy - camera.jitterUV.zw;
 
 	// True view-vector parallax: 0 under rigid camera rotation at fixed position, >0 under translation/orbit.
 	vec3 toPrevCam = prevCameraPos - curWorldPos;
@@ -516,7 +518,7 @@ void main()
 			if (!isCenter)
 			{
 				vec4 n = s_Normal[slot];
-				if (v.a <= 1e-4 || n.w == 0.0 || dot(curNormal, n.xyz) < 0.70) continue;
+				if (v.a <= 1e-4 || n.w == 0.0 || abs(n.w - roughness) > 0.10 || dot(curNormal, n.xyz) < 0.70) continue;
 				vec3 nWorldPos = s_WorldHit[slot].xyz;
 				if (abs(dot(nWorldPos - curWorldPos, curGeoNormal)) > curPlaneTol)
 				{
@@ -595,6 +597,7 @@ void main()
 			if (prevVirtClip.w > 1e-5)
 			{
 				vec2 candUV = 0.5 * (prevVirtClip.xy / prevVirtClip.w) + vec2(0.5) + historyOffsetFromGB;
+				if (roughness <= 0.04) candUV += camera.jitterUV.xy - camera.jitterUV.zw;
 				if (!any(isnan(candUV)) &&
 					all(greaterThanEqual(candUV, vec2(0.0))) &&
 					all(lessThanEqual(candUV, vec2(1.0))))
@@ -718,8 +721,12 @@ void main()
 	bool isMirror = (roughness <= 0.04);
 	float roughFactor = isMirror ? 0.0 : clamp(roughness / 0.35, 0.0, 1.0);
 	float staticMaxFrames = mix(kTaaHaltonPeriod, 255.0, roughFactor);
+	bool dynamicLightReaction = ((temporalParams.sizeAndFlags.w & 2u) != 0u);
 
-	float maxAccumFrames = staticMaxFrames;
+	// Repeated bilinear reprojection under Halton jitter diffuses glossy edges.
+	// Keep the spatial footprint bounded to one jitter cycle after a stop.
+	float maxAccumFrames = (!allowCR && any(notEqual(camera.jitterUV.xy, camera.jitterUV.zw)))
+		? min(staticMaxFrames, kTaaHaltonPeriod) : staticMaxFrames;
 	float lagRatio = usedVirtual ? lagVirt : lagSurf;
 	if (lagRatio > 1e-5)
 	{
@@ -728,6 +735,26 @@ void main()
 			? max(minMovingFrames, 1.0 + pow((kBiasVarianceSNR * roughFactor) / lagRatio, 2.0 / 3.0))
 			: 1.0;
 		maxAccumFrames = min(maxAccumFrames, mseOptFrames);
+	}
+	if (dynamicLightReaction)
+	{
+		// Moving local lights/emissives change reflected radiance even when the reflector and
+		// camera are static. Bound the temporal footprint so old light positions cannot smear
+		// into a chain of low-frequency reflection trails.
+		// Keep a jitter cycle of history on unchanged parts of the frame.
+		float delta = length(TaaTonemap(history.rgb) - spatialTmMean);
+		float change = smoothstep(0.015, 0.055, delta - length(spatialTmSigma));
+		maxAccumFrames = min(maxAccumFrames, mix(8.0, 1.0, change));
+	}
+	float fastCameraParallaxPx = parallaxSin / max(thetaPx, 1e-6);
+	float fastCameraDrive = smoothstep(32.0, 120.0, fastCameraParallaxPx);
+	if (fastCameraDrive > 0.0 && roughness > 0.04)
+	{
+		// A large translation changes reflected world-space lobes even when a planar virtual
+		// point reprojects to the right pixel. Bound history so failed virtual matches cannot
+		// leave a settled, low-frequency reflection trail after the camera stops.
+		float fastCap = mix(staticMaxFrames, mix(2.0, 6.0, roughFactor), fastCameraDrive);
+		maxAccumFrames = min(maxAccumFrames, fastCap);
 	}
 
 	// Surface reprojection follows the reflector, but a newly exposed opening can change faster than
@@ -790,7 +817,7 @@ void main()
 				history.rgb = min(TaaInvTonemap(clippedTm), vec3(kMaxHalfMoment));
 				float clipDist = length(clipDiff) / (length(combinedSigma) + 0.04);
 				float decayRate = emitterMovedDynamically ? 2.0 : mix(0.20, 0.75, lagAmount);
-				tssp = max(3.0, tssp / (1.0 + decayRate * clipDist));
+				tssp = max(min(3.0, maxAccumFrames), tssp / (1.0 + decayRate * clipDist));
 			}
 		}
 		else if (spatialWeightSum >= 4.0)
@@ -825,6 +852,13 @@ void main()
 	if (tssp < 6.0 && roughness > 0.04 && spatialWeightSum >= 3.0)
 	{
 		float preW = (1.0 - tssp / 6.0) * 0.78 * smoothstep(0.04, 0.14, roughness);
+		if (dynamicLightReaction)
+		{
+			float robustPeak = TaaMax3(TaaInvTonemap(spatialTmMean));
+			float gain = min(1.0, (2.0 * robustPeak + 0.06) / max(TaaMax3(spatialMean.rgb), 1e-5));
+			spatialMean.rgb *= gain;
+			spatialSqMean.rgb *= gain * gain;
+		}
 		current = mix(current, spatialMean, preW);
 		currentSquared = mix(currentSquared, spatialSqMean, preW);
 	}
@@ -849,7 +883,9 @@ void main()
 	float tmHistVar = linVarL / pow(1.0 + linMeanL, 4.0);
 	float perceptualVar = clamp((tssp > 4.0) ? max(tmHistVar, tmSpatVar * (4.0 / tssp)) : tmSpatVar, 0.0, 1.0);
 	float histConfidence = clamp((tssp - 1.0) / 23.0, 0.0, 1.0);
-	finalVar = vec4(roughness, histConfidence, 0.0, perceptualVar);
+	// A short history due to a lighting change is not a geometry disocclusion.
+	// Pass that distinction to the wavelet filter so it does not spread moving HDR edges.
+	finalVar = vec4(roughness, histConfidence, dynamicLightReaction ? 1.0 : 0.0, perceptualVar);
 #endif
 
 	imageStore(OutFinalColor, coord, finalOut);

@@ -177,6 +177,7 @@ KScreenSpaceReflection::KScreenSpaceReflection()
 	, m_DiagnosticsReadable(false)
 	, m_HistoryDebug(false)
 	, m_HistoryTAAActive(false)
+	, m_DynamicLightReactionFrames(0)
 {
 }
 
@@ -240,6 +241,7 @@ bool KScreenSpaceReflection::InitializeComputePipelines(bool runSSR)
 		m_SSRTracePipeline->BindStorageBuffer(6, m_SampleBuffer, COMPUTE_RESOURCE_OUT, true);
 		m_SSRTracePipeline->BindDynamicUniformBuffer(7);
 		m_SSRTracePipeline->BindStorageBuffer(8, m_PackingDiagnosticsBuffer, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, true);
+		m_SSRTracePipeline->BindStorageImage(9, m_HistoryNormalDepthTarget->GetFrameBuffer(), PF_UNKNOWN, COMPUTE_RESOURCE_IN, 0, true);
 		KShaderCompileEnvironment env;
 		if (KRenderOptimizations::Get().specializeSSR)
 		{
@@ -466,6 +468,7 @@ void KScreenSpaceReflection::BindRTResources(const KGPUSceneComputeView& view, c
 	m_RTShadePipeline->BindSampler(23, KRenderGlobal::HiZBuffer.GetMinBuffer()->GetFrameBuffer(), hiZSampler, true);
 	m_RTShadePipeline->BindUniformBuffer(24, cameraBuffer);
 	m_RTShadePipeline->BindSampler(25, m_BoundHistoryColor, gbSampler, true);
+	m_RTShadePipeline->BindStorageImage(30, m_HistoryNormalDepthTarget->GetFrameBuffer(), PF_UNKNOWN, COMPUTE_RESOURCE_IN, 0, true);
 	m_RTShadePipeline->BindSampler(26, KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET1)->GetFrameBuffer(), gbSampler, true);
 
 	auto& cache = KRenderGlobal::WorldDiffuseGICache;
@@ -675,6 +678,7 @@ void KScreenSpaceReflection::ReleaseUnusedSceneResources()
 	m_SurfaceColorHistory = {};
 	m_HistoryCamera = nullptr;
 	m_HistoryMode = REFLECTION_MODE_DISABLED;
+	m_DynamicLightReactionFrames = 0;
 	m_DiagnosticsReadable = false;
 }
 
@@ -696,6 +700,7 @@ void KScreenSpaceReflection::RetireWorkingResources()
 	for (IKStorageBufferPtr* b : { &m_RayBuffer, &m_SampleBuffer, &m_DiagnosticsBuffer, &m_PackingDiagnosticsBuffer }) Retire(*b);
 	m_HistoryCamera = nullptr;
 	m_HistoryMode = REFLECTION_MODE_DISABLED;
+	m_DynamicLightReactionFrames = 0;
 	m_DiagnosticsReadable = false;
 }
 
@@ -893,6 +898,7 @@ bool KScreenSpaceReflection::UnInit()
 	m_RTUnavailableFrames = 0;
 	m_RTInitializationFailed = false;
 	m_LastRequestedMode = REFLECTION_MODE_DISABLED;
+	m_DynamicLightReactionFrames = 0;
 	m_ComposeCleared = true;
 	return true;
 }
@@ -1049,7 +1055,8 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 	constexpr float cameraCutDistance = 128.0f;
 	constexpr float cameraCutForwardDot = 0.707107f; // 45 degrees
 	const glm::vec3 cameraDelta = camera->GetPosition() - m_SurfaceColorHistory.cameraPosition;
-	const bool historyColorValid = mainView && !cameraOutdate &&
+	const bool historyColorValid = mainView && !cameraOutdate && m_HistoryCamera == camera &&
+		KRenderGlobal::Renderer.GetViewFrameState().historyValid &&
 		m_SurfaceColorHistory.image == historyColor && m_SurfaceColorHistory.camera == camera &&
 		m_SurfaceColorHistory.scene == KRenderGlobal::Renderer.GetScene() &&
 		glm::dot(cameraDelta, cameraDelta) <= cameraCutDistance * cameraCutDistance &&
@@ -1297,9 +1304,19 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 		const uint64_t curGPUSceneRev = runRT ? gpuSceneView.snapshotRevision : m_HistoryGPUSceneRevision;
 		const uint64_t curRTMapRev = runRT ? rtScene->GetMappingRevision() : m_HistoryRTMappingRevision;
 		const uint64_t curRTOpacityRev = runRT ? rtScene->GetOpacityRevision() : m_HistoryRTOpacityRevision;
+		if (KRenderGlobal::LightManager.WasLastFrameLightMotionSignificant())
+		{
+			m_DynamicLightReactionFrames = std::max(m_DynamicLightReactionFrames, 8u);
+		}
+		const bool dynamicLightReaction = (m_DynamicLightReactionFrames > 0u);
+		if (dynamicLightReaction)
+		{
+			--m_DynamicLightReactionFrames;
+		}
 
 		const bool curTAAActive = KRenderGlobal::Renderer.GetViewFrameState().taaActive;
 		const bool historyValid =
+			KRenderGlobal::Renderer.GetViewFrameState().historyValid &&
 			(m_HistoryCamera == camera) &&
 			(m_HistoryMode == effectiveMode) &&
 			(m_HistoryForceSSRMiss == m_ForceSSRMiss) &&
@@ -1318,7 +1335,7 @@ bool KScreenSpaceReflection::Execute(KRHICommandList& commandList, bool mainView
 			m_FullWidth,
 			m_FullHeight,
 			historyValid ? 1u : 0u,
-			(m_DebugView != REFLECTION_DEBUG_NONE) ? 1u : 0u);
+			((m_DebugView != REFLECTION_DEBUG_NONE) ? 1u : 0u) | (dynamicLightReaction ? 2u : 0u));
 
 		KDynamicConstantBufferUsage usage;
 		usage.binding = 12;

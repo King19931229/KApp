@@ -40,14 +40,14 @@ bool KPipelineBase::DebugDump()
 
 bool KPipelineBase::InvaildHandle(IKRenderPass* renderPass)
 {
-	if (renderPass)
+	auto it = m_HandleMap.find(renderPass);
+	if (it != m_HandleMap.end())
 	{
-		auto it = m_HandleMap.find(renderPass);
-		if (it != m_HandleMap.end())
+		for (auto* cached : { &it->second.sets, &it->second.buffer })
 		{
-			KRenderGlobal::PipelineManager.InvalidateHandle(it->second.hash);
-			m_HandleMap.erase(it);
+			if (cached->handle) KRenderGlobal::PipelineManager.InvalidateHandle(cached->hash);
 		}
+		m_HandleMap.erase(it);
 	}
 	return true;
 }
@@ -194,6 +194,10 @@ bool KPipelineBase::SetConstantBuffer(unsigned int location, ShaderTypes shaderT
 		CheckBindConflict(location, BINDING_UNIFORM);
 		UniformBufferBindingInfo info = { shaderTypes, buffer };
 		auto it = m_Uniforms.find(location);
+		if (m_AllowDescriptorBuffer && (it == m_Uniforms.end() || it->second.buffer != buffer))
+		{
+			InvalidateDescriptorBindings();
+		}
 		if (it == m_Uniforms.end())
 		{
 			m_Uniforms[location] = info;
@@ -232,13 +236,18 @@ bool KPipelineBase::BindSampler(unsigned int location, const SamplerBindingInfo&
 {
 	CheckBindConflict(location, BINDING_SAMPLER);
 	auto it = m_Samplers.find(location);
+	if (m_AllowDescriptorBuffer && (it == m_Samplers.end() ||
+		it->second.images != info.images || it->second.samplers != info.samplers || it->second.mipmaps != info.mipmaps))
+	{
+		InvalidateDescriptorBindings();
+	}
 	if (it == m_Samplers.end())
 	{
 		m_Samplers[location] = info;
 	}
 	else
 	{
-		if (m_Layout && m_Binding.runtimeSamplerCounts.count(location) &&
+		if ((m_SetLayout || m_BufferLayout) && m_Binding.runtimeSamplerCounts.count(location) &&
 			it->second.images.size() != info.images.size())
 		{
 			DestroyDevice();
@@ -369,7 +378,13 @@ bool KPipelineBase::UnInit(bool resourcesComplete)
 	{
 		// DOF 在旧帧 Fence 完成后退役独占 RenderPass 的整组 Pipeline；其共享 Handle 已安全。
 		// 先销毁已完成的原生 Handle，随后引用释放时不会再触发默认的 DeviceWaitIdle。
-		for (auto& pair : m_HandleMap) pair.second.handle.Get()->UnInit(true);
+		for (auto& pair : m_HandleMap)
+		{
+			for (auto* cached : { &pair.second.sets, &pair.second.buffer })
+			{
+				if (cached->handle) cached->handle->UnInit(true);
+			}
+		}
 	}
 	m_PushContant = { 0, 0 };
 
@@ -399,19 +414,19 @@ bool KPipelineBase::UnInit(bool resourcesComplete)
 
 bool KPipelineBase::DestroyDevice()
 {
-	m_Layout.Release();
-	for (auto& pair : m_HandleMap)
+	while (!m_HandleMap.empty())
 	{
-		IKRenderPass* pass = pair.first;
-		PipelineHandle& handle = pair.second;
-		KRenderGlobal::PipelineManager.InvalidateHandle(handle.hash);
+		IKRenderPass* pass = m_HandleMap.begin()->first;
 		pass->UnRegisterInvalidCallback(&m_RenderPassInvalidCB);
+		InvaildHandle(pass);
 	}
-	m_HandleMap.clear();
+	m_SetLayout.Release();
+	m_BufferLayout.Release();
+	m_BufferLayoutUnavailable = false;
 	return true;
 }
 
-bool KPipelineBase::CreateLayout()
+bool KPipelineBase::CreateLayout(KPipelineBindingMode mode, KPipelineLayoutRef& layout)
 {
 	m_Binding.runtimeSamplerCounts.clear();
 	for (const IKShaderPtr& shader : m_Binding.shaders)
@@ -426,7 +441,7 @@ bool KPipelineBase::CreateLayout()
 			m_Binding.runtimeSamplerCounts[texture.bindingIndex] = (uint32_t)it->second.images.size();
 		}
 	}
-	if (!KRenderGlobal::PipelineManager.AcquireLayout(m_Binding, m_Layout)) return false;
+	if (!KRenderGlobal::PipelineManager.AcquireLayout(m_Binding, mode, layout)) return false;
 	for (uint32_t i = 0; i < LAYOUT_SHADER_COUNT; ++i)
 	{
 		if (m_Binding.shaders[i])
@@ -457,31 +472,46 @@ bool KPipelineBase::Reload(bool reloadShader)
 
 bool KPipelineBase::GetHandle(IKRenderPassPtr renderPass, IKPipelineHandlePtr& handle)
 {
-	if (!m_Layout && !CreateLayout())
+	handle.reset();
+	if (!renderPass) return false;
+	auto* pass = renderPass.get();
+	auto it = m_HandleMap.find(pass);
+	if (it == m_HandleMap.end())
 	{
-		return false;
+		it = m_HandleMap.emplace(pass, PassHandles{}).first;
+		pass->RegisterInvalidCallback(&m_RenderPassInvalidCB);
 	}
 
-	if (renderPass)
+	auto& cached = it->second;
+	if (m_AllowDescriptorBuffer && KRenderGlobal::EnableDescriptorBuffer && !m_BufferLayoutUnavailable && !cached.bufferUnavailable)
 	{
-		auto it = m_HandleMap.find(renderPass.get());
-		if (it != m_HandleMap.end())
+		if (m_BufferLayout || CreateLayout(KPipelineBindingMode::DescriptorBuffer, m_BufferLayout))
 		{
-			handle = *it->second.handle;
-			return true;
+			if (AcquireHandle(pass, m_BufferLayout, cached.buffer, handle)) return true;
+			cached.bufferUnavailable = true;
 		}
-
-		PipelineHandle newHandle;
-		if (KRenderGlobal::PipelineManager.AcquireHandle(m_Layout.Get().get(), renderPass.get(), m_State, m_Binding, newHandle.handle, newHandle.hash))
+		else
 		{
-			m_HandleMap[renderPass.get()] = newHandle;
-			handle = newHandle.handle.Get();
-			handle->SetDebugName(m_Name.c_str());
-			renderPass->RegisterInvalidCallback(&m_RenderPassInvalidCB);
-			return true;
+			m_BufferLayoutUnavailable = true;
 		}
 	}
-	return false;
+
+	if (!m_SetLayout && !CreateLayout(KPipelineBindingMode::DescriptorSets, m_SetLayout)) return false;
+	return AcquireHandle(pass, m_SetLayout, cached.sets, handle);
+}
+
+bool KPipelineBase::AcquireHandle(IKRenderPass* pass, const KPipelineLayoutRef& layout, PipelineHandle& cached, IKPipelineHandlePtr& handle)
+{
+	if (!cached.handle)
+	{
+		if (!KRenderGlobal::PipelineManager.AcquireHandle(layout.Get().get(), pass, m_State, m_Binding, cached.handle, cached.hash))
+		{
+			return false;
+		}
+		cached.handle->SetDebugName(m_Name.c_str());
+	}
+	handle = cached.handle.Get();
+	return true;
 }
 
 bool KPipelineBase::SetDebugName(const char* name)

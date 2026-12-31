@@ -124,7 +124,7 @@ private:
 	bool BindScreenTargetsToPipelines();
 	bool RebuildSDFTracePipelines(uint32_t sdfSlot);
 	bool EnsureDebugResources();
-	void UpdateUniformBuffer(KRHICommandList& commandList, const glm::vec3& sunDirToLight, bool hasShadowMask, bool allowMultiBounce);
+	void UpdateUniformBuffer(KRHICommandList& commandList, const glm::vec3& sunDirToLight, bool hasShadowMask, bool allowMultiBounce, bool dynamicReaction);
 	void DispatchInvalidate(KRHICommandList& commandList, uint32_t level, const KClipmapIntBox& sdfLogicalBox);
 
 	KGlobalSDFClipmap* m_SDFClipmap = nullptr;
@@ -201,6 +201,7 @@ private:
 	uint32_t m_LastDirLightCount = 0;
 	uint32_t m_LastLocalLightCount = 0;
 	uint32_t m_AdaptiveRadBoostFrames = 0;
+	uint32_t m_DynamicReactionFrames = 0;
 	uint64_t m_LastExecutedFrameNum = UINT64_MAX;
 	glm::vec3 m_LastSunDirToLight = glm::vec3(0.0f, 1.0f, 0.0f);
 	glm::vec3 m_LastCacheClearSunDir = glm::vec3(0.0f, 1.0f, 0.0f);

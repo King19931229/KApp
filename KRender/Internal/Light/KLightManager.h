@@ -154,6 +154,8 @@ protected:
 	std::shared_ptr<std::vector<uint8_t>> m_LightUploadSnapshot;
 	std::shared_ptr<std::vector<KGPULightCullData>> m_LightCullUploadSnapshot;
 	std::shared_ptr<std::vector<KGPUShadowTile>> m_ShadowTileUploadSnapshot;
+	std::vector<KGPULight> m_PreviousLocalLights;
+	bool m_LastFrameLightMotionSignificant = false;
 
 	// Local shadow atlas resources
 	IKRenderTargetPtr m_ShadowAtlasTarget;
@@ -271,6 +273,7 @@ public:
 	IKSamplerPtr GetLTCSampler() const { return m_LTCSampler; }
 
 	uint64_t GetLightRevision() const { return m_LightRevision.load(std::memory_order_acquire); }
+	bool WasLastFrameLightMotionSignificant() const { return m_LastFrameLightMotionSignificant; }
 	const KLightStats& GetStats() const { return m_Stats; }
 	const std::vector<IKEntity*>& GetLightEntities_RenderThread() const { return m_LightEntities; }
 

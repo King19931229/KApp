@@ -10,6 +10,12 @@ enum RenderDevice
 	RENDER_DEVICE_VULKAN
 };
 
+enum class KPipelineBindingMode
+{
+	DescriptorSets,
+	DescriptorBuffer
+};
+
 enum ShaderType
 {
 	// Tradition

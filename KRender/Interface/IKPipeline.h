@@ -127,7 +127,7 @@ struct IKPipeline
 struct IKPipelineLayout
 {
 	virtual ~IKPipelineLayout() {}
-	virtual bool Init(const KPipelineBinding& binding) = 0;
+	virtual bool Init(const KPipelineBinding& binding, KPipelineBindingMode mode) = 0;
 	virtual bool UnInit() = 0;
 };
 

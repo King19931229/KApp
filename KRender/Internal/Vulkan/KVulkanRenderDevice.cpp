@@ -208,6 +208,22 @@ static void DestroyDebugReportCallbackEXT(
 	}
 }
 
+static bool EnvironmentFlagEnabled(const char* name, bool defaultValue = false)
+{
+#ifdef _WIN32
+	char* value = nullptr;
+	size_t length = 0;
+	_dupenv_s(&value, &length, name);
+#else
+	const char* value = std::getenv(name);
+#endif
+	const bool enabled = value ? std::strcmp(value, "1") == 0 : defaultValue;
+#ifdef _WIN32
+	std::free(value);
+#endif
+	return enabled;
+}
+
 //-------------------- KVulkanRenderDevice --------------------//
 KVulkanRenderDevice::KVulkanRenderDevice()
 	: m_pWindow(nullptr)
@@ -222,17 +238,7 @@ KVulkanRenderDevice::KVulkanRenderDevice()
 	, m_DebugReportCallback(VK_NULL_HANDLE)
 	, m_GpuCrashTracker(nullptr)
 {
-#ifdef _WIN32
-	char* validation = nullptr;
-	size_t validationLength = 0;
-	_dupenv_s(&validation, &validationLength, "KAPP_VULKAN_VALIDATION");
-#else
-	const char* validation = std::getenv("KAPP_VULKAN_VALIDATION");
-#endif
-	m_EnableValidationLayer = m_EnableValidationLayer || (validation && std::strcmp(validation, "1") == 0);
-#ifdef _WIN32
-	std::free(validation);
-#endif
+	m_EnableValidationLayer = m_EnableValidationLayer || EnvironmentFlagEnabled("KAPP_VULKAN_VALIDATION");
 }
 
 KVulkanRenderDevice::~KVulkanRenderDevice()
@@ -535,6 +541,10 @@ void KVulkanRenderDevice::QuerySupportedFeatures(PhysicalDevice& device)
 	appendFeature(features.timelineSemaphore, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_TIMELINE_SEMAPHORE_FEATURES, supportsVulkan12 || supportsExtension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME));
 	appendFeature(features.storage8Bit, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_8BIT_STORAGE_FEATURES, supportsVulkan12 || supportsExtension(VK_KHR_8BIT_STORAGE_EXTENSION_NAME));
 	appendFeature(features.bufferDeviceAddress, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_BUFFER_DEVICE_ADDRESS_FEATURES, supportsVulkan12 || supportsExtension(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME));
+#ifdef VK_EXT_descriptor_buffer
+	appendFeature(features.descriptorBuffer, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT,
+		supportsVulkan12 && supportsExtension(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME) && supportsExtension(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME));
+#endif
 	appendFeature(features.descriptorIndexing, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES, supportsVulkan12 || supportsExtension(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME));
 	appendFeature(features.rayTracingPipeline, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR, supportsExtension(VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME));
 	appendFeature(features.accelerationStructure, VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR, supportsExtension(VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME));
@@ -554,6 +564,9 @@ void KVulkanRenderDevice::QuerySupportedFeatures(PhysicalDevice& device)
 	features.timelineSemaphore.pNext = nullptr;
 	features.storage8Bit.pNext = nullptr;
 	features.bufferDeviceAddress.pNext = nullptr;
+#ifdef VK_EXT_descriptor_buffer
+	features.descriptorBuffer.pNext = nullptr;
+#endif
 	features.descriptorIndexing.pNext = nullptr;
 	features.rayTracingPipeline.pNext = nullptr;
 	features.accelerationStructure.pNext = nullptr;
@@ -1047,6 +1060,18 @@ bool KVulkanRenderDevice::CreateLogicalDevice()
 
 		extensionNames.insert(extensionNames.end(), SHADER_DEBUG_MESHSHADER_EXTENSIONS, SHADER_DEBUG_MESHSHADER_EXTENSIONS + ARRAY_SIZE(SHADER_DEBUG_MESHSHADER_EXTENSIONS));
 
+#ifdef VK_EXT_descriptor_buffer
+		const auto baseExtensionCount = static_cast<uint32_t>(extensionNames.size());
+		VkPhysicalDeviceDescriptorBufferFeaturesEXT descriptorBufferFeatures{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_BUFFER_FEATURES_EXT };
+		const auto& supported = m_PhysicalDevice.supportedFeatures;
+		if (supported.descriptorBuffer.descriptorBuffer && supported.bufferDeviceAddress.bufferDeviceAddress)
+		{
+			descriptorBufferFeatures.descriptorBuffer = VK_TRUE;
+			extensionNames.push_back(VK_EXT_DESCRIPTOR_BUFFER_EXTENSION_NAME);
+			extensionNames.push_back(VK_KHR_SYNCHRONIZATION_2_EXTENSION_NAME);
+		}
+#endif
+
 		// 填充VkDeviceCreateInfo
 		VkPhysicalDeviceFeatures2 optional = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
 		VkPhysicalDeviceVulkan12Features supported12 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
@@ -1110,6 +1135,13 @@ bool KVulkanRenderDevice::CreateLogicalDevice()
 			pNextChain = &dynamic;
 		}
 #endif
+#ifdef VK_EXT_descriptor_buffer
+		if (descriptorBufferFeatures.descriptorBuffer)
+		{
+			descriptorBufferFeatures.pNext = pNextChain;
+			pNextChain = &descriptorBufferFeatures;
+		}
+#endif
 		// If a pNext(Chain) has been passed, we need to add it to the device creation info
 		if (pNextChain)
 		{
@@ -1132,8 +1164,35 @@ bool KVulkanRenderDevice::CreateLogicalDevice()
 			createInfo.enabledLayerCount = 0;
 		}
 
-		if (VK_CHECK_OOM(vkCreateDevice(m_PhysicalDevice.device, &createInfo, nullptr, &m_Device)) == VK_SUCCESS)
+		VkResult result = vkCreateDevice(m_PhysicalDevice.device, &createInfo, nullptr, &m_Device);
+#ifdef VK_EXT_descriptor_buffer
+		if (result != VK_SUCCESS && descriptorBufferFeatures.descriptorBuffer)
 		{
+			KG_LOGW(LM_RENDER, "Retrying device creation without descriptor buffers");
+			physicalDeviceFeatures2.pNext = descriptorBufferFeatures.pNext;
+			descriptorBufferFeatures.descriptorBuffer = VK_FALSE;
+			createInfo.enabledExtensionCount = baseExtensionCount;
+			result = vkCreateDevice(m_PhysicalDevice.device, &createInfo, nullptr, &m_Device);
+		}
+#endif
+		if (result == VK_SUCCESS)
+		{
+#ifdef VK_EXT_descriptor_buffer
+			if (descriptorBufferFeatures.descriptorBuffer)
+			{
+				if (m_DescriptorBuffer.Init(m_PhysicalDevice.device, m_Device, deviceFeatures.robustBufferAccess == VK_TRUE))
+				{
+					KRenderGlobal::SupportDescriptorBuffer = true;
+					KRenderGlobal::EnableDescriptorBuffer = EnvironmentFlagEnabled("KAPP_BONZA_DB", true);
+					KG_LOG(LM_RENDER, "Vulkan descriptor buffer available for CPU GBuffer and cascaded shadow pipelines, enabled=%d",
+						int(KRenderGlobal::EnableDescriptorBuffer));
+				}
+				else
+				{
+					KG_LOGW(LM_RENDER, "Could not initialize Vulkan descriptor buffer. Using descriptor sets.");
+				}
+			}
+#endif
 			KVulkanGlobal::supportMirrorClamp = legacyMirrorClamp || enabled12.samplerMirrorClampToEdge;
 #ifdef VK_KHR_dynamic_rendering
 			if (dynamic.dynamicRendering)
@@ -1145,6 +1204,8 @@ bool KVulkanRenderDevice::CreateLogicalDevice()
 			KVulkanHelper::DebugUtilsSetObjectName(m_Device, (uint64_t)m_Device, VK_OBJECT_TYPE_DEVICE, "VulkanDevice");
 			return true;
 		}
+		m_Device = VK_NULL_HANDLE;
+		KVulkanCheckOOM(result, "vkCreateDevice", __FILE__, __LINE__);
 	}
 
 	KG_LOGE(LM_RENDER, "Could not create logic device for vulkan");
@@ -1554,6 +1615,12 @@ bool KVulkanRenderDevice::UnInit()
 
 	if (m_Device != VK_NULL_HANDLE)
 	{
+#ifdef VK_EXT_descriptor_buffer
+		KRenderGlobal::ApplyDescriptorSetFallback();
+		KRenderGlobal::SupportDescriptorBuffer = false;
+		KRenderGlobal::EnableDescriptorBuffer = false;
+		m_DescriptorBuffer.UnInit();
+#endif
 		vkDestroyDevice(m_Device, nullptr);
 		m_Device = VK_NULL_HANDLE;
 	}
@@ -1900,9 +1967,9 @@ bool KVulkanRenderDevice::CreateRenderTarget(IKRenderTargetPtr& target)
 	return true;
 }
 
-bool KVulkanRenderDevice::CreatePipeline(IKPipelinePtr& pipeline)
+bool KVulkanRenderDevice::CreatePipeline(IKPipelinePtr& pipeline, KPipelineBindingMode preferred)
 {
-	pipeline = IKPipelinePtr(KNEW KVulkanPipeline());
+	pipeline = IKPipelinePtr(KNEW KVulkanPipeline(preferred == KPipelineBindingMode::DescriptorBuffer && KRenderGlobal::SupportDescriptorBuffer));
 	return true;
 }
 
@@ -2023,6 +2090,9 @@ void KVulkanRenderDevice::UnRegisterCommandPool(KVulkanCommandPool* pool)
 
 void KVulkanRenderDevice::RecycleCompletedFrameResources(uint64_t completedFrame)
 {
+#ifdef VK_EXT_descriptor_buffer
+	m_DescriptorBuffer.Recycle(completedFrame);
+#endif
 	m_BufferManager.RecycleFrameAllocations(completedFrame);
 	for (KVulkanCommandPool* pool : m_CommandPools) pool->RecycleFrameAllocations(completedFrame);
 	m_DescriptorManager.RecycleFrameAllocations(completedFrame);

@@ -4,7 +4,13 @@
 #include "KVulkanConfig.h"
 #include "KVulkanDescriptorManager.h"
 #include <unordered_map>
+#ifdef VK_EXT_descriptor_buffer
+#include <atomic>
+#include <mutex>
+#endif
 
+class KVulkanPipelineLayout;
+class KVulkanUniformBuffer;
 class KVulkanRenderTarget;
 class KVulkanPipeline;
 
@@ -12,6 +18,8 @@ class KVulkanPipelineHandle : public IKPipelineHandle
 {
 protected:
 	VkPipeline m_GraphicsPipeline;
+	VkPipelineLayout m_LayoutHandle = VK_NULL_HANDLE;
+	VkDeviceSize m_DescriptorStride = 0;
 
 	// 顶点装配信息
 	std::vector<VkVertexInputBindingDescription> m_BindingDescriptions;
@@ -62,6 +70,8 @@ public:
 	virtual bool UnInit(bool resourcesComplete = false);
 	virtual bool SetDebugName(const char* name);
 
+	VkPipelineLayout GetLayoutHandle() const { return m_LayoutHandle; }
+	VkDeviceSize GetDescriptorBufferStride() const { return m_DescriptorStride; }
 	inline VkPipeline GetVkPipeline() { return m_GraphicsPipeline; }
 	inline PrimitiveTopology GetPrimitiveTopology() const { return m_PrimitiveTopology; }
 };
@@ -71,15 +81,50 @@ class KVulkanPipeline : public KPipelineBase
 	friend class KVulkanPipelineHandle;
 	friend class KVulkanGraphicsDescriptorWriter;
 protected:
-	VkPipelineLayout m_PipelineLayout;
+#ifdef VK_EXT_descriptor_buffer
+	struct DescriptorTemplate
+	{
+		struct CachedImage
+		{
+			VkDescriptorImageInfo descriptor{};
+			uint32_t imageId = 0;
+			uint32_t samplerRevision = 0;
+		};
+
+		struct Sampler
+		{
+			uint32_t binding;
+			uint32_t count;
+			VkDeviceSize offset;
+			std::vector<CachedImage> images;
+		};
+
+		struct Uniform
+		{
+			KVulkanUniformBuffer* buffer;
+			VkDeviceSize offset;
+		};
+
+		std::vector<uint8_t> bytes;
+		std::vector<Uniform> uniforms;
+		std::vector<Sampler> samplers;
+	};
+
+	DescriptorTemplate m_DescriptorTemplate;
+	std::atomic<uint64_t> m_DescriptorTemplateFrame{ UINT64_MAX };
+	std::mutex m_DescriptorTemplateLock;
+
+	const DescriptorTemplate* GetDescriptorTemplate(uint64_t frame);
+	void InvalidateDescriptorBindings() override;
+#endif
 
 	static constexpr uint32_t MAX_THREAD_SUPPORT = 512;
 	KVulkanDescriptorTicket* m_DescriptorTicket;
 
 	bool DestroyDevice() override;
-	bool CreateLayout() override;
+	bool CreateLayout(KPipelineBindingMode mode, KPipelineLayoutRef& layout) override;
 public:
-	KVulkanPipeline();
+	explicit KVulkanPipeline(bool allowDescriptorBuffer = false);
 	virtual ~KVulkanPipeline();
 
 	virtual bool Init();
@@ -88,7 +133,9 @@ public:
 
 	virtual bool SetDebugName(const char* name);
 
-	inline VkPipelineLayout GetVkPipelineLayout() { return m_PipelineLayout; }
+#ifdef VK_EXT_descriptor_buffer
+	bool WriteDescriptorBuffer(const KRenderCommand& command, uint64_t frame, uint8_t* destination);
+#endif
 
 	VkDescriptorSet AllocDescriptorSet(uint32_t threadIndex, VkCommandPool commandPool,
 		const KDynamicConstantBufferUsage** ppConstantUsage, uint32_t dynamicBufferUsageCount,

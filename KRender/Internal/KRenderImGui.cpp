@@ -119,7 +119,7 @@ namespace
 		{ KRenderImGui::PANEL_HARDWARE_OC,      "HardwareOcclusion", "Hardware Occlusion",        KRenderImGui::CAT_SCENE,    "hardware occlusion box depth bias slope instance size" },
 		{ KRenderImGui::PANEL_LOD_GPU_SCENE,    "LODGPUScene",       "LOD & GPU Scene",           KRenderImGui::CAT_SCENE,    "lod gpu scene auto raster megabuffer rebuild static mesh triangles" },
 		{ KRenderImGui::PANEL_PIPELINE,         "Pipeline",          "Pipeline & Threading",      KRenderImGui::CAT_SYSTEM,   "pipeline async compute rhi immediate peeling multithread count thread" },
-		{ KRenderImGui::PANEL_VULKAN,           "Vulkan",            "Vulkan Backend",            KRenderImGui::CAT_SYSTEM,   "vulkan descriptor hash update" },
+		{ KRenderImGui::PANEL_VULKAN,           "Vulkan",            "Vulkan Backend",            KRenderImGui::CAT_SYSTEM,   "vulkan descriptor buffer hash update" },
 		{ KRenderImGui::PANEL_UI_OPTIONS,       "UIOptions",         "UI Options",                KRenderImGui::CAT_SYSTEM,   "ui scale font hud stats layout reset popout" }
 	};
 
@@ -2896,6 +2896,12 @@ void KRenderImGui::DrawPanelContents(PanelId id)
 
 	case PANEL_VULKAN:
 	{
+		const bool supported = KRenderGlobal::SupportDescriptorBuffer;
+		ImGui::BeginDisabled(!supported);
+		PropertyCheckbox("Descriptor Buffer", &KRenderGlobal::EnableDescriptorBuffer,
+			"Use descriptor buffers for compatible CPU GBuffer and cascaded shadow draws. First use may compile pipelines.");
+		ImGui::EndDisabled();
+		if (!supported) ImGui::TextDisabled("Descriptor buffers unavailable on this device.");
 		PropertyCheckbox("Hash Descriptor Update", &KVulkanGlobal::hashDescriptorUpdate, "Skip redundant vkUpdateDescriptorSets calls via content hashing.");
 		break;
 	}

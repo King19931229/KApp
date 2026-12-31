@@ -9,7 +9,7 @@ class KPipelineBase : public IKPipeline
 protected:
 	KPipelineState m_State;
 	KPipelineBinding m_Binding;
-	KPipelineLayoutRef m_Layout;
+	bool m_AllowDescriptorBuffer = false;
 
 	// Constant Buffer信息
 	struct UniformBufferBindingInfo
@@ -88,8 +88,18 @@ protected:
 		KPipelineHandleRef handle;
 	};
 
-	typedef std::unordered_map<IKRenderPass*, PipelineHandle> PipelineHandleMap;
-	PipelineHandleMap m_HandleMap;
+	struct PassHandles
+	{
+		PipelineHandle sets;
+		PipelineHandle buffer;
+		bool bufferUnavailable = false;
+	};
+	std::unordered_map<IKRenderPass*, PassHandles> m_HandleMap;
+	KPipelineLayoutRef m_SetLayout;
+	KPipelineLayoutRef m_BufferLayout;
+	bool m_BufferLayoutUnavailable = false;
+
+	bool AcquireHandle(IKRenderPass* pass, const KPipelineLayoutRef& layout, PipelineHandle& cached, IKPipelineHandlePtr& handle);
 
 	RenderPassInvalidCallback m_RenderPassInvalidCB;
 	bool InvaildHandle(IKRenderPass* target);
@@ -100,7 +110,8 @@ protected:
 	std::string m_Name;
 
 	virtual bool DestroyDevice();
-	virtual bool CreateLayout();
+	virtual bool CreateLayout(KPipelineBindingMode mode, KPipelineLayoutRef& layout);
+	virtual void InvalidateDescriptorBindings() {}
 public:
 	KPipelineBase();
 	~KPipelineBase();

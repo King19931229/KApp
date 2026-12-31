@@ -7,6 +7,7 @@
 #include "KVulkanHeapAllocator.h"
 #include "KVulkanBufferManager.h"
 #include "KVulkanDescriptorManager.h"
+#include "KVulkanDescriptorBuffer.h"
 #include "KVulkanHelper.h"
 #include "KVulkanSwapChain.h"
 
@@ -39,6 +40,9 @@ class KVulkanRenderDevice : public IKRenderDevice
 		VkPhysicalDeviceTimelineSemaphoreFeatures timelineSemaphore = {};
 		VkPhysicalDevice8BitStorageFeatures storage8Bit = {};
 		VkPhysicalDeviceBufferDeviceAddressFeatures bufferDeviceAddress = {};
+#ifdef VK_EXT_descriptor_buffer
+		VkPhysicalDeviceDescriptorBufferFeaturesEXT descriptorBuffer = {};
+#endif
 		VkPhysicalDeviceDescriptorIndexingFeatures descriptorIndexing = {};
 		VkPhysicalDeviceRayTracingPipelineFeaturesKHR rayTracingPipeline = {};
 		VkPhysicalDeviceAccelerationStructureFeaturesKHR accelerationStructure = {};
@@ -107,6 +111,9 @@ class KVulkanRenderDevice : public IKRenderDevice
 protected:
 	KVulkanBufferManager m_BufferManager;
 	KVulkanDescriptorManager m_DescriptorManager;
+#ifdef VK_EXT_descriptor_buffer
+	KVulkanDescriptorBuffer m_DescriptorBuffer;
+#endif
 	std::unordered_set<KVulkanCommandPool*> m_CommandPools;
 	KRenderDeviceProperties m_Properties;
 	IKRenderWindow* m_pWindow;	
@@ -199,7 +206,7 @@ public:
 	virtual bool CreateSampler(IKSamplerPtr& sampler);
 
 	virtual bool CreateRenderTarget(IKRenderTargetPtr& target);
-	virtual bool CreatePipeline(IKPipelinePtr& pipeline);
+	bool CreatePipeline(IKPipelinePtr& pipeline, KPipelineBindingMode preferred = KPipelineBindingMode::DescriptorSets) override;
 	virtual bool CreatePipelineLayout(IKPipelineLayoutPtr& pipelineLayout);
 	virtual bool CreatePipelineHandle(IKPipelineHandlePtr& pipelineHandle);
 	virtual bool CreateRayTracePipeline(IKRayTracePipelinePtr& raytrace);
@@ -216,6 +223,9 @@ public:
 	virtual bool CreateRenderPass(IKRenderPassPtr& renderPass);
 
 	KVulkanBufferManager& GetBufferManager() { return m_BufferManager; }
+#ifdef VK_EXT_descriptor_buffer
+	KVulkanDescriptorBuffer& GetDescriptorBuffer() { return m_DescriptorBuffer; }
+#endif
 	KVulkanDescriptorManager& GetDescriptorManager() { return m_DescriptorManager; }
 	void RegisterCommandPool(KVulkanCommandPool* pool);
 	void UnRegisterCommandPool(KVulkanCommandPool* pool);

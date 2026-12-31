@@ -36,6 +36,7 @@
 
 // ReflectionRay::flags bits
 #define REFLECTION_RAY_FLAG_VALID           (1u << 0u)
+#define REFLECTION_RAY_FLAG_MIRROR          (1u << 1u)
 
 // RayGen flags
 #define REFLECTION_RAYGEN_FLAG_USE_VNDF         (1u << 0u)
@@ -180,6 +181,16 @@ struct ReflectionDiagnostics
 	uint rtEnvHits;
 	uint unresolvedAfterAll;
 };
+
+// A hit visible now may have been covered by another object in the color history.
+// Use the same jittered raster UV as the history lookup. On mismatch SSR hands the
+// ray to RT and secondary RT falls back to actual surface shading.
+bool ReflectionHistoryMatchesHit(vec4 prevND, vec3 hitNormal, vec4 motionDepth)
+{
+	return motionDepth.w > 1.5 && motionDepth.z >= 0.0 && prevND.w >= 0.0 && prevND.w < 0.9999 &&
+		dot(prevND.xyz, hitNormal) > 0.8 &&
+		abs(prevND.w - motionDepth.z) <= 0.04 * max(motionDepth.z, 1e-4);
+}
 
 bool TrySampleReflectionHistoryColor(sampler2D history, vec2 uv, float minAlpha, out vec3 radiance)
 {

@@ -174,7 +174,9 @@ ReflectionRay DecodeSourceReflectionRay(PackedReflectionRay encoded, uint rayInd
 	ReflectionRay ray = DecodeReflectionRay(encoded, frame.rayRange.xy);
 	ivec2 gbSize = textureSize(GBuffer0, 0);
 	ivec2 coord = ivec2(rayIndex % frame.sizeFrameFlags.x, rayIndex / frame.sizeFrameFlags.x);
-	vec2 uv = ReflectionSourceUV(coord, frame.sizeFrameFlags, gbSize);
+	vec2 uv = (ray.flags & REFLECTION_RAY_FLAG_MIRROR) != 0u
+		? (vec2(coord) + 0.5) / vec2(frame.sizeFrameFlags.xy)
+		: ReflectionSourceUV(coord, frame.sizeFrameFlags, gbSize);
 	ivec2 pixel = clamp(ivec2(uv * vec2(gbSize)), ivec2(0), gbSize - ivec2(1));
 	ray.pixelIndex = uint(pixel.y) * uint(gbSize.x) + uint(pixel.x);
 	return ray;
@@ -211,10 +213,27 @@ vec3 ReflectionSourcePosition(uint rayIndex, uint pixelIndex, ReflectionFramePar
 	return ReflectionDepthPosition(gbPixel, depthPixel, texelFetch(GBuffer0, gbPixel, 0), rawDepth, hasPreciseDepth);
 }
 
+vec3 MirrorPixelPosition(vec2 centerUV, vec3 point, vec3 normal, vec3 eye)
+{
+	vec2 ndc = (centerUV + camera.jitterUV.xy) * 2.0 - 1.0;
+	vec3 direction = mat3(camera.viewInv) * (camera.projInv * vec4(ndc, 0.0, 1.0)).xyz;
+	float denom = dot(normal, direction);
+	if (abs(denom) < 0.02 * length(direction)) return point;
+	float distanceAlongRay = dot(normal, point - eye) / denom;
+	return distanceAlongRay > 0.0 ? eye + direction * distanceAlongRay : point;
+}
+
 vec3 ReconstructReflectionOrigin(ReflectionRay ray, uint rayIndex, ReflectionFrameParams frame)
 {
+	if ((ray.flags & REFLECTION_RAY_FLAG_MIRROR) != 0u)
+		frame.sizeFrameFlags.w &= ~REFLECTION_RAYGEN_FLAG_ENABLE_JITTER;
 	vec3 worldPos = ReflectionSourcePosition(rayIndex, ray.pixelIndex, frame);
 	vec3 cameraPos = (camera.viewInv * vec4(0.0, 0.0, 0.0, 1.0)).xyz;
+	if ((ray.flags & REFLECTION_RAY_FLAG_MIRROR) != 0u)
+	{
+		uvec2 coord = uvec2(rayIndex % frame.sizeFrameFlags.x, rayIndex / frame.sizeFrameFlags.x);
+		worldPos = MirrorPixelPosition((vec2(coord) + 0.5) / vec2(frame.sizeFrameFlags.xy), worldPos, ray.geometricNormal, cameraPos);
+	}
 	vec3 toCam = cameraPos - worldPos;
 	float viewDist = length(toCam);
 	return ReflectionPrimaryOrigin(worldPos, ray.geometricNormal, toCam / viewDist, viewDist);

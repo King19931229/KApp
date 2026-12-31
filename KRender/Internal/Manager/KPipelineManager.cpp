@@ -88,9 +88,11 @@ bool KPipelineManager::RemoveComputePipeline(IKComputePipeline* pipeline)
 	return false;
 }
 
-size_t KPipelineManager::ComputeBindingLayoutHash(const KPipelineBinding& binding)
+size_t KPipelineManager::ComputeBindingLayoutHash(const KPipelineBinding& binding, KPipelineBindingMode mode)
 {
 	size_t hash = 0;
+	KHash::HashCombine(hash, static_cast<uint32_t>(mode));
+	KHash::HashCombine(hash, binding.runtimeSamplerCounts.size());
 	for (const auto& samplerCount : binding.runtimeSamplerCounts)
 	{
 		KHash::HashCombine(hash, samplerCount.first);
@@ -174,16 +176,16 @@ size_t KPipelineManager::ComputeStateHash(const KPipelineState& state)
 	return hash;
 }
 
-bool KPipelineManager::AcquireLayout(const KPipelineBinding& binding, KPipelineLayoutRef& ref)
+bool KPipelineManager::AcquireLayout(const KPipelineBinding& binding, KPipelineBindingMode mode, KPipelineLayoutRef& ref)
 {
-	size_t hash = ComputeBindingLayoutHash(binding);
+	size_t hash = ComputeBindingLayoutHash(binding, mode);
 
 	auto it = m_LayoutMap.find(hash);
 	if (it == m_LayoutMap.end())
 	{
 		IKPipelineLayoutPtr pipelineLayout = nullptr;
 		KRenderGlobal::RenderDevice->CreatePipelineLayout(pipelineLayout);
-		if (!pipelineLayout->Init(binding))
+		if (!pipelineLayout->Init(binding, mode))
 		{
 			pipelineLayout->UnInit();
 			return false;

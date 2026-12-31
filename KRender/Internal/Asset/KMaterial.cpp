@@ -316,7 +316,7 @@ IKPipelinePtr KMaterial::CreatePipelineInternal(const PipelineCreateContext& con
 	if (GetParameter())
 	{
 		IKPipelinePtr pipeline = nullptr;
-		KRenderGlobal::RenderDevice->CreatePipeline(pipeline);
+		if (!KRenderGlobal::RenderDevice->CreatePipeline(pipeline, context.bindingMode)) return nullptr;
 		pipeline->SetVertexBinding(formats, count);
 		pipeline->SetShader(ST_VERTEX, vertexShader);
 		pipeline->SetPrimitiveTopology(PT_TRIANGLE_LIST);
@@ -523,6 +523,7 @@ IKPipelinePtr KMaterial::CreateCSMPipeline(const VertexFormat* formats, uint32_t
 	if (m_ShadingMode == MSM_OPAQUE)
 	{
 		PipelineCreateContext context;
+		context.bindingMode = KPipelineBindingMode::DescriptorBuffer;
 		context.depthBiasEnable = true;
 		context.frontFace = FF_CLOCKWISE;
 		return CreatePipelineImpl(staticCSM ? m_StaticCSMShaderMap : m_DynamicCSMShaderMap, context, formats, count);
@@ -535,6 +536,7 @@ IKPipelinePtr KMaterial::CreateCSMInstancePipeline(const VertexFormat* formats, 
 	if (m_ShadingMode == MSM_OPAQUE)
 	{
 		PipelineCreateContext context;
+		context.bindingMode = KPipelineBindingMode::DescriptorBuffer;
 		context.depthBiasEnable = true;
 		context.frontFace = FF_CLOCKWISE;
 		return CreateInstancePipelineImpl(staticCSM ? m_StaticCSMShaderMap : m_DynamicCSMShaderMap, context, formats, count);

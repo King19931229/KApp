@@ -1,4 +1,5 @@
 #include "KRenderGlobal.h"
+#include "KBase/Interface/IKLog.h"
 #include <atomic>
 
 namespace KRenderGlobal
@@ -83,6 +84,23 @@ namespace KRenderGlobal
 	bool SupportCustomBorderColor = false;
 	bool EnableMultithreadRender = true;
 	bool EnableRHIImmediate = false;
+	bool SupportDescriptorBuffer = false;
+	bool EnableDescriptorBuffer = false;
+	static std::atomic<bool> descriptorSetFallbackRequested{ false };
+
+	void RequestDescriptorSetFallback(const char* reason)
+	{
+		if (!descriptorSetFallbackRequested.exchange(true))
+		{
+			KG_LOGE(LM_RENDER, "%s. Switching to descriptor sets next frame.", reason);
+		}
+	}
+
+	void ApplyDescriptorSetFallback()
+	{
+		if (descriptorSetFallbackRequested.exchange(false)) EnableDescriptorBuffer = false;
+	}
+
 	bool EnableAsyncLoad = true;
 	bool EnableAsyncShaderCompile = true;
 	bool EnableGPUScene = false;

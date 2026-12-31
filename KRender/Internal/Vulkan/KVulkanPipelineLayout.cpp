@@ -1,5 +1,6 @@
 ﻿#include "KVulkanPipelineLayout.h"
 #include "KVulkanGlobal.h"
+#include "KVulkanRenderDevice.h"
 #include "KBase/Interface/IKLog.h"
 
 KVulkanPipelineLayout::KVulkanPipelineLayout()
@@ -14,7 +15,7 @@ KVulkanPipelineLayout::~KVulkanPipelineLayout()
 	ASSERT_RESULT(m_PipelineLayout == VK_NULL_HANDEL);
 }
 
-bool KVulkanPipelineLayout::Init(const KPipelineBinding& binding)
+bool KVulkanPipelineLayout::Init(const KPipelineBinding& binding, KPipelineBindingMode mode)
 {
 	UnInit();
 
@@ -41,19 +42,29 @@ bool KVulkanPipelineLayout::Init(const KPipelineBinding& binding)
 	}
 
 	const VkPhysicalDeviceLimits& limits = KVulkanGlobal::deviceProperties.limits;
+	const bool useDescriptorBuffer = mode == KPipelineBindingMode::DescriptorBuffer;
 	uint64_t samplerCount = 0;
+	uint64_t uniformCount = 0;
 	for (const VkDescriptorSetLayoutBinding& layoutBinding : m_DescriptorSetLayoutBinding)
 	{
 		if (layoutBinding.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
 		{
 			samplerCount += layoutBinding.descriptorCount;
 		}
+		else if (layoutBinding.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+			layoutBinding.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
+		{
+			uniformCount += layoutBinding.descriptorCount;
+		}
 	}
+	// Buffer layouts count dynamic uniforms against the ordinary UBO limit.
+	if (useDescriptorBuffer && uniformCount > limits.maxDescriptorSetUniformBuffers) return false;
 	bool supported = samplerCount <= limits.maxDescriptorSetSamplers && samplerCount <= limits.maxDescriptorSetSampledImages;
 	for (VkShaderStageFlagBits stage : SHADER_STAGE_FLAGS)
 	{
 		uint64_t stageSamplers = 0;
 		uint64_t stageResources = 0;
+		uint64_t stageUniforms = 0;
 		for (const VkDescriptorSetLayoutBinding& layoutBinding : m_DescriptorSetLayoutBinding)
 		{
 			if (!(layoutBinding.stageFlags & stage))
@@ -65,7 +76,13 @@ bool KVulkanPipelineLayout::Init(const KPipelineBinding& binding)
 			{
 				stageSamplers += layoutBinding.descriptorCount;
 			}
+			else if (layoutBinding.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER ||
+				layoutBinding.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
+			{
+				stageUniforms += layoutBinding.descriptorCount;
+			}
 		}
+		if (useDescriptorBuffer && stageUniforms > limits.maxPerStageDescriptorUniformBuffers) return false;
 		supported &= stageSamplers <= limits.maxPerStageDescriptorSamplers &&
 			stageSamplers <= limits.maxPerStageDescriptorSampledImages &&
 			stageResources <= limits.maxPerStageResources;
@@ -81,7 +98,64 @@ bool KVulkanPipelineLayout::Init(const KPipelineBinding& binding)
 	layoutInfo.bindingCount = static_cast<uint32_t>(m_DescriptorSetLayoutBinding.size());
 	layoutInfo.pBindings = m_DescriptorSetLayoutBinding.data();
 
-	VK_ASSERT_RESULT(vkCreateDescriptorSetLayout(KVulkanGlobal::device, &layoutInfo, nullptr, &m_DescriptorSetLayout));
+#ifdef VK_EXT_descriptor_buffer
+	auto& descriptors = static_cast<KVulkanRenderDevice*>(KRenderGlobal::RenderDevice)->GetDescriptorBuffer();
+	// Keep the reflected dynamic bindings for per-draw address updates.
+	std::vector<VkDescriptorSetLayoutBinding> bufferBindings;
+	if (useDescriptorBuffer)
+	{
+		if (!descriptors.Supported() || m_DescriptorSetLayoutBinding.empty()) return false;
+		bufferBindings = m_DescriptorSetLayoutBinding;
+		for (auto& entry : bufferBindings)
+		{
+			switch (entry.descriptorType)
+			{
+			case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC:
+				entry.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+				break;
+			case VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER:
+				break;
+			case VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER:
+				if (entry.descriptorCount > 1 && !descriptors.SupportsSamplerArray()) return false;
+				break;
+			default:
+				return false;
+			}
+		}
+		layoutInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+		layoutInfo.pBindings = bufferBindings.data();
+	}
+#else
+	if (useDescriptorBuffer) return false;
+#endif
+	const VkResult setResult = vkCreateDescriptorSetLayout(KVulkanGlobal::device, &layoutInfo, nullptr, &m_DescriptorSetLayout);
+	if (setResult != VK_SUCCESS)
+	{
+		m_DescriptorSetLayout = VK_NULL_HANDLE;
+		if (!useDescriptorBuffer) KVulkanCheckOOM(setResult, "vkCreateDescriptorSetLayout", __FILE__, __LINE__);
+		return false;
+	}
+
+#ifdef VK_EXT_descriptor_buffer
+	if (useDescriptorBuffer)
+	{
+		m_DescriptorBufferStride = descriptors.GetLayoutStride(m_DescriptorSetLayout);
+		if (!m_DescriptorBufferStride) return false;
+		for (const auto& entry : m_DescriptorSetLayoutBinding)
+		{
+			const auto offset = descriptors.GetBindingOffset(m_DescriptorSetLayout, entry.binding);
+			m_DescriptorBufferOffsets.push_back(offset);
+			if (entry.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC)
+			{
+				if (m_DynamicUniformOffsets.size() <= entry.binding)
+				{
+					m_DynamicUniformOffsets.resize(entry.binding + 1, VK_WHOLE_SIZE);
+				}
+				m_DynamicUniformOffsets[entry.binding] = offset;
+			}
+		}
+	}
+#endif
 
 	// 创建管线布局
 	VkPipelineLayoutCreateInfo pipelineLayoutInfo = {};
@@ -93,14 +167,24 @@ bool KVulkanPipelineLayout::Init(const KPipelineBinding& binding)
 	pipelineLayoutInfo.pushConstantRangeCount = static_cast<uint32_t>(pushConstantRanges.size());
 	pipelineLayoutInfo.pPushConstantRanges = pushConstantRanges.size() > 0 ? pushConstantRanges.data() : nullptr;
 
-	VK_ASSERT_RESULT(vkCreatePipelineLayout(KVulkanGlobal::device, &pipelineLayoutInfo, nullptr, &m_PipelineLayout));
-
+	const VkResult layoutResult = vkCreatePipelineLayout(KVulkanGlobal::device, &pipelineLayoutInfo, nullptr, &m_PipelineLayout);
+	if (layoutResult != VK_SUCCESS)
+	{
+		m_PipelineLayout = VK_NULL_HANDLE;
+		if (!useDescriptorBuffer) KVulkanCheckOOM(layoutResult, "vkCreatePipelineLayout", __FILE__, __LINE__);
+		return false;
+	}
 	return true;
 }
 
 bool KVulkanPipelineLayout::UnInit()
 {
 	m_DescriptorSetLayoutBinding.clear();
+#ifdef VK_EXT_descriptor_buffer
+	m_DescriptorBufferStride = 0;
+	m_DescriptorBufferOffsets.clear();
+	m_DynamicUniformOffsets.clear();
+#endif
 
 	if (m_DescriptorSetLayout)
 	{

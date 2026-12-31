@@ -520,49 +520,82 @@ bool KVulkanCommandBuffer::Render(const KRenderCommand& command)
 
 		VkPipeline pipeline = pipelineHandle->GetVkPipeline();
 		const PrimitiveTopology topology = pipelineHandle->GetPrimitiveTopology();
-		VkPipelineLayout pipelineLayout = vulkanPipeline->GetVkPipelineLayout();
+		VkPipelineLayout pipelineLayout = pipelineHandle->GetLayoutHandle();
 
-		uint32_t dynamicBufferCount = (uint32_t)command.dynamicConstantUsages.size();
-
-		std::vector<const KDynamicConstantBufferUsage*> dynamicUsages;
-		dynamicUsages.resize(dynamicBufferCount);
-		for (uint32_t i = 0; i < dynamicBufferCount; ++i)
+#ifdef VK_EXT_descriptor_buffer
+		const VkDeviceSize descriptorStride = pipelineHandle->GetDescriptorBufferStride();
+		if (descriptorStride)
 		{
-			dynamicUsages[i] = &command.dynamicConstantUsages[i];
-		}
-
-		if (dynamicUsages.size() > 1)
-		{
-			std::sort(dynamicUsages.begin(), dynamicUsages.end(), [](const KDynamicConstantBufferUsage* lhs, const KDynamicConstantBufferUsage* rhs)
+			if (pipeline == VK_NULL_HANDLE) return false;
+			auto& descriptorBuffer = static_cast<KVulkanRenderDevice*>(KRenderGlobal::RenderDevice)->GetDescriptorBuffer();
+			if (descriptorStride > m_DescriptorRange.end - m_DescriptorRange.next)
 			{
-				assert(lhs->binding != rhs->binding);
-				return lhs->binding < rhs->binding;
-			});
+				m_DescriptorRange = descriptorBuffer.Reserve(m_FrameNum, descriptorStride);
+			}
+			if (!m_DescriptorRange.mapped)
+			{
+				KRenderGlobal::RequestDescriptorSetFallback("Could not grow Vulkan descriptor buffer");
+				return false;
+			}
+			const VkDeviceSize offset = m_DescriptorRange.next;
+			if (!vulkanPipeline->WriteDescriptorBuffer(command, m_FrameNum, m_DescriptorRange.mapped + offset))
+			{
+				KRenderGlobal::RequestDescriptorSetFallback("Could not write Vulkan graphics descriptor buffer");
+				return false;
+			}
+			m_DescriptorRange.next += descriptorStride;
+			if (m_BoundDescriptorBuffer != m_DescriptorRange.address)
+			{
+				descriptorBuffer.Bind(commandBuffer, m_DescriptorRange.address);
+				m_BoundDescriptorBuffer = m_DescriptorRange.address;
+			}
+			descriptorBuffer.SetOffset(commandBuffer, pipelineLayout, offset);
 		}
-
-		std::vector<uint32_t> dynamicOffsets;
-		dynamicOffsets.resize(dynamicBufferCount);
-		for (uint32_t i = 0; i < dynamicBufferCount; ++i)
+		else
+#endif
 		{
-			dynamicOffsets[i] = (uint32_t)dynamicUsages[i]->offset;
-		}
+			uint32_t dynamicBufferCount = (uint32_t)command.dynamicConstantUsages.size();
 
-		const KStorageBufferUsage* storageUsages[SBT_COUNT] = {};
-		uint32_t storageBufferCount = 0;
-		for (size_t i = 0; i < command.meshStorageUsages.size(); ++i)
-		{
-			storageUsages[storageBufferCount++] = &(command.meshStorageUsages[i]);
-		}
+			std::vector<const KDynamicConstantBufferUsage*> dynamicUsages;
+			dynamicUsages.resize(dynamicBufferCount);
+			for (uint32_t i = 0; i < dynamicBufferCount; ++i)
+			{
+				dynamicUsages[i] = &command.dynamicConstantUsages[i];
+			}
 
-		VkDescriptorSet descriptorSet = vulkanPipeline->AllocDescriptorSet(command.threadIndex, m_ParentPool,
-			dynamicUsages.data(), dynamicBufferCount, storageUsages, storageBufferCount);
-		if (pipeline == VK_NULL_HANDLE || descriptorSet == VK_NULL_HANDLE)
-		{
-			return false;
-		}
+			if (dynamicUsages.size() > 1)
+			{
+				std::sort(dynamicUsages.begin(), dynamicUsages.end(), [](const KDynamicConstantBufferUsage* lhs, const KDynamicConstantBufferUsage* rhs)
+				{
+					assert(lhs->binding != rhs->binding);
+					return lhs->binding < rhs->binding;
+				});
+			}
 
-		// 先绑定描述符，避免 GPUAV 覆盖上一笔绘制的检查记录
-		vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &descriptorSet, dynamicBufferCount, dynamicOffsets.data());
+			std::vector<uint32_t> dynamicOffsets;
+			dynamicOffsets.resize(dynamicBufferCount);
+			for (uint32_t i = 0; i < dynamicBufferCount; ++i)
+			{
+				dynamicOffsets[i] = (uint32_t)dynamicUsages[i]->offset;
+			}
+
+			const KStorageBufferUsage* storageUsages[SBT_COUNT] = {};
+			uint32_t storageBufferCount = 0;
+			for (size_t i = 0; i < command.meshStorageUsages.size(); ++i)
+			{
+				storageUsages[storageBufferCount++] = &(command.meshStorageUsages[i]);
+			}
+
+			VkDescriptorSet descriptorSet = vulkanPipeline->AllocDescriptorSet(command.threadIndex, m_ParentPool,
+				dynamicUsages.data(), dynamicBufferCount, storageUsages, storageBufferCount);
+			if (pipeline == VK_NULL_HANDLE || descriptorSet == VK_NULL_HANDLE)
+			{
+				return false;
+			}
+
+			// 先绑定描述符，避免 GPUAV 覆盖上一笔绘制的检查记录
+			vkCmdBindDescriptorSets(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipelineLayout, 0, 1, &descriptorSet, dynamicBufferCount, dynamicOffsets.data());
+		}
 		// 绑定管线
 		vkCmdBindPipeline(commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
 
@@ -682,6 +715,9 @@ bool KVulkanCommandBuffer::Execute(IKCommandBufferPtr buffer)
 	if(handle != VK_NULL_HANDLE && level == VK_COMMAND_BUFFER_LEVEL_SECONDARY)
 	{
 		vkCmdExecuteCommands(commandBuffer, 1, &handle);
+#ifdef VK_EXT_descriptor_buffer
+		m_BoundDescriptorBuffer = 0;
+#endif
 		MergeSecondaryDraws(*secondary);
 		return true;
 	}
@@ -712,6 +748,9 @@ bool KVulkanCommandBuffer::ExecuteAll(KCommandBufferList& commandBuffers)
 				}
 			}
 			vkCmdExecuteCommands(commandBuffer, (uint32_t)vkCommandBuffers.size(), vkCommandBuffers.data());
+#ifdef VK_EXT_descriptor_buffer
+			m_BoundDescriptorBuffer = 0;
+#endif
 		}
 		return true;
 	}
@@ -731,6 +770,10 @@ bool KVulkanCommandBuffer::BeginPrimary()
 		beginInfo.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO;
 		beginInfo.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
 		ResetDrawRecording();
+#ifdef VK_EXT_descriptor_buffer
+		m_DescriptorRange = {};
+		m_BoundDescriptorBuffer = 0;
+#endif
 		VK_ASSERT_RESULT(vkBeginCommandBuffer(commandBuffer, &beginInfo));
 		if (m_Timer) m_Timer->Start(commandBuffer, m_FrameNum);
 		return true;
@@ -763,6 +806,10 @@ bool KVulkanCommandBuffer::BeginSecondary(IKRenderPassPtr renderPass)
 		beginInfo.pInheritanceInfo = &inheritanceInfo;
 
 		ResetDrawRecording();
+#ifdef VK_EXT_descriptor_buffer
+		m_DescriptorRange = {};
+		m_BoundDescriptorBuffer = 0;
+#endif
 		VK_ASSERT_RESULT(vkBeginCommandBuffer(commandBuffer, &beginInfo));
 
 		return true;

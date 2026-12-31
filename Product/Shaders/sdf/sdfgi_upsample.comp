@@ -181,6 +181,35 @@ void main()
 		denoisedIrr = fb.rgb;
 		denoisedSkyVis = fb.a;
 	}
+	// A nearly edge-on ledge can alternate between zero and one trace row
+	// with subpixel jitter. A lone HDR sample should not cover the whole pixel.
+	float facing = abs(dot(fullViewN, fullViewPos)) / fullViewZ;
+	if (sumW < 0.75 && facing < 0.16)
+	{
+		vec4 adjacent = vec4(0.0);
+		float support = 0.0;
+		for (int i = 0; i < 4; ++i)
+		{
+			int dx = i & 1, dy = i >> 1;
+			ivec2 lc = clamp(baseHalf + ivec2(dx, dy) - minTap, ivec2(0), tileExtent - 1);
+			int slot = lc.y * tileExtent.x + lc.x;
+			vec4 nd = s_HalfND[slot];
+			// Reject sky, distant taps and parallel or opposite faces.
+			float dz = abs(nd.w - fullDepth) * depthRange;
+			float w = max(1.0 - dz * invPlane4 * 3.0, 0.0);
+			if (nd.w >= 0.9999 || abs(dot(nd.xyz, fullN)) > 0.5) continue;
+			adjacent += s_Denoised[slot] * w;
+			support += w;
+		}
+		if (support > 0.1)
+		{
+			float thin = 1.0 - smoothstep(0.10, 0.16, facing);
+			float blend = thin * (1.0 - smoothstep(0.15, 0.75, sumW));
+			vec4 filtered = mix(vec4(denoisedIrr, denoisedSkyVis), adjacent / support, blend);
+			denoisedIrr = filtered.rgb;
+			denoisedSkyVis = filtered.a;
+		}
+	}
 
 	vec3 indirectDiffuse = denoisedIrr * (albedo * giIntensity);
 	imageStore(FinalGIMask, fullPx, vec4(max(indirectDiffuse, vec3(0.0)), denoisedSkyVis));

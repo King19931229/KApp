@@ -83,6 +83,7 @@ bool KTemporalAntiAliasing::CreateResolvePipelines(IKComputePipelinePtr (&pipeli
 		pipeline->BindStorageImage(9, histories.depth[write]->GetFrameBuffer(), PF_R32_FLOAT, COMPUTE_RESOURCE_OUT, 0, true);
 		pipeline->BindDynamicUniformBuffer(10);
 		pipeline->BindStorageImage(11, diagnostics->GetFrameBuffer(), PF_R16G16B16A16_FLOAT, COMPUTE_RESOURCE_OUT, 0, true);
+		pipeline->BindSampler(12, KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET3)->GetFrameBuffer(), nearest, true);
 		if (!pipeline->Init("taa/resolve.comp", KShaderCompileEnvironment(), false))
 			return false;
 		pipeline->SetDebugName(("TAA_Resolve" + std::to_string(read)).c_str());
@@ -262,8 +263,12 @@ bool KTemporalAntiAliasing::Execute(KRHICommandList& commandList, const KViewFra
 		PIPELINE_STAGE_COMPUTE_SHADER,
 		m_DiagnosticsNeedInitialTransition ? IMAGE_LAYOUT_UNDEFINED : IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_GENERAL);
 	m_DiagnosticsNeedInitialTransition = false;
-	for (auto target : { KRenderGlobal::GBuffer.GetSceneColor(), KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0),
-		KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET1), KRenderGlobal::GBuffer.GetTemporalReactive() })
+	const IKRenderTargetPtr colorInputs[] = {
+		KRenderGlobal::GBuffer.GetSceneColor(), KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0),
+		KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET1), KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET3),
+		KRenderGlobal::GBuffer.GetTemporalReactive()
+	};
+	for (const auto& target : colorInputs)
 		commandList.Transition(target->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
 			PIPELINE_STAGE_COMPUTE_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
 	commandList.Transition(KRenderGlobal::GBuffer.GetDepthStencilTarget()->GetFrameBuffer(),
@@ -280,7 +285,9 @@ bool KTemporalAntiAliasing::Execute(KRHICommandList& commandList, const KViewFra
 	const float timeWeight = 1.0f - std::pow(1.0f - baseWeight, dt * 60.0f);
 	params.resolve = glm::vec4(std::max(0.0f, m_VarianceGamma), timeWeight,
 		m_HistoryValid && frame.historyValid ? 1.0f : 0.0f, dt);
-	params.debug = glm::vec4(m_FullDiagnostics ? float(m_DebugView) : 0.0f, 0, 0, 0);
+	const bool hasReflections = KRenderGlobal::ScreenSpaceReflection.GetEnable() &&
+		KRenderGlobal::ScreenSpaceReflection.GetReflectionMode() != KScreenSpaceReflection::REFLECTION_MODE_DISABLED;
+	params.debug = glm::vec4(m_FullDiagnostics ? float(m_DebugView) : 0.0f, hasReflections ? 1.0f : 0.0f, 0, 0);
 	KDynamicConstantBufferUsage usage;
 	usage.binding = 10;
 	usage.range = sizeof(params);
@@ -290,8 +297,7 @@ bool KTemporalAntiAliasing::Execute(KRHICommandList& commandList, const KViewFra
 	for (auto target : { m_Resources.color[m_OutputIndex], m_Resources.depth[m_OutputIndex] })
 		commandList.Transition(target->GetFrameBuffer(), PIPELINE_STAGE_COMPUTE_SHADER, readStages,
 			IMAGE_LAYOUT_GENERAL, IMAGE_LAYOUT_SHADER_READ_ONLY);
-	for (auto target : { KRenderGlobal::GBuffer.GetSceneColor(), KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0),
-		KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET1), KRenderGlobal::GBuffer.GetTemporalReactive() })
+	for (const auto& target : colorInputs)
 		commandList.Transition(target->GetFrameBuffer(), PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
 			IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_COLOR_ATTACHMENT);
 	commandList.Transition(KRenderGlobal::GBuffer.GetDepthStencilTarget()->GetFrameBuffer(), PIPELINE_STAGE_COMPUTE_SHADER,

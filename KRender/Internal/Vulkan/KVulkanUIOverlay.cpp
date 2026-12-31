@@ -95,7 +95,7 @@ bool KVulkanUIOverlay::Draw(IKRenderPassPtr renderPass, KRHICommandList& command
 			VkPipeline vkPipeline = vulkanHandle->GetVkPipeline();
 			const PrimitiveTopology topology = vulkanHandle->GetPrimitiveTopology();
 
-			VkPipelineLayout pipelineLayout = vulkanPipeline->GetVkPipelineLayout();
+			VkPipelineLayout pipelineLayout = vulkanHandle->GetLayoutHandle();
 			if (snapshot->displaySize.x <= 0.0f || snapshot->displaySize.y <= 0.0f) return;
 
 			VkBuffer vkVertexBufferHandle = VK_NULL_HANDLE;

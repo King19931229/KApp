@@ -133,6 +133,7 @@ bool KVulkanSampler::CreateDevice()
 	samplerInfo.maxLod = float(m_MaxMipmap);
 
 	VK_ASSERT_RESULT(vkCreateSampler(KVulkanGlobal::device, &samplerInfo, nullptr, &m_TextureSampler));
+	++m_Revision;
 	return true;
 }
 

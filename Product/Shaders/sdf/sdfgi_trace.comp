@@ -149,7 +149,9 @@ vec4 SampleRadianceFace(vec3 worldPos, uint level, int face)
 		vec4 t1 = SampleRadianceVolumeLinear(level, vec3(uv, w1));
 		t = mix(t0, t1, tz);
 	}
-	return (t.a > 1e-4) ? vec4(t.rgb / t.a, 1.0) : vec4(0.0);
+	// Do not amplify a sliver of an isolated HDR voxel to full radiance at a footprint edge.
+	// Keep the response continuous as the trace crosses into an unobserved cell.
+	return (t.a > 1e-4) ? vec4(t.rgb / max(t.a, 0.25), 1.0) : vec4(0.0);
 }
 
 // 6-face directional reconstruction aligned with expected surface normal queryDir (= -rayDir).
@@ -445,26 +447,25 @@ bool TraceScreenSpaceContact(
 			vec3 multiBounce = vec3(0.0);
 			if (multiBounceWeight > 0.0 && (sdfgi.debugAndSlice.w & 4u) != 0u)
 			{
-				vec4 prevClip = camera.prevViewProj * vec4(hitWorldPos, 1.0);
-				if (prevClip.w > 1e-4)
+				ivec2 prevHalfPx;
+				float expectedPrevDepth;
+				if (SDFGI_ResolvePreviousTracePixel(
+					hitWorldPos,
+					camera.prevViewProj,
+					camera.prevView,
+					camera.prevParameters.xy,
+					fullSize,
+					halfSize,
+					prevHalfPx,
+					expectedPrevDepth))
 				{
-					vec2 prevUV = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
-					if (all(greaterThanEqual(prevUV, vec2(0.0))) && all(lessThan(prevUV, vec2(1.0))))
+					vec4 prevND = texelFetch(PrevNormalDepth, prevHalfPx, 0);
+					if (SDFGI_MatchesPreviousSurface(hitN, prevND, expectedPrevDepth))
 					{
-						ivec2 hitHalf = clamp(ivec2(prevUV * vec2(halfSize)), ivec2(0), halfSize - ivec2(1));
-						vec4 prevND = texelFetch(PrevNormalDepth, hitHalf, 0);
-						float prevNear = camera.prevParameters.x;
-						float prevFar = camera.prevParameters.y;
-						float prevViewZ = -(camera.prevView * vec4(hitWorldPos, 1.0)).z;
-						float expectedPrevDepth = (prevViewZ - prevNear) / max(prevFar - prevNear, 1e-4);
-						float depthRel = abs(prevND.w - expectedPrevDepth) / max(expectedPrevDepth, 1e-4);
-						if (prevND.w < 0.9999 && dot(hitN, prevND.xyz) >= 0.65 && depthRel <= 0.10)
+						vec4 prevH = texelFetch(PrevHistoryInput, prevHalfPx, 0);
+						if (prevH.a > 0.5 && SDFGI_IsFinite3(prevH.rgb))
 						{
-							vec4 prevH = texelFetch(PrevHistoryInput, hitHalf, 0);
-							if (prevH.a > 0.5 && SDFGI_IsFinite3(prevH.rgb))
-							{
-								multiBounce = hitDiffScale * clamp(prevH.rgb, vec3(0.0), vec3(64.0)) * (multiBounceWeight * DecodeAO(hitMat));
-							}
+							multiBounce = hitDiffScale * clamp(prevH.rgb, vec3(0.0), vec3(64.0)) * (multiBounceWeight * DecodeAO(hitMat));
 						}
 					}
 				}
@@ -803,8 +804,9 @@ void main()
 		if (historyEnabled)
 		{
 			vec4 gb1 = texelFetch(GBuffer1, fullPx, 0);
-			vec2 rawMotion = (gb1.w > 1.5) ? gb1.xy : vec2(0.0);
-			vec2 motion = (gb1.w > 1.5) ? (rawMotion + camera.jitterUV.xy - camera.jitterUV.zw) : vec2(0.0);
+			// SDFGI history remains in jittered raster space, so gb1.xy already maps current trace
+			// pixels to the previous trace-grid footprint. Do not apply TAA's unjittered-output delta.
+			vec2 motion = (gb1.w > 1.5) ? gb1.xy : vec2(0.0);
 			vec2 prevUV = uv + motion;
 			float expectedPrevDepth = (gb1.w > 1.5) ? gb1.z : depth;
 
@@ -909,9 +911,12 @@ void main()
 											prev.Lo = fresh.rgb;
 											prev.flags |= SDFGI_RES_FLAG_CACHED;
 										}
-										else if ((prev.flags & SDFGI_RES_FLAG_CACHED) != 0u)
+										else
 										{
 											prev.Lo = vec3(0.0);
+											prev.W = 0.0;
+											prev.M = 0.0;
+											prev.flags &= ~SDFGI_RES_FLAG_VALID;
 										}
 									}
 								}

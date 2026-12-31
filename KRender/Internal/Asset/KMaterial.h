@@ -76,6 +76,7 @@ protected:
 
 	struct PipelineCreateContext
 	{
+		KPipelineBindingMode bindingMode = KPipelineBindingMode::DescriptorSets;
 		bool depthBiasEnable = false;
 		DepthPeelingMode depthPeeling = DepthPeelingMode::NONE;
 		FrontFace frontFace = FF_COUNTER_CLOCKWISE;

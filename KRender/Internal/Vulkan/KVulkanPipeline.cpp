@@ -13,11 +13,13 @@
 #include "KVulkanGlobal.h"
 #include "Internal/KRenderGlobal.h"
 #include "KBase/Publish/KSectionEnterAssertGuard.h"
+#include "KBase/Interface/IKLog.h"
+#include <cstring>
 
-KVulkanPipeline::KVulkanPipeline()
-	: m_PipelineLayout(VK_NULL_HANDLE)
-	, m_DescriptorTicket(nullptr)
+KVulkanPipeline::KVulkanPipeline(bool allowDescriptorBuffer)
+	: m_DescriptorTicket(nullptr)
 {
+	m_AllowDescriptorBuffer = allowDescriptorBuffer;
 }
 
 KVulkanPipeline::~KVulkanPipeline()
@@ -26,9 +28,11 @@ KVulkanPipeline::~KVulkanPipeline()
 
 bool KVulkanPipeline::DestroyDevice()
 {
+#ifdef VK_EXT_descriptor_buffer
+	m_DescriptorTemplate = {};
+	m_DescriptorTemplateFrame.store(UINT64_MAX, std::memory_order_relaxed);
+#endif
 	KPipelineBase::DestroyDevice();
-
-	m_PipelineLayout = VK_NULL_HANDEL;
 
 	if (m_DescriptorTicket)
 	{
@@ -39,31 +43,145 @@ bool KVulkanPipeline::DestroyDevice()
 	return true;
 }
 
-bool KVulkanPipeline::CreateLayout()
+bool KVulkanPipeline::CreateLayout(KPipelineBindingMode mode, KPipelineLayoutRef& layout)
 {
-	if (KPipelineBase::CreateLayout())
+	if (!KPipelineBase::CreateLayout(mode, layout)) return false;
+	if (mode == KPipelineBindingMode::DescriptorBuffer) return true;
+
+	const auto* vkLayout = static_cast<const KVulkanPipelineLayout*>(layout.Get().get());
+	auto& manager = static_cast<KVulkanRenderDevice*>(KRenderGlobal::RenderDevice)->GetDescriptorManager();
+	m_DescriptorTicket = manager.Create(vkLayout->GetDescriptorSetLayout(),
+		vkLayout->GetDescriptorSetLayoutBinding(), MAX_THREAD_SUPPORT, 512, true);
+	if (!m_DescriptorTicket)
 	{
-		KVulkanPipelineLayout* vulkanPipelineLayout = (KVulkanPipelineLayout*)m_Layout.Get().get();
-		m_PipelineLayout = vulkanPipelineLayout->GetPipelineLayout();
-		KVulkanDescriptorManager& manager = static_cast<KVulkanRenderDevice*>(KRenderGlobal::RenderDevice)->GetDescriptorManager();
-		m_DescriptorTicket = manager.Create(vulkanPipelineLayout->GetDescriptorSetLayout(),
-			vulkanPipelineLayout->GetDescriptorSetLayoutBinding(), MAX_THREAD_SUPPORT, 512, true);
-		if (!m_DescriptorTicket)
-		{
-			DestroyDevice();
-			return false;
-		}
-		if (!m_Name.empty())
-		{
-			manager.SetDebugName(m_DescriptorTicket, m_Name.c_str());
-		}
-		return true;
-	}
-	else
-	{
+		layout.Release();
 		return false;
 	}
+	if (!m_Name.empty()) manager.SetDebugName(m_DescriptorTicket, m_Name.c_str());
+	return true;
 }
+
+#ifdef VK_EXT_descriptor_buffer
+void KVulkanPipeline::InvalidateDescriptorBindings()
+{
+	m_DescriptorTemplateFrame.store(UINT64_MAX, std::memory_order_relaxed);
+	m_DescriptorTemplate.bytes.clear();
+}
+
+const KVulkanPipeline::DescriptorTemplate* KVulkanPipeline::GetDescriptorTemplate(uint64_t frame)
+{
+	// The render loop drains RHI recording jobs before advancing to the next frame.
+	if (m_DescriptorTemplateFrame.load(std::memory_order_acquire) == frame)
+	{
+		return &m_DescriptorTemplate;
+	}
+
+	std::lock_guard<std::mutex> lock(m_DescriptorTemplateLock);
+	if (m_DescriptorTemplateFrame.load(std::memory_order_relaxed) == frame)
+	{
+		return &m_DescriptorTemplate;
+	}
+
+	const auto* layout = static_cast<const KVulkanPipelineLayout*>(m_BufferLayout.Get().get());
+	const auto& bindings = layout->GetDescriptorSetLayoutBinding();
+	const auto& offsets = layout->GetDescriptorBufferOffsets();
+	if (m_DescriptorTemplate.bytes.empty())
+	{
+		m_DescriptorTemplate.bytes.resize(static_cast<size_t>(layout->GetDescriptorBufferStride()));
+		m_DescriptorTemplate.uniforms.clear();
+		m_DescriptorTemplate.samplers.clear();
+		for (size_t i = 0; i < bindings.size(); ++i)
+		{
+			const auto& binding = bindings[i];
+			if (binding.descriptorType == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER)
+			{
+				auto uniform = m_Uniforms.find(binding.binding);
+				// Reflection includes unused public.h declarations from unoptimized SPIR-V.
+				if (uniform == m_Uniforms.end()) continue;
+				m_DescriptorTemplate.uniforms.push_back({
+					static_cast<KVulkanUniformBuffer*>(uniform->second.buffer.get()), offsets[i]
+				});
+			}
+			else if (binding.descriptorType == VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER)
+			{
+				if (!m_Samplers.count(binding.binding)) continue;
+				m_DescriptorTemplate.samplers.push_back({
+					binding.binding, binding.descriptorCount, offsets[i], std::vector<DescriptorTemplate::CachedImage>(binding.descriptorCount)
+				});
+			}
+		}
+	}
+
+	auto& descriptorBuffer = static_cast<KVulkanRenderDevice*>(KRenderGlobal::RenderDevice)->GetDescriptorBuffer();
+	// Texture streaming can change the Vulkan handles behind a material binding.
+	for (auto& binding : m_DescriptorTemplate.samplers)
+	{
+		const auto sampler = m_Samplers.find(binding.binding);
+		if (sampler == m_Samplers.end() || sampler->second.images.size() != binding.count) return nullptr;
+		const auto& info = sampler->second;
+		for (uint32_t index = 0; index < binding.count; ++index)
+		{
+			auto* image = static_cast<KVulkanFrameBuffer*>(info.images[index].get());
+			auto* samplerState = static_cast<KVulkanSampler*>(info.samplers[index].get());
+			if (!image || !samplerState) return nullptr;
+			const auto& mip = info.mipmaps[index];
+			VkDescriptorImageInfo descriptor{};
+			descriptor.imageView = std::get<0>(mip) || std::get<1>(mip)
+				? image->GetMipmapImageView(std::get<0>(mip), std::get<1>(mip)) : image->GetImageView();
+			descriptor.sampler = samplerState->GetVkSampler();
+			descriptor.imageLayout = image->IsStorageImage() ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+			if (!descriptor.imageView || !descriptor.sampler) return nullptr;
+			auto& cached = binding.images[index];
+			if (cached.imageId != image->GetUniqueID() || cached.samplerRevision != samplerState->GetRevision() ||
+				cached.descriptor.imageView != descriptor.imageView || cached.descriptor.sampler != descriptor.sampler ||
+				cached.descriptor.imageLayout != descriptor.imageLayout)
+			{
+				descriptorBuffer.WriteSampler(m_DescriptorTemplate.bytes.data() + binding.offset, index, descriptor);
+				cached = { descriptor, image->GetUniqueID(), samplerState->GetRevision() };
+			}
+		}
+	}
+
+	m_DescriptorTemplateFrame.store(frame, std::memory_order_release);
+	return &m_DescriptorTemplate;
+}
+
+bool KVulkanPipeline::WriteDescriptorBuffer(const KRenderCommand& command, uint64_t frame, uint8_t* destination)
+{
+	const auto* descriptors = GetDescriptorTemplate(frame);
+	if (!descriptors) return false;
+
+	auto& descriptorBuffer = static_cast<KVulkanRenderDevice*>(KRenderGlobal::RenderDevice)->GetDescriptorBuffer();
+	std::memcpy(destination, descriptors->bytes.data(), descriptors->bytes.size());
+	const auto maxRange = KVulkanGlobal::deviceProperties.limits.maxUniformBufferRange;
+	for (const auto& uniform : descriptors->uniforms)
+	{
+		auto* buffer = uniform.buffer->GetVulkanBuffer();
+		const auto range = uniform.buffer->GetBufferSize();
+		if (!buffer || !buffer->GetUniformDescriptorAddress() || !range || range > maxRange || range > buffer->GetBufferSize()) return false;
+		descriptorBuffer.WriteUniform(destination + uniform.offset, buffer->GetUniformDescriptorAddress(), range);
+	}
+
+	const auto* layout = static_cast<const KVulkanPipelineLayout*>(m_BufferLayout.Get().get());
+	const auto& dynamicOffsets = layout->GetDynamicUniformOffsets();
+	for (const auto& usage : command.dynamicConstantUsages)
+	{
+		const auto binding = static_cast<uint32_t>(usage.binding);
+		if (binding >= dynamicOffsets.size() || dynamicOffsets[binding] == VK_WHOLE_SIZE) continue;
+		if (!usage.buffer || !usage.range || usage.range > maxRange ||
+			(usage.offset & (KVulkanGlobal::deviceProperties.limits.minUniformBufferOffsetAlignment - 1))) return false;
+		auto* buffer = static_cast<KVulkanUniformBuffer*>(usage.buffer.get())->GetVulkanBuffer();
+		if (!buffer || !buffer->GetUniformDescriptorAddress() ||
+			usage.offset > buffer->GetBufferSize() || usage.range > buffer->GetBufferSize() - usage.offset)
+		{
+			return false;
+		}
+		descriptorBuffer.WriteUniform(destination + dynamicOffsets[binding],
+			buffer->GetUniformDescriptorAddress() + usage.offset, usage.range);
+	}
+	return true;
+}
+#endif
 
 VkDescriptorSet KVulkanPipeline::AllocDescriptorSet(uint32_t threadIndex, VkCommandPool commandPool,
 	const KDynamicConstantBufferUsage** ppConstantUsage, uint32_t dynamicBufferUsageCount,
@@ -399,7 +517,15 @@ bool KVulkanPipelineHandle::Init(IKPipelineLayout* layout, IKRenderPass* renderP
 	// 指定动态状态
 	pipelineInfo.pDynamicState = &dynamicState;
 	// 指定管线布局
-	pipelineInfo.layout = vulkanPipelineLayout->GetPipelineLayout();
+	m_LayoutHandle = vulkanPipelineLayout->GetPipelineLayout();
+	pipelineInfo.layout = m_LayoutHandle;
+#ifdef VK_EXT_descriptor_buffer
+	if (vulkanPipelineLayout->UsesDescriptorBuffer())
+	{
+		m_DescriptorStride = vulkanPipelineLayout->GetDescriptorBufferStride();
+		pipelineInfo.flags |= VK_PIPELINE_CREATE_DESCRIPTOR_BUFFER_BIT_EXT;
+	}
+#endif
 	// 指定渲染通道
 	pipelineInfo.renderPass = vulkanRenderPass->GetVkRenderPass();
 #ifdef VK_KHR_dynamic_rendering
@@ -430,6 +556,11 @@ bool KVulkanPipelineHandle::Init(IKPipelineLayout* layout, IKRenderPass* renderP
 	{
 		if (m_GraphicsPipeline) vkDestroyPipeline(KVulkanGlobal::device, m_GraphicsPipeline, nullptr);
 		m_GraphicsPipeline = VK_NULL_HANDLE;
+		if (m_DescriptorStride)
+		{
+			KG_LOGW(LM_RENDER, "Descriptor buffer pipeline creation failed (%d). Falling back to descriptor sets.", (int)result);
+			return false;
+		}
 		VK_ASSERT_RESULT_WITH_CALL(result, "vkCreateGraphicsPipelines");
 		return false;
 	}
@@ -438,6 +569,8 @@ bool KVulkanPipelineHandle::Init(IKPipelineLayout* layout, IKRenderPass* renderP
 
 bool KVulkanPipelineHandle::UnInit(bool resourcesComplete)
 {
+	m_DescriptorStride = 0;
+	m_LayoutHandle = VK_NULL_HANDLE;
 	if (m_GraphicsPipeline != VK_NULL_HANDLE)
 	{
 		// Cannot call vkDestroyPipeline on VkPipeline  that is currently in use by a command buffer

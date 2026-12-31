@@ -168,6 +168,7 @@ protected:
 	bool m_DiagnosticsReadable;
 	bool m_HistoryDebug;
 	bool m_HistoryTAAActive;
+	uint32_t m_DynamicLightReactionFrames;
 	struct SurfaceColorHistory
 	{
 		IKFrameBufferPtr image;

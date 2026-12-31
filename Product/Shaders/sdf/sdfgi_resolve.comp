@@ -120,7 +120,8 @@ void main()
 		{
 			// Confidence-weighted EMA: sparse 1-2px strided hits never strobe static neon voxels,
 			// while well-sampled dark overrides (>= 4px) clear stale moving-spotlight glow rapidly!
-			float sampleConf = clamp(sampleCount * 0.25, 0.20, 1.0);
+			float minSampleConf = (resolveParams.blendParams.y > 0.5) ? 0.50 : 0.20;
+			float sampleConf = clamp(sampleCount * 0.25, minSampleConf, 1.0);
 			float effAlpha = alpha * sampleConf;
 			float prevLuma = SDFGI_Luminance(prev.rgb);
 			float newLuma = SDFGI_Luminance(newRadiance);

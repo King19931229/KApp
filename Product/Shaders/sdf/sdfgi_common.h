@@ -65,6 +65,77 @@ bool SDFGI_IsFinite3(vec3 v)
 	return !any(isnan(v)) && !any(isinf(v));
 }
 
+bool SDFGI_IsFinite1(float v)
+{
+	return !isnan(v) && !isinf(v);
+}
+
+bool SDFGI_ResolvePreviousTracePixel(
+	vec3 worldPos,
+	mat4 prevViewProj,
+	mat4 prevView,
+	vec2 prevNearFar,
+	ivec2 fullSize,
+	ivec2 halfSize,
+	out ivec2 prevHalfPx,
+	out float expectedPrevDepth)
+{
+	prevHalfPx = ivec2(0);
+	expectedPrevDepth = 0.0;
+	if (any(lessThanEqual(fullSize, ivec2(0))) || any(lessThanEqual(halfSize, ivec2(0))) ||
+		!SDFGI_IsFinite3(worldPos))
+	{
+		return false;
+	}
+
+	vec4 prevClip = prevViewProj * vec4(worldPos, 1.0);
+	if (!(prevClip.w > 1e-4) || !SDFGI_IsFinite3(prevClip.xyz))
+	{
+		return false;
+	}
+
+	vec2 prevUV = (prevClip.xy / prevClip.w) * 0.5 + 0.5;
+	if (any(lessThan(prevUV, vec2(0.0))) || any(greaterThanEqual(prevUV, vec2(1.0))))
+	{
+		return false;
+	}
+
+	ivec2 traceScale = max((fullSize + halfSize - ivec2(1)) / halfSize, ivec2(1));
+	ivec2 centerOff = traceScale >> 1;
+	vec2 prevTracePos = (prevUV * vec2(fullSize) - vec2(0.5) - vec2(centerOff)) / vec2(traceScale);
+	prevHalfPx = clamp(ivec2(floor(prevTracePos + vec2(0.5))), ivec2(0), halfSize - ivec2(1));
+
+	float prevViewZ = -(prevView * vec4(worldPos, 1.0)).z;
+	float depthRange = prevNearFar.y - prevNearFar.x;
+	if (!SDFGI_IsFinite1(prevViewZ) || !SDFGI_IsFinite1(depthRange) || depthRange <= 1e-6)
+	{
+		return false;
+	}
+	expectedPrevDepth = (prevViewZ - prevNearFar.x) / depthRange;
+	return SDFGI_IsFinite1(expectedPrevDepth) && expectedPrevDepth >= 0.0 && expectedPrevDepth <= 1.0;
+}
+
+bool SDFGI_MatchesPreviousSurface(vec3 currNormal, vec4 prevNormalDepth, float expectedPrevDepth)
+{
+	float currLenSq = dot(currNormal, currNormal);
+	float prevLenSq = dot(prevNormalDepth.xyz, prevNormalDepth.xyz);
+	if (currLenSq < 1e-8 || prevLenSq < 1e-8 || !SDFGI_IsFinite1(prevNormalDepth.w))
+	{
+		return false;
+	}
+	if (prevNormalDepth.w < 0.0 || prevNormalDepth.w >= 0.9999)
+	{
+		return false;
+	}
+	float normalDot = dot(currNormal * inversesqrt(currLenSq), prevNormalDepth.xyz * inversesqrt(prevLenSq));
+	if (normalDot < 0.85)
+	{
+		return false;
+	}
+	float depthRel = abs(prevNormalDepth.w - expectedPrevDepth) / max(expectedPrevDepth, 1e-4);
+	return depthRel <= 0.06;
+}
+
 float SDFGI_Luminance(vec3 c)
 {
 	return dot(c, vec3(0.2126, 0.7152, 0.0722));

@@ -14,6 +14,7 @@ layout(std140, binding = 0) uniform CameraInfo
 
 layout(binding = 1) uniform sampler2D GBuffer0;
 layout(binding = 2) uniform sampler2D GBuffer1;
+layout(binding = 9, rgba16f) uniform readonly image2D PrevHitNormalDepth;
 layout(binding = 3) uniform sampler2D ReflectionHistoryColor;
 layout(binding = 4) uniform sampler2D HiZMin;
 
@@ -288,10 +289,18 @@ void main()
 		}
 	}
 
-	vec2 hitMotion = DecodeMotion(texelFetch(GBuffer1, hitGbPixel, 0));
+	vec4 motionDepth = texelFetch(GBuffer1, hitGbPixel, 0);
+	vec2 hitMotion = DecodeMotion(motionDepth);
 	vec2 prevHitUV = clampedUV + hitMotion;
 	if (any(lessThan(prevHitUV, vec2(0.0))) || any(greaterThan(prevHitUV, vec2(1.0))) ||
 		any(isnan(prevHitUV)) || any(isinf(prevHitUV)))
+	{
+		return;
+	}
+
+	ivec2 prevSize = imageSize(PrevHitNormalDepth);
+	ivec2 prevPixel = min(ivec2(prevHitUV * vec2(prevSize)), prevSize - 1);
+	if (!ReflectionHistoryMatchesHit(imageLoad(PrevHitNormalDepth, prevPixel), hitNormal, motionDepth))
 	{
 		return;
 	}

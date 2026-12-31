@@ -41,6 +41,9 @@ protected:
 	std::string m_DebugName;
 	uint64_t m_BufferSize;
 	uint32_t m_UniqueID;
+#ifdef VK_EXT_descriptor_buffer
+	VkDeviceAddress m_UniformDescriptorAddress = 0;
+#endif
 	bool m_bHostVisible;
 	bool m_Mapping;
 	MapAccess m_MapAccess;
@@ -68,6 +71,9 @@ public:
 	inline uint64_t GetBufferSize() const { return m_BufferSize; }
 	inline VkBuffer GetVulkanHandle() { return m_vkBuffer; }
 	inline uint32_t GetUniqueID() const { return m_UniqueID; }
+#ifdef VK_EXT_descriptor_buffer
+	VkDeviceAddress GetUniformDescriptorAddress() const { return m_UniformDescriptorAddress; }
+#endif
 
 	VkDeviceAddress GetDeviceAddress() const;
 };
@@ -198,6 +204,7 @@ public:
 
 class KVulkanUniformBuffer : public KUniformBufferBase, public KVulkanBufferBase
 {
+	friend class KVulkanPipeline;
 protected:
 	uint64_t GetLogicalSize() const override { return m_BufferSize; }
 	const std::vector<char>& GetInitialData() const override { return m_Data; }

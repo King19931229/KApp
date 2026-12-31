@@ -85,7 +85,7 @@ void main()
 	float curNLenSq = dot(g0.xyz, g0.xyz);
 	float roughness = ReflectionRoughness(texelFetch(GBuffer3, gbPixel, 0).y, 0.03);
 
-	if (blitParams.sizeAndFlags.z != 0u &&
+	if (blitParams.sizeAndFlags.z != 0u && roughness > 0.04 &&
 		curDepth < 0.9999 && curNLenSq > 1e-6)
 	{
 		vec3 curN = g0.xyz * inversesqrt(curNLenSq);

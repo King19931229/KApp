@@ -36,7 +36,7 @@ PackedReflectionRay EncodeReflectionRay(ReflectionRay r)
 {
 	PackedReflectionRay p;
 	p.packedNg = PackReflectionUnitVector(r.geometricNormal);
-	p.pdf = r.pdf;
+	p.pdf = (r.flags & REFLECTION_RAY_FLAG_MIRROR) != 0u ? -r.pdf : r.pdf;
 	p.packedDirection = (r.flags & REFLECTION_RAY_FLAG_VALID) != 0u ? PackReflectionUnitVector(r.direction) : REFLECTION_ZERO_VECTOR;
 	return p;
 }
@@ -47,12 +47,13 @@ ReflectionRay DecodeReflectionRay(PackedReflectionRay p, vec2 rayRange)
 	ReflectionRay r;
 	r.origin = vec3(0.0);
 	r.geometricNormal = UnpackReflectionUnitVector(p.packedNg);
-	r.pdf = p.pdf;
+	r.pdf = abs(p.pdf);
 	r.direction = UnpackReflectionUnitVector(p.packedDirection);
 	r.coneSpreadAngle = 0.0;
 	r.pixelIndex = 0u;
 	bool valid = p.packedDirection != REFLECTION_ZERO_VECTOR;
 	r.flags = valid ? REFLECTION_RAY_FLAG_VALID : 0u;
+	if (p.pdf < 0.0) r.flags |= REFLECTION_RAY_FLAG_MIRROR;
 	r.tMin = valid ? rayRange.x : 0.0;
 	r.tMax = valid ? rayRange.y : 0.0;
 	return r;

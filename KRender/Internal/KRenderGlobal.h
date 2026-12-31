@@ -147,6 +147,11 @@ namespace KRenderGlobal
 	extern bool SupportCustomBorderColor;
 	extern bool EnableMultithreadRender;
 	extern bool EnableRHIImmediate;
+	extern bool SupportDescriptorBuffer;
+	// Render-thread setting, sampled when building graphics commands.
+	extern bool EnableDescriptorBuffer;
+	void RequestDescriptorSetFallback(const char* reason);
+	void ApplyDescriptorSetFallback();
 	extern bool EnableAsyncLoad;
 	extern bool EnableAsyncShaderCompile;
 	extern bool EnableGPUScene;

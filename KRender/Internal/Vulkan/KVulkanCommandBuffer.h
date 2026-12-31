@@ -1,6 +1,7 @@
 #pragma once
 #include "Internal/KCommandBufferBase.h"
 #include "KVulkanConfig.h"
+#include "KVulkanDescriptorBuffer.h"
 #include <vector>
 #include <memory>
 
@@ -65,6 +66,11 @@ protected:
 	uint64_t m_FrameNum;
 	VkCommandBufferLevel m_CommandLevel;
 	QueueCategory m_QueueCategory = QUEUE_GRAPHICS;
+
+#ifdef VK_EXT_descriptor_buffer
+	KVulkanDescriptorBuffer::Range m_DescriptorRange;
+	VkDeviceAddress m_BoundDescriptorBuffer = 0;
+#endif
 
 public:
 	KVulkanCommandBuffer();

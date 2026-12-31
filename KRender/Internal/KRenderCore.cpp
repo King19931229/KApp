@@ -558,6 +558,7 @@ void KRenderCore::Render()
 			std::chrono::duration<double, std::milli>(KFrameProfile::Clock::now() - waitStart).count());
 	}
 
+	KRenderGlobal::ApplyDescriptorSetFallback();
 	if (m_bTickShouldEnd)
 	{
 		return;

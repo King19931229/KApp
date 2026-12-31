@@ -183,7 +183,7 @@ bool KMaterialSubMesh::CreateGBufferPipeline()
 		for (RenderStage stage : {RENDER_STAGE_BASEPASS, RENDER_STAGE_BASEPASS_INSTANCE})
 		{
 			IKPipelinePtr pipeline = nullptr;
-			KRenderGlobal::RenderDevice->CreatePipeline(pipeline);
+			if (!KRenderGlobal::RenderDevice->CreatePipeline(pipeline, KPipelineBindingMode::DescriptorBuffer)) return false;
 
 			if (stage == RENDER_STAGE_BASEPASS)
 			{

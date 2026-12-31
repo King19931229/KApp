@@ -383,6 +383,7 @@ bool KSDFGI::Init(KGlobalSDFClipmap* sdfClipmap, uint32_t width, uint32_t height
 	m_LastSDFUpdateSequence = 0;
 	m_LastMaterialRevision = 0;
 	m_LastLightRevision = 0;
+	m_DynamicReactionFrames = 0;
 	m_Initialized = true;
 	return true;
 }
@@ -711,6 +712,7 @@ void KSDFGI::UnInit()
 	m_LastDirLightCount = 0;
 	m_LastLocalLightCount = 0;
 	m_AdaptiveRadBoostFrames = 0;
+	m_DynamicReactionFrames = 0;
 	m_Initialized = false;
 }
 
@@ -1018,7 +1020,7 @@ IKFrameBufferPtr KSDFGI::GetRadianceVolume(uint32_t level) const
 	return m_RadianceVolumes[level]->GetFrameBuffer();
 }
 
-void KSDFGI::UpdateUniformBuffer(KRHICommandList& commandList, const glm::vec3& sunDirToLight, bool hasShadowMask, bool allowMultiBounce)
+void KSDFGI::UpdateUniformBuffer(KRHICommandList& commandList, const glm::vec3& sunDirToLight, bool hasShadowMask, bool allowMultiBounce, bool dynamicReaction)
 {
 	const KClipmapGrid& grid = m_SDFClipmap->GetGrid();
 	const uint32_t outerLevel = m_LevelCount - 1u;
@@ -1066,7 +1068,8 @@ void KSDFGI::UpdateUniformBuffer(KRHICommandList& commandList, const glm::vec3& 
 		m_AtrousNormalSigma,
 		(atrousPasses == 0u) ? -std::max(std::abs(m_AtrousDepthSigma), 1e-4f) : std::abs(m_AtrousDepthSigma));
 	ubo.sunDirAndRadAlpha = glm::vec4(sunDirToLight, m_RadianceTemporalAlpha);
-	const uint32_t frameFlags = (m_HistoryValid ? 1u : 0u) | (hasShadowMask ? 2u : 0u) | (allowMultiBounce ? 4u : 0u) | (m_EnableReSTIR ? 8u : 0u);
+	const uint32_t frameFlags = (m_HistoryValid ? 1u : 0u) | (hasShadowMask ? 2u : 0u) | (allowMultiBounce ? 4u : 0u) |
+		(m_EnableReSTIR ? 8u : 0u) | (dynamicReaction ? 16u : 0u);
 	ubo.debugAndSlice = glm::uvec4(
 		m_DebugView,
 		std::min(m_SliceLevel, m_LevelCount - 1u),
@@ -1261,6 +1264,10 @@ void KSDFGI::Execute(KRHICommandList& commandList, const KCamera* camera, uint64
 	if (lightRevision != m_LastLightRevision)
 	{
 		m_AdaptiveRadBoostFrames = std::max(m_AdaptiveRadBoostFrames, 16u);
+		if (KRenderGlobal::LightManager.WasLastFrameLightMotionSignificant())
+		{
+			m_DynamicReactionFrames = std::max(m_DynamicReactionFrames, 8u);
+		}
 		m_LastLightRevision = lightRevision;
 	}
 	const bool hasDynamicEntities = !m_SDFClipmap->GetLastFrameEntityDirtyBoxes().empty();
@@ -1286,6 +1293,7 @@ void KSDFGI::Execute(KRHICommandList& commandList, const KCamera* camera, uint64
 
 	const bool isFullClearFrame = m_NeedFullRadianceClear;
 	const bool adaptiveBoostActive = (m_AdaptiveRadBoostFrames > 0u);
+	const bool dynamicReaction = (m_DynamicReactionFrames > 0u);
 	float frameMipAlpha = 0.45f;
 	if (isFullClearFrame)
 	{
@@ -1302,11 +1310,17 @@ void KSDFGI::Execute(KRHICommandList& commandList, const KCamera* camera, uint64
 		frameMipAlpha = (localLightCount > 0u || hasDynamicEntities) ? 0.38f : 0.40f;
 		--m_AdaptiveRadBoostFrames;
 	}
+	if (dynamicReaction && !isFullClearFrame)
+	{
+		frameRadAlpha = std::max(frameRadAlpha, 0.95f);
+		frameMipAlpha = std::max(frameMipAlpha, 0.70f);
+		--m_DynamicReactionFrames;
+	}
 
 	// Gate multi-bounce feedback off on full-clear frames so pre-clear / pre-blackout PrevHistoryInput
 	// can NEVER be re-injected back into a freshly cleared 3D radiance cache!
 	const bool allowMultiBounce = m_HistoryValid && !isFullClearFrame;
-	UpdateUniformBuffer(commandList, sunDirToLight, hasShadowMask != 0u, allowMultiBounce);
+	UpdateUniformBuffer(commandList, sunDirToLight, hasShadowMask != 0u, allowMultiBounce, dynamicReaction);
 
 	const uint32_t currSlot = m_HistorySlot;
 	const uint32_t halfGX = KMath::DivideAndRoundUp(m_HalfWidth, 8u);
@@ -1399,7 +1413,7 @@ void KSDFGI::Execute(KRHICommandList& commandList, const KCamera* camera, uint64
 
 			SDFGIResolveParamsGPU resolveParams{};
 			resolveParams.dimAndLevel = glm::uvec4(m_RadDimension, level, 0u, 0u);
-			resolveParams.blendParams = glm::vec4(frameRadAlpha, 0.0f, 0.0f, 0.0f);
+			resolveParams.blendParams = glm::vec4(frameRadAlpha, dynamicReaction ? 1.0f : 0.0f, 0.0f, 0.0f);
 			KDynamicConstantBufferUsage resolveUsage;
 			resolveUsage.binding = 2;
 			resolveUsage.range = sizeof(resolveParams);

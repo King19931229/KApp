@@ -72,6 +72,7 @@ void main()
 	float temporalAlpha = clamp(sdfgi.denoiseConfig.x, 0.02, 1.0);
 	float historyMaxFrames = max(sdfgi.denoiseConfig.y, 1.0);
 	bool historyEnabled = ((sdfgi.debugAndSlice.w & 1u) != 0u) && (temporalAlpha < 0.999);
+	bool dynamicReaction = ((sdfgi.debugAndSlice.w & 16u) != 0u);
 
 	// Dual 3x3 (tight local pre-stabilizer) + full 25-tap 5x5 (50-100 ray flicker-immune variance clamp & reactivity) from LDS!
 	vec3 m1_3 = vec3(0.0), m2_3 = vec3(0.0);
@@ -201,9 +202,9 @@ void main()
 	vec4 gb1 = texelFetch(GBuffer1, fullPx, 0);
 
 	vec2 currUV = (vec2(fullPx) + 0.5) / vec2(fullSize);
-	// Strip TAA Halton sub-pixel jitter delta (matching taa/resolve.comp) so stationary cameras lock exactly onto previous texels!
-	vec2 rawMotion = (gb1.w > 1.5) ? gb1.xy : vec2(0.0);
-	vec2 motion = (gb1.w > 1.5) ? (rawMotion + camera.jitterUV.xy - camera.jitterUV.zw) : vec2(0.0);
+	// RawTrace/History/NormalDepth are stored directly on the jittered raster grid. gb1.xy already
+	// maps current raster UV to previous raster UV; canceling jitter is only valid for TAA's de-jittered output.
+	vec2 motion = (gb1.w > 1.5) ? gb1.xy : vec2(0.0);
 	vec2 prevUV = currUV + motion;
 	float expectedPrevDepth = (gb1.w > 1.5) ? gb1.z : currDepth;
 
@@ -316,7 +317,7 @@ void main()
 	// (steadyAlpha = 0.015) so flat shadowed concrete, dark stone, and neon walls become silk-smooth to the naked eye!
 	// Any light movement, toggle, or blackout immediately sets lightingReactivity > 0 and wakes blend up to 0.55..0.95.
 	float calmFactor = 0.0;
-	if (lightingReactivity <= 0.0 && histLen >= 5.0)
+	if (!dynamicReaction && lightingReactivity <= 0.0 && histLen >= 5.0)
 	{
 		calmFactor = smoothstep(5.0, 14.0, histLen);
 	}
@@ -329,6 +330,13 @@ void main()
 		float maxReactBlend = isSuddenBlackout ? 0.95 : 0.55;
 		blend = mix(blend, maxReactBlend, lightingReactivity);
 		newHistLen = min(newHistLen, 1.0 / max(blend, 1e-3));
+	}
+	if (dynamicReaction)
+	{
+		// Light transforms changed: defeat the converged 64-frame static lock so old radiance
+		// cannot survive as a low-frequency moving-light ghost after the new cache has refreshed.
+		blend = max(blend, 0.35);
+		newHistLen = min(newHistLen, 1.0 / blend);
 	}
 
 	// Smooth newly disoccluded & fast-moving-light pixels strictly within coplanar 5x5 support (zero edge leak!).
