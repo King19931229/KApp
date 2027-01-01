@@ -136,6 +136,14 @@ void main()
 		ivec3 dstTexel = ivec3(dstPhys.x, dstPhys.y, f * radDim + dstPhys.z);
 		vec4 existing = LoadRad(dstLevel, dstTexel);
 		float mipAlpha = clamp(mipParams.mipConfig.x, 0.15, 1.0);
+		if (existing.a > 0.5 && SDFGI_IsFinite3(existing.rgb) && mipAlpha < 0.999)
+		{
+			// When only a small fraction of the 2x2x2 fine children are valid (e.g. visible edge border
+			// adjacent to an off-screen emitter), scale down mipAlpha so partial border voxels do not
+			// rapidly erase off-screen coarse radiance memory.
+			float childCoverage = clamp(validCount * 0.25, 0.15, 1.0);
+			mipAlpha *= childCoverage;
+		}
 		vec3 outRGB = (existing.a > 0.5 && SDFGI_IsFinite3(existing.rgb))
 			? mix(existing.rgb, avgChild, mipAlpha)
 			: avgChild;

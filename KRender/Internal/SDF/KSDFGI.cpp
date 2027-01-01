@@ -1312,8 +1312,10 @@ void KSDFGI::Execute(KRHICommandList& commandList, const KCamera* camera, uint64
 	}
 	if (dynamicReaction && !isFullClearFrame)
 	{
-		frameRadAlpha = std::max(frameRadAlpha, 0.95f);
-		frameMipAlpha = std::max(frameMipAlpha, 0.70f);
+		// Keep global radiance EMA moderate so distant moving lights (e.g. wrapping cruisers) never
+		// pulse static dark buildings; voxels with genuine local light changes accelerate in Resolve.
+		frameRadAlpha = std::max(frameRadAlpha, 0.45f);
+		frameMipAlpha = std::max(frameMipAlpha, 0.50f);
 		--m_DynamicReactionFrames;
 	}
 

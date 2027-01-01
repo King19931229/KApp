@@ -207,18 +207,19 @@ void main()
 		int shift = 0;
 		if (level == 1u)
 		{
-			levelActive = ((gl_LocalInvocationID.x | gl_LocalInvocationID.y) & 1u) == 0u;
-			shift = 1;
+			// Full-density subgroup-coalesced L1 injection prevents grazing Swiss-cheese holes on off-screen ceilings/walls.
+			levelActive = true;
+			shift = 0;
 		}
 		else if (level == 2u)
 		{
-			levelActive = ((gl_LocalInvocationID.x | gl_LocalInvocationID.y) & 3u) == 0u;
-			shift = 2;
+			levelActive = ((gl_LocalInvocationID.x | gl_LocalInvocationID.y) & 1u) == 0u;
+			shift = 1;
 		}
 		else if (level >= 3u)
 		{
-			levelActive = (gl_LocalInvocationIndex == 0u);
-			shift = 3;
+			levelActive = ((gl_LocalInvocationID.x | gl_LocalInvocationID.y) & 3u) == 0u;
+			shift = 2;
 		}
 
 		bool has0 = false;

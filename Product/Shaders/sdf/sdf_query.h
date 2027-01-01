@@ -260,6 +260,22 @@ SDFTraceResult SDF_TraceRay(vec3 ro, vec3 rd, float tMin, float tMax, uint maxSt
 		float hitEps = hitEpsMult * voxelSize;
 		if (d <= hitEps)
 		{
+			// In signed MeshSDF mode, coarse clipmap trilinear resampling can shift the zero-isosurface slightly
+			// past normalBias on far surfaces (L1+). If step 0 starts inside that shell while strictly moving out
+			// into open air (dAhead > d), escape the surface shell instead of self-intersecting on step 0.
+			if (stepIdx == 0u && !isUnsignedFlood && d > -0.35 * voxelSize)
+			{
+				float escapeStep = max(0.65 * voxelSize, minStepScale * voxelSize);
+				float dAhead = SDF_SampleLevelWorld(p + rd * escapeStep, uint(level));
+				if (dAhead > d + 0.15 * voxelSize)
+				{
+					prevT = t;
+					prevD = d;
+					lastStepLen = escapeStep;
+					t += escapeStep;
+					continue;
+				}
+			}
 			if (stepIdx > 0u)
 			{
 				if (d < 0.0 && prevD > 0.0)
@@ -399,8 +415,11 @@ bool SDF_TraceOcclusionFast(vec3 ro, vec3 rd, float tStart, float tMax, uint max
 		return false;
 	}
 	uint outerLevel = levelCount - 1u;
-	uint curLvl = min(startLevel, outerLevel);
+	uint baseLvl = min(startLevel, outerLevel);
+	uint curLvl = baseLvl;
 	float truncVoxels = sdfQuery.traceParams.x;
+	bool isUnsignedFlood = ((sdfQuery.gridParams.w & 1u) != 0u);
+	float hitEpsMult = isUnsignedFlood ? max(sdfQuery.traceParams.y, 0.36) : sdfQuery.traceParams.y;
 	float t = tStart;
 	float lastD = 0.0;
 	float lastVox = 1.0;
@@ -418,15 +437,26 @@ bool SDF_TraceOcclusionFast(vec3 ro, vec3 rd, float tStart, float tMax, uint max
 			return false;
 		}
 		float vox = sdfQuery.levelMinAndVoxelSize[lvl].w;
+		float truncWorld = truncVoxels * vox;
 		lastD = d;
 		lastVox = vox;
-		if (d <= 0.40 * vox)
+		if (d <= hitEpsMult * vox)
 		{
+			// Refine coarse-level hits against finer coverage before falsely occluding narrow doorways/frames.
+			if (uint(lvl) > baseLvl && SDF_ContainsLevel(p, uint(lvl) - 1u, 1.0))
+			{
+				curLvl = uint(lvl) - 1u;
+				continue;
+			}
 			return true;
 		}
-		if (d >= 0.85 * truncVoxels * vox && curLvl < outerLevel)
+		if (d >= 0.90 * truncWorld && curLvl < outerLevel)
 		{
 			curLvl = min(max(curLvl + 1u, uint(lvl) + 1u), outerLevel);
+		}
+		else if (d < 0.72 * truncWorld && curLvl > baseLvl)
+		{
+			curLvl = max(baseLvl, curLvl - 1u);
 		}
 		t += max(d, 0.50 * vox);
 	}

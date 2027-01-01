@@ -38,7 +38,7 @@ layout(std140, binding = 6) uniform SDFUpdateParams
 	uvec4 instanceRange;       // x = firstIndex, y = count, z = meshSDFCount, w = reserved
 } params;
 
-float SampleLocalMeshSDF(MeshSDFDesc mesh, vec3 localP)
+float SampleLocalMeshSDF(MeshSDFDesc mesh, vec3 localP, float reqDistLocal)
 {
 	vec3 localMin = mesh.localMinAndVoxelSize.xyz;
 	vec3 localMax = mesh.localMaxAndMaxDist.xyz;
@@ -50,17 +50,21 @@ float SampleLocalMeshSDF(MeshSDFDesc mesh, vec3 localP)
 
 	vec3 gridF = (clampedLocal - localMin) / voxelSize;
 	ivec3 gridDim = max(ivec3(mesh.brickGridDimAndIndirOff.xyz), ivec3(1));
-	ivec3 brickCoord = clamp(ivec3(floor(gridF / float(SDF_BRICK_UNIQUE))), ivec3(0), gridDim - ivec3(1));
+	vec3 pGrid = gridF / float(SDF_BRICK_UNIQUE);
+	ivec3 brickCoord = clamp(ivec3(floor(pGrid)), ivec3(0), gridDim - ivec3(1));
 
-	uint indirIdx = mesh.brickGridDimAndIndirOff.w
+	uint indirOff = mesh.brickGridDimAndIndirOff.w;
+	uint indirIdx = indirOff
 		+ uint(brickCoord.x)
 		+ uint(gridDim.x) * (uint(brickCoord.y) + uint(gridDim.y) * uint(brickCoord.z));
 	uint atlasSlot = indirectionEntries[indirIdx];
 
 	float dSample = maxDist;
+	bool needExpand = false;
 	if (atlasSlot == SDF_INVALID_BRICK_OUTSIDE)
 	{
 		dSample = maxDist;
+		needExpand = true;
 	}
 	else if (atlasSlot == SDF_INVALID_BRICK_INSIDE)
 	{
@@ -68,18 +72,73 @@ float SampleLocalMeshSDF(MeshSDFDesc mesh, vec3 localP)
 	}
 	else
 	{
+		uint rawSlot = atlasSlot & (~SDF_BRICK_NO_SURFACE_BIT);
 		vec3 localF = clamp(gridF - vec3(brickCoord * int(SDF_BRICK_UNIQUE)), vec3(0.0), vec3(float(SDF_BRICK_UNIQUE)));
 		uvec3 slotCoord = uvec3(
-			atlasSlot & 31u,
-			(atlasSlot >> 5u) & 31u,
-			atlasSlot >> 10u);
+			rawSlot & 31u,
+			(rawSlot >> 5u) & 31u,
+			rawSlot >> 10u);
 		vec3 atlasUVW = (vec3(slotCoord * SDF_BRICK_SIZE) + localF + vec3(0.5)) / vec3(SDF_ATLAS_TEXELS_X, SDF_ATLAS_TEXELS_Y, SDF_ATLAS_TEXELS_Z);
 		dSample = textureLod(GlobalBrickAtlas, atlasUVW, 0.0).r;
+		needExpand = ((atlasSlot & SDF_BRICK_NO_SURFACE_BIT) != 0u) && (dSample >= maxDist * 0.98);
+	}
+
+	if (needExpand)
+	{
+		// Exact zero-overshoot multi-brick lower bound: only bricks without SDF_BRICK_NO_SURFACE_BIT
+		// (or SDF_INVALID_BRICK_INSIDE) can contain triangles/interior, so measuring distance to them
+		// safely extends past narrow-band maxDist and prevents coarse clipmap STEP_LIMIT blackouts.
+		float remReqSq = max(reqDistLocal * reqDistLocal - outsideLocal * outsideLocal, 0.0);
+		float targetLocal = (remReqSq > 0.0) ? sqrt(remReqSq) : 0.0;
+		if (targetLocal > dSample * 1.02)
+		{
+			float brickSpan = float(SDF_BRICK_UNIQUE) * voxelSize;
+			float targetBrick = targetLocal / brickSpan;
+			int searchR = clamp(int(ceil(min(targetBrick, 16.0))), 1, 8);
+			ivec3 bLo = max(brickCoord - ivec3(searchR), ivec3(0));
+			ivec3 bHi = min(brickCoord + ivec3(searchR), gridDim - ivec3(1));
+
+			float bestDistBrick = targetBrick;
+			if (bLo.x > 0) bestDistBrick = min(bestDistBrick, max(pGrid.x - float(bLo.x), 0.0));
+			if (bHi.x < gridDim.x - 1) bestDistBrick = min(bestDistBrick, max(float(bHi.x + 1) - pGrid.x, 0.0));
+			if (bLo.y > 0) bestDistBrick = min(bestDistBrick, max(pGrid.y - float(bLo.y), 0.0));
+			if (bHi.y < gridDim.y - 1) bestDistBrick = min(bestDistBrick, max(float(bHi.y + 1) - pGrid.y, 0.0));
+			if (bLo.z > 0) bestDistBrick = min(bestDistBrick, max(pGrid.z - float(bLo.z), 0.0));
+			if (bHi.z < gridDim.z - 1) bestDistBrick = min(bestDistBrick, max(float(bHi.z + 1) - pGrid.z, 0.0));
+
+			float bestSqBrick = bestDistBrick * bestDistBrick;
+			for (int bz = bLo.z; bz <= bHi.z; ++bz)
+			{
+				float dz = max(max(float(bz) - pGrid.z, pGrid.z - float(bz + 1)), 0.0);
+				float dz2 = dz * dz;
+				if (dz2 >= bestSqBrick) continue;
+				for (int by = bLo.y; by <= bHi.y; ++by)
+				{
+					float dy = max(max(float(by) - pGrid.y, pGrid.y - float(by + 1)), 0.0);
+					float dyz2 = dz2 + dy * dy;
+					if (dyz2 >= bestSqBrick) continue;
+					uint rowBase = indirOff + uint(gridDim.x) * (uint(by) + uint(gridDim.y) * uint(bz));
+					for (int bx = bLo.x; bx <= bHi.x; ++bx)
+					{
+						float dx = max(max(float(bx) - pGrid.x, pGrid.x - float(bx + 1)), 0.0);
+						float d2 = dyz2 + dx * dx;
+						if (d2 >= bestSqBrick) continue;
+						uint nbEntry = indirectionEntries[rowBase + uint(bx)];
+						if ((nbEntry & SDF_BRICK_NO_SURFACE_BIT) == 0u || nbEntry == SDF_INVALID_BRICK_INSIDE)
+						{
+							bestSqBrick = d2;
+						}
+					}
+				}
+			}
+			dSample = max(dSample, sqrt(bestSqBrick) * brickSpan);
+		}
 	}
 
 	if (outsideLocal > 0.0)
 	{
-		return outsideLocal + max(dSample, 0.0);
+		float dPos = max(dSample, 0.0);
+		return sqrt(outsideLocal * outsideLocal + dPos * dPos);
 	}
 	return dSample;
 }
@@ -154,7 +213,8 @@ void main()
 		}
 
 		vec3 localP = (inst.worldToLocal * vec4(worldPos, 1.0)).xyz;
-		float dLocal = SampleLocalMeshSDF(meshSDFs[meshIdx], localP);
+		float minScale = max(inst.worldBoundMinAndMinScale.w, 1e-6);
+		float dLocal = SampleLocalMeshSDF(meshSDFs[meshIdx], localP, bestDistWorld / minScale);
 		float dWorld = dLocal * inst.worldBoundMinAndMinScale.w;
 		bestDistWorld = min(bestDistWorld, dWorld);
 	}

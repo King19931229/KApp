@@ -101,7 +101,7 @@ void main()
 	float wallCheckDistSq = (0.75 * localVox) * (0.75 * localVox);
 
 	float biasVox = max(mix(localVox, vox0, 0.35), 0.78 * localVox);
-	vec3 visOrigin = currPos + currN * (sdfgi.traceConfig.y * biasVox);
+	vec3 visOrigin = currPos + currN * (max(sdfgi.traceConfig.y, 0.5) * biasVox);
 
 	uint rng = SDFGI_WangHash(idx ^ ((sdfgi.gridAndFrame.z + 17u) * 2654435761u));
 	// Spatially-interleaved blue-noise disk rotation ensures neighboring pixels sample complementary radii/angles!
@@ -271,7 +271,7 @@ void main()
 	bool needVisCheck = hasBrightestNb && (
 		((brightestNb.flags & SDFGI_RES_FLAG_SKY) != 0u && canon.skyVis < 0.5 && brightestNbLum > 1e-4) ||
 		(brightestNbLum > max(canonLum * 1.25, 0.015)));
-	uint visSteps = (traceScale.x >= 4) ? 6u : 12u;
+	uint visSteps = (traceScale.x >= 4) ? 8u : 20u;
 	float skyVisDist = sdfgi.slicePosAndMaxDist.y * ((traceScale.x >= 4) ? 0.20 : 0.35);
 	if (needVisCheck)
 	{

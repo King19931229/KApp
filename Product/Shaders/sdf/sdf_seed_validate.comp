@@ -20,8 +20,8 @@ layout(std140, binding = 2) uniform SDFFloodGridUBO
 } floodGrid;
 
 layout(binding = 3, r32ui) uniform uimage3D SeedVolumes[SDF_CLIPMAP_LEVEL_COUNT];
-layout(binding = 4, r16f) uniform writeonly image3D SDFVolumesA[SDF_CLIPMAP_LEVEL_COUNT];
-layout(binding = 5, r16f) uniform writeonly image3D SDFVolumesB[SDF_CLIPMAP_LEVEL_COUNT];
+layout(binding = 4, r16f) uniform image3D SDFVolumesA[SDF_CLIPMAP_LEVEL_COUNT];
+layout(binding = 5, r16f) uniform image3D SDFVolumesB[SDF_CLIPMAP_LEVEL_COUNT];
 
 layout(std140, binding = 6) uniform SDFFloodDirtyBoxesUBO
 {
@@ -81,6 +81,61 @@ void StoreSeed(uint level, ivec3 phys, uint val)
 #if SDF_CLIPMAP_LEVEL_COUNT > 7
 	if (level == 7u) { imageStore(SeedVolumes[7], phys, v); return; }
 #endif
+}
+
+float LoadActiveSDF(uint level, ivec3 phys, uint readSlot)
+{
+	if (readSlot == 0u)
+	{
+		if (level == 0u) return imageLoad(SDFVolumesA[0], phys).r;
+#if SDF_CLIPMAP_LEVEL_COUNT > 1
+		if (level == 1u) return imageLoad(SDFVolumesA[1], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 2
+		if (level == 2u) return imageLoad(SDFVolumesA[2], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 3
+		if (level == 3u) return imageLoad(SDFVolumesA[3], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 4
+		if (level == 4u) return imageLoad(SDFVolumesA[4], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 5
+		if (level == 5u) return imageLoad(SDFVolumesA[5], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 6
+		if (level == 6u) return imageLoad(SDFVolumesA[6], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 7
+		if (level == 7u) return imageLoad(SDFVolumesA[7], phys).r;
+#endif
+	}
+	else
+	{
+		if (level == 0u) return imageLoad(SDFVolumesB[0], phys).r;
+#if SDF_CLIPMAP_LEVEL_COUNT > 1
+		if (level == 1u) return imageLoad(SDFVolumesB[1], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 2
+		if (level == 2u) return imageLoad(SDFVolumesB[2], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 3
+		if (level == 3u) return imageLoad(SDFVolumesB[3], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 4
+		if (level == 4u) return imageLoad(SDFVolumesB[4], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 5
+		if (level == 5u) return imageLoad(SDFVolumesB[5], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 6
+		if (level == 6u) return imageLoad(SDFVolumesB[6], phys).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 7
+		if (level == 7u) return imageLoad(SDFVolumesB[7], phys).r;
+#endif
+	}
+	return 1e6;
 }
 
 void StoreBothSDF(uint level, ivec3 phys, float val)
@@ -244,6 +299,42 @@ bool IsVoxelConfirmedEmpty(vec3 center, float h)
 	return minSceneViewZ > (centerViewZ + 0.35 * h + eps);
 }
 
+// Returns true strictly when voxel center is off-screen (outside frustum) or occluded behind visible
+// foreground geometry — never inside visible empty air or within +/-1.5h of a visible surface (where
+// SeedInject writes exact sub-voxel L0 depth immediately without coarse L1 2x2x2 staircasing/overhangs).
+bool IsVoxelOffscreenOrOccluded(vec3 center, float h)
+{
+	float centerViewZ = -(camera.view * vec4(center, 1.0)).z;
+	if (!SDF_IsFinite1(centerViewZ) || centerViewZ <= 0.0)
+	{
+		return true;
+	}
+	vec4 clip = camera.viewProj * vec4(center, 1.0);
+	if (clip.w <= 1e-5)
+	{
+		return true;
+	}
+	vec3 ndc = clip.xyz / clip.w;
+	if (!SDF_IsFinite3(ndc) || ndc.x < -1.0 || ndc.x > 1.0 || ndc.y < -1.0 || ndc.y > 1.0 || ndc.z < 0.0 || ndc.z > 1.0)
+	{
+		return true;
+	}
+	vec2 uv = ndc.xy * 0.5 + vec2(0.5);
+	ivec2 mip0Size = textureSize(HiZMinBuffer, 0);
+	ivec2 pix = clamp(ivec2(floor(uv * vec2(mip0Size))), ivec2(0), mip0Size - ivec2(1));
+	float sceneDepth = texelFetch(HiZMinBuffer, pix, 0).r;
+	if (!SDF_IsFinite1(sceneDepth) || sceneDepth >= 1.0 - 1e-6)
+	{
+		return false;
+	}
+	float sceneViewZ = NonLinearDepthToViewZ(camera.proj, sceneDepth);
+	if (!SDF_IsFinite1(sceneViewZ))
+	{
+		return false;
+	}
+	return sceneViewZ < (centerViewZ - 1.5 * h);
+}
+
 void main()
 {
 	uint dimU = floodGrid.gridAndRenderSize.x;
@@ -271,11 +362,70 @@ void main()
 	ivec3 phys = SDF_PositiveModPow2(q, dimMask);
 
 	bool fullReset = (lvl.currentMaxAndFullReset.w != 0) || (lvl.previousMinAndHistoryValid.w == 0);
-	if (fullReset || !SDF_InsideBounds(q, lvl.previousMinAndHistoryValid.xyz, lvl.previousMaxAndReserved.xyz))
+	bool newlyScrolled = !fullReset && !SDF_InsideBounds(q, lvl.previousMinAndHistoryValid.xyz, lvl.previousMaxAndReserved.xyz);
+	if (fullReset || newlyScrolled)
 	{
+		float h = lvl.voxelSizeAndTrunc.x;
 		float truncVoxels = lvl.voxelSizeAndTrunc.y;
-		StoreSeed(level, phys, SDF_INVALID_SEED);
-		StoreBothSDF(level, phys, truncVoxels);
+		uint promotedSeed = SDF_INVALID_SEED;
+		float initDist = truncVoxels;
+
+		// Race-free coarse-to-fine off-screen geometry promotion on clipmap scroll:
+		// If a coarser level j already holds a converged surface at qj inside j's previous bounds
+		// (meaning thread (j, qj) will NOT write SDFVolumesA/B[j] in this dispatch), promote it into
+		// a real seed so off-screen walls/lights never evaporate 2 frames after walking into a room!
+		if (newlyScrolled && (floodGrid.floodConfig.w != 0u) && (level + 1u) < levelCount)
+		{
+			uint readSlot = floodGrid.floodConfig.z & 1u;
+			for (uint j = level + 1u; j < levelCount; ++j)
+			{
+				SDFFloodLevelDesc coarse = floodGrid.levels[j];
+				if (coarse.currentMaxAndFullReset.w != 0 || coarse.previousMinAndHistoryValid.w == 0)
+				{
+					continue;
+				}
+				ivec3 qj = q >> int(j - level);
+				if (!SDF_InsideBounds(qj, coarse.previousMinAndHistoryValid.xyz, coarse.previousMaxAndReserved.xyz))
+				{
+					continue;
+				}
+				float dCoarse = abs(LoadActiveSDF(j, SDF_PositiveModPow2(qj, dimMask), readSlot));
+				float scaleToFine = float(1u << (j - level));
+				if (dCoarse <= 0.60)
+				{
+					vec3 center = (vec3(q) + vec3(0.5)) * h;
+					bool inDirtyBox = false;
+					uint dirtyBoxCount = min(floodGrid.floodConfig.y, 128u);
+					if (dirtyBoxCount > 0u)
+					{
+						vec3 margin = vec3(0.85 * h);
+						for (uint bi = 0u; bi < dirtyBoxCount; ++bi)
+						{
+							if (all(greaterThanEqual(center, dirtyBoxes.minBoxes[bi].xyz - margin)) &&
+								all(lessThanEqual(center, dirtyBoxes.maxBoxes[bi].xyz + margin)))
+							{
+								inDirtyBox = true;
+								break;
+							}
+						}
+					}
+					if (!inDirtyBox && IsVoxelOffscreenOrOccluded(center, h))
+					{
+						float dPromoted = min(max(dCoarse * scaleToFine, 0.0), 0.60);
+						promotedSeed = SDF_PackSeed(dPromoted);
+						initDist = dPromoted;
+					}
+				}
+				else if (dCoarse < coarse.voxelSizeAndTrunc.y - 0.1)
+				{
+					initDist = min(truncVoxels, dCoarse * scaleToFine + 0.866);
+				}
+				break;
+			}
+		}
+
+		StoreSeed(level, phys, promotedSeed);
+		StoreBothSDF(level, phys, initDist);
 		return;
 	}
 

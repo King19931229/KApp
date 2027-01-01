@@ -190,15 +190,21 @@ vec2 SDFGI_BlueNoiseish2D(uvec2 pixel, uint frameIndex, uint sampleIdx)
 	uint bayer =
 		(((bx ^ by) & 1u) << 3u) | ((by & 1u) << 2u) |
 		((((bx ^ by) >> 1u) & 1u) << 1u) | ((by >> 1u) & 1u);
-	// De-correlate 4x4 tile phase gently with IGN so no 4-pixel periodic pattern can ever form.
-	float tileJitter = SDFGI_IGN(vec2(pixel >> 2u), 0u);
 	vec2 strataBase = vec2(
 		(float(bayer & 3u) + 0.5) * 0.25,
 		(float(bayer >> 2u) + 0.5) * 0.25);
-	// True consecutive R2 quasi-Monte-Carlo progression across frames + samples.
-	float n = float((frameIndex & 0x3FFu) * 4u + sampleIdx + 1u);
+	// Blue-noise IGN per 4x4 tile: 1-stratum (0.25) elevation jitter preserves 8x8 warp coherence,
+	// while full-circle [0,1) azimuth shift eliminates global screen-wide R2 azimuth beats.
+	float tileJitter = SDFGI_IGN(vec2(pixel >> 2u), 0u);
+	vec2 tileShift = vec2(tileJitter * 0.25, fract(tileJitter * 1.61803399));
+	// True step-1 R2 plastic-constant progression across frames (avoids 4*r2.x = 3.0195 51-frame wave
+	// and 4*r2.y = 2.2794 3.6-frame global beat), with split hi/lo precision for 65536-frame continuity.
 	const vec2 r2 = vec2(0.7548776662, 0.5698402910);
-	return fract(strataBase + vec2(tileJitter, fract(tileJitter * 1.61803399)) * 0.25 + fract(r2 * n));
+	const vec2 r2_256 = vec2(0.24868256, 0.87911450); // fract(r2 * 256.0)
+	vec2 temporalR2 = fract(r2 * float(frameIndex & 255u) + r2_256 * float((frameIndex >> 8u) & 255u));
+	// Antithetic elevation (+0.5) & golden azimuth offset across multi-ray samples (never duplicates R2 frames).
+	vec2 sampleShift = vec2(0.5, 0.3819660113) * float(sampleIdx);
+	return fract(strataBase + tileShift + temporalR2 + sampleShift);
 }
 
 vec3 SDFGI_ToneMapDebug(vec3 hdr)

@@ -13,6 +13,7 @@ constexpr uint32_t KMESH_SDF_BRICK_UNIQUE = 7u; // Shared boundary texels across
 constexpr uint32_t KMESH_SDF_BRICK_VOXELS = KMESH_SDF_BRICK_SIZE * KMESH_SDF_BRICK_SIZE * KMESH_SDF_BRICK_SIZE; // 512
 constexpr uint32_t KMESH_SDF_INVALID_BRICK_OUTSIDE = 0xFFFFFFFFu;
 constexpr uint32_t KMESH_SDF_INVALID_BRICK_INSIDE = 0xFFFFFFFEu;
+constexpr uint32_t KMESH_SDF_BRICK_NO_SURFACE_BIT = 0x80000000u; // Active padding brick containing no triangles.
 
 struct KMeshSDFBakeConfig
 {

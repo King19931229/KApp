@@ -310,6 +310,18 @@ void main()
 				// Inside static lighting band: keep converged history unclamped for zero flicker!
 				histColor = rawHist;
 			}
+			// Gate global dynamicReaction by statistically significant local irradiance change (above 5x5 MC stddev)
+			// so distant moving lights never tear down converged 64-frame history on static dark walls!
+			if (dynamicReaction)
+			{
+				float excessChange = max(length(rawHist - mean) - stdLen * 1.65, 0.0);
+				float localChange = excessChange / max(meanLen + length(rawHist), 0.12);
+				float dynGate = smoothstep(0.15, 0.45, localChange) * sampleSupport;
+				if (dynGate > 0.0)
+				{
+					lightingReactivity = max(lightingReactivity, 0.45 * dynGate);
+				}
+			}
 		}
 	}
 
@@ -317,7 +329,7 @@ void main()
 	// (steadyAlpha = 0.015) so flat shadowed concrete, dark stone, and neon walls become silk-smooth to the naked eye!
 	// Any light movement, toggle, or blackout immediately sets lightingReactivity > 0 and wakes blend up to 0.55..0.95.
 	float calmFactor = 0.0;
-	if (!dynamicReaction && lightingReactivity <= 0.0 && histLen >= 5.0)
+	if (lightingReactivity <= 0.0 && histLen >= 5.0)
 	{
 		calmFactor = smoothstep(5.0, 14.0, histLen);
 	}
@@ -330,13 +342,6 @@ void main()
 		float maxReactBlend = isSuddenBlackout ? 0.95 : 0.55;
 		blend = mix(blend, maxReactBlend, lightingReactivity);
 		newHistLen = min(newHistLen, 1.0 / max(blend, 1e-3));
-	}
-	if (dynamicReaction)
-	{
-		// Light transforms changed: defeat the converged 64-frame static lock so old radiance
-		// cannot survive as a low-frequency moving-light ghost after the new cache has refreshed.
-		blend = max(blend, 0.35);
-		newHistLen = min(newHistLen, 1.0 / blend);
 	}
 
 	// Smooth newly disoccluded & fast-moving-light pixels strictly within coplanar 5x5 support (zero edge leak!).

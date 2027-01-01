@@ -125,7 +125,8 @@ void main()
 	vec3 chanIrr = giSample.rgb / max(albedo, vec3(0.08));
 	float minAlb = min(albedo.r, min(albedo.g, albedo.b));
 	vec3 localSpecEnv = mix(scalarIrr, chanIrr, smoothstep(0.04, 0.16, minAlb));
-	vec3 specEnv = prefilteredColor * skyVis + localSpecEnv * ((1.0 - skyVis) * roughness * roughness);
+	float localSpecWeight = max(roughness * roughness, 0.85 * metallic);
+	vec3 specEnv = prefilteredColor * skyVis + localSpecEnv * ((1.0 - skyVis) * localSpecWeight);
 	prefilteredColor = mix(specEnv, ssr.rgb, ssr.a);
 
 	vec2 envBRDF = texture(integrateBRDF, vec2(NdotV, roughness)).rg;

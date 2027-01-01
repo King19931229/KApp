@@ -296,6 +296,25 @@ uint32_t KMeshSDFManager::RegisterOrGet(const std::shared_ptr<KMeshSDFData>& sdf
 	const uint32_t firstAtlasSlot = m_NextAtlasSlot;
 	m_NextAtlasSlot += brickCount;
 
+	// Tag active bricks whose texels are all > 0.90*voxelSize (> sqrt(3)/2*voxelSize): no triangle can intersect them,
+	// allowing sdf_update.comp to compute exact zero-overshoot distances past narrow-band maxDistance on existing caches.
+	const uint16_t surfThreshHalf = KMeshSDFData::FloatToHalf(std::max(0.90f * sdfData->voxelSize, 0.0f));
+	std::vector<uint8_t> brickHasSurface(brickCount, 0u);
+	const uint16_t* fp16Data = sdfData->brickDataFP16.data();
+	for (uint32_t bi = 0u; bi < brickCount; ++bi)
+	{
+		const uint16_t* texels = fp16Data + static_cast<size_t>(bi) * KMESH_SDF_BRICK_VOXELS;
+		for (uint32_t t = 0u; t < KMESH_SDF_BRICK_VOXELS; ++t)
+		{
+			const uint16_t bits = texels[t];
+			if ((bits & 0x8000u) != 0u || bits <= surfThreshHalf)
+			{
+				brickHasSurface[bi] = 1u;
+				break;
+			}
+		}
+	}
+
 	const uint32_t indirOffset = static_cast<uint32_t>(m_IndirectionCPU.size());
 	m_IndirectionCPU.reserve(m_IndirectionCPU.size() + sdfData->indirection.size());
 	for (uint32_t localBrickIdx : sdfData->indirection)
@@ -307,7 +326,12 @@ uint32_t KMeshSDFManager::RegisterOrGet(const std::shared_ptr<KMeshSDFData>& sdf
 		}
 		else
 		{
-			m_IndirectionCPU.push_back(firstAtlasSlot + localBrickIdx);
+			uint32_t encodedSlot = firstAtlasSlot + localBrickIdx;
+			if (localBrickIdx < brickCount && !brickHasSurface[localBrickIdx])
+			{
+				encodedSlot |= KMESH_SDF_BRICK_NO_SURFACE_BIT;
+			}
+			m_IndirectionCPU.push_back(encodedSlot);
 		}
 	}
 

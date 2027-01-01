@@ -477,8 +477,8 @@ bool KGlobalSDFClipmap::EnsureFloodResources()
 	m_SeedValidatePipeline->BindUniformBuffer(1, cameraUBO);
 	m_SeedValidatePipeline->BindUniformBuffer(2, m_FloodGridUniformBuffer);
 	m_SeedValidatePipeline->BindStorageImages(3, seedImages, PF_R32_UINT, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, 0, false);
-	m_SeedValidatePipeline->BindStorageImages(4, slotAImages, PF_R16_FLOAT, COMPUTE_RESOURCE_OUT, 0, false);
-	m_SeedValidatePipeline->BindStorageImages(5, slotBImages, PF_R16_FLOAT, COMPUTE_RESOURCE_OUT, 0, false);
+	m_SeedValidatePipeline->BindStorageImages(4, slotAImages, PF_R16_FLOAT, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, 0, false);
+	m_SeedValidatePipeline->BindStorageImages(5, slotBImages, PF_R16_FLOAT, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, 0, false);
 	m_SeedValidatePipeline->BindUniformBuffer(6, m_DirtyBoxUniformBuffer);
 	if (!m_SeedValidatePipeline->Init("sdf/sdf_seed_validate.comp", env, false))
 	{
@@ -1814,7 +1814,7 @@ void KGlobalSDFClipmap::UpdateFlood(KRHICommandList& commandList, const KCamera*
 	gridUbo.floodConfig = glm::uvec4(
 		baseHiZMip,
 		dirtyBoxCount,
-		0u,
+		m_ReadSDFIndex,
 		m_FloodConfig.enableCoarseToFine ? 1u : 0u);
 	gridUbo.tolerances = glm::vec4(
 		std::max(0.0f, m_FloodConfig.depthToleranceVoxels),
