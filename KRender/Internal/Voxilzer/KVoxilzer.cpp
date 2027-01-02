@@ -885,46 +885,29 @@ void KVoxilzer::VoxelizeStaticScene(KRHICommandListBase& commandList)
 						uint32_t pad[2];
 					}objectData;
 					objectData.model = finalTran;
-					objectData.baseColorFactor = glm::vec4(1.0f);
-					objectData.emissiveFactor = glm::vec4(0.0f);
 					objectData.srgbToLinear = 0u;
 					objectData.emissiveSrgbToLinear = 0u;
 					objectData.pad[0] = objectData.pad[1] = 0u;
 
-					auto readMaterialVec4 = [](const IKMaterialParameterPtr& parameter, const char* name, const glm::vec4& defaultValue) -> glm::vec4
-					{
-						if (!parameter) return defaultValue;
-						const IKMaterialValuePtr value = parameter->GetValue(name);
-						if (!value || value->GetType() != MaterialValueType::FLOAT || !value->GetData()) return defaultValue;
-						glm::vec4 result = defaultValue;
-						const uint8_t count = std::min<uint8_t>(value->GetVecSize(), 4);
-						memcpy(&result[0], value->GetData(), sizeof(float) * count);
-						return result;
-					};
-
+					KMaterialStandardPBRView view;
 					if (const KMaterialRef material = materialSubMesh->GetMaterial())
 					{
-						if (const IKMaterialParameterPtr parameter = material->GetParameter())
-						{
-							if (parameter->HasValue("baseColorFactor"))
-								objectData.baseColorFactor = readMaterialVec4(parameter, "baseColorFactor", glm::vec4(1.0f));
-							else
-								objectData.baseColorFactor = readMaterialVec4(parameter, "diffuseFactor", glm::vec4(1.0f));
-							objectData.emissiveFactor = readMaterialVec4(parameter, "emissiveFactor", glm::vec4(0.0f));
-						}
+						material->FillStandardPBRView(view);
 					}
+					objectData.baseColorFactor = view.ColorFactor();
+					objectData.emissiveFactor = view.emissiveFactor;
 
 					if (const IKMaterialTextureBinding* texBinding = command.textureBinding)
 					{
 						IKTexturePtr diffuseTex;
 						IKSamplerPtr diffuseSampler;
-						if (texBinding->GetTextureForBinding(MTS_DIFFUSE, diffuseTex, diffuseSampler) && diffuseTex)
+						if (texBinding->GetTextureForBinding(view.textureSlots.diffuse, diffuseTex, diffuseSampler) && diffuseTex)
 						{
 							objectData.srgbToLinear = KPixelFormatHelper::IsSRGBFormat(diffuseTex->GetTextureFormat()) ? 0u : 1u;
 						}
 						IKTexturePtr emissiveTex;
 						IKSamplerPtr emissiveSampler;
-						if (texBinding->GetTextureForBinding(MTS_EMISSIVE, emissiveTex, emissiveSampler) && emissiveTex)
+						if (texBinding->GetTextureForBinding(view.textureSlots.emissive, emissiveTex, emissiveSampler) && emissiveTex)
 						{
 							objectData.emissiveSrgbToLinear = KPixelFormatHelper::IsSRGBFormat(emissiveTex->GetTextureFormat()) ? 0u : 1u;
 						}
@@ -1019,46 +1002,29 @@ void KVoxilzer::VoxelizeStaticSceneCounter(KRHICommandListBase& commandList, boo
 						uint32_t pad[2];
 					}objectData;
 					objectData.model = finalTran;
-					objectData.baseColorFactor = glm::vec4(1.0f);
-					objectData.emissiveFactor = glm::vec4(0.0f);
 					objectData.srgbToLinear = 0u;
 					objectData.emissiveSrgbToLinear = 0u;
 					objectData.pad[0] = objectData.pad[1] = 0u;
 
-					auto readMaterialVec4 = [](const IKMaterialParameterPtr& parameter, const char* name, const glm::vec4& defaultValue) -> glm::vec4
-					{
-						if (!parameter) return defaultValue;
-						const IKMaterialValuePtr value = parameter->GetValue(name);
-						if (!value || value->GetType() != MaterialValueType::FLOAT || !value->GetData()) return defaultValue;
-						glm::vec4 result = defaultValue;
-						const uint8_t count = std::min<uint8_t>(value->GetVecSize(), 4);
-						memcpy(&result[0], value->GetData(), sizeof(float) * count);
-						return result;
-					};
-
+					KMaterialStandardPBRView view;
 					if (const KMaterialRef material = materialSubMesh->GetMaterial())
 					{
-						if (const IKMaterialParameterPtr parameter = material->GetParameter())
-						{
-							if (parameter->HasValue("baseColorFactor"))
-								objectData.baseColorFactor = readMaterialVec4(parameter, "baseColorFactor", glm::vec4(1.0f));
-							else
-								objectData.baseColorFactor = readMaterialVec4(parameter, "diffuseFactor", glm::vec4(1.0f));
-							objectData.emissiveFactor = readMaterialVec4(parameter, "emissiveFactor", glm::vec4(0.0f));
-						}
+						material->FillStandardPBRView(view);
 					}
+					objectData.baseColorFactor = view.ColorFactor();
+					objectData.emissiveFactor = view.emissiveFactor;
 
 					if (const IKMaterialTextureBinding* texBinding = command.textureBinding)
 					{
 						IKTexturePtr diffuseTex;
 						IKSamplerPtr diffuseSampler;
-						if (texBinding->GetTextureForBinding(MTS_DIFFUSE, diffuseTex, diffuseSampler) && diffuseTex)
+						if (texBinding->GetTextureForBinding(view.textureSlots.diffuse, diffuseTex, diffuseSampler) && diffuseTex)
 						{
 							objectData.srgbToLinear = KPixelFormatHelper::IsSRGBFormat(diffuseTex->GetTextureFormat()) ? 0u : 1u;
 						}
 						IKTexturePtr emissiveTex;
 						IKSamplerPtr emissiveSampler;
-						if (texBinding->GetTextureForBinding(MTS_EMISSIVE, emissiveTex, emissiveSampler) && emissiveTex)
+						if (texBinding->GetTextureForBinding(view.textureSlots.emissive, emissiveTex, emissiveSampler) && emissiveTex)
 						{
 							objectData.emissiveSrgbToLinear = KPixelFormatHelper::IsSRGBFormat(emissiveTex->GetTextureFormat()) ? 0u : 1u;
 						}

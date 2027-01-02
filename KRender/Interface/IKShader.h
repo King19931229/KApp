@@ -224,6 +224,35 @@ struct KShaderCompileEnvironment
 	std::vector<IKShader::IncludeFile> includeFiles;
 	bool enableSourceDebug;
 
+	size_t VariantHash() const
+	{
+		size_t hash = parentEnv ? parentEnv->VariantHash() : 0;
+		auto add = [&](const std::string& text)
+		{
+			KHash::HashCombine(hash, std::hash<std::string>{}(text));
+		};
+		KHash::HashCombine(hash, macros.size());
+		for (const auto& pair : macros)
+		{
+			add(std::get<0>(pair));
+			add(std::get<1>(pair));
+		}
+		KHash::HashCombine(hash, includeSources.size());
+		for (const auto& pair : includeSources)
+		{
+			add(std::get<0>(pair));
+			add(std::get<1>(pair));
+		}
+		KHash::HashCombine(hash, includeFiles.size());
+		for (const auto& pair : includeFiles)
+		{
+			add(std::get<0>(pair));
+			add(std::get<1>(pair)());
+		}
+		KHash::HashCombine(hash, enableSourceDebug);
+		return hash;
+	}
+
 	KShaderCompileEnvironment()
 	{
 		parentEnv = nullptr;

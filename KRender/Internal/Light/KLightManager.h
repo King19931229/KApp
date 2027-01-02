@@ -169,7 +169,7 @@ protected:
 	KShaderRef m_LocalShadowVS;
 	KShaderRef m_LocalShadowClearVS;
 	KShaderRef m_LocalShadowFS;
-	std::map<std::vector<VertexFormat>, IKPipelinePtr> m_LocalShadowPipelines;
+	std::map<std::pair<std::vector<VertexFormat>, IKShaderPtr>, IKPipelinePtr> m_LocalShadowPipelines;
 	IKPipelinePtr m_LocalShadowTileClearPipeline;
 	KVertexData m_LocalShadowTileClearVertexData;
 
@@ -231,7 +231,7 @@ protected:
 	bool InitClusteredPipelines();
 	bool InitLTCTextures();
 	bool InitDebugDraw();
-	IKPipelinePtr GetOrCreateLocalShadowPipeline(const std::vector<VertexFormat>& formats);
+	IKPipelinePtr GetOrCreateLocalShadowPipeline(const std::vector<VertexFormat>& formats, IKShaderPtr displacedVS);
 
 	void RebuildLightBuffers(const KCamera* mainCamera);
 	void RenderDebugWireframes(IKRenderPassPtr renderPass, KRHICommandList& commandList);

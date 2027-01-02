@@ -30,7 +30,7 @@ void KEResourceItemView::OnOpenItemEditor(const QModelIndex &index)
 	if (system->GetType() == FST_NATIVE)
 	{
 		std::string absPath = treeItem->GetSystemFullPath();
-		if (KStringUtil::EndsWith(absPath, ".mtl"))
+		if (KStringUtil::EndsWith(absPath, ".kmat"))
 		{
 			KEMaterialEditWindow* materialWindow = KNEW KEMaterialEditWindow(KEditorGlobal::MainWindow);
 			materialWindow->SetEditTarget(system, treeItem->GetFullPath());
@@ -93,7 +93,7 @@ void KEResourceItemView::mouseMoveEvent(QMouseEvent *event)
 		KEResourceItemDropData* dropData = KNEW KEResourceItemDropData();
 		dropData->item = treeItem;
 
-		if (KStringUtil::EndsWith(fullPath, ".mtl"))
+		if (KStringUtil::EndsWith(fullPath, ".kmat"))
 		{
 			dropData->dropType = KEResourceItemDropData::DT_MATERIAL;
 		}

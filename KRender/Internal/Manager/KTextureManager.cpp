@@ -21,6 +21,9 @@ bool KTextureManager::Init()
 	ASSERT_RESULT(Acquire("Textures/Error.png", m_ErrorTexture, false));
 	const uint32_t white = 0xffffffff;
 	ASSERT_RESULT(Acquire("White", &white, sizeof(white), 1, 1, 1, PF_R8G8B8A8_UNORM, false, false, m_WhiteTexture, false));
+	const uint32_t black = 0xff000000, flatNormal = 0xffff8080;
+	ASSERT_RESULT(Acquire("Black", &black, sizeof(black), 1, 1, 1, PF_R8G8B8A8_UNORM, false, false, m_BlackTexture, false));
+	ASSERT_RESULT(Acquire("FlatNormal", &flatNormal, sizeof(flatNormal), 1, 1, 1, PF_R8G8B8A8_UNORM, false, false, m_FlatNormalTexture, false));
 	return true;
 }
 
@@ -28,6 +31,8 @@ bool KTextureManager::UnInit()
 {
 	m_ErrorTexture.Release();
 	m_WhiteTexture.Release();
+	m_BlackTexture.Release();
+	m_FlatNormalTexture.Release();
 
 	for(auto it = m_Textures.begin(), itEnd = m_Textures.end(); it != itEnd; ++it)
 	{
@@ -156,6 +161,46 @@ bool KTextureManager::Acquire(const char* path, KTextureRef& ref, bool async)
 	return false;
 }
 
+bool KTextureManager::Acquire(const char* name, const KCodecResult& image, KTextureRef& ref, bool async)
+{
+	if (!image.pData) return false;
+	const auto data = image.pData->GetData();
+	const auto size = image.pData->GetSize();
+	if (!image.normalXYInRA && image.uMipmap == 1 && !image.bCompressed)
+		return Acquire(name, data, size, image.uWidth, image.uHeight, image.uDepth,
+			image.eFormat, image.bCubemap, true, ref, async);
+
+	const auto& levels = image.pData->GetSubImageInfo();
+	if (levels.empty()) return false;
+	size_t hash = KHash::BKDR(reinterpret_cast<const char*>(data), size);
+	KHash::HashCombine(hash, image.eFormat);
+	KHash::HashCombine(hash, image.normalXYInRA);
+	KHash::HashCombine(hash, image.bCubemap);
+	KHash::HashCombine(hash, image.uDepth);
+	KHash::HashCombine(hash, image.uMipmap);
+	for (const auto& level : levels)
+	{
+		if (level.uOffset > size || level.uSize > size - level.uOffset) return false;
+		KHash::HashCombine(hash, level.uWidth);
+		KHash::HashCombine(hash, level.uHeight);
+		KHash::HashCombine(hash, level.uOffset);
+		KHash::HashCombine(hash, level.uMipmapIndex);
+		KHash::HashCombine(hash, level.uFaceIndex);
+	}
+	auto it = m_AnonymousTextures.find(hash);
+	if (it != m_AnonymousTextures.end()) return AcquireCachedTexture(it->second, ref, async);
+	IKTexturePtr texture;
+	KRenderGlobal::RenderDevice->CreateTexture(texture);
+	if (!texture->InitMemoryFromCodec(image, name, true) || !texture->InitDevice(async))
+	{
+		SAFE_UNINIT(texture);
+		return false;
+	}
+	ref = KTextureRef(texture, [](IKTexturePtr t) { t->UnInit(); });
+	m_AnonymousTextures[hash] = ref;
+	return true;
+}
+
 bool KTextureManager::Acquire(const char* name, const void* pRawData, size_t dataLen, uint32_t width, uint32_t height, uint32_t depth, PixelFormat format, bool cubeMap, bool bGenerateMipmap, KTextureRef& ref, bool async)
 {
 	if (pRawData)
@@ -211,4 +256,10 @@ bool KTextureManager::GetWhiteTexture(KTextureRef& ref)
 	if (!m_WhiteTexture) return false;
 	ref = m_WhiteTexture;
 	return true;
+}
+bool KTextureManager::GetDefaultTexture(KMaterialDefaultTex kind, KTextureRef& ref)
+{
+	ref = kind == KMaterialDefaultTex::Black ? m_BlackTexture :
+		kind == KMaterialDefaultTex::FlatNormal ? m_FlatNormalTexture : m_WhiteTexture;
+	return ref.Get() != nullptr;
 }

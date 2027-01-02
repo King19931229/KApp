@@ -15,7 +15,7 @@ KMaterialManager::~KMaterialManager()
 bool KMaterialManager::Init()
 {
 	UnInit();
-	ASSERT_RESULT(Acquire("Materials/Missing.mtl", m_MissingMaterial, false));
+	ASSERT_RESULT(Acquire("Materials/Missing.kmat", m_MissingMaterial, false));
 	return true;
 }
 
@@ -28,11 +28,18 @@ bool KMaterialManager::UnInit()
 		ASSERT_RESULT(ref.GetRefCount() == 1);
 	}
 	m_Materials.clear();
+	m_Templates.clear();
+	for (auto& prototype : m_PbrPrototypes) prototype = {};
 	return true;
 }
 
 bool KMaterialManager::RemoveUnreferenced()
 {
+	for (auto it = m_Templates.begin(); it != m_Templates.end();)
+	{
+		if (it->second.expired()) it = m_Templates.erase(it);
+		else ++it;
+	}
 	for (auto it = m_Materials.begin(); it != m_Materials.end();)
 	{
 		const KMaterialRef& ref = it->second;
@@ -88,21 +95,10 @@ bool KMaterialManager::Acquire(const char* path, KMaterialRef& ref, bool async)
 	return false;
 }
 
-bool KMaterialManager::SetupMaterialGeneratedCode(const std::string& file, std::string& code)
+bool KMaterialManager::ConvertMesh(const KMeshRawData::Material& input, KMaterialInstanceDesc& instance, KMaterialLang::Diagnostics& errors)
 {
-	IKSourceFilePtr materialSourceFile = GetSourceFile();
-	materialSourceFile->SetIOHooker(KRenderGlobal::ShaderManager.GetSourceFileIOHooker());
-	materialSourceFile->AddIncludeSource(KRenderGlobal::ShaderManager.GetBindingGenerateCode());
-	if (materialSourceFile->Open(file.c_str()))
-	{
-		code = materialSourceFile->GetFinalSource();
-		return true;
-	}
-	else
-	{
-		code.clear();
-		return false;
-	}
+	return KMaterialLang::ConvertFromMeshRawMaterial(input, MaterialSources(), instance, errors,
+		&m_PbrPrototypes[input.metalWorkFlow ? 0 : 1]);
 }
 
 bool KMaterialManager::Create(const KMeshRawData::Material& input, KMaterialRef& ref, bool async)

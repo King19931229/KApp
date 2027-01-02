@@ -13,6 +13,7 @@ struct IKAccelerationStructure
 		uint32_t customIndex = UINT32_MAX;
 		uint32_t mask = 0xFFu;
 		bool opaque = true;
+		KMaterialTextureSlots textureSlots;
 	};
 
 	virtual ~IKAccelerationStructure() {}

@@ -6,6 +6,11 @@
 class KMaterialTextureBinding : public IKMaterialTextureBinding
 {
 protected:
+	mutable uint64_t m_Revision = 0;
+	uint64_t m_VirtualRevision = 0;
+	uint8_t m_SlotCount = 0;
+	KMaterialDefaultTex m_Defaults[MAX_MATERIAL_TEXTURE_BINDING] = {};
+	mutable uint32_t m_ReadyMask = 0;
 	KTextureRef m_Textures[MAX_MATERIAL_TEXTURE_BINDING];
 	KVirtualTextureResourceRef m_VirtualTextures[MAX_MATERIAL_TEXTURE_BINDING];
 	KMeshTextureSampler m_SamplerDescs[MAX_MATERIAL_TEXTURE_BINDING];
@@ -13,6 +18,9 @@ protected:
 
 	static KSamplerDescription ToSamplerDesc(const KMeshTextureSampler& sampler);
 public:
+	void SetDefaults(const KMaterialDesc& desc);
+	uint64_t GetRevision() const override;
+	uint64_t GetVirtualRevision() const override { return m_VirtualRevision; }
 	KMaterialTextureBinding();
 	virtual ~KMaterialTextureBinding();
 

@@ -253,8 +253,15 @@ const bool UsePcssShadow = false;
 const bool UseLightSizeShadow = false;
 const bool EnableCSMDebugLayer = false;
 
+bool ShadowReceiverCovered(vec2 uv, float z)
+{
+	vec3 uvz = vec3(uv, z);
+	return all(greaterThanEqual(uvz, vec3(0.0))) && all(lessThanEqual(uvz, vec3(1.0)));
+}
+
 float HardShadow(sampler2D shadowMap, vec2 uv, float z)
 {
+	if (!ShadowReceiverCovered(uv, z)) return 0.0;
 	float sampleDepth = BorderDepthTexture(shadowMap, uv);
 	return float(z >= sampleDepth);
 }
@@ -264,6 +271,7 @@ float SoftShadow(sampler2D shadowMap,
 	float lightZNear, float lightZFar,
 	vec2 uv, float z, vec2 dzDuv, float zEye)
 {
+	if (!ShadowReceiverCovered(uv, z)) return 0.0;
 	if (UseLightSizeShadow)
 	{
 		return UsePcssShadow ? PCSSShadow(shadowMap,

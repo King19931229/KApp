@@ -1,4 +1,5 @@
 #include "KShadowMap.h"
+#include "Internal/Render/KRenderUtil.h"
 #include "Interface/IKCommandBuffer.h"
 #include "Interface/IKPipeline.h"
 #include "Interface/IKTexture.h"
@@ -93,6 +94,7 @@ bool KShadowMap::UpdateShadowMap(KRHICommandList& commandList)
 						KRenderCommand command;
 						if (materialSubMesh->GetRenderCommand(RENDER_STAGE_SHADOW_GEN, command))
 						{
+							if (materialSubMesh->GetLocalDisplacedVS() && !KRenderUtil::AssignShadingParameter(command, materialSubMesh->GetMaterial())) continue;
 							const KConstantDefinition::OBJECT & final = transform->FinalTransform_RenderThread();
 
 							KDynamicConstantBufferUsage objectUsage;

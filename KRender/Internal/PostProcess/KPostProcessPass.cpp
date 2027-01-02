@@ -5,6 +5,7 @@
 
 #include "Internal/KRenderGlobal.h"
 #include "KBase/Publish/KStringParser.h"
+#include "KBase/Publish/KStringUtil.h"
 
 KPostProcessPass::KPostProcessPass(KPostProcessManager* manager, PostProcessStage stage)
 	: m_Mgr(manager),
@@ -101,6 +102,77 @@ unsigned short KPostProcessPass::GetMSAA()
 	return m_MsaaCount;
 }
 
+bool KPostProcessPass::InitPipeline()
+{
+	IKPipelinePtr pipeline;
+	if (!KRenderGlobal::RenderDevice->CreatePipeline(pipeline)) return false;
+
+	VertexFormat formats[] = { VF_SCREENQUAD_POS };
+
+	pipeline->SetVertexBinding(formats, 1);
+
+	pipeline->SetPrimitiveTopology(PT_TRIANGLE_LIST);
+
+	pipeline->SetShader(ST_VERTEX, m_Material ? m_Material->GetVSShader(formats, 1) : *m_VSShader);
+	pipeline->SetShader(ST_FRAGMENT, m_Material ? m_Material->GetFSShader(formats, 1) : *m_FSShader);
+	if (m_Material)
+	{
+		pipeline->SetConstantBuffer(CBT_CAMERA, ST_FRAGMENT, KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_CAMERA));
+		const auto domain = m_Material->GetDesc()->domain;
+		if (domain == KMaterialDomain::Decal || domain == KMaterialDomain::Volume)
+			pipeline->SetSampler(SHADER_BINDING_TEXTURE31, KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0)->GetFrameBuffer(), m_Mgr->m_Sampler);
+	}
+
+	pipeline->SetBlendEnable(false);
+
+	pipeline->SetCullMode(CM_BACK);
+	pipeline->SetFrontFace(FF_CLOCKWISE);
+	pipeline->SetPolygonMode(PM_FILL);
+
+	for (int16_t slot = 0; slot < PostProcessPort::MAX_INPUT_SLOT_COUNT; ++slot)
+	{
+		auto& input = m_InputConnection[slot];
+		if (input)
+		{
+			ASSERT_RESULT(input->IsComplete());
+
+			KPostProcessData& outputData = ((KPostProcessConnection*)input)->m_Output;
+			KPostProcessData& inputData = ((KPostProcessConnection*)input)->m_Input;
+
+			IKPostProcessNode* outputNode = outputData.node;
+			PostProcessNodeType outputType = outputNode->GetType();
+
+			assert(inputData.node == this);
+			assert(inputData.slot == slot);
+
+			if (m_Material && inputData.slot != 0) return false;
+			size_t location = m_Material ? SHADER_BINDING_TEXTURE30 : SHADER_BINDING_TEXTURE0 + inputData.slot;
+			IKSamplerPtr sampler = m_Mgr->m_Sampler;
+
+			if (outputType == PPNT_TEXTURE)
+			{
+				KPostProcessTexture* outTexture = (KPostProcessTexture*)outputNode;
+				pipeline->SetSampler((unsigned int)location, outTexture->GetTexture()->GetFrameBuffer(), sampler);
+			}
+			else if (outputType == PPNT_PASS)
+			{
+				KPostProcessPass* outPass = (KPostProcessPass*)outputNode;
+				pipeline->SetSampler((unsigned int)location, outPass->GetRenderTarget()->GetFrameBuffer(), sampler);
+			}
+			else
+			{
+				assert(false && "impossible to reach");
+			}
+		}
+	}
+
+	if (!pipeline->Init()) return false;
+	SAFE_UNINIT(m_Pipeline);
+	m_Pipeline = pipeline;
+	m_PipelineRevision = m_Material ? m_Material->GetPipelineRevision() : 0;
+	return true;
+}
+
 bool KPostProcessPass::Init()
 {
 	if(m_Stage == POST_PROCESS_STAGE_START_POINT)
@@ -112,67 +184,18 @@ bool KPostProcessPass::Init()
 	}
 	else
 	{
-		ASSERT_RESULT(KRenderGlobal::ShaderManager.Acquire(ST_VERTEX, m_VSFile.c_str(), m_VSShader, KRenderGlobal::EnableAsyncShaderCompile));
-		ASSERT_RESULT(KRenderGlobal::ShaderManager.Acquire(ST_FRAGMENT, m_FSFile.c_str(), m_FSShader, KRenderGlobal::EnableAsyncShaderCompile));
-
+		if (KStringUtil::EndsWith(m_FSFile, ".kmat"))
 		{
-			KRenderGlobal::RenderDevice->CreatePipeline(m_Pipeline);
-
-			IKPipelinePtr& pipeline = m_Pipeline;
-
-			VertexFormat formats[] = { VF_SCREENQUAD_POS };
-
-			pipeline->SetVertexBinding(formats, 1);
-
-			pipeline->SetPrimitiveTopology(PT_TRIANGLE_LIST);
-
-			pipeline->SetShader(ST_VERTEX, *m_VSShader);
-			pipeline->SetShader(ST_FRAGMENT, *m_FSShader);
-
-			pipeline->SetBlendEnable(false);
-
-			pipeline->SetCullMode(CM_BACK);
-			pipeline->SetFrontFace(FF_CLOCKWISE);
-			pipeline->SetPolygonMode(PM_FILL);
-
-			for (int16_t slot = 0; slot < PostProcessPort::MAX_INPUT_SLOT_COUNT; ++slot)
-			{
-				auto& input = m_InputConnection[slot];
-				if (input)
-				{
-					ASSERT_RESULT(input->IsComplete());
-
-					KPostProcessData& outputData = ((KPostProcessConnection*)input)->m_Output;
-					KPostProcessData& inputData = ((KPostProcessConnection*)input)->m_Input;
-
-					IKPostProcessNode* outputNode = outputData.node;
-					PostProcessNodeType outputType = outputNode->GetType();
-
-					assert(inputData.node == this);
-					assert(inputData.slot == slot);
-
-					size_t location = SHADER_BINDING_TEXTURE0 + inputData.slot;
-					IKSamplerPtr sampler = m_Mgr->m_Sampler;
-
-					if (outputType == PPNT_TEXTURE)
-					{
-						KPostProcessTexture* outTexture = (KPostProcessTexture*)outputNode;
-						pipeline->SetSampler((unsigned int)location, outTexture->GetTexture()->GetFrameBuffer(), sampler);
-					}
-					else if (outputType == PPNT_PASS)
-					{
-						KPostProcessPass* outPass = (KPostProcessPass*)outputNode;
-						pipeline->SetSampler((unsigned int)location, outPass->GetRenderTarget()->GetFrameBuffer(), sampler);
-					}
-					else
-					{
-						assert(false && "impossible to reach");
-					}
-				}
-			}
-
-			pipeline->Init();
+			if (!m_InputConnection[0] || !KRenderGlobal::MaterialManager.Acquire(m_FSFile.c_str(), m_Material, false) ||
+				!m_Material->GetDesc() || m_Material->GetDesc()->domain <= KMaterialDomain::Custom) return false;
 		}
+		else
+		{
+			if (!KRenderGlobal::ShaderManager.Acquire(ST_VERTEX, m_VSFile.c_str(), m_VSShader, KRenderGlobal::EnableAsyncShaderCompile) ||
+				!KRenderGlobal::ShaderManager.Acquire(ST_FRAGMENT, m_FSFile.c_str(), m_FSShader, KRenderGlobal::EnableAsyncShaderCompile)) return false;
+		}
+
+		if (!InitPipeline()) return false;
 	}
 
 	{
@@ -248,6 +271,7 @@ bool KPostProcessPass::Init()
 
 bool KPostProcessPass::UnInit()
 {
+	m_Material.Release();
 	m_VSShader.Release();
 	m_FSShader.Release();
 

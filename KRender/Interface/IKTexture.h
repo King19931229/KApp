@@ -11,7 +11,8 @@ struct IKTexture : public IKResource
 	virtual ~IKTexture() {}
 
 	virtual bool InitMemoryFromFile(const std::string& filePath, bool bGenerateMipmap, bool async) = 0;
-	// TODO 直接走KCodecResult
+	virtual bool InitMemoryFromCodec(const KCodecResult& image, const std::string& name, bool generateMipmap) = 0;
+	virtual bool HasNormalXYInRA() const = 0;
 	virtual bool InitMemoryFromData(const void* pRawData, const std::string& name, uint32_t width, uint32_t height, uint32_t depth, PixelFormat format, bool cubeMap, bool bGenerateMipmap, bool async) = 0;
 	virtual bool InitMemoryFrom2DArray(const std::string& name, uint32_t width, uint32_t height, uint32_t slices, PixelFormat format, bool bGenerateMipmap, bool async) = 0;
 	virtual bool InitDevice(bool async) = 0;

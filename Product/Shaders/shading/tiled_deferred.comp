@@ -54,6 +54,7 @@ layout(binding = 22, rgba16f) uniform writeonly image2D outSurfaceColor;
 
 #include "shading/gbuffer.h"
 #include "shading/lighting_evaluate.h"
+#include "shading/deferred_material.h"
 
 #define BINDING_LIGHT_DATA_SLOT        19
 #define LIGHT_ENABLE_SHADOW_ATLAS      1
@@ -692,6 +693,22 @@ void main()
 	}
 
 	vec3 final = directLo + indirectAO + emissive + ambientAO;
+	if (gb3.z > 0.0)
+	{
+		vec3 L = N;
+		vec3 sun = vec3(0);
+		for (uint di = 0u; di < dirCount; ++di)
+		{
+			uint flags = GetLightFlags(gpuLights[di]);
+			if ((flags & LIGHT_FLAG_PRIMARY_SUN) == 0u) continue;
+			L = normalize(-gpuLights[di].directionAndType.xyz);
+			sun = gpuLights[di].colorAndVolumetric.rgb;
+			if ((flags & LIGHT_FLAG_CAST_SHADOW) != 0u) sun *= textureLod(shadowMask, screenUV, 0.0).r;
+			break;
+		}
+		vec3 specularIBL = prefilteredColor * (F_ibl * envBRDF.x + envBRDF.y);
+		final = ApplyDeferredMaterial(final, gb3.zw, albedo, emissive, metallic, roughness, N, V, L, sun, specularIBL);
+	}
 #ifdef DEFERRED_WRITE_REFLECTION_HISTORY
 	imageStore(outSurfaceColor, pixel, vec4(final, 1.0));
 #endif

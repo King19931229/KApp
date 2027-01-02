@@ -1,0 +1,24 @@
+material "HologramDissolve" {
+	domain = surface;
+	shading_model = unlit;
+	blend = masked;
+	two_sided = true;
+	imports = ["material/lib/noise.glsl"];
+	textures {
+		albedo : tex2d(srgb = true,  default = white);
+		mask : tex2d(srgb = false, default = white);
+	}
+	params {
+		tint : vec3  = vec3(0.2, 0.85, 1.0);
+		dissolve : float = 0.2 [0.0..1.0];
+		scan_speed : float = 3.0 [0.0..20.0];
+	}
+	surface {
+		vec4 tex  = sample_albedo(in.uv);
+		float n   = sample_mask(in.uv).r * kmatNoise(in.uv * 32.0);
+		float bar = 0.5 + 0.5 * sin(in.world_pos.y * 18.0 - scene.time * param.scan_speed);
+		out.base_color = tex.rgb * param.tint;
+		out.emissive   = param.tint * (0.4 + 0.8 * bar);
+		out.opacity	= step(param.dissolve, n) * tex.a;
+	}
+}

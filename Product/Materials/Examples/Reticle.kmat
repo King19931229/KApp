@@ -1,0 +1,7 @@
+material "Reticle" {
+	domain = ui;
+	ui {
+		float d = abs(length(in.uv - 0.5) - 0.025);
+		out.color = vec4(0.8, 1.0, 0.9, 1.0 - smoothstep(0.001, 0.003, d));
+	}
+}

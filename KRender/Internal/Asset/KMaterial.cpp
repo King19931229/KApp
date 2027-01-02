@@ -2,168 +2,21 @@
 #include "Material/KMaterialParameter.h"
 #include "Material/KMaterialTextureBinding.h"
 #include "Internal/KRenderGlobal.h"
-#include "KBase/Publish/KStringParser.h"
+#include "Internal/KRenderThread.h"
+#include "KMeshSidecarUtil.h"
+#undef CM_NONE // Windows spooler macro
 #include "KBase/Interface/IKFileSystem.h"
+#include "KBase/Interface/IKLog.h"
+#include "KBase/Publish/KStringUtil.h"
 
 KMaterial::KMaterial()
-	: m_Version(msCurrentVersion),
-	m_ShadingMode(MSM_OPAQUE),
-	m_DoubleSide(false),
-	m_InfoCalced(false),
-	m_ParameterVerified(false),
-	m_ParameterNeedRebuild(true)
+	: m_ShadingMode(MSM_OPAQUE), m_DoubleSide(false)
 {
 	m_TextureBinding = IKMaterialTextureBindingPtr(KNEW KMaterialTextureBinding());
-	m_Parameter = IKMaterialParameterPtr(KNEW KMaterialParameter());
 }
 
 KMaterial::~KMaterial()
 {
-}
-
-MaterialValueType KMaterial::ShaderConstantTypeToMaterialType(KShaderInformation::Constant::ConstantMemberType type)
-{
-	if (type == KShaderInformation::Constant::CONSTANT_MEMBER_TYPE_BOOL)
-	{
-		return MaterialValueType::BOOL;
-	}
-	else if (type == KShaderInformation::Constant::CONSTANT_MEMBER_TYPE_INT)
-	{
-		return MaterialValueType::INT;
-	}
-	else if (type == KShaderInformation::Constant::CONSTANT_MEMBER_TYPE_FLOAT)
-	{
-		return MaterialValueType::FLOAT;
-	}
-	else
-	{
-		return MaterialValueType::UNKNOWN;
-	}
-}
-
-MaterialValueType KMaterial::StringToMaterialValueType(const char* type)
-{
-	if (strcmp(type, "bool") == 0) { return MaterialValueType::BOOL; }
-	if (strcmp(type, "int") == 0) { return MaterialValueType::INT; }
-	if (strcmp(type, "float") == 0) { return MaterialValueType::FLOAT; }
-	return MaterialValueType::UNKNOWN;
-}
-
-const char* KMaterial::MaterialValueTypeToString(MaterialValueType type)
-{
-	if (type == MaterialValueType::BOOL) { return "bool"; }
-	if (type == MaterialValueType::INT) { return "int"; }
-	if (type == MaterialValueType::FLOAT) { return "float"; }
-	return "unknown";
-}
-
-MaterialShadingMode KMaterial::StringToMaterialShadingMode(const char* mode)
-{
-	if (strcmp(mode, "opaque") == 0) { return MSM_OPAQUE; }
-	if (strcmp(mode, "transprant") == 0) { return MSM_TRANSRPANT; }
-	return MSM_OPAQUE;
-}
-
-const char* KMaterial::MaterialShadingModeToString(MaterialShadingMode mode)
-{
-	if (mode == MSM_OPAQUE) { return "opaque"; }
-	if (mode == MSM_TRANSRPANT) { return "transprant"; }
-	return "opaque";
-}
-
-bool KMaterial::VerifyParameter(IKMaterialParameterPtr parameter, const KShaderInformation& information)
-{
-	if (parameter)
-	{
-		for (const KShaderInformation::Constant& constant : information.dynamicConstants)
-		{
-			if (constant.bindingIndex != SHADER_BINDING_SHADING)
-			{
-				continue;
-			}
-
-			// 没有的值要补上
-			for (const KShaderInformation::Constant::ConstantMember& member : constant.members)
-			{
-				MaterialValueType type = ShaderConstantTypeToMaterialType(member.type);
-				IKMaterialValuePtr previousValue = parameter->GetValue(member.name);
-
-				ASSERT_RESULT(!previousValue || previousValue->GetName() == member.name);
-
-				if (!previousValue ||
-					previousValue->GetVecSize() != member.vecSize ||
-					previousValue->GetType() != type)
-				{
-					if (previousValue)
-					{
-						parameter->RemoveValue(member.name);
-					}
-
-#define TYPE_FIT (member.type != KShaderInformation::Constant::CONSTANT_MEMBER_TYPE_UNKNOWN)
-#define DIMENSION_FIT (member.dimension == 1)
-#define VECSIZE_FIT (member.vecSize >= 1 && member.vecSize <= 4)
-
-					ASSERT_RESULT(TYPE_FIT);
-					ASSERT_RESULT(DIMENSION_FIT);
-					ASSERT_RESULT(VECSIZE_FIT);
-
-					if (TYPE_FIT && DIMENSION_FIT && VECSIZE_FIT)
-					{
-						ASSERT_RESULT(parameter->CreateValue(member.name, type, member.vecSize));
-					}
-
-#undef VECSIZE_FIT
-#undef DIMENSION_FIT
-#undef TYPE_FIT
-				}
-			}
-		}
-		return true;
-	}
-	return false;
-}
-
-bool KMaterial::CreateParameter(const KShaderInformation& information, IKMaterialParameterPtr& parameter)
-{
-	if (!parameter)
-	{
-		parameter = IKMaterialParameterPtr(KNEW KMaterialParameter());
-	}
-	else
-	{
-		parameter->RemoveAllValues();
-	}
-
-	for (const KShaderInformation::Constant& constant : information.dynamicConstants)
-	{
-		if (constant.bindingIndex != SHADER_BINDING_SHADING)
-		{
-			continue;
-		}
-
-		for (const KShaderInformation::Constant::ConstantMember& member : constant.members)
-		{
-			MaterialValueType type = ShaderConstantTypeToMaterialType(member.type);
-
-#define TYPE_FIT (member.type != KShaderInformation::Constant::CONSTANT_MEMBER_TYPE_UNKNOWN)
-#define DIMENSION_FIT (member.dimension == 1)
-#define VECSIZE_FIT (member.vecSize >= 1 && member.vecSize <= 4)
-
-			ASSERT_RESULT(TYPE_FIT);
-			ASSERT_RESULT(DIMENSION_FIT);
-			ASSERT_RESULT(VECSIZE_FIT);
-
-			if (TYPE_FIT && DIMENSION_FIT && VECSIZE_FIT)
-			{
-				ASSERT_RESULT(parameter->CreateValue(member.name, type, member.vecSize));
-			}
-
-#undef VECSIZE_FIT
-#undef DIMENSION_FIT
-#undef TYPE_FIT
-		}
-	}
-	return true;
 }
 
 KTextureBinding KMaterial::ConvertToTextureBinding(const IKMaterialTextureBinding* mtlTextureBinding)
@@ -181,62 +34,62 @@ KTextureBinding KMaterial::ConvertToTextureBinding(const IKMaterialTextureBindin
 
 IKShaderPtr KMaterial::GetVSShader(const VertexFormat* formats, uint32_t count)
 {
-	return m_ShaderMap.GetVSShader(formats, count);
+	return m_Template->passes.main.GetVSShader(formats, count);
 }
 
 IKShaderPtr KMaterial::GetVSInstanceShader(const VertexFormat* formats, uint32_t count)
 {
-	return m_ShaderMap.GetVSInstanceShader(formats, count);
+	return m_Template->passes.main.GetVSInstanceShader(formats, count);
 }
 
 IKShaderPtr KMaterial::GetVSGPUSceneShader(const VertexFormat* formats, uint32_t count)
 {
-	return m_ShaderMap.GetVSGPUSceneShader(formats, count);
+	return m_Template->passes.main.GetVSGPUSceneShader(formats, count);
 }
 
 IKShaderPtr KMaterial::GetVSGPUSceneCSMShader(const VertexFormat* formats, uint32_t count, bool staticCSM)
 {
-	return (staticCSM ? m_StaticCSMShaderMap : m_DynamicCSMShaderMap).GetVSGPUSceneShader(formats, count);
+	return (staticCSM ? m_Template->passes.staticCSM : m_Template->passes.dynamicCSM).GetVSGPUSceneShader(formats, count);
 }
 
 IKShaderPtr KMaterial::GetFSGPUSceneCSMShader(const VertexFormat* formats, uint32_t count, bool staticCSM)
 {
 	KTextureBinding textureBinding = ConvertToTextureBinding(m_TextureBinding.get());
-	return (staticCSM ? m_StaticCSMShaderMap : m_DynamicCSMShaderMap).GetFSGPUSceneShader(formats, count, &textureBinding);
+	return (staticCSM ? m_Template->passes.staticCSM : m_Template->passes.dynamicCSM).GetFSGPUSceneShader(formats, count, &textureBinding);
 }
 
 IKShaderPtr KMaterial::GetVSVirtualFeedbackShader(const VertexFormat* formats, uint32_t count)
 {
-	return m_VirtualFeedbackShaderMap.GetVSShader(formats, count);
+	return m_Template->passes.feedback.GetVSShader(formats, count);
 }
 
 IKShaderPtr KMaterial::GetVSInstanceVirtualFeedbackShader(const VertexFormat* formats, uint32_t count)
 {
-	return m_VirtualFeedbackShaderMap.GetVSInstanceShader(formats, count);
+	return m_Template->passes.feedback.GetVSInstanceShader(formats, count);
 }
 
 IKShaderPtr KMaterial::GetFSGPUSceneShader(const VertexFormat* formats, uint32_t count)
 {
 	KTextureBinding textureBinding = ConvertToTextureBinding(m_TextureBinding.get());
-	return m_ShaderMap.GetFSGPUSceneShader(formats, count, &textureBinding);
+	return m_Template->passes.main.GetFSGPUSceneShader(formats, count, &textureBinding);
 }
 
 IKShaderPtr KMaterial::GetFSShader(const VertexFormat* formats, uint32_t count)
 {
 	KTextureBinding textureBinding = ConvertToTextureBinding(m_TextureBinding.get());
-	return m_ShaderMap.GetFSShader(formats, count, &textureBinding);
+	return m_Template->passes.main.GetFSShader(formats, count, &textureBinding);
 }
 
 IKShaderPtr KMaterial::GetFSVirtualFeedbackShader(const VertexFormat* formats, uint32_t count)
 {
 	KTextureBinding textureBinding = ConvertToTextureBinding(m_TextureBinding.get());
-	return m_VirtualFeedbackShaderMap.GetFSShader(formats, count, &textureBinding);
+	return m_Template->passes.feedback.GetFSShader(formats, count, &textureBinding);
 }
 
 bool KMaterial::IsShaderLoaded(const VertexFormat* formats, uint32_t count)
 {
 	KTextureBinding textureBinding = ConvertToTextureBinding(m_TextureBinding.get());
-	return m_ShaderMap.IsPermutationLoaded(formats, count, &textureBinding);
+	return m_Template->passes.main.IsPermutationLoaded(formats, count, &textureBinding);
 }
 
 const IKMaterialTextureBindingPtr KMaterial::GetTextureBinding()
@@ -246,64 +99,22 @@ const IKMaterialTextureBindingPtr KMaterial::GetTextureBinding()
 
 const IKMaterialParameterPtr KMaterial::GetParameter()
 {
-	if (const KShaderInformation* fsInfo = m_ShaderMap.GetFSInformation())
-	{
-		if (!m_Parameter || m_ParameterNeedRebuild)
-		{
-			CreateParameter(*fsInfo, m_Parameter);
-			m_ParameterNeedRebuild = false;
-		}
-
-		if (!m_ParameterVerified)
-		{
-			VerifyParameter(m_Parameter, *fsInfo);
-			m_ParameterVerified = true;
-		}
-
-		return m_Parameter;
-	}
-	return nullptr;
+	return m_Block;
 }
 
 const KShaderInformation::Constant* KMaterial::GetShadingInfo()
 {
-	if (m_InfoCalced)
-	{
-		return &m_ConstantInfo;
-	}
-	else
-	{
-		if (const KShaderInformation* fsInfo = m_ShaderMap.GetFSInformation())
-		{
-			m_ConstantInfo.bindingIndex = SHADER_BINDING_SHADING;
-			m_ConstantInfo.members.clear();
-			m_ConstantInfo.size = 0;
-			m_ConstantInfo.descriptorSetIndex = 0;
-
-			for (const KShaderInformation::Constant& constant : fsInfo->dynamicConstants)
-			{
-				if (constant.bindingIndex == SHADER_BINDING_SHADING)
-				{					
-					m_ConstantInfo = constant;
-					break;
-				}
-			}
-
-			m_InfoCalced = true;
-			return &m_ConstantInfo;
-		}
-		return nullptr;
-	}
+	return m_Block ? &m_ConstantInfo : nullptr;
 }
 
 const KShaderInformation* KMaterial::GetVSInformation()
 {
-	return m_ShaderMap.GetVSInformation();
+	return m_Template->passes.main.GetVSInformation();
 }
 
 const KShaderInformation* KMaterial::GetFSInformation()
 {
-	return m_ShaderMap.GetFSInformation();
+	return m_Template->passes.main.GetFSInformation();
 }
 
 IKPipelinePtr KMaterial::CreatePipelineInternal(const PipelineCreateContext& context, const VertexFormat* formats, uint32_t count, IKShaderPtr vertexShader, IKShaderPtr fragmentShader)
@@ -343,7 +154,7 @@ IKPipelinePtr KMaterial::CreatePipelineInternal(const PipelineCreateContext& con
 			else
 			{
 				pipeline->SetBlendEnable(true);
-				pipeline->SetColorBlend(BF_SRC_ALPHA, BF_ONE_MINUS_SRC_ALPHA, BO_ADD);
+				pipeline->SetColorBlend(BF_SRC_ALPHA, m_Block && m_Template->desc.blend == KMaterialBlendMode::Additive ? BF_ONE : BF_ONE_MINUS_SRC_ALPHA, BO_ADD);
 				pipeline->SetDepthFunc(CF_LESS_OR_EQUAL, false, true);
 			}
 		}
@@ -472,594 +283,317 @@ IKPipelinePtr KMaterial::CreateInstancePipelineImpl(KShaderMap& shaderMap, const
 
 IKPipelinePtr KMaterial::CreatePipeline(const VertexFormat* formats, uint32_t count)
 {
-	return CreatePipelineImpl(m_ShaderMap, {}, formats, count);
+	return CreatePipelineImpl(m_Template->passes.main, {}, formats, count);
 }
 
 IKPipelinePtr KMaterial::CreateInstancePipeline(const VertexFormat* formats, uint32_t count)
 {
-	return CreateInstancePipelineImpl(m_ShaderMap, {}, formats, count);
+	return CreateInstancePipelineImpl(m_Template->passes.main, {}, formats, count);
 }
 
 IKPipelinePtr KMaterial::CreatePrePassPipeline(const VertexFormat* formats, uint32_t count)
 {
-	return CreatePipelineImpl(m_PrePassShaderMap, {}, formats, count);
+	return CreatePipelineImpl(m_Template->passes.prePass, {}, formats, count);
 }
 
 IKPipelinePtr KMaterial::CreatePrePassInstancePipeline(const VertexFormat* formats, uint32_t count)
 {
-	return CreateInstancePipelineImpl(m_PrePassShaderMap, {}, formats, count);
+	return CreateInstancePipelineImpl(m_Template->passes.prePass, {}, formats, count);
 }
 
 IKPipelinePtr KMaterial::CreateDepthPeelingPipeline(const VertexFormat* formats, uint32_t count)
 {
 	PipelineCreateContext context;
 	context.depthPeeling = DepthPeelingMode::DEFAULT;
-	return CreatePipelineImpl(m_DepthPeelShaderMap, context, formats, count);
+	return CreatePipelineImpl(m_Template->passes.peel, context, formats, count);
 }
 
 IKPipelinePtr KMaterial::CreateDepthPeelingInstancePipeline(const VertexFormat* formats, uint32_t count)
 {
 	PipelineCreateContext context;
 	context.depthPeeling = DepthPeelingMode::DEFAULT;
-	return CreateInstancePipelineImpl(m_DepthPeelShaderMap, context, formats, count);
+	return CreateInstancePipelineImpl(m_Template->passes.peel, context, formats, count);
 }
 
 IKPipelinePtr KMaterial::CreateABufferDepthPeelingPipeline(const VertexFormat* formats, uint32_t count)
 {
 	PipelineCreateContext context;
 	context.depthPeeling = DepthPeelingMode::ABUFFER;
-	return CreatePipelineImpl(m_ABufferDepthPeelShaderMap, context, formats, count);
+	return CreatePipelineImpl(m_Template->passes.aBuffer, context, formats, count);
 }
 
 IKPipelinePtr KMaterial::CreateABufferDepthPeelingInstancePipeline(const VertexFormat* formats, uint32_t count)
 {
 	PipelineCreateContext context;
 	context.depthPeeling = DepthPeelingMode::ABUFFER;
-	return CreateInstancePipelineImpl(m_ABufferDepthPeelShaderMap, context, formats, count);
+	return CreateInstancePipelineImpl(m_Template->passes.aBuffer, context, formats, count);
 }
 
 IKPipelinePtr KMaterial::CreateCSMPipeline(const VertexFormat* formats, uint32_t count, bool staticCSM)
 {
-	if (m_ShadingMode == MSM_OPAQUE)
+	if (m_ShadingMode == MSM_OPAQUE && m_Template->passes.staticCSM.IsInit())
 	{
 		PipelineCreateContext context;
 		context.bindingMode = KPipelineBindingMode::DescriptorBuffer;
 		context.depthBiasEnable = true;
 		context.frontFace = FF_CLOCKWISE;
-		return CreatePipelineImpl(staticCSM ? m_StaticCSMShaderMap : m_DynamicCSMShaderMap, context, formats, count);
+		return CreatePipelineImpl(staticCSM ? m_Template->passes.staticCSM : m_Template->passes.dynamicCSM, context, formats, count);
 	}
 	return nullptr;
 }
 
 IKPipelinePtr KMaterial::CreateCSMInstancePipeline(const VertexFormat* formats, uint32_t count, bool staticCSM)
 {
-	if (m_ShadingMode == MSM_OPAQUE)
+	if (m_ShadingMode == MSM_OPAQUE && m_Template->passes.staticCSM.IsInit())
 	{
 		PipelineCreateContext context;
 		context.bindingMode = KPipelineBindingMode::DescriptorBuffer;
 		context.depthBiasEnable = true;
 		context.frontFace = FF_CLOCKWISE;
-		return CreateInstancePipelineImpl(staticCSM ? m_StaticCSMShaderMap : m_DynamicCSMShaderMap, context, formats, count);
+		return CreateInstancePipelineImpl(staticCSM ? m_Template->passes.staticCSM : m_Template->passes.dynamicCSM, context, formats, count);
 	}
 	return nullptr;
-}
-
-uint32_t KMaterial::msCurrentVersion = 1;
-
-const char* KMaterial::msMaterialRootKey = "material";
-
-const char* KMaterial::msVersionKey = "version";
-
-const char* KMaterial::msShaderKey = "shader";
-
-const char* KMaterial::msMaterialTextureBindingKey = "material_texture";
-const char* KMaterial::msMaterialTextureSlotKey = "slot";
-const char* KMaterial::msMaterialTextureSlotIndexKey = "index";
-const char* KMaterial::msMaterialTextureSlotPathKey = "path";
-
-const char* KMaterial::msShadingModeKey = "shading";
-
-const char* KMaterial::msVSParameterKey = "vs_parameter";
-const char* KMaterial::msFSParameterKey = "fs_parameter";
-const char* KMaterial::msParameterValueKey = "value";
-const char* KMaterial::msParameterValueNameKey = "name";
-const char* KMaterial::msParameterValueTypeKey = "type";
-const char* KMaterial::msParameterValueVecSizeKey = "size";
-
-bool KMaterial::SaveParameterElement(const IKMaterialParameterPtr parameter, IKXMLElementPtr element) const
-{
-	if (element)
-	{
-		const auto& values = parameter->GetAllValues();
-		for (const auto& value : values)
-		{
-			const std::string& name = value->GetName();
-			auto type = value->GetType();
-			uint8_t vecSize = value->GetVecSize();
-
-			IKXMLElementPtr parameterEle = element->NewElement(msParameterValueKey);
-			parameterEle->SetAttribute(msParameterValueNameKey, name.c_str());
-			parameterEle->SetAttribute(msParameterValueTypeKey, MaterialValueTypeToString(type));
-			parameterEle->SetAttribute(msParameterValueVecSizeKey, vecSize);
-
-			char szBuffer[1024] = { 0 };
-			const void* rawData = value->GetData();
-
-			if (type == MaterialValueType::BOOL)
-			{
-				KStringParser::ParseFromBOOL(szBuffer, sizeof(szBuffer) - 1, (const bool*)rawData, vecSize);
-			}
-			else if (type == MaterialValueType::INT)
-			{
-				KStringParser::ParseFromINT(szBuffer, sizeof(szBuffer) - 1, (const int*)rawData, vecSize);
-			}
-			else if (type == MaterialValueType::FLOAT)
-			{
-				KStringParser::ParseFromFLOAT(szBuffer, sizeof(szBuffer) - 1, (const float*)rawData, vecSize);
-			}
-			else
-			{
-				ASSERT_RESULT(false && "unknown type");
-			}
-
-			parameterEle->SetText(szBuffer);
-		}
-		return true;
-	}
-	return false;
-}
-
-bool KMaterial::ReadParameterElement(IKMaterialParameterPtr parameter, const IKXMLElementPtr element, bool createNewParameter)
-{
-	if (parameter)
-	{
-		IKXMLElementPtr parameterEle = element->FirstChildElement(msParameterValueKey);
-		while (parameterEle && !parameterEle->IsEmpty())
-		{
-			IKXMLAttributePtr nameAttr = parameterEle->FindAttribute(msParameterValueNameKey);
-			IKXMLAttributePtr typeAttr = parameterEle->FindAttribute(msParameterValueTypeKey);
-			IKXMLAttributePtr vecSizeAttr = parameterEle->FindAttribute(msParameterValueVecSizeKey);
-			std::string data = parameterEle->GetText();
-
-#define ATTR_FOUND ((nameAttr && !nameAttr->IsEmpty()) && (typeAttr && !typeAttr->IsEmpty()) && (vecSizeAttr && !vecSizeAttr->IsEmpty()))
-			ASSERT_RESULT(ATTR_FOUND);
-			if (ATTR_FOUND)
-			{
-				std::string name = nameAttr->Value();
-				MaterialValueType type = StringToMaterialValueType(typeAttr->Value().c_str());
-				uint8_t vecSize = (uint8_t)vecSizeAttr->IntValue();
-
-#define TYPE_FIT (type != MaterialValueType::UNKNOWN)
-#define VECSIZE_FIT (vecSize >= 1 && vecSize <= 4)
-
-				ASSERT_RESULT(TYPE_FIT);
-				ASSERT_RESULT(VECSIZE_FIT);
-
-				if (TYPE_FIT && VECSIZE_FIT)
-				{
-					if (createNewParameter)
-					{
-						ASSERT_RESULT(parameter->CreateValue(name, type, vecSize));
-					}
-					auto value = parameter->GetValue(name);
-					if (value)
-					{
-						if (type == MaterialValueType::BOOL)
-						{
-							KStringParser::ParseToBOOL(data.c_str(), (bool*)value->GetData(), vecSize);
-						}
-						else if (type == MaterialValueType::INT)
-						{
-							KStringParser::ParseToINT(data.c_str(), (int*)value->GetData(), vecSize);
-						}
-						else if (type == MaterialValueType::FLOAT)
-						{
-							KStringParser::ParseToFLOAT(data.c_str(), (float*)value->GetData(), vecSize);
-						}
-						else
-						{
-							ASSERT_RESULT(false && "unknown type");
-						}
-					}
-				}
-
-#undef VECSIZE_FIT
-#undef TYPE_FIT
-			}
-#undef ATTR_FOUND
-			parameterEle = parameterEle->NextSiblingElement(msParameterValueKey);
-		}
-		return true;
-	}
-	return false;
-}
-
-bool KMaterial::SaveMaterialTexture(const IKMaterialTextureBindingPtr materialTexture, IKXMLElementPtr element) const
-{
-	if (materialTexture && element)
-	{
-		uint8_t numSlots = materialTexture->GetNumSlot();
-		for (uint8_t i = 0; i < numSlots; ++i)
-		{
-			IKTexturePtr texturePtr = materialTexture->GetTexture(i);
-			if (texturePtr)
-			{
-				const char* path = texturePtr->GetPath();
-				IKXMLElementPtr textureSlotEle = element->NewElement(msMaterialTextureSlotKey);
-				textureSlotEle->SetAttribute(msMaterialTextureSlotIndexKey, i);
-				textureSlotEle->SetAttribute(msMaterialTextureSlotPathKey, path);
-			}
-		}
-
-		return true;
-	}
-	return false;
-}
-
-bool KMaterial::ReadMaterialTexture(IKMaterialTextureBindingPtr parameter, const IKXMLElementPtr element)
-{
-	if (parameter && element)
-	{
-		if (element && !element->IsEmpty())
-		{
-			IKXMLElementPtr textureSlotEle = element->FirstChildElement(msMaterialTextureSlotKey);
-			while (textureSlotEle && !textureSlotEle->IsEmpty())
-			{
-				IKXMLAttributePtr indexAttr = textureSlotEle->FindAttribute(msMaterialTextureSlotIndexKey);
-				IKXMLAttributePtr pathAttr = textureSlotEle->FindAttribute(msMaterialTextureSlotPathKey);
-
-				if (indexAttr && !indexAttr->IsEmpty() && pathAttr && !pathAttr->IsEmpty())
-				{
-					uint8_t index = (uint8_t)indexAttr->IntValue();
-					std::string path = pathAttr->Value();
-
-					if (index < parameter->GetNumSlot() && !path.empty())
-					{
-						// TODO
-						parameter->SetTexture(index, path, KMeshTextureSampler());
-					}
-				}
-
-				textureSlotEle = textureSlotEle->NextSiblingElement(msMaterialTextureSlotKey);
-			}
-		}
-		return true;
-	}
-	return false;
-}
-
-bool KMaterial::ReadXMLContent(std::vector<char>& content)
-{
-	IKDataStreamPtr pData = nullptr;
-	IKFileSystemPtr system = KFileSystem::Manager->GetFileSystem(FSD_RESOURCE);
-
-	if (!(system && system->Open(m_Path, IT_FILEHANDLE, pData)))
-	{
-		system = KFileSystem::Manager->GetFileSystem(FSD_BACKUP);
-		if (!(system && system->Open(m_Path, IT_FILEHANDLE, pData)))
-		{
-			return false;
-		}
-	}
-
-	content.resize(pData->GetSize() + 1);
-	memset(content.data(), 0, content.size());
-	pData->Read(content.data(), pData->GetSize());
-	pData->Close();
-
-	return true;
 }
 
 bool KMaterial::InitFromFile(const std::string& path, bool async)
 {
 	UnInit();
-
+	if (!KStringUtil::EndsWith(path, ".kmat")) return false;
 	m_Path = path;
+	return LoadMaterial(path, false, async);
+}
 
-	m_InfoCalced = false;
-	m_ParameterVerified = false;
-	m_ParameterNeedRebuild = true;
-
-	m_Version = 0;
-
-	std::vector<char> content;
-	IKXMLDocumentPtr doc = GetXMLDocument();
-	if (ReadXMLContent(content) && doc->ParseFromString(content.data()))
+namespace
+{
+	bool ReportErrors(const KMaterialLang::Diagnostics& errors)
 	{
-		IKXMLElementPtr	root = doc->FirstChildElement(msMaterialRootKey);
-		if (root && !root->IsEmpty())
-		{
-			IKXMLElementPtr versionEle = root->FirstChildElement(msVersionKey);
-			if (versionEle && !versionEle->IsEmpty())
-			{
-				KStringParser::ParseToUINT(versionEle->GetValue().c_str(), &m_Version, 1);
-			}
-
-			IKXMLElementPtr blendModeEle = root->FirstChildElement(msShadingModeKey);
-			if (blendModeEle && !blendModeEle->IsEmpty())
-			{
-				m_ShadingMode = StringToMaterialShadingMode(blendModeEle->GetText().c_str());
-			}
-
-			IKXMLElementPtr shaderEle = root->FirstChildElement(msShaderKey);
-			if (shaderEle && !shaderEle->IsEmpty())
-			{
-				m_ShaderFile = shaderEle->GetText();
-			}
-
-			IKXMLElementPtr materialTextureEle = root->FirstChildElement(msMaterialTextureBindingKey);
-			if (materialTextureEle && !materialTextureEle->IsEmpty())
-			{
-				ReadMaterialTexture(m_TextureBinding, materialTextureEle);
-			}
-
-			
-			if (!m_ShaderFile.empty())
-			{
-				KShaderMapInitContext initContext;
-				if (m_ShadingMode == MSM_OPAQUE)
-				{
-					initContext.vsFile = "shading/basepass.vert";
-					initContext.fsFile = "shading/basepass.frag";
-				}
-				initContext.includeFiles =
-				{
-					{
-						"material_generate_code.h",
-						[sourceFile = m_ShaderFile]()
-						{
-							std::string materialCode;
-							KRenderGlobal::MaterialManager.SetupMaterialGeneratedCode(sourceFile, materialCode);
-							return materialCode;
-						}
-					}
-				};
-
-				if (m_ShaderMap.Init(initContext, KRenderGlobal::EnableAsyncShaderCompile))
-				{
-					initContext.vsFile = "shadow/cascaded/static_shadow.vert";
-					initContext.fsFile = "shadow/cascaded/shadow.frag";
-					if (!m_StaticCSMShaderMap.Init(initContext, KRenderGlobal::EnableAsyncShaderCompile))
-					{
-						UnInit();
-						return false;
-					}
-
-					initContext.vsFile = "shadow/cascaded/dynamic_shadow.vert";
-					initContext.fsFile = "shadow/cascaded/shadow.frag";
-					if (!m_DynamicCSMShaderMap.Init(initContext, KRenderGlobal::EnableAsyncShaderCompile))
-					{
-						UnInit();
-						return false;
-					}
-
-					if (!GetParameter())
-					{
-						UnInit();
-						return false;
-					}
-
-					IKXMLElementPtr fsParameterEle = root->FirstChildElement(msFSParameterKey);
-
-					if (fsParameterEle && !fsParameterEle->IsEmpty())
-					{
-						if (GetParameter())
-						{
-							ReadParameterElement(m_Parameter, fsParameterEle, false);
-						}
-						else
-						{
-							
-							ReadParameterElement(m_Parameter, fsParameterEle, true);
-						}
-					}
-
-					return true;
-				}
-			}
-		}
+		for (const auto& error : errors)
+			KG_LOGE(LM_RENDER, "%s(%u,%u) %s %s %s", error.file.c_str(), error.line, error.column,
+				error.code.c_str(), error.message.c_str(), error.hint.c_str());
+		return false;
 	}
 
-	UnInit();
-	return false;
+	bool SameTexture(const KMaterialTextureOverride& a, const KMaterialTextureOverride& b)
+	{
+		return a.slotName == b.slotName && a.path == b.path && a.virtualTileNum == b.virtualTileNum &&
+			a.sampler.minFilter == b.sampler.minFilter && a.sampler.magFilter == b.sampler.magFilter &&
+			a.sampler.addressModeU == b.sampler.addressModeU && a.sampler.addressModeV == b.sampler.addressModeV &&
+			a.sampler.addressModeW == b.sampler.addressModeW;
+	}
+}
+
+bool KMaterial::LoadMaterial(const std::string& path, bool reload, bool async)
+{
+	auto sources = MaterialSources();
+	std::string text;
+	if (!sources.resource(path, text))
+	{
+		KG_LOGE(LM_RENDER, "%s E_FILE Cannot open material", path.c_str());
+		return false;
+	}
+	KMaterialInstanceDesc instance;
+	KMaterialLang::Diagnostics errors;
+	if (!KMaterialLang::Parse(path, text, sources, instance, errors)) return ReportErrors(errors);
+	return ApplyInstance(instance, reload, async);
 }
 
 bool KMaterial::InitFromImportAssetMaterial(const KMeshRawData::Material& input, bool async)
 {
 	UnInit();
+	KMaterialInstanceDesc instance;
+	KMaterialLang::Diagnostics errors;
+	if (!KRenderGlobal::MaterialManager.ConvertMesh(input, instance, errors)) return ReportErrors(errors);
+	return ApplyInstance(instance, false, async);
+}
 
-	for (uint32_t i = 0; i < MTS_COUNT; ++i)
+bool KMaterial::ApplyInstance(const KMaterialInstanceDesc& instance, bool reload, bool async)
+{
+	const auto& desc = instance.resolvedTemplate;
+	// A screen pass and a mesh have incompatible inputs. Retain the valid graph on an invalid edit.
+	if (reload && ((desc.domain > KMaterialDomain::Custom) != (m_Template->desc.domain > KMaterialDomain::Custom)))
 	{
-		// assert(!input.url[i].empty() || input.codecs[i].pData);
-
-		bool texCoordSetAccept = false;
-		if (i == MTS_BASE_COLOR && input.texCoordSets.baseColor == 0 ||
-			i == MTS_NORMAL && input.texCoordSets.normal == 0 ||
-			i == MTS_METAL_ROUGHNESS && input.texCoordSets.metallicRoughness == 0 && input.metalWorkFlow ||
-			i == MTS_SPECULAR_GLOSINESS && input.texCoordSets.specularGlossiness == 0 && !input.metalWorkFlow ||
-			i == MTS_EMISSIVE && input.texCoordSets.emissive == 0 ||
-			i == MTS_AMBIENT_OCCLUSION && input.texCoordSets.occlusion == 0)
-		{
-			texCoordSetAccept = true;
-		}
-
-		if (texCoordSetAccept)
-		{
-			if (input.virtualTileNums[i])
-			{
-				m_TextureBinding->SetTextureVirtual(i, input.urls[i], input.virtualTileNums[i], input.samplers[i]);
-			}
-			else if (input.codecs[i].pData)
-			{
-				m_TextureBinding->SetTexture(i, input.urls[i], input.codecs[i], input.samplers[i]);
-			}
-			else if (!input.urls[i].empty())
-			{
-				m_TextureBinding->SetTexture(i, input.urls[i], input.samplers[i]);
-			}
-		}
-
-		if (i == MTS_DIFFUSE && (!input.urls[i].empty() || input.codecs[i].pData || input.virtualTileNums[i]) && !m_TextureBinding->GetTexture(i))
-		{
-			m_TextureBinding->SetErrorTexture(i);
-		}
-	}
-
-	if (input.metalWorkFlow)
-	{
-		m_MaterialGeneratedCodeReader = []()
-		{
-			std::string materialCode;
-			KRenderGlobal::MaterialManager.SetupMaterialGeneratedCode("material/base_color.glsl", materialCode);
-			return materialCode;
-		};
-	}
-	else
-	{
-		m_MaterialGeneratedCodeReader = []()
-		{
-			std::string materialCode;
-			KRenderGlobal::MaterialManager.SetupMaterialGeneratedCode("material/diffuse.glsl", materialCode);
-			return materialCode;
-		};
-	}
-
-	KShaderMapInitContext initContext;
-	initContext.includeFiles = { {"material_generate_code.h", m_MaterialGeneratedCodeReader} };
-
-	if (input.alphaMode == MAM_OPAQUE || input.alphaMode == MAM_MASK)
-	{
-		initContext.vsFile = "shading/basepass.vert";
-		initContext.fsFile = "shading/basepass.frag";
-		initContext.macros = { {"BASE_PASS", "1"} };
-		if (!m_ShaderMap.Init(initContext, KRenderGlobal::EnableAsyncShaderCompile))
-		{
-			UnInit();
-			return false;
-		}
-
-		initContext.vsFile = "shadow/cascaded/static_shadow.vert";
-		initContext.fsFile = "shadow/cascaded/shadow.frag";
-		initContext.macros = { {"SHADOW_PASS", "1"} };
-		if (!m_StaticCSMShaderMap.Init(initContext, KRenderGlobal::EnableAsyncShaderCompile))
-		{
-			UnInit();
-			return false;
-		}
-
-		initContext.vsFile = "shadow/cascaded/dynamic_shadow.vert";
-		initContext.fsFile = "shadow/cascaded/shadow.frag";
-		initContext.macros = { {"CASCADED_SHADOW_PASS", "1"} };
-		if (!m_DynamicCSMShaderMap.Init(initContext, KRenderGlobal::EnableAsyncShaderCompile))
-		{
-			UnInit();
-			return false;
-		}
-
-		initContext.vsFile = "virtualtexture/vt_basepass.vert";
-		initContext.fsFile = "virtualtexture/vt_basepass.frag";
-		initContext.macros = { {"VIRTUAL_TEXTURE_FEEDBACK_PASS", "1"} };
-		if (!m_VirtualFeedbackShaderMap.Init(initContext, KRenderGlobal::EnableAsyncShaderCompile))
-		{
-			UnInit();
-			return false;
-		}
-
-		m_ShadingMode = MSM_OPAQUE;
-	}
-	else if (input.alphaMode == MAM_BLEND)
-	{
-		initContext.vsFile = "shading/basepass.vert";
-		initContext.fsFile = "shading/translucent.frag";
-		initContext.macros = { {"TRANSRPANT_PASS", "1"} };
-		if (!m_ShaderMap.Init(initContext, KRenderGlobal::EnableAsyncShaderCompile))
-		{
-			UnInit();
-			return false;
-		}
-
-		initContext.vsFile = "shading/basepass.vert";
-		initContext.fsFile = "shading/translucent.frag";
-		initContext.macros = { {"DEPTH_PEELING_TRANSRPANT_PASS", "1"} };
-		if (!m_DepthPeelShaderMap.Init(initContext, KRenderGlobal::EnableAsyncShaderCompile))
-		{
-			UnInit();
-			return false;
-		}
-
-		initContext.vsFile = "shading/basepass.vert";
-		initContext.fsFile = "shading/translucent.frag";
-		initContext.macros = { {"DEPTH_PEELING_OUTPUT_TO_ABUFFER", "1"} };
-		if (!m_ABufferDepthPeelShaderMap.Init(initContext, KRenderGlobal::EnableAsyncShaderCompile))
-		{
-			UnInit();
-			return false;
-		}
-
-		m_ShadingMode = MSM_TRANSRPANT;
-	}
-
-	{
-		initContext.vsFile = "shading/basepass.vert";
-		initContext.fsFile = "shading/basepass.frag";
-		initContext.macros = { {"PRE_PASS", "1"} };
-		if (!m_PrePassShaderMap.Init(initContext, KRenderGlobal::EnableAsyncShaderCompile))
-		{
-			UnInit();
-			return false;
-		}
-	}
-
-	if (!GetParameter())
-	{
-		UnInit();
+		KG_LOGE(LM_RENDER, "%s E_DOMAIN Reload cannot change the pass between mesh and screen", m_Path.c_str());
 		return false;
 	}
-	m_DoubleSide = input.doubleSided;
-
-	m_Parameter->SetValue("baseColorFactor", MaterialValueType::FLOAT, 4, &input.baseColorFactor);
-	m_Parameter->SetValue("emissiveFactor", MaterialValueType::FLOAT, 4, &input.emissiveFactor);
-	m_Parameter->SetValue("metallicFactor", MaterialValueType::FLOAT, 1, &input.metallicFactor);
-	m_Parameter->SetValue("roughnessFactor", MaterialValueType::FLOAT, 1, &input.roughnessFactor);
-	m_Parameter->SetValue("alphaMask", MaterialValueType::FLOAT, 1, &input.alphaMask);
-	m_Parameter->SetValue("alphaMaskCutoff", MaterialValueType::FLOAT, 1, &input.alphaMaskCutoff);
-
-	if (!input.metalWorkFlow)
+	if (desc.paramBlockSize > UINT16_MAX) return false;
+	auto next = KRenderGlobal::MaterialManager.AcquireTemplate(desc, !reload && async && KRenderGlobal::EnableAsyncShaderCompile, reload);
+	if (!next)
 	{
-		m_Parameter->SetValue("diffuseFactor", MaterialValueType::FLOAT, 4, &input.extension.diffuseFactor);
-		m_Parameter->SetValue("specularFactor", MaterialValueType::FLOAT, 4, &input.extension.specularFactor);
+		KG_LOGE(LM_RENDER, "%s E_GLSL_COMPILE Could not build material template", desc.sourcePath.c_str());
+		return false;
+	}
+	const bool pipelineChanged = !m_Template || m_Template->desc.domain != desc.domain ||
+		m_Template->desc.blend != desc.blend || m_Template->desc.castShadow != desc.castShadow ||
+		m_Template->desc.twoSided != desc.twoSided || m_Template->artifact.code != next->artifact.code ||
+		m_Template->artifact.vertexCode != next->artifact.vertexCode;
+	auto sameSlot = [](const KMaterialTextureSlotDesc& a, const KMaterialTextureSlotDesc& b)
+	{
+		return a.name == b.name && a.slotIndex == b.slotIndex && a.defaultTex == b.defaultTex && a.srgb == b.srgb &&
+			a.normalEncoding == b.normalEncoding;
+	};
+	const bool texturesChanged = !m_Template || m_Template->desc.textures.size() != desc.textures.size() ||
+		!std::equal(desc.textures.begin(), desc.textures.end(), m_Template->desc.textures.begin(), sameSlot) ||
+		m_Overrides.size() != instance.textureOverrides.size() ||
+		!std::equal(m_Overrides.begin(), m_Overrides.end(), instance.textureOverrides.begin(), SameTexture);
+	const bool parametersChanged = !m_Block || !m_Block->MatchesInitial(instance.initialParamBytes) ||
+		m_Template->desc.params.size() != desc.params.size() ||
+		!std::equal(desc.params.begin(), desc.params.end(), m_Template->desc.params.begin(), [](const auto& a, const auto& b)
+		{
+			return a.name == b.name && a.type == b.type && a.offset == b.offset;
+		});
+	if (reload && next == m_Template && !parametersChanged && !texturesChanged) return true;
+	auto block = m_Block;
+	if (parametersChanged)
+	{
+		block = std::make_shared<KMaterialParameterBlock>();
+		if (!block->Init(instance, m_Block.get())) return false;
+	}
+	auto binding = m_TextureBinding;
+	if (texturesChanged)
+	{
+		auto slots = std::make_shared<KMaterialTextureBinding>();
+		slots->SetDefaults(desc);
+		binding = slots;
+		for (const auto& texture : instance.textureOverrides)
+		{
+			auto it = std::find_if(desc.textures.begin(), desc.textures.end(), [&](const auto& s) { return s.name == texture.slotName; });
+			if (it == desc.textures.end()) continue;
+			uint8_t slot = it->slotIndex;
+			bool loaded = texture.virtualTileNum ? binding->SetTextureVirtual(slot, texture.path, texture.virtualTileNum, texture.sampler) :
+				texture.embeddedCodec ? binding->SetTexture(slot, texture.path, *texture.embeddedCodec, texture.sampler) :
+				binding->SetTexture(slot, texture.path, texture.sampler);
+			if (!loaded && reload)
+			{
+				binding->Clear();
+				return false;
+			}
+		}
 	}
 
+	if (reload && (pipelineChanged || texturesChanged)) FLUSH_PENDING_RENDER_JOB();
+	if (parametersChanged) m_ParamRevision = GetParamRevision() + 1;
+	if (texturesChanged) m_PipelineRevision = GetPipelineRevision();
+	if (pipelineChanged) ++m_PipelineRevision;
+	if (texturesChanged)
+	{
+		// The new binding has its own local generation, including virtual slot edits.
+		m_TextureRevision = GetTextureRevision() + 1;
+		if (!pipelineChanged && m_TextureBinding->GetVirtualRevision()) ++m_PipelineRevision;
+		m_TextureBinding->Clear();
+		m_TextureBinding = binding;
+		m_Overrides = instance.textureOverrides;
+		for (auto& texture : m_Overrides) texture.embeddedCodec = nullptr;
+	}
+	m_Template = next;
+	m_MaterialGeneratedCodeReader = [next]() { return next->artifact.code; };
+	m_Block = block;
+	m_ImportedPBR = instance.isShadowCacheable;
+	m_SpecGloss = desc.mainStage.content == "material/pbr_spec_gloss_surface.glsl";
+	m_DoubleSide = desc.twoSided;
+	m_ShadingMode = desc.blend >= KMaterialBlendMode::Translucent ? MSM_TRANSRPANT : MSM_OPAQUE;
+	m_ConstantInfo = {};
+	m_ConstantInfo.bindingIndex = SHADER_BINDING_SHADING;
+	m_ConstantInfo.size = desc.domain == KMaterialDomain::Custom && desc.params.empty() && desc.textures.empty() ? 0 : uint16_t(desc.paramBlockSize);
+	KRenderGlobal::NotifyMaterialChanged();
 	return true;
+}
+
+bool KMaterial::CopyParameterBlock(void* dst, size_t capacity) const
+{
+	if (!m_Block) return false;
+	uint32_t flags = 0;
+	for (const auto& slot : m_Template->desc.textures)
+	{
+		auto texture = m_TextureBinding->GetTexture(slot.slotIndex);
+		if (!texture || texture->GetResourceState() != RS_DEVICE_LOADED) continue;
+		flags |= 1u << (16 + slot.slotIndex);
+		if (slot.name == "normal")
+		{
+			const auto encoding = slot.ResolveNormalEncoding(texture->GetTextureFormat(), texture->HasNormalXYInRA());
+			flags |= KMaterialLang::HasNormalMap | (uint32_t(encoding) << KMaterialLang::NormalEncodingShift);
+		}
+		if (slot.srgb && !KPixelFormatHelper::IsSRGBFormat(texture->GetTextureFormat()))
+			flags |= 1u << slot.slotIndex;
+	}
+	return m_Block->Copy(dst, capacity, m_Template->desc.flagsOffset, flags);
+}
+
+void KMaterial::SetDoubleSide(bool doubleSide)
+{
+	if (m_DoubleSide == doubleSide) return;
+	m_DoubleSide = doubleSide;
+	++m_PipelineRevision;
+	KRenderGlobal::NotifyMaterialChanged();
 }
 
 bool KMaterial::SaveAsFile(const std::string& path)
 {
-	IKXMLDocumentPtr doc = GetXMLDocument();
-	doc->NewDeclaration(R"(xml version="1.0" encoding="utf-8")");
-
-	if (m_ShaderMap.IsInit())
+	if (!m_Block || m_Path.empty() || !KStringUtil::EndsWith(path, ".kmat")) return false;
+	auto sources = MaterialSources();
+	std::string text, updated;
+	KMaterialLang::Diagnostics errors;
+	KMaterialInstanceDesc current;
+	if (!sources.resource(m_Path, text) ||
+		!KMaterialLang::Parse(m_Path, text, sources, current, errors) ||
+		current.resolvedTemplate.templateContentHash != m_Template->desc.templateContentHash) return false;
+	std::vector<uint8_t> bytes(m_ConstantInfo.size);
+	if (!CopyParameterBlock(bytes.data(), bytes.size()) ||
+		!KMaterialLang::WriteValues(text, m_Template->desc, bytes, updated, errors) ||
+		!KMaterialLang::Parse(path, updated, sources, current, errors)) return ReportErrors(errors);
+	std::string destination;
+	if (!KMeshSidecar::ResolveResourceFullPath(path, destination)) destination = path;
+	return KMeshSidecar::WriteAtomic(destination, "mat", [&](const auto& write)
 	{
-		IKXMLElementPtr root = doc->NewElement(msMaterialRootKey);
+		return write(updated.data(), updated.size());
+	});
+}
 
-		root->NewElement(msVersionKey)->SetText(m_Version);
+void KMaterial::FillStandardPBRView(KMaterialStandardPBRView& view)
+{
+	view = KMaterialStandardPBRView{};
+	view.isDoubleSided = m_DoubleSide;
+	view.isAlphaBlend = m_ShadingMode == MSM_TRANSRPANT;
+	const auto parameter = GetParameter();
+	if (!parameter) return;
 
-		root->NewElement(msShadingModeKey)->SetText(MaterialShadingModeToString(m_ShadingMode));
-
-		root->NewElement(msShaderKey)->SetText(m_ShaderFile.c_str());
-
-		// 创建参数
-		GetParameter();
-
-		IKXMLElementPtr fsParameterEle = root->NewElement(msFSParameterKey);
-		SaveParameterElement(m_Parameter, fsParameterEle);
-
-		IKXMLElementPtr materialTextureEle = root->NewElement(msMaterialTextureBindingKey);
-		SaveMaterialTexture(m_TextureBinding, materialTextureEle);
-
-		return doc->SaveFile(path.c_str());
+	view.isSpecGloss = m_SpecGloss;
+	// Only named PBR slots participate in RT and voxel approximation. An
+	// arbitrary detail texture at slot zero is not necessarily the albedo.
+	view.textureSlots = { UINT8_MAX, UINT8_MAX, UINT8_MAX, UINT8_MAX, UINT8_MAX };
+	for (const auto& slot : m_Template->desc.textures)
+	{
+		if (slot.name == "base_color" || slot.name == "diffuse") view.textureSlots.diffuse = slot.slotIndex;
+		else if (slot.name == "normal")
+		{
+			view.textureSlots.normal = slot.slotIndex;
+			auto texture = m_TextureBinding->GetTexture(slot.slotIndex);
+			if (texture && texture->GetResourceState() == RS_DEVICE_LOADED)
+				view.normalEncoding = slot.ResolveNormalEncoding(texture->GetTextureFormat(), texture->HasNormalXYInRA());
+		}
+		else if (slot.name == "metal_roughness" || slot.name == "spec_gloss") view.textureSlots.metalRoughnessOrSpecGloss = slot.slotIndex;
+		else if (slot.name == "emissive") view.textureSlots.emissive = slot.slotIndex;
+		else if (slot.name == "ao") view.textureSlots.ao = slot.slotIndex;
 	}
-	return false;
+	auto read = [&](const char* name, float* dst, uint8_t capacity)
+	{
+		const auto value = parameter->GetValue(name);
+		if (value && value->GetType() == MaterialValueType::FLOAT && value->GetData())
+		{
+			memcpy(dst, value->GetData(), sizeof(float) * std::min(capacity, value->GetVecSize()));
+		}
+	};
+	read("baseColorFactor", &view.baseColorFactor[0], 4);
+	if (view.isSpecGloss)
+	{
+		read("diffuseFactor", &view.diffuseFactor[0], 4);
+		read("specularFactor", &view.specularFactor[0], 4);
+	}
+	read("emissiveFactor", &view.emissiveFactor[0], 4);
+	read("metallicFactor", &view.metallicFactor, 1);
+	read("roughnessFactor", &view.roughnessFactor, 1);
+	read("alphaMask", &view.alphaMask, 1);
+	read("alphaMaskCutoff", &view.alphaMaskCutoff, 1);
+	if (m_Block && m_Template->desc.blend == KMaterialBlendMode::Masked) view.alphaMask = 1.0f;
 }
 
 void KMaterial::SetShadingMode(MaterialShadingMode mode)
@@ -1067,69 +601,36 @@ void KMaterial::SetShadingMode(MaterialShadingMode mode)
 	if (m_ShadingMode != mode)
 	{
 		m_ShadingMode = mode;
+		++m_PipelineRevision;
 		KRenderGlobal::NotifyMaterialChanged();
 	}
 }
 
 bool KMaterial::Reload()
 {
-	// TODO
-	// 1.Pipeline Rebuild
-	// 2.Info not match
-
-	std::vector<char> content;
-	IKXMLDocumentPtr doc = GetXMLDocument();
-
-	if (ReadXMLContent(content) && doc->ParseFromString(content.data()))
+	if (!m_Block || m_Path.empty()) return false;
+	bool success = false;
+	ENQUEUE_RENDER_COMMAND(ReloadMaterial)([this, &success]()
 	{
-		IKXMLElementPtr	root = doc->FirstChildElement(msMaterialRootKey);
-		if (root && !root->IsEmpty())
-		{
-			m_InfoCalced = false;
-			m_ParameterVerified = false;
-
-			m_ShaderMap.Reload();
-
-			m_ParameterNeedRebuild = true;
-
-			ASSERT_RESULT(GetParameter());
-
-			ASSERT_RESULT(GetShadingInfo());
-
-			IKXMLElementPtr vsParameterEle = root->FirstChildElement(msVSParameterKey);
-			IKXMLElementPtr fsParameterEle = root->FirstChildElement(msFSParameterKey);
-
-			if (fsParameterEle && !fsParameterEle->IsEmpty())
-			{
-				ReadParameterElement(m_Parameter, fsParameterEle, false);
-			}
-
-			m_ParameterNeedRebuild = false;
-
-			KRenderGlobal::NotifyMaterialChanged();
-			return true;
-		}
-	}
-
-	return false;
+		KRenderGlobal::ShaderManager.ClearSourceCache();
+		success = LoadMaterial(m_Path, true, false);
+	});
+	FLUSH_RENDER_COMMAND();
+	return success;
 }
 
 bool KMaterial::UnInit()
 {
-	m_ShaderMap.UnInit();
-	m_PrePassShaderMap.UnInit();
-	m_DepthPeelShaderMap.UnInit();
-	m_ABufferDepthPeelShaderMap.UnInit();
-	m_StaticCSMShaderMap.UnInit();
-	m_DynamicCSMShaderMap.UnInit();
-	m_VirtualFeedbackShaderMap.UnInit();
+	m_Template.reset();
+	m_Block.reset();
+	m_Overrides.clear();
 
 	m_TextureBinding->Clear();
-	m_Parameter->RemoveAllValues();
-
-	m_InfoCalced = false;
-	m_ParameterVerified = false;
-	m_ParameterNeedRebuild = true;
-
+	m_Path.clear();
+	m_MaterialGeneratedCodeReader = nullptr;
+	m_ImportedPBR = false;
+	m_SpecGloss = false;
+	m_DoubleSide = false;
+	m_ShadingMode = MSM_OPAQUE;
 	return true;
 }

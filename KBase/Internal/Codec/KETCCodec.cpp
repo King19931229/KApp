@@ -3,8 +3,10 @@
 #include "Interface/IKLog.h"
 
 #include "astcenccli_internal.h"
+#include <sstream>
 
 #define KTX_EXT "ktx"
+#define KTX2_EXT "ktx2"
 #define PKM_EXT "pkm"
 
 #define FOURCC(c0, c1, c2, c3) (c0 | (c1 << 8) | (c2 << 16) | (c3 << 24))
@@ -643,6 +645,50 @@ static bool CheckKTX2Header(KTXHeader2& header, KCodecResult& result)
 	return true;
 }
 
+// toktx records its ASTC channel packing in KTXwriterScParams. Never
+// infer it from a filename, grayscale pixels or a material slot.
+static bool ReadKTX2NormalMode(const IKDataStreamPtr& stream, KTXIndexEntry32 kv, bool& normalMode)
+{
+	normalMode = false;
+	if (!kv.byteLength) return true;
+	if (kv.byteOffset < stream->Tell() || kv.byteOffset > stream->GetSize() ||
+		kv.byteLength > stream->GetSize() - kv.byteOffset) return false;
+	stream->Seek(kv.byteOffset);
+	if (stream->Tell() != kv.byteOffset) return false;
+	constexpr char key[] = "KTXwriterScParams";
+	size_t remaining = kv.byteLength;
+	while (remaining)
+	{
+		uint32_t length = 0;
+		if (remaining < sizeof(length) || !stream->Read(&length, sizeof(length))) return false;
+		remaining -= sizeof(length);
+		const size_t padding = (4 - (length & 3)) & 3;
+		if (!length || length > remaining || padding > remaining - length) return false;
+		remaining -= length + padding;
+		if (length <= sizeof(key))
+		{
+			stream->Skip(length + padding);
+			continue;
+		}
+		char prefix[sizeof(key)];
+		if (!stream->Read(prefix, sizeof(prefix))) return false;
+		const size_t size = length - sizeof(prefix);
+		if (std::memcmp(prefix, key, sizeof(key)) != 0)
+		{
+			stream->Skip(size + padding);
+			continue;
+		}
+		std::string options(size, '\0');
+		if (!stream->Read(&options[0], size)) return false;
+		std::istringstream args(options.c_str());
+		std::string token;
+		while (args >> token)
+			if (token == "--normal_mode") normalMode = true;
+		stream->Skip(padding);
+	}
+	return true;
+}
+
 static bool DecodeKTX2(const IKDataStreamPtr& stream, KTXHeader2& header, KCodecResult& result)
 {
 	if (!CheckKTX2Header(header, result))
@@ -681,7 +727,6 @@ static bool DecodeKTX2(const IKDataStreamPtr& stream, KTXHeader2& header, KCodec
 	}
 
 	assert(header.dataFormatDescriptor.byteLength == dfdTotalSize);
-	assert(header.dataFormatDescriptor.byteOffset + header.dataFormatDescriptor.byteLength == header.keyValueData.byteOffset);
 
 	KTXBasicDataFormatDescriptorBlock bdb;
 	stream->Read(&bdb, sizeof(KTXBasicDataFormatDescriptorBlock));
@@ -701,9 +746,8 @@ static bool DecodeKTX2(const IKDataStreamPtr& stream, KTXHeader2& header, KCodec
 
 	stream->Read(bdbSamples.data(), numSamples * sizeof(KTXBasicDataFormatDescriptorSampleInformation));
 
-	// Skip key value data
-	assert(stream->Tell() == header.keyValueData.byteOffset);
-	stream->Skip(header.keyValueData.byteLength);
+	bool normalMode = false;
+	if (!ReadKTX2NormalMode(stream, header.keyValueData, normalMode)) return false;
 
 	if (header.supercompressionGlobalData.byteLength > 0)
 	{
@@ -973,6 +1017,7 @@ static bool DecodeKTX2(const IKDataStreamPtr& stream, KTXHeader2& header, KCodec
 		assert(false);
 		return false;
 	}
+	result.normalXYInRA = normalMode && KPixelFormatHelper::IsASTCFormat(result.eFormat);
 	return true;
 }
 
@@ -1024,6 +1069,7 @@ bool KETCCodec::CodecImpl(IKDataStreamPtr stream, bool forceAlpha, KCodecResult&
 	};
 
 	FileFormat format = UNKNOWN;
+	result.normalXYInRA = false;
 
 	if (format == UNKNOWN)
 	{
@@ -1067,7 +1113,7 @@ bool KETCCodec::Save(const KCodecResult& source, const char* pszFile)
 bool KETCCodec::Init()
 {
 	IKCodecPtr pCodec = IKCodecPtr(KNEW KETCCodec());
-	if (KCodecManager::AddCodec(KTX_EXT, pCodec) && KCodecManager::AddCodec(PKM_EXT, pCodec))
+	if (KCodecManager::AddCodec(KTX_EXT, pCodec) && KCodecManager::AddCodec(KTX2_EXT, pCodec) && KCodecManager::AddCodec(PKM_EXT, pCodec))
 	{
 		return true;
 	}
@@ -1076,7 +1122,7 @@ bool KETCCodec::Init()
 
 bool KETCCodec::UnInit()
 {
-	if (KCodecManager::RemoveCodec(KTX_EXT) && KCodecManager::RemoveCodec(PKM_EXT))
+	if (KCodecManager::RemoveCodec(KTX_EXT) && KCodecManager::RemoveCodec(KTX2_EXT) && KCodecManager::RemoveCodec(PKM_EXT))
 	{
 		return true;
 	}

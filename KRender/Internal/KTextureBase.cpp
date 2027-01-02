@@ -100,6 +100,7 @@ bool KTextureBase::InitMemoryFromFile(const std::string& filePath, bool bGenerat
 {
 	ReleaseMemory();
 	m_Path = filePath;
+	m_ImageData = KCodecResult();
 	auto loadImpl = [=]()->bool
 	{
 		m_ResourceState = RS_MEMORY_LOADING;
@@ -129,6 +130,22 @@ bool KTextureBase::InitMemoryFromFile(const std::string& filePath, bool bGenerat
 	{
 		return loadImpl();
 	}
+}
+
+bool KTextureBase::InitMemoryFromCodec(const KCodecResult& image, const std::string& name, bool generateMipmap)
+{
+	ReleaseMemory();
+	m_Path = name;
+	// Embedded images are already decoded. Share immutable pixels until upload
+	// and preserve all mip descriptors and channel metadata.
+	m_ImageData = image;
+	if (!image.pData || !InitProperty(generateMipmap))
+	{
+		m_ResourceState = RS_LOAD_FAILED;
+		return false;
+	}
+	m_ResourceState = RS_MEMORY_LOADED;
+	return true;
 }
 
 bool KTextureBase::InitMemoryFromData(const void* pRawData, const std::string& name, uint32_t width, uint32_t height, uint32_t depth, PixelFormat format, bool cubeMap, bool bGenerateMipmap, bool async)

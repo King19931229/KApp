@@ -1,3 +1,4 @@
+#include <sstream>
 #include "KVulkanShader.h"
 #include "KVulkanGlobal.h"
 
@@ -16,6 +17,7 @@
 #include "KVulkanHelper.h"
 
 #include "SPIRV/GlslangToSpv.h"
+#include "KBase/Publish/Material/KMaterialLang.h"
 #include "spirv_cross.hpp"
 #include <cstdlib>
 
@@ -65,6 +67,11 @@ bool KVulkanShader::WaitForResult()
 	if (m_ResourceState == RS_UNLOADED && !m_Path.empty() && KRenderGlobal::ShaderDevelopmentMode &&
 		(!KRenderGlobal::MainWindow || KRenderGlobal::MainWindow->GetType() != RENDER_WINDOW_HEADLESS))
 	{
+		// The material loader owns recovery and keeps the previous template on failure.
+		std::vector<IKSourceFile::MacroPair> macros;
+		m_SourceFile->GetAllMacro(macros);
+		for (const auto& macro : macros)
+			if (std::get<0>(macro) == "KMAT_RUNTIME") return false;
 		static std::mutex errorLock;
 		std::unique_lock<std::mutex> guard(errorLock);
 		while (m_ResourceState != RS_DEVICE_LOADED)
@@ -198,14 +205,19 @@ static bool ShaderTypeToEShLanguage(ShaderType type, EShLanguage& language)
 	}
 }
 
-bool KVulkanShader::GenerateSpirV(ShaderType type, const char* code, bool enableDebug, std::vector<unsigned int>& spirv, std::vector<unsigned int>& spirvOpt)
+bool KVulkanShader::GenerateSpirV(ShaderType type, IKSourceFile& source, bool enableDebug, std::vector<unsigned int>& spirv, std::vector<unsigned int>& spirvOpt)
 {
 	EShLanguage language = EShLangVertex;
 	ASSERT_RESULT(ShaderTypeToEShLanguage(type, language));
 
 	std::unique_ptr<glslang::TShader> shader(KNEW glslang::TShader(language));
-	ASSERT_RESULT(code);
-
+	std::string finalized;
+	const char* code = source.GetFinalSource();
+	if (std::strstr(code, "#line 1 0"))
+	{
+		finalized = KMaterialLang::FinalizeGLSL(source, "");
+		code = finalized.c_str();
+	}
 	shader->setStrings(&code, 1);
 
 	if (type & (ST_RAYGEN | ST_ANY_HIT | ST_CLOSEST_HIT | ST_MISS))
@@ -240,6 +252,19 @@ bool KVulkanShader::GenerateSpirV(ShaderType type, const char* code, bool enable
 	{
 		if (!shader->parse(KRenderGlobal::ShaderManager.GetSpirVBuildInResource(), 460, false, messages))
 		{
+			std::istringstream messagesLog(shader->getInfoLog());
+			std::string message, file;
+			size_t line, original;
+			while (std::getline(messagesLog, message))
+			{
+				const std::string prefix = "ERROR: 0:";
+				if (message.compare(0, prefix.size(), prefix) != 0) continue;
+				std::istringstream location(message.substr(prefix.size()));
+				if (location >> line && location.peek() == ':' && source.ResolveLine(line, file, original))
+				{
+					KG_LOGE(LM_RENDER, "%s(%zu) %s", file.c_str(), original, message.c_str());
+				}
+			}
 			KG_LOGE(LM_RENDER, "[Generate SpirV] Parse Failed\n%s", shader->getInfoLog());
 			return false;
 		}
@@ -445,12 +470,10 @@ KVulkanShader::ShaderInitResult KVulkanShader::InitFromFileImpl(const std::strin
 
 	if (m_SourceFile->Open(path.c_str()))
 	{
-		const char* finalSource = m_SourceFile->GetFinalSource();
-
 		std::vector<unsigned int> spirvNoOpt;
 		std::vector<unsigned int> spirv;
 
-		if (GenerateSpirV(m_Type, finalSource, m_EnableSourceDebug, spirvNoOpt, spirv))
+		if (GenerateSpirV(m_Type, *m_SourceFile, m_EnableSourceDebug, spirvNoOpt, spirv))
 		{
 			GenerateReflection(spirvNoOpt, information);
 			const uint64_t locations = m_Type == ST_VERTEX ? VertexLocations(spirv) : UINT64_MAX;

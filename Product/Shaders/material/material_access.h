@@ -31,10 +31,17 @@ layout(binding = BINDING_GLOBAL_MATERIAL_TEXTURES) uniform sampler2D GlobalMater
 
 #define MATERIAL_GLOBAL_ACCESS_ENABLED 1
 
-bool MaterialAccessSampleSlot(uint textureBindingIndex, uint slot, vec2 uv, MaterialSampleContext sampleContext, out vec4 outValue)
+uint MaterialAccessSlot(MaterialRecordStruct record, uint semantic)
+{
+	return record.reserved0 == 0u ? semantic : (record.reserved0 >> (4u * semantic)) & 15u;
+}
+
+bool MaterialAccessSampleSlot(MaterialRecordStruct record, uint semantic, vec2 uv, MaterialSampleContext sampleContext, out vec4 outValue)
 {
 	outValue = vec4(0.0);
-	if (textureBindingIndex == GPUSCENE_INVALID_ID || slot >= 16u)
+	uint textureBindingIndex = record.textureBindingIndex;
+	uint slot = MaterialAccessSlot(record, semantic);
+	if (textureBindingIndex == GPUSCENE_INVALID_ID || slot >= 8u)
 	{
 		return false;
 	}
@@ -56,7 +63,7 @@ bool MaterialAccessSampleSlot(uint textureBindingIndex, uint slot, vec2 uv, Mate
 
 ivec2 MaterialAccessGetTextureSize(uint materialID, uint slot, int mipLevel)
 {
-	if (materialID == GPUSCENE_INVALID_ID || slot >= 16u)
+	if (materialID == GPUSCENE_INVALID_ID || slot >= 8u)
 	{
 		return ivec2(1);
 	}
@@ -65,6 +72,8 @@ ivec2 MaterialAccessGetTextureSize(uint materialID, uint slot, int mipLevel)
 	{
 		return ivec2(1);
 	}
+	slot = MaterialAccessSlot(record, slot);
+	if (slot >= 8u) return ivec2(1);
 	uint texIndex = GlobalMaterialTextureBindings[record.textureBindingIndex].binding[slot];
 	if (texIndex == GPUSCENE_INVALID_ID)
 	{
@@ -93,7 +102,6 @@ void MaterialAccessFetchAll(uint materialID, vec2 uv, MaterialSampleContext samp
 	MaterialRecordStruct record = GlobalMaterialRecords[materialID];
 	MaterialAccessLoadParams(record, params);
 
-	uint texBindingIndex = record.textureBindingIndex;
 	uint flags = record.featureFlags;
 
 	samples.diffuseSample = vec4(0.0);
@@ -103,22 +111,25 @@ void MaterialAccessFetchAll(uint materialID, vec2 uv, MaterialSampleContext samp
 	samples.aoSample = vec4(1.0);
 
 	samples.hasDiffuse = ((flags & GPUSCENE_MAT_FLAG_HAS_TEX0) != 0u) &&
-		MaterialAccessSampleSlot(texBindingIndex, 0u, uv, sampleContext, samples.diffuseSample);
+		MaterialAccessSampleSlot(record, 0u, uv, sampleContext, samples.diffuseSample);
 	samples.diffuseAlreadyLinear = (flags & GPUSCENE_MAT_FLAG_TEX0_SRGB) != 0u;
 
 	samples.hasNormal = ((flags & GPUSCENE_MAT_FLAG_HAS_TEX1) != 0u) &&
-		MaterialAccessSampleSlot(texBindingIndex, 1u, uv, sampleContext, samples.normalSample);
+		MaterialAccessSampleSlot(record, 1u, uv, sampleContext, samples.normalSample);
+	if (samples.hasNormal)
+		samples.normalSample = MaterialDecodeNormalTexture(samples.normalSample,
+			(flags >> GPUSCENE_MAT_NORMAL_ENCODING_SHIFT) & 3u);
 
 	samples.hasMetalRoughnessOrSpecGloss = ((flags & GPUSCENE_MAT_FLAG_HAS_TEX2) != 0u) &&
-		MaterialAccessSampleSlot(texBindingIndex, 2u, uv, sampleContext, samples.metalRoughnessOrSpecGlossSample);
+		MaterialAccessSampleSlot(record, 2u, uv, sampleContext, samples.metalRoughnessOrSpecGlossSample);
 	samples.specGlossAlreadyLinear = (flags & GPUSCENE_MAT_FLAG_TEX2_SRGB) != 0u;
 
 	samples.hasEmissive = ((flags & GPUSCENE_MAT_FLAG_HAS_TEX3) != 0u) &&
-		MaterialAccessSampleSlot(texBindingIndex, 3u, uv, sampleContext, samples.emissiveSample);
+		MaterialAccessSampleSlot(record, 3u, uv, sampleContext, samples.emissiveSample);
 	samples.emissiveAlreadyLinear = (flags & GPUSCENE_MAT_FLAG_TEX3_SRGB) != 0u;
 
 	samples.hasAO = ((flags & GPUSCENE_MAT_FLAG_HAS_TEX4) != 0u) &&
-		MaterialAccessSampleSlot(texBindingIndex, 4u, uv, sampleContext, samples.aoSample);
+		MaterialAccessSampleSlot(record, 4u, uv, sampleContext, samples.aoSample);
 }
 
 void MaterialAccessFetchOpacity(uint materialID, vec2 uv, MaterialSampleContext sampleContext,
@@ -127,7 +138,6 @@ void MaterialAccessFetchOpacity(uint materialID, vec2 uv, MaterialSampleContext 
 	MaterialRecordStruct record = GlobalMaterialRecords[materialID];
 	MaterialAccessLoadParams(record, params);
 
-	uint texBindingIndex = record.textureBindingIndex;
 	uint flags = record.featureFlags;
 
 	samples.diffuseSample = vec4(0.0);
@@ -137,7 +147,7 @@ void MaterialAccessFetchOpacity(uint materialID, vec2 uv, MaterialSampleContext 
 	samples.aoSample = vec4(1.0);
 
 	samples.hasDiffuse = ((flags & GPUSCENE_MAT_FLAG_HAS_TEX0) != 0u) &&
-		MaterialAccessSampleSlot(texBindingIndex, 0u, uv, sampleContext, samples.diffuseSample);
+		MaterialAccessSampleSlot(record, 0u, uv, sampleContext, samples.diffuseSample);
 	samples.diffuseAlreadyLinear = (flags & GPUSCENE_MAT_FLAG_TEX0_SRGB) != 0u;
 	samples.hasNormal = false;
 	samples.hasMetalRoughnessOrSpecGloss = false;

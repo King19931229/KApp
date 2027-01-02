@@ -27,6 +27,7 @@ layout(location = 1) out vec4 outSurfaceColor;
 
 #include "gbuffer.h"
 #include "lighting_evaluate.h"
+#include "shading/deferred_material.h"
 
 #define LIGHT_ENABLE_SHADOW_ATLAS 1
 #define LIGHT_ENABLE_CLUSTERED    1
@@ -36,7 +37,7 @@ layout(location = 1) out vec4 outSurfaceColor;
 #define BINDING_LTC2_TEX          BINDING_TEXTURE15
 #include "shading/light_buffer.h"
 
-void DecodeGBuffer(in vec2 uv, out vec3 worldPos, out vec3 worldNormal, out vec2 motion, out vec3 baseColor, out vec3 emissive, out float metal, out float roughness, out float ao, out float linearDepth)
+void DecodeGBuffer(in vec2 uv, out vec3 worldPos, out vec3 worldNormal, out vec2 motion, out vec3 baseColor, out vec3 emissive, out float metal, out float roughness, out float ao, out float linearDepth, out vec2 modelData)
 {
 	GBufferEncodeData encode;
 	encode.gbuffer0 = texture(gbuffer0, uv);
@@ -57,6 +58,7 @@ void DecodeGBuffer(in vec2 uv, out vec3 worldPos, out vec3 worldNormal, out vec2
 	roughness = decode.roughness;
 	ao = decode.ao;
 	linearDepth = DecodeDepth(encode.gbuffer0);
+	modelData = encode.gbuffer3.zw;
 }
 
 layout(binding = BINDING_DEBUG)
@@ -76,8 +78,9 @@ void main()
 	float roughness;
 	float ao;
 	float linearDepth;
+	vec2 modelData;
 
-	DecodeGBuffer(screenCoord, worldPos, worldNormal, motion, albedo, emissive, metallic, roughness, ao, linearDepth);
+	DecodeGBuffer(screenCoord, worldPos, worldNormal, motion, albedo, emissive, metallic, roughness, ao, linearDepth, modelData);
 
 	bool hasSurface = (linearDepth >= 0.0 && linearDepth < 0.9999 && dot(worldNormal, worldNormal) > 1e-6);
 	if (!hasSurface && debug.debugOption == DRD_NONE)
@@ -249,6 +252,9 @@ void main()
 	vec3 indirect = lightingResult.indirectAO;
 
 	vec3 final = lightingResult.totalRadiance;
+	if (hasSurface && modelData.x > 0.0)
+		final = ApplyDeferredMaterial(final, modelData, albedo, emissive, metallic, roughness, N, V,
+			lighting.sunDirection, lighting.sunRadiance * lighting.sunVisibility, specularIBL);
 
 #ifdef DEFERRED_WRITE_REFLECTION_HISTORY
 	outSurfaceColor = hasSurface ? vec4(final, 1.0) : vec4(0.0);

@@ -35,6 +35,8 @@ public:
 	virtual ResourceState GetResourceState() = 0;
 
 	virtual bool InitMemoryFromFile(const std::string& filePath, bool bGenerateMipmap, bool async);
+	bool InitMemoryFromCodec(const KCodecResult& image, const std::string& name, bool generateMipmap) override;
+	bool HasNormalXYInRA() const override { return m_ImageData.normalXYInRA; }
 	virtual bool InitMemoryFromData(const void* pRawData, const std::string& name, uint32_t width, uint32_t height, uint32_t depth, PixelFormat format, bool cubeMap, bool bGenerateMipmap, bool async);
 	virtual bool InitMemoryFrom2DArray(const std::string& name, uint32_t width, uint32_t height, uint32_t slices, PixelFormat format, bool bGenerateMipmap, bool async);
 	virtual bool InitDevice(bool async) = 0;

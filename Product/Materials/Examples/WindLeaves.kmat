@@ -1,0 +1,16 @@
+material "WindLeaves" {
+	domain = surface;
+	shading_model = foliage;
+	two_sided = true;
+	params {
+		amplitude : float = 0.08 [0..1];
+		model_strength : float = 0.7 [0..1];
+	}
+	vertex {
+		out.offset.x = param.amplitude * in.uv.y * sin(scene.time * 2.0 + in.position.y);
+	}
+	surface {
+		out.base_color = vec3(0.13, 0.42, 0.08);
+		out.roughness = 0.65;
+	}
+}

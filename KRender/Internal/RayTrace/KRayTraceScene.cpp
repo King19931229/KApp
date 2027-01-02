@@ -63,68 +63,6 @@ namespace
 		return 0x01u;
 	}
 
-	float ReadMaterialFloatParam(const IKMaterialParameterPtr& parameter, const char* name, float defaultValue)
-	{
-		if (!parameter)
-		{
-			return defaultValue;
-		}
-		const auto value = parameter->GetValue(name);
-		if (!value || value->GetType() != MaterialValueType::FLOAT || !value->GetData())
-		{
-			return defaultValue;
-		}
-		return *static_cast<const float*>(value->GetData());
-	}
-
-	float ReadMaterialVec4Alpha(const IKMaterialParameterPtr& parameter, const char* name, float defaultAlpha)
-	{
-		if (!parameter)
-		{
-			return defaultAlpha;
-		}
-		const auto value = parameter->GetValue(name);
-		if (!value || value->GetType() != MaterialValueType::FLOAT || !value->GetData() || value->GetVecSize() < 4)
-		{
-			return defaultAlpha;
-		}
-		return static_cast<const float*>(value->GetData())[3];
-	}
-
-	void InspectMaterialOpacity(
-		const KMaterialRef& material,
-		bool& outAlphaMasked,
-		bool& outAlphaBlend,
-		float& outBaseColorAlpha,
-		float& outAlphaCutoff)
-	{
-		outAlphaMasked = false;
-		outAlphaBlend = false;
-		outBaseColorAlpha = 1.0f;
-		outAlphaCutoff = 0.5f;
-
-		if (!material)
-		{
-			return;
-		}
-
-		outAlphaBlend = (material->GetShadingMode() == MSM_TRANSRPANT);
-		const IKMaterialParameterPtr parameter = material->GetParameter();
-		if (parameter)
-		{
-			const float alphaMask = ReadMaterialFloatParam(parameter, "alphaMask", 0.0f);
-			outAlphaCutoff = ReadMaterialFloatParam(parameter, "alphaMaskCutoff", 0.5f);
-			outAlphaMasked = (!outAlphaBlend) && (alphaMask > 0.0f);
-			if (parameter->GetValue("diffuseFactor") && parameter->GetValue("specularFactor"))
-			{
-				outBaseColorAlpha = ReadMaterialVec4Alpha(parameter, "diffuseFactor", 1.0f);
-			}
-			else
-			{
-				outBaseColorAlpha = ReadMaterialVec4Alpha(parameter, "baseColorFactor", 1.0f);
-			}
-		}
-	}
 }
 
 uint32_t KRayTraceScene::AddBottomLevelAS(IKAccelerationStructurePtr as, const glm::mat4& transform, IKMaterialTextureBindingPtr textureBinding, IKEntity* entity, size_t subMeshSlot, KSubMeshPtr subMesh, uint32_t instanceMask, KMaterialRef material)
@@ -185,8 +123,11 @@ void KRayTraceScene::BuildBottomASListAndMappings(std::vector<IKAccelerationStru
 {
 	m_OrderedHandles.clear();
 	m_OrderedHandles.reserve(m_BottomASMap.size());
-	for (const auto& pair : m_BottomASMap)
+	m_LastMaterialRevision = KRenderGlobal::GetMaterialRevision();
+	for (auto& pair : m_BottomASMap)
 	{
+		auto& entry = pair.second;
+		if (entry.material) entry.tuple.mask = ComputeRTInstanceMask(entry.material, entry.subMesh);
 		m_OrderedHandles.push_back(pair.first);
 	}
 	std::sort(m_OrderedHandles.begin(), m_OrderedHandles.end());
@@ -221,11 +162,17 @@ void KRayTraceScene::BuildBottomASListAndMappings(std::vector<IKAccelerationStru
 		IKAccelerationStructure::BottomASTransformTuple tuple = entry.tuple;
 		tuple.customIndex = customIndex;
 
-		bool alphaMasked = false;
-		bool alphaBlend = false;
-		float baseColorAlpha = 1.0f;
-		float alphaCutoff = 0.5f;
-		InspectMaterialOpacity(entry.material, alphaMasked, alphaBlend, baseColorAlpha, alphaCutoff);
+		KMaterialStandardPBRView view;
+		if (entry.material)
+		{
+			entry.material->FillStandardPBRView(view);
+			// Reload can replace the texture binding object. The BLAS intentionally
+			// represents the undeformed mesh even for vertex-displaced materials.
+			entry.tuple.tex = tuple.tex = entry.material->GetTextureBinding();
+		}
+		tuple.textureSlots = view.textureSlots;
+		const bool alphaMasked = view.IsAlphaMasked();
+		const bool alphaBlend = view.isAlphaBlend;
 		tuple.opaque = (!alphaMasked && !alphaBlend);
 		entry.tuple.opaque = tuple.opaque;
 		if (tuple.mask == 0x04u)
@@ -253,8 +200,8 @@ void KRayTraceScene::BuildBottomASListAndMappings(std::vector<IKAccelerationStru
 		}
 
 		KRTOpacityInstance opacityInst;
-		opacityInst.baseColorAlpha = baseColorAlpha;
-		opacityInst.alphaCutoff = alphaCutoff;
+		opacityInst.baseColorAlpha = view.ColorFactor().a;
+		opacityInst.alphaCutoff = view.alphaMaskCutoff;
 		if (!tuple.opaque)
 		{
 			opacityInst.flags = (alphaMasked ? RT_OPACITY_FLAG_ALPHA_MASKED : 0u) |
@@ -266,15 +213,15 @@ void KRayTraceScene::BuildBottomASListAndMappings(std::vector<IKAccelerationStru
 				opacityInst.indexCount = tuple.as->GetIndexCount();
 				opacityInst.indexIs16Bit = tuple.as->IsIndex16Bit() ? 1u : 0u;
 			}
-			if (tuple.tex && !tuple.tex->GetIsVirtualTexture(MTS_DIFFUSE))
+			if (tuple.tex && !tuple.tex->GetIsVirtualTexture(view.textureSlots.diffuse))
 			{
-				IKTexturePtr diffuseTex = tuple.tex->GetTexture(MTS_DIFFUSE);
+				IKTexturePtr diffuseTex = tuple.tex->GetTexture(view.textureSlots.diffuse);
 				const ResourceState state = diffuseTex ? diffuseTex->GetResourceState() : RS_UNLOADED;
 				if (IsResourceLoading(state))
 				{
 					m_PendingOpacityTextures.insert(diffuseTex);
 				}
-				IKSamplerPtr diffuseSampler = state == RS_DEVICE_LOADED ? tuple.tex->GetSampler(MTS_DIFFUSE) : nullptr;
+				IKSamplerPtr diffuseSampler = state == RS_DEVICE_LOADED ? tuple.tex->GetSampler(view.textureSlots.diffuse) : nullptr;
 				if (diffuseSampler)
 				{
 					const auto texKey = std::make_pair(diffuseTex, diffuseSampler);
@@ -894,6 +841,22 @@ void KRayTraceScene::ReleaseEmptyResources()
 
 bool KRayTraceScene::Execute(KRHICommandList& commandList)
 {
+	if (m_TopDown && m_LastMaterialRevision != KRenderGlobal::GetMaterialRevision())
+	{
+		m_LastMaterialRevision = KRenderGlobal::GetMaterialRevision();
+		for (size_t i = 0; i < m_OrderedHandles.size() && i < m_OpacityInstances.size() && !m_bNeedRecreateAS; ++i)
+		{
+			auto& entry = m_BottomASMap.at(m_OrderedHandles[i]);
+			if (!entry.material) continue;
+			KMaterialStandardPBRView view;
+			entry.material->FillStandardPBRView(view);
+			const auto& opacity = m_OpacityInstances[i];
+			m_bNeedRecreateAS = entry.tuple.tex != entry.material->GetTextureBinding() ||
+				(view.isAlphaBlend != bool(opacity.flags & RT_OPACITY_FLAG_ALPHA_BLEND)) ||
+				(view.IsAlphaMasked() != bool(opacity.flags & RT_OPACITY_FLAG_ALPHA_MASKED)) ||
+				(!entry.tuple.opaque && (opacity.baseColorAlpha != view.ColorFactor().a || opacity.alphaCutoff != view.alphaMaskCutoff));
+		}
+	}
 	if (!m_PendingOpacityTextures.empty() && std::none_of(m_PendingOpacityTextures.begin(), m_PendingOpacityTextures.end(),
 		[](const IKTexturePtr& texture) { return IsResourceLoading(texture->GetResourceState()); }))
 	{

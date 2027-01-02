@@ -19,6 +19,26 @@
     </ProjectConfiguration>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="Publish\Material\KMaterialDesc.h" />
+    <ClInclude Include="Publish\Material\KMaterialLang.h" />
+    <ClInclude Include="Publish\Material\KMaterialTypes.h" />
+    <ClInclude Include="Publish\Render\KShaderBinding.inl" />
+    <ClInclude Include="Publish\Render\KVirtualGeometryBinding.inl" />
+    <ClInclude Include="Publish\Render\KShaderBindingCodeGen.h" />
+    <ClInclude Include="Publish\Render\KSpirvBuiltInResource.h" />
+    <ClInclude Include="Publish\Render\KVertexFormat.inl" />
+    <ClInclude Include="Publish\Render\KVertexSemantic.inl" />
+    <ClCompile Include="Internal\Material\KMaterialCodeGen.cpp" />
+    <ClCompile Include="Internal\Material\KMaterialConverter.cpp" />
+    <ClCompile Include="Internal\Material\KMaterialFormatter.cpp" />
+    <ClCompile Include="Internal\Material\KMaterialLayout.cpp" />
+    <ClCompile Include="Internal\Material\KMaterialParser.cpp" />
+    <ClInclude Include="Internal\Material\KMaterialParser.h" />
+    <ClCompile Include="Internal\Material\KMaterialScanner.cpp" />
+    <ClInclude Include="Internal\Material\KMaterialScanner.h" />
+    <ClCompile Include="Internal\Material\KMaterialValidator.cpp" />
+  </ItemGroup>
+  <ItemGroup>
     <ClInclude Include="Interface\Component\IKComponentBase.h" />
     <ClInclude Include="Interface\Component\IKComponentManager.h" />
     <ClInclude Include="Interface\Component\IKDebugComponent.h" />

@@ -1,4 +1,5 @@
 #include "KLightManager.h"
+#include "Internal/Render/KRenderUtil.h"
 #include "Internal/KRenderGlobal.h"
 #include "Internal/KConstantDefinition.h"
 #include "Internal/ECS/Component/KLightComponent.h"
@@ -465,7 +466,7 @@ bool KLightManager::InitShadowAtlas()
 		KRenderGlobal::ShaderManager.Acquire(ST_FRAGMENT, "shadow/shadow.frag", m_LocalShadowFS, false))
 	{
 		std::vector<VertexFormat> defaultFormats = { VF_POINT_NORMAL_UV };
-		GetOrCreateLocalShadowPipeline(defaultFormats);
+		GetOrCreateLocalShadowPipeline(defaultFormats, nullptr);
 	}
 
 	// Per-tile depth clear pipeline (draws 1 fullscreen triangle at z=1.0 inside dirty tile viewport during load pass)
@@ -493,13 +494,14 @@ bool KLightManager::InitShadowAtlas()
 	return true;
 }
 
-IKPipelinePtr KLightManager::GetOrCreateLocalShadowPipeline(const std::vector<VertexFormat>& formats)
+IKPipelinePtr KLightManager::GetOrCreateLocalShadowPipeline(const std::vector<VertexFormat>& formats, IKShaderPtr displacedVS)
 {
 	if (formats.empty() || !m_LocalShadowVS || !m_LocalShadowFS || !KRenderGlobal::RenderDevice)
 	{
 		return nullptr;
 	}
-	auto it = m_LocalShadowPipelines.find(formats);
+	const auto key = std::make_pair(formats, displacedVS);
+	auto it = m_LocalShadowPipelines.find(key);
 	if (it != m_LocalShadowPipelines.end())
 	{
 		return it->second;
@@ -510,7 +512,8 @@ IKPipelinePtr KLightManager::GetOrCreateLocalShadowPipeline(const std::vector<Ve
 		return nullptr;
 	}
 	pipeline->SetVertexBinding(formats.data(), static_cast<uint32_t>(formats.size()));
-	pipeline->SetShader(ST_VERTEX, *m_LocalShadowVS);
+	pipeline->SetShader(ST_VERTEX, displacedVS ? displacedVS : *m_LocalShadowVS);
+	if (displacedVS) pipeline->SetConstantBuffer(CBT_CAMERA, ST_VERTEX, KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_CAMERA));
 	pipeline->SetShader(ST_FRAGMENT, *m_LocalShadowFS);
 	pipeline->SetPrimitiveTopology(PT_TRIANGLE_LIST);
 	pipeline->SetBlendEnable(false);
@@ -527,7 +530,7 @@ IKPipelinePtr KLightManager::GetOrCreateLocalShadowPipeline(const std::vector<Ve
 		SAFE_UNINIT(pipeline);
 		return nullptr;
 	}
-	m_LocalShadowPipelines.emplace(formats, pipeline);
+	m_LocalShadowPipelines.emplace(key, pipeline);
 	return pipeline;
 }
 
@@ -927,7 +930,7 @@ void KLightManager::RebuildLightBuffers(const KCamera* mainCamera)
 		req.camera = lightCam;
 
 		const glm::mat4 vp = lightCam.GetProjectiveMatrix() * lightCam.GetViewMatrix();
-		req.signature = HashMat4(vp);
+		req.signature = HashMat4(vp) ^ KRenderGlobal::GetMaterialRevision();
 		auto prevIt = m_LastTileSignatures.find(outTileIdx);
 		req.dirty = m_ForceRedrawLocalShadows || !m_AtlasCleared || (prevIt == m_LastTileSignatures.end()) || (prevIt->second != req.signature);
 
@@ -1492,7 +1495,7 @@ void KLightManager::UpdateLocalShadows(KRHICommandList& commandList, IKRenderSce
 			tileEntities.clear();
 			scene->GetVisibleEntities(req.camera, tileEntities);
 
-			bool anySubMeshNotReady = false;
+			bool anySubMeshNotReady = false, animatedTile = false;
 			for (IKEntity* entity : tileEntities)
 			{
 				if (!entity) continue;
@@ -1522,7 +1525,9 @@ void KLightManager::UpdateLocalShadows(KRHICommandList& commandList, IKRenderSce
 					{
 						continue;
 					}
-					IKPipelinePtr shadowPipe = GetOrCreateLocalShadowPipeline(cmd.vertexData->vertexFormats);
+					auto displacedVS = subMesh->GetLocalDisplacedVS();
+					animatedTile |= displacedVS != nullptr;
+					IKPipelinePtr shadowPipe = GetOrCreateLocalShadowPipeline(cmd.vertexData->vertexFormats, displacedVS);
 					IKPipelineHandlePtr pipeHandle = nullptr;
 					if (!shadowPipe || !shadowPipe->GetHandle(activePass, pipeHandle) || !pipeHandle)
 					{
@@ -1532,6 +1537,7 @@ void KLightManager::UpdateLocalShadows(KRHICommandList& commandList, IKRenderSce
 					cmd.pipeline = shadowPipe;
 					cmd.pipelineHandle = pipeHandle;
 					cmd.dynamicConstantUsages.clear();
+					if (displacedVS && !KRenderUtil::AssignShadingParameter(cmd, subMesh->GetMaterial())) continue;
 
 					KLocalShadowObjectUBO obj{};
 					obj.model = modelMat;
@@ -1547,7 +1553,8 @@ void KLightManager::UpdateLocalShadows(KRHICommandList& commandList, IKRenderSce
 				}
 			}
 
-			if (!anySubMeshNotReady)
+			if (animatedTile) m_LastTileSignatures.erase(req.tileIndex);
+			else if (!anySubMeshNotReady)
 			{
 				m_LastTileSignatures[req.tileIndex] = req.signature;
 			}

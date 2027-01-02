@@ -51,6 +51,8 @@ struct IKSourceFile
 	virtual const char* GetFileName() = 0;
 	virtual const char* GetOriginalSource() = 0;
 	virtual const char* GetFinalSource() = 0;
+	// One-based physical lines in GetFinalSource(). Generated headers have no origin.
+	virtual bool ResolveLine(size_t outputLine, std::string& file, size_t& sourceLine) const = 0;
 	virtual const char* GetAnnotatedSource() = 0;
 };
 

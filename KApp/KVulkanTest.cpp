@@ -24,6 +24,7 @@
 #include "KBase/Interface/Task/IKTaskGraph.h"
 #include "imgui.h"
 #include <algorithm>
+#include <sstream>
 #include <atomic>
 #include <cctype>
 #include <cmath>
@@ -2384,6 +2385,7 @@ int main(int argc, char** argv)
 {
 	KCommandLine commandLine;
 	commandLine.AddBool("headless", false, false, "Render without a system window");
+	commandLine.AddBool("gpu-scene", false, false, "Force GPUScene raster even below the automatic batching threshold");
 	commandLine.AddBool("cpu-draws", false, false, "Disable automatic GPU raster batching for large scenes");
 	commandLine.AddBool("sdf-flood", true, false, "Build GlobalSDF from the GBuffer (default)");
 	commandLine.AddBool("mesh-sdf", false, false, "Use legacy offline MeshSDF brick atlas for GlobalSDF");
@@ -2391,6 +2393,9 @@ int main(int argc, char** argv)
 	commandLine.AddInt("height", 720, "Output height");
 	commandLine.AddInt("frames", 120, "Number of headless frames");
 	commandLine.AddString("scene", "", "Scene file to load");
+	commandLine.AddString("sample", "", "Load a model through Sample Scenes using its resource path");
+	commandLine.AddString("sample-view", "", "Override sample framing with eyeX,eyeY,eyeZ,targetX,targetY,targetZ");
+	commandLine.AddString("atmo-azimuth", "", "Override atmosphere azimuth in degrees with --atmo-tod");
 	commandLine.AddString("output", "", "Save the final headless frame as PNG");
 	commandLine.AddString("atmo-tod", "", "Switch to Physical Sky Atmosphere at given 24h Time-of-Day");
 	commandLine.AddInt("cloud-preset", -1, "Enable volumetric clouds with formation preset index (0..7)");
@@ -2423,6 +2428,27 @@ int main(int argc, char** argv)
 	const bool headless = commandLine.GetBool("headless");
 	const int width = commandLine.GetInt("width"), height = commandLine.GetInt("height");
 	const int frames = commandLine.GetInt("frames");
+	const auto sample = commandLine.GetString("sample");
+	const auto view = commandLine.GetString("sample-view");
+	glm::vec3 eye(0), target(0);
+	if ((commandLine.Has("sample") && (sample.empty() || commandLine.Has("scene"))) ||
+		(commandLine.GetBool("gpu-scene") && commandLine.GetBool("cpu-draws")))
+	{
+		fprintf(stderr, "--scene and --sample are exclusive, as are --gpu-scene and --cpu-draws\n");
+		return 2;
+	}
+	if (commandLine.Has("sample-view"))
+	{
+		std::istringstream values(view);
+		char a, b, c, d, e, tail;
+		if (sample.empty() || !(values >> eye.x >> a >> eye.y >> b >> eye.z >> c >> target.x >> d >> target.y >> e >> target.z) ||
+			a != ',' || b != ',' || c != ',' || d != ',' || e != ',' || (values >> tail) ||
+			!std::isfinite(glm::length(eye - target)) || glm::length(glm::cross(eye - target, glm::vec3(0, 1, 0))) < 1e-5f)
+		{
+			fprintf(stderr, "--sample-view requires a sample and a valid eye,target pair\n");
+			return 2;
+		}
+	}
 	std::string scenePath = commandLine.GetString("scene");
 	std::string outputPath = commandLine.GetString("output"), lowerOutput;
 	KStringUtil::Lower(outputPath, lowerOutput);
@@ -2452,6 +2478,7 @@ int main(int argc, char** argv)
 	glm::vec4 pos2 = camera.GetProjectiveMatrix() * pos;
 	*/
 
+	if (commandLine.GetBool("gpu-scene")) KRenderApplication::SetStaticMeshOptions(-1, true);
 	KRenderApplication::ConfigureSceneRendering(!commandLine.GetBool("cpu-draws"), commandLine.GetBool("sdf-flood") && !commandLine.GetBool("mesh-sdf"));
 	KEngineGlobal::CreateEngine();
 	IKEnginePtr engine = KEngineGlobal::Engine;
@@ -2477,7 +2504,22 @@ int main(int argc, char** argv)
 	InitQEM(engine);
 	bool startupSceneLoaded = false;
 	std::string startupSceneName;
-	if (!scenePath.empty())
+	if (!sample.empty())
+	{
+		startupSceneLoaded = LoadExampleScene(*engine, { sample, sample });
+		if (!startupSceneLoaded)
+		{
+			fprintf(stderr, "Cannot load sample: %s\n", sample.c_str());
+			engine->UnInit();
+			engine = nullptr;
+			KEngineGlobal::DestroyEngine();
+			return 1;
+		}
+		startupSceneName = sample;
+		if (!view.empty())
+			engine->GetRenderCore()->GetCamera()->SetViewMatrix(glm::lookAt(eye, target, glm::vec3(0, 1, 0)));
+	}
+	else if (!scenePath.empty())
 	{
 		startupSceneLoaded = engine->GetScene()->Load(scenePath.c_str());
 		if (!startupSceneLoaded)
@@ -2664,7 +2706,7 @@ int main(int argc, char** argv)
 	const int cloudQuality = commandLine.GetInt("cloud-quality");
 	if (atmoTod >= 0.0f)
 	{
-		KRenderApplication::SetAtmosphereTimeOfDay(atmoTod, kDefaultCloudAtmoAzimuth, false);
+		KRenderApplication::SetAtmosphereTimeOfDay(atmoTod, ParseFiniteFloat(commandLine.GetString("atmo-azimuth"), kDefaultCloudAtmoAzimuth), false);
 	}
 	const float parsedFixedDt = ParseFiniteFloat(commandLine.GetString("fixed-dt"), 0.0f);
 	if (cloudPreset >= 0)

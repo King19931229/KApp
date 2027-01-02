@@ -14,8 +14,8 @@ bool KMaterialParameter::HasValue(const std::string& name) const
 {
 	size_t hash = KHash::BKDR(name.c_str(), name.length());
 	Key ref = Key(name, hash, 0);
-	auto it = std::lower_bound(m_ParameterKey.begin(), m_ParameterKey.end(), ref, [](const Key& lhs, const Key& rhs) { return lhs.hash < rhs.hash; });
-	if (it != m_ParameterKey.end() && it->hash == hash)
+	auto it = std::lower_bound(m_ParameterKey.begin(), m_ParameterKey.end(), ref, [](const Key& lhs, const Key& rhs) { return lhs.hash != rhs.hash ? lhs.hash < rhs.hash : lhs.name < rhs.name; });
+	if (it != m_ParameterKey.end() && it->hash == hash && it->name == name)
 	{
 		return true;
 	}
@@ -26,8 +26,8 @@ IKMaterialValuePtr KMaterialParameter::GetValue(const std::string& name) const
 {
 	size_t hash = KHash::BKDR(name.c_str(), name.length());
 	Key ref = Key(name, hash, 0);
-	auto it = std::lower_bound(m_ParameterKey.begin(), m_ParameterKey.end(), ref, [](const Key& lhs, const Key& rhs) { return lhs.hash < rhs.hash; });
-	if (it != m_ParameterKey.end() && it->hash == hash)
+	auto it = std::lower_bound(m_ParameterKey.begin(), m_ParameterKey.end(), ref, [](const Key& lhs, const Key& rhs) { return lhs.hash != rhs.hash ? lhs.hash < rhs.hash : lhs.name < rhs.name; });
+	if (it != m_ParameterKey.end() && it->hash == hash && it->name == name)
 	{
 		return m_ParameterValue[it->index];
 	}
@@ -99,10 +99,12 @@ bool KMaterialParameter::CreateValue(const std::string& name, MaterialValueType 
 	size_t hash = KHash::BKDR(name.c_str(), name.length());
 	Key ref = Key(name, hash, 0);
 
-	auto it = std::lower_bound(m_ParameterKey.begin(), m_ParameterKey.end(), ref, [](const Key& lhs, const Key& rhs) { return lhs.hash < rhs.hash; });
-	if (it == m_ParameterKey.end() || it->hash != hash)
+	auto it = std::lower_bound(m_ParameterKey.begin(), m_ParameterKey.end(), ref, [](const Key& lhs, const Key& rhs) { return lhs.hash != rhs.hash ? lhs.hash < rhs.hash : lhs.name < rhs.name; });
+	if (it == m_ParameterKey.end() || it->hash != hash || it->name != name)
 	{
 		Value value = MakeValue(name, type, vecSize);
+		if (!value) return false;
+		if (initData) value->SetData(initData);
 
 		for (auto itMod = it, itEnd = m_ParameterKey.end(); itMod != itEnd; ++itMod)
 		{
@@ -134,10 +136,11 @@ bool KMaterialParameter::SetValue(const std::string& name, MaterialValueType typ
 	size_t hash = KHash::BKDR(name.c_str(), name.length());
 	Key ref = Key(name, hash, 0);
 
-	auto it = std::lower_bound(m_ParameterKey.begin(), m_ParameterKey.end(), ref, [](const Key& lhs, const Key& rhs) { return lhs.hash < rhs.hash; });
-	if (it != m_ParameterKey.end() && it->hash == hash)
+	auto it = std::lower_bound(m_ParameterKey.begin(), m_ParameterKey.end(), ref, [](const Key& lhs, const Key& rhs) { return lhs.hash != rhs.hash ? lhs.hash < rhs.hash : lhs.name < rhs.name; });
+	if (it != m_ParameterKey.end() && it->hash == hash && it->name == name)
 	{
 		Value value = m_ParameterValue[it->index];
+		if (value->GetType() != type || value->GetVecSize() != vecSize) return false;
 		value->SetData(data);
 		return true;
 	}
@@ -150,8 +153,8 @@ bool KMaterialParameter::RemoveValue(const std::string& name)
 	size_t hash = KHash::BKDR(name.c_str(), name.length());
 	Key ref = Key(name, hash, 0);
 
-	auto it = std::lower_bound(m_ParameterKey.begin(), m_ParameterKey.end(), ref, [](const Key& lhs, const Key& rhs) { return lhs.hash < rhs.hash; });
-	if (it != m_ParameterKey.end() && it->hash == hash)
+	auto it = std::lower_bound(m_ParameterKey.begin(), m_ParameterKey.end(), ref, [](const Key& lhs, const Key& rhs) { return lhs.hash != rhs.hash ? lhs.hash < rhs.hash : lhs.name < rhs.name; });
+	if (it != m_ParameterKey.end() && it->hash == hash && it->name == name)
 	{
 		for (auto itMod = it + 1, itEnd = m_ParameterKey.end(); itMod != itEnd; ++itMod)
 		{
@@ -178,25 +181,27 @@ bool KMaterialParameter::RemoveAllValues()
 	return true;
 }
 
-// TODO 逐 Key->Value 验证拷贝
 bool KMaterialParameter::Duplicate(IKMaterialParameterPtr& parameter)
 {
-	parameter = IKMaterialParameterPtr(KNEW KMaterialParameter());
-	KMaterialParameter* pParameter = (KMaterialParameter*)parameter.get();
-	pParameter->m_ParameterKey = m_ParameterKey;
-	pParameter->m_ParameterValue = m_ParameterValue;
+	auto copy = std::make_shared<KMaterialParameter>();
+	for (const auto& value : m_ParameterValue)
+		if (!copy->CreateValue(value->GetName(), value->GetType(), value->GetVecSize(), value->GetData())) return false;
+	parameter = copy;
 	return true;
 }
 
-// TODO 逐 Key->Value 验证拷贝
 bool KMaterialParameter::Paste(const IKMaterialParameterPtr& parameter)
 {
-	if (parameter)
+	if (!parameter) return false;
+	// Validate the complete layout before writing. Preserve the destination
+	// value objects so packed-block update callbacks remain attached.
+	const auto& values = parameter->GetAllValues();
+	if (values.size() != m_ParameterValue.size()) return false;
+	for (const auto& value : values)
 	{
-		m_ParameterKey = ((KMaterialParameter*)parameter.get())->m_ParameterKey;
-		m_ParameterValue = ((KMaterialParameter*)parameter.get())->m_ParameterValue;
-		KRenderGlobal::NotifyMaterialChanged();
-		return true;
+		auto dst = GetValue(value->GetName());
+		if (!dst || dst->GetType() != value->GetType() || dst->GetVecSize() != value->GetVecSize()) return false;
 	}
-	return false;
+	for (const auto& value : values) GetValue(value->GetName())->SetData(value->GetData());
+	return true;
 }

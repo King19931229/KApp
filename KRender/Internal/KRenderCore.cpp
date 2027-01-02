@@ -343,7 +343,6 @@ bool KRenderCore::Init(IKRenderDevicePtr& device, IKRenderWindowPtr& window, KRe
 					(*callback)();
 				}
 
-				DebugCode();
 			};
 
 			m_DeviceUnInitCallback = [this]()
@@ -1077,34 +1076,4 @@ bool KRenderCore::UpdateGizmo()
 {
 	m_Gizmo->Update();
 	return true;
-}
-
-#include "ShaderMap/KShaderMap.h"
-#include "KBase/Interface/IKSourceFile.h"
-
-void KRenderCore::DebugCode()
-{
-	KShaderMap shaderMap;
-
-	KShaderMapInitContext initContext;
-	initContext.vsFile = "shading/basepass.vert";
-	initContext.fsFile = "shading/basepass.frag";
-
-	IKSourceFilePtr materialSourceFile = GetSourceFile();
-	materialSourceFile->SetIOHooker(KRenderGlobal::ShaderManager.GetSourceFileIOHooker());
-	materialSourceFile->AddIncludeSource(KRenderGlobal::ShaderManager.GetBindingGenerateCode());
-	materialSourceFile->Open("material/diffuse.glsl");
-
-	initContext.includeSources = { {"material_generate_code.h", materialSourceFile->GetFinalSource()} };
-
-	VertexFormat formats[] = { VF_POINT_NORMAL_UV };
-
-	shaderMap.Init(initContext, KRenderGlobal::EnableAsyncShaderCompile);
-	shaderMap.GetVSShader(formats, ARRAY_SIZE(formats));
-	shaderMap.GetFSShader(formats, ARRAY_SIZE(formats), nullptr);
-
-	shaderMap.UnInit();
-
-	//KVirtualTextureResourceRef virtualTexture;
-	//KRenderGlobal::VirtualTextureManager.Acqiure("Textures/StreamingAssets/", 64, virtualTexture);
 }

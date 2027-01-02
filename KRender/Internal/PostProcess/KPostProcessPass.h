@@ -1,6 +1,7 @@
 #pragma once
 #include "Interface/IKRenderConfig.h"
 #include "Interface/IKShader.h"
+#include "Interface/IKMaterial.h"
 #include "Interface/IKTexture.h"
 #include "Interface/IKRenderTarget.h"
 #include "Interface/IKPipeline.h"
@@ -33,6 +34,9 @@ protected:
 	std::string m_VSFile;
 	std::string m_FSFile;
 
+	KMaterialRef m_Material;
+	uint64_t m_PipelineRevision = 0;
+	bool InitPipeline();
 	KShaderRef m_VSShader;
 	KShaderRef m_FSShader;
 

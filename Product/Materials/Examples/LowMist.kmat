@@ -1,0 +1,7 @@
+material "LowMist" {
+	domain = volume;
+	volume {
+		out.extinction = 0.035 * exp(-max(in.world_pos.y, 0.0));
+		out.albedo = vec3(0.55, 0.62, 0.72);
+	}
+}

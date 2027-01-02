@@ -10,7 +10,13 @@ uniform Object_DYN_UNIFORM
 	mat4 model;
 }object;
 
+#include "material_vertex_code.h"
+
 void main()
 {
-	gl_Position = shadow.light_proj * shadow.light_view * object.model * vec4(position, 1.0);
+	vec3 localPosition = position;
+#ifdef KMAT_DISPLACEMENT
+	localPosition = KMatDisplace(position, normal, texcoord0, camera.temporalParameters.z);
+#endif
+	gl_Position = shadow.light_proj * shadow.light_view * object.model * vec4(localPosition, 1.0);
 }

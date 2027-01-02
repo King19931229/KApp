@@ -426,6 +426,9 @@
     <ClInclude Include="Internal\Asset\KMaterial.h">
       <Filter>Internal\Asset</Filter>
     </ClInclude>
+    <ClInclude Include="Internal\Asset\Material\KMaterialTemplate.h">
+      <Filter>Internal\Asset\Material</Filter>
+    </ClInclude>
     <ClInclude Include="Internal\Manager\KMaterialManager.h">
       <Filter>Internal\Manager</Filter>
     </ClInclude>
@@ -620,7 +623,9 @@
     <ClInclude Include="Internal\VirtualGeometry\KVirtualGeomerty.h">
       <Filter>Internal\VirtualGeometry</Filter>
     </ClInclude>
-    <ClInclude Include="Internal\VirtualGeometry\KVirtualGeometryStreaming.h" />
+    <ClInclude Include="Internal\VirtualGeometry\KVirtualGeometryStreaming.h">
+      <Filter>Internal\VirtualGeometry</Filter>
+    </ClInclude>
     <ClInclude Include="Internal\GPUScene\KGPUScene.h">
       <Filter>Internal\GPUScene</Filter>
     </ClInclude>
@@ -692,9 +697,7 @@
     <ClCompile Include="Internal\Vulkan\KVulkanHeapAllocator.cpp">
       <Filter>Internal\Vulkan</Filter>
     </ClCompile>
-    <ClCompile Include="KRenderMain.cpp">
-      <Filter>Internal\Vulkan</Filter>
-    </ClCompile>
+    <ClCompile Include="KRenderMain.cpp" />
     <ClCompile Include="Internal\Vulkan\KVulkanSwapChain.cpp">
       <Filter>Internal\Vulkan</Filter>
     </ClCompile>
@@ -902,6 +905,9 @@
     <ClCompile Include="Internal\Asset\KMaterial.cpp">
       <Filter>Internal\Asset</Filter>
     </ClCompile>
+    <ClCompile Include="Internal\Asset\Material\KMaterialTemplate.cpp">
+      <Filter>Internal\Asset\Material</Filter>
+    </ClCompile>
     <ClCompile Include="Internal\Manager\KMaterialManager.cpp">
       <Filter>Internal\Manager</Filter>
     </ClCompile>
@@ -1050,7 +1056,9 @@
     <ClCompile Include="Internal\VirtualGeometry\KVirtualGeometry.cpp">
       <Filter>Internal\VirtualGeometry</Filter>
     </ClCompile>
-    <ClCompile Include="Internal\VirtualGeometry\KVirtualGeometryStreaming.cpp" />
+    <ClCompile Include="Internal\VirtualGeometry\KVirtualGeometryStreaming.cpp">
+      <Filter>Internal\VirtualGeometry</Filter>
+    </ClCompile>
     <ClCompile Include="Internal\GPUScene\KGPUScene.cpp">
       <Filter>Internal\GPUScene</Filter>
     </ClCompile>
@@ -1101,5 +1109,27 @@
     <None Include="Internal\VirtualTexture\KVirtualTextureBinding.inl">
       <Filter>Internal\VirtualTexture</Filter>
     </None>
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="Internal\Light">
+      <UniqueIdentifier>{403A56FC-DCC5-54FB-ABAB-3D12505F0FE1}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="Internal\ECS\Component\KLightComponent.h">
+      <Filter>Internal\ECS\Component</Filter>
+    </ClInclude>
+    <ClInclude Include="Internal\Light\KLightManager.h">
+      <Filter>Internal\Light</Filter>
+    </ClInclude>
+    <ClCompile Include="Internal\ECS\Component\KLightComponent.cpp">
+      <Filter>Internal\ECS\Component</Filter>
+    </ClCompile>
+    <ClCompile Include="Internal\Light\KLightManager.cpp">
+      <Filter>Internal\Light</Filter>
+    </ClCompile>
+    <ClInclude Include="Internal\KFrameProfile.h">
+      <Filter>Internal</Filter>
+    </ClInclude>
   </ItemGroup>
 </Project>

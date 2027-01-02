@@ -62,6 +62,7 @@ protected:
 	KShaderRef m_BasePassMeshShader;
 
 	std::vector<KMaterialRef> m_BinningMaterials;
+	std::vector<uint64_t> m_BinningPipelineRevisions, m_BinningTextureRevisions;
 	std::vector<IKPipelinePtr> m_BinningPipelines[BINNIING_PIPELINE_COUNT];
 	std::vector<KShaderRef> m_BasePassFragmentShaders[BINNIING_PIPELINE_COUNT];
 

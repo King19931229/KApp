@@ -77,6 +77,8 @@ bool KMaterialTextureBinding::SetTextureVirtual(uint8_t slot, const std::string&
 			if (KRenderGlobal::TextureManager.Acquire(path.c_str(), tileNum, m_VirtualTextures[slot], KRenderGlobal::EnableAsyncLoad))
 			{
 				m_SamplerDescs[slot] = sampler;
+				++m_VirtualRevision;
+				++m_Revision;
 				KRenderGlobal::NotifyMaterialChanged();
 				return true;
 			}
@@ -100,6 +102,7 @@ bool KMaterialTextureBinding::SetTexture(uint8_t slot, const std::string& path, 
 			if (KRenderGlobal::TextureManager.Acquire(path.c_str(), m_Textures[slot], KRenderGlobal::EnableAsyncLoad))
 			{
 				m_SamplerDescs[slot] = sampler;
+				++m_Revision;
 				KRenderGlobal::NotifyMaterialChanged();
 				return true;
 			}
@@ -120,14 +123,10 @@ bool KMaterialTextureBinding::SetTexture(uint8_t slot, const std::string& name, 
 		UnsetTextrue(slot);
 		if (result.pData)
 		{
-			if (KRenderGlobal::TextureManager.Acquire(
-				name.c_str(),
-				result.pData->GetData(),
-				result.pData->GetSize(),
-				result.uWidth, result.uHeight, result.uDepth,
-				result.eFormat, result.bCubemap, true, m_Textures[slot], KRenderGlobal::EnableAsyncLoad))
+			if (KRenderGlobal::TextureManager.Acquire(name.c_str(), result, m_Textures[slot], KRenderGlobal::EnableAsyncLoad))
 			{
 				m_SamplerDescs[slot] = sampler;
+				++m_Revision;
 				KRenderGlobal::NotifyMaterialChanged();
 				return true;
 			}
@@ -148,6 +147,7 @@ bool KMaterialTextureBinding::SetErrorTexture(uint8_t slot)
 		UnsetTextrue(slot);
 		KRenderGlobal::TextureManager.GetErrorTexture(m_Textures[slot]);
 		KRenderGlobal::SamplerManager.GetErrorSampler(m_Samplers[slot]);
+		++m_Revision;
 		KRenderGlobal::NotifyMaterialChanged();
 		KLog::Logger->Log(LL_WARNING, "Assign an error texture to slot [%d]", slot);
 		return true;
@@ -160,10 +160,15 @@ bool KMaterialTextureBinding::UnsetTextrue(uint8_t slot)
 	if (slot < GetNumSlot())
 	{
 		const bool changed = m_Textures[slot] || m_VirtualTextures[slot] || m_Samplers[slot];
+		if (m_VirtualTextures[slot]) ++m_VirtualRevision;
 		m_Textures[slot].Release();
 		m_VirtualTextures[slot].Release();
 		m_Samplers[slot].Release();
-		if (changed) KRenderGlobal::NotifyMaterialChanged();
+		if (changed)
+		{
+			++m_Revision;
+			KRenderGlobal::NotifyMaterialChanged();
+		}
 		return true;
 	}
 	return false;
@@ -225,10 +230,44 @@ IKSamplerPtr KMaterialTextureBinding::GetSampler(uint8_t slot) const
 	return nullptr;
 }
 
+void KMaterialTextureBinding::SetDefaults(const KMaterialDesc& desc)
+{
+	m_SlotCount = uint8_t(desc.textures.size());
+	for (const auto& slot : desc.textures) m_Defaults[slot.slotIndex] = slot.defaultTex;
+}
+
+uint64_t KMaterialTextureBinding::GetRevision() const
+{
+	// Detect asynchronous promotion without keeping callbacks into retired materials.
+	uint32_t ready = 0;
+	for (uint8_t i = 0; i < m_SlotCount; ++i)
+	{
+		auto texture = GetTexture(i);
+		if (texture && texture->GetResourceState() == RS_DEVICE_LOADED) ready |= 1u << i;
+	}
+	if (ready != m_ReadyMask)
+	{
+		m_ReadyMask = ready;
+		++m_Revision;
+		KRenderGlobal::NotifyMaterialChanged();
+	}
+	return m_Revision;
+}
+
 bool KMaterialTextureBinding::GetTextureForBinding(uint8_t slot, IKTexturePtr& texture, IKSamplerPtr& sampler) const
 {
 	texture = GetTexture(slot);
 	sampler.reset();
+	if (slot < m_SlotCount && (!texture || texture->GetResourceState() != RS_DEVICE_LOADED))
+	{
+		KTextureRef fallback;
+		KSamplerRef fallbackSampler;
+		if (!KRenderGlobal::TextureManager.GetDefaultTexture(m_Defaults[slot], fallback) ||
+			!KRenderGlobal::SamplerManager.GetErrorSampler(fallbackSampler)) return false;
+		texture = fallback.Get();
+		sampler = fallbackSampler.Get();
+		return true;
+	}
 	if (!texture)
 	{
 		return false;
@@ -303,6 +342,7 @@ bool KMaterialTextureBinding::Paste(const IKMaterialTextureBindingPtr& parameter
 
 bool KMaterialTextureBinding::IsResourceReady() const
 {
+	if (m_SlotCount) return true;
 	for (size_t i = 0; i < ARRAY_SIZE(m_Textures); ++i)
 	{
 		if (m_Textures[i] && IsResourceLoading(m_Textures[i]->GetResourceState()))

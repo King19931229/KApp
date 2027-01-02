@@ -63,7 +63,8 @@ enum KGPUSceneMaterialFeatureBits : uint32_t
 	GPUSCENE_MAT_FLAG_DOUBLE_SIDED = 1u << 17,
 	GPUSCENE_MAT_FLAG_VIRTUAL_TEXTURE = 1u << 18,
 	GPUSCENE_MAT_FLAG_ALPHA_MASK = 1u << 19,
-	GPUSCENE_MAT_FLAG_ALPHA_BLEND = 1u << 20
+	GPUSCENE_MAT_FLAG_ALPHA_BLEND = 1u << 20,
+	GPUSCENE_MAT_NORMAL_ENCODING_SHIFT = 21
 };
 
 struct KGPUSceneMaterialRecord
@@ -202,6 +203,7 @@ protected:
 	struct MaterialItem
 	{
 		IKMaterialPtr material;
+		uint64_t paramRevision = 0, textureRevision = 0, pipelineRevision = 0;
 		uint32_t refCount = 0;
 	};
 	std::vector<MaterialItem> m_Materials;
@@ -267,6 +269,7 @@ protected:
 		KMaterialSubMeshPtr binding;
 		size_t slot = 0;
 		bool hasMegaShader = false;
+		uint64_t shaderHash = 0;
 		KAABBBox localBound;
 		KAABBBox worldBound;
 		std::array<uint32_t, KSubMesh::LOD_COUNT> meshIndices{};
@@ -353,7 +356,8 @@ protected:
 
 	void RemoveSubMesh(KSubMeshPtr subMesh);
 	void RemoveMaterial(IKMaterialPtr material);
-	void RemoveMegaShader(KSubMeshPtr subMesh, IKMaterialPtr material);
+	void RemoveMegaShader(uint64_t hash);
+	void RefreshMaterials();
 
 	SceneEntityPtr CreateEntity(IKEntity* entity);
 	SceneEntityPtr GetEntity(IKEntity* entity);

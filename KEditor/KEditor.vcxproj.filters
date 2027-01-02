@@ -1,31 +1,73 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
-    <Filter Include="Source Files"><UniqueIdentifier>{B48E2BE9-CA84-482A-A460-2767D90BAE3A}</UniqueIdentifier></Filter>
-    <Filter Include="Header Files"><UniqueIdentifier>{14DF2FF6-C7D4-4926-A01C-B0F8A733033F}</UniqueIdentifier></Filter>
+    <Filter Include="Command">
+      <UniqueIdentifier>{E811666B-D481-5C52-B926-821868E4B770}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Entity">
+      <UniqueIdentifier>{E7077103-2BBC-5056-8CB5-14233D8BB52D}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="ImGui">
+      <UniqueIdentifier>{05D95907-7E29-5394-A9F9-DC15DB96F83F}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Resource">
+      <UniqueIdentifier>{AFFB8628-DA31-5FB7-9661-C995D8B4A2B2}</UniqueIdentifier>
+    </Filter>
   </ItemGroup>
   <ItemGroup>
-    <ClCompile Include="ImGui\main.cpp"><Filter>Source Files</Filter></ClCompile>
-    <ClCompile Include="ImGui\KEImGuiEditor.cpp"><Filter>Source Files</Filter></ClCompile>
-    <ClCompile Include="ImGui\KEImGuiEditorGraph.cpp"><Filter>Source Files</Filter></ClCompile>
-    <ClCompile Include="KEdtiorGlobal.cpp"><Filter>Source Files</Filter></ClCompile>
-    <ClCompile Include="Command\KECommandInvoker.cpp"><Filter>Source Files</Filter></ClCompile>
-    <ClCompile Include="Entity\KEEntityCommand.cpp"><Filter>Source Files</Filter></ClCompile>
-    <ClCompile Include="Entity\KEEntityManipulator.cpp"><Filter>Source Files</Filter></ClCompile>
-    <ClCompile Include="Entity\KEEntityNamePool.cpp"><Filter>Source Files</Filter></ClCompile>
-    <ClCompile Include="Entity\KEEntitySelector.cpp"><Filter>Source Files</Filter></ClCompile>
-    <ClCompile Include="Resource\KEResourcePorter.cpp"><Filter>Source Files</Filter></ClCompile>
-  </ItemGroup>
-  <ItemGroup>
-    <ClInclude Include="Command\KECommand.h"><Filter>Header Files</Filter></ClInclude>
-    <ClInclude Include="Command\KECommandInvoker.h"><Filter>Header Files</Filter></ClInclude>
-    <ClInclude Include="Entity\KEEntityCommand.h"><Filter>Header Files</Filter></ClInclude>
-    <ClInclude Include="Entity\KEEntityManipulator.h"><Filter>Header Files</Filter></ClInclude>
-    <ClInclude Include="Entity\KEEntityNamePool.h"><Filter>Header Files</Filter></ClInclude>
-    <ClInclude Include="Entity\KEEntitySelector.h"><Filter>Header Files</Filter></ClInclude>
-    <ClInclude Include="ImGui\KEImGuiEditor.h"><Filter>Header Files</Filter></ClInclude>
-    <ClInclude Include="KEditorConfig.h"><Filter>Header Files</Filter></ClInclude>
-    <ClInclude Include="KEditorGlobal.h"><Filter>Header Files</Filter></ClInclude>
-    <ClInclude Include="Resource\KEResourcePorter.h"><Filter>Header Files</Filter></ClInclude>
+    <ClCompile Include="ImGui\main.cpp">
+      <Filter>ImGui</Filter>
+    </ClCompile>
+    <ClCompile Include="ImGui\KEImGuiEditor.cpp">
+      <Filter>ImGui</Filter>
+    </ClCompile>
+    <ClCompile Include="ImGui\KEImGuiEditorGraph.cpp">
+      <Filter>ImGui</Filter>
+    </ClCompile>
+    <ClCompile Include="KEdtiorGlobal.cpp" />
+    <ClCompile Include="Command\KECommandInvoker.cpp">
+      <Filter>Command</Filter>
+    </ClCompile>
+    <ClCompile Include="Entity\KEEntityCommand.cpp">
+      <Filter>Entity</Filter>
+    </ClCompile>
+    <ClCompile Include="Entity\KEEntityManipulator.cpp">
+      <Filter>Entity</Filter>
+    </ClCompile>
+    <ClCompile Include="Entity\KEEntityNamePool.cpp">
+      <Filter>Entity</Filter>
+    </ClCompile>
+    <ClCompile Include="Entity\KEEntitySelector.cpp">
+      <Filter>Entity</Filter>
+    </ClCompile>
+    <ClCompile Include="Resource\KEResourcePorter.cpp">
+      <Filter>Resource</Filter>
+    </ClCompile>
+    <ClInclude Include="Command\KECommand.h">
+      <Filter>Command</Filter>
+    </ClInclude>
+    <ClInclude Include="Command\KECommandInvoker.h">
+      <Filter>Command</Filter>
+    </ClInclude>
+    <ClInclude Include="Entity\KEEntityCommand.h">
+      <Filter>Entity</Filter>
+    </ClInclude>
+    <ClInclude Include="Entity\KEEntityManipulator.h">
+      <Filter>Entity</Filter>
+    </ClInclude>
+    <ClInclude Include="Entity\KEEntityNamePool.h">
+      <Filter>Entity</Filter>
+    </ClInclude>
+    <ClInclude Include="Entity\KEEntitySelector.h">
+      <Filter>Entity</Filter>
+    </ClInclude>
+    <ClInclude Include="ImGui\KEImGuiEditor.h">
+      <Filter>ImGui</Filter>
+    </ClInclude>
+    <ClInclude Include="KEditorConfig.h" />
+    <ClInclude Include="KEditorGlobal.h" />
+    <ClInclude Include="Resource\KEResourcePorter.h">
+      <Filter>Resource</Filter>
+    </ClInclude>
   </ItemGroup>
 </Project>

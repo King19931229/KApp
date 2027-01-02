@@ -16,33 +16,33 @@ layout(location = 5) in vec3 worldBinormal;
 layout(location = GPUSCENE_DRAW_INDEX_LOCATION) in flat uint darwIndex;
 #endif
 
-#define BINDING_STATIC_CSM0 BINDING_TEXTURE5
-#define BINDING_STATIC_CSM1 BINDING_TEXTURE6
-#define BINDING_STATIC_CSM2 BINDING_TEXTURE7
-#define BINDING_STATIC_CSM3 BINDING_TEXTURE8
+#define BINDING_STATIC_CSM0 BINDING_TEXTURE16
+#define BINDING_STATIC_CSM1 BINDING_TEXTURE17
+#define BINDING_STATIC_CSM2 BINDING_TEXTURE18
+#define BINDING_STATIC_CSM3 BINDING_TEXTURE19
 
 #include "shadow/cascaded/static_mask.h"
 
-#define BINDING_DYNAMIC_CSM0 BINDING_TEXTURE9
-#define BINDING_DYNAMIC_CSM1 BINDING_TEXTURE10
-#define BINDING_DYNAMIC_CSM2 BINDING_TEXTURE11
-#define BINDING_DYNAMIC_CSM3 BINDING_TEXTURE12
+#define BINDING_DYNAMIC_CSM0 BINDING_TEXTURE20
+#define BINDING_DYNAMIC_CSM1 BINDING_TEXTURE21
+#define BINDING_DYNAMIC_CSM2 BINDING_TEXTURE22
+#define BINDING_DYNAMIC_CSM3 BINDING_TEXTURE23
 
 #include "shadow/cascaded/dynamic_mask.h"
 
-layout(binding = BINDING_TEXTURE13) uniform samplerCube diffuseIrradiance;
-layout(binding = BINDING_TEXTURE14) uniform samplerCube specularIrradiance;
-layout(binding = BINDING_TEXTURE15) uniform sampler2D integrateBRDF;
+layout(binding = BINDING_TEXTURE24) uniform samplerCube diffuseIrradiance;
+layout(binding = BINDING_TEXTURE25) uniform samplerCube specularIrradiance;
+layout(binding = BINDING_TEXTURE26) uniform sampler2D integrateBRDF;
 
 #ifdef DEPTH_PEELING_TRANSRPANT_PASS
-layout(binding = BINDING_TEXTURE16) uniform sampler2D prevPeelingDepth;
+layout(binding = BINDING_TEXTURE12) uniform sampler2D prevPeelingDepth;
 #endif
 
 #ifdef DEPTH_PEELING_OUTPUT_TO_ABUFFER
-layout(binding = BINDING_TEXTURE16, r32ui) uniform uimage2D LinkHeader;
-layout(std430, binding = BINDING_TEXTURE17) buffer LinkNextBuffer { uint LinkNext[]; };
-layout(std430, binding = BINDING_TEXTURE18) buffer LinkResultBuffer { vec4 LinkResult[]; };
-layout(std430, binding = BINDING_TEXTURE19) buffer LinkDepthBuffer { float LinkDepth[]; };
+layout(binding = BINDING_TEXTURE12, r32ui) uniform uimage2D LinkHeader;
+layout(std430, binding = BINDING_TEXTURE13) buffer LinkNextBuffer { uint LinkNext[]; };
+layout(std430, binding = BINDING_TEXTURE14) buffer LinkResultBuffer { vec4 LinkResult[]; };
+layout(std430, binding = BINDING_TEXTURE15) buffer LinkDepthBuffer { float LinkDepth[]; };
 #define maxABufferSize global.miscs[0]
 #endif
 
@@ -59,9 +59,9 @@ layout(location = 1) out vec4 outReactive;
 #define LIGHT_ENABLE_SHADOW_ATLAS 1
 #define LIGHT_ENABLE_CLUSTERED    1
 #define LIGHT_ENABLE_LTC          1
-#define BINDING_SHADOW_ATLAS_TEX  BINDING_TEXTURE20
-#define BINDING_LTC1_TEX          BINDING_TEXTURE21
-#define BINDING_LTC2_TEX          BINDING_TEXTURE22
+#define BINDING_SHADOW_ATLAS_TEX  BINDING_TEXTURE27
+#define BINDING_LTC1_TEX          BINDING_TEXTURE28
+#define BINDING_LTC2_TEX          BINDING_TEXTURE29
 #include "shading/light_buffer.h"
 
 layout(binding = BINDING_DEBUG)
@@ -72,6 +72,9 @@ uniform Debug_DYN_UNIFORM
 
 void main()
 {
+#ifdef DEPTH_PEELING_TRANSRPANT_PASS
+	if (gl_FragCoord.z <= texelFetch(prevPeelingDepth, ivec2(gl_FragCoord.xy), 0).r) discard;
+#endif
 	MaterialPixelParameters parameters = ComputeMaterialPixelParameters(
 		  worldPos
 		, prevWorldPos

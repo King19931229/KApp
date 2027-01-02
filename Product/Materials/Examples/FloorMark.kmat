@@ -1,0 +1,7 @@
+material "FloorMark" {
+	domain = decal;
+	decal {
+		float mask = 1.0 - smoothstep(0.88, 0.9, length(in.world_pos.xz));
+		out.color = vec4(1.0, 0.4, 0.1, mask * max(in.normal.y, 0.0));
+	}
+}

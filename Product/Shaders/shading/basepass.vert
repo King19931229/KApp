@@ -32,6 +32,8 @@ layout(location = 11) out vec3 out_color5;
 layout(location = GPUSCENE_DRAW_INDEX_LOCATION) out flat uint out_darwIndex;
 #endif
 
+#include "material_vertex_code.h"
+
 void main()
 {
 #if GPU_SCENE
@@ -46,20 +48,25 @@ void main()
 	vec3 worldNormal = normalize(transpose(inverse(mat3(worldMatrix))) * normal);
 
 #if TANGENT_BINORMAL_INPUT
-	vec4 worldTangent = normalize(worldMatrix * vec4(tangent, 0.0));
-	vec4 worldBinormal = normalize(worldMatrix * vec4(binormal, 0.0));
+	vec3 worldTangent = TransformTangentDirection(tangent);
+	vec3 worldBinormal = TransformTangentDirection(binormal);
 #endif
 
+#ifdef KMAT_DISPLACEMENT
+	vec4 worldPos = worldMatrix * vec4(KMatDisplace(position, normal, texcoord0, camera.temporalParameters.z), 1.0);
+	vec4 prevWorldPos = prevWorldMatrix * vec4(KMatDisplace(position, normal, texcoord0, camera.temporalParameters.w), 1.0);
+#else
 	vec4 worldPos = worldMatrix * vec4(position, 1.0);
 	vec4 prevWorldPos = prevWorldMatrix * vec4(position, 1.0);
+#endif
 
 	out_texCoord = texcoord0;
 	out_worldPos = worldPos.xyz;
 	out_prevWorldPos = prevWorldPos.xyz;
 	out_worldNormal = worldNormal.xyz;
 #if TANGENT_BINORMAL_INPUT
-	out_tangent = worldTangent.xyz;
-	out_binormal = worldBinormal.xyz;
+	out_tangent = worldTangent;
+	out_binormal = worldBinormal;
 #endif
 
 #if VERTEX_COLOR_INPUT0

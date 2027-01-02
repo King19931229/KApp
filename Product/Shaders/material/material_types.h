@@ -72,6 +72,20 @@ struct MaterialTextureSamples
 	bool hasAO;
 };
 
+// KMaterialNormalEncoding. All normal samplers return tangent-space XYZ
+// stored in [0,1]. Preserve the filtered length of native XYZ for specular AA.
+vec4 MaterialDecodeNormalTexture(vec4 texel, uint encoding)
+{
+	if (encoding == 0u) return texel;
+	vec2 xy = encoding == 1u ? texel.ra : texel.rg;
+	if (encoding != 3u) xy = xy * 2.0 - 1.0;
+	float len2 = dot(xy, xy);
+	// Compression can place a grazing normal slightly outside the unit disk.
+	xy *= inversesqrt(max(1.0, len2));
+	float z = sqrt(max(0.0, 1.0 - len2));
+	return vec4(vec3(xy, z) * 0.5 + 0.5, 1.0);
+}
+
 float MaterialConvertMetallic(vec3 diffuse, vec3 specular, float maxSpecular)
 {
 	float perceivedDiffuse = sqrt(0.299 * diffuse.r * diffuse.r + 0.587 * diffuse.g * diffuse.g + 0.114 * diffuse.b * diffuse.b);

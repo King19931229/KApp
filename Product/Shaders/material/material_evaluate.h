@@ -40,10 +40,11 @@ MaterialSurface EvaluatePBRMaterialCore(
 	{
 		vec3 normalmap = 2.0 * samples.normalSample.rgb - vec3(1.0);
 		normalLength = clamp(length(normalmap), 0.0, 1.0);
-		surface.normal = normalize(
-			inputData.tangent * normalmap.r +
+		vec3 mapped = inputData.tangent * normalmap.r +
 			inputData.bitangent * normalmap.g +
-			inputData.shadingNormal * normalmap.b);
+			inputData.shadingNormal * normalmap.b;
+		float mappedLenSq = dot(mapped, mapped);
+		surface.normal = mappedLenSq > 1e-12 ? mapped * inversesqrt(mappedLenSq) : inputData.shadingNormal;
 	}
 	else
 	{

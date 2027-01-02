@@ -2,15 +2,8 @@
 #include "Interface/IKRenderDevice.h"
 #include "Interface/IKShader.h"
 
-#include "glslang/Public/ShaderLang.h"
+#include "KBase/Publish/Render/KSpirvBuiltInResource.h"
 #include <unordered_map>
-
-class KSpirvBuiltInResource : public TBuiltInResource
-{
-public:
-	KSpirvBuiltInResource();
-	~KSpirvBuiltInResource();
-};
 
 class KShaderManager
 {
@@ -23,7 +16,6 @@ protected:
 	IKShader::IncludeSource m_BindingInclude;
 	IKSourceFile::IOHookerPtr m_SourceFileIOHooker;
 
-	size_t CalcVariantionHash(const KShaderCompileEnvironment& env);
 	void ApplyEnvironment(IKShaderPtr soul, const KShaderCompileEnvironment& env);
 	bool AcquireByEnvironment(ShaderType type, const char* path, const KShaderCompileEnvironment& env, KShaderRef& shader, bool async);
 	bool Release(IKShaderPtr& shader);

@@ -245,10 +245,11 @@ void KEMaterialPropertyItem::InitAsTextureBinding(IKMaterial* material, IKMateri
 {
 	m_Type = MATERIAL_MEMBER_TYPE_MATERIAL_TEXTURE;
 	m_Name = "Texture";
-	m_Material = m_Material;
+	m_Material = material;
 	m_TextureBinding = textureBinding;
 
-	m_NumChildren = textureBinding->GetNumSlot();
+	const auto* desc = material->GetDesc();
+	m_NumChildren = desc ? desc->textures.size() : textureBinding->GetNumSlot();
 	m_Children = KNEW KEMaterialPropertyItem*[m_NumChildren];
 
 	for (size_t i = 0; i < m_NumChildren; ++i)
@@ -262,8 +263,9 @@ void KEMaterialPropertyItem::InitAsTextureBinding(IKMaterial* material, IKMateri
 void KEMaterialPropertyItem::InitAsTextureBindingSlot(IKMaterial* material, IKMaterialTextureBinding* textureBinding, uint32_t slot)
 {
 	m_Type = MATERIAL_MEMBER_TYPE_MATERIAL_TEXTURE_SLOT;
-	m_Name = std::to_string(slot);
-	m_Material = m_Material;
+	const auto* desc = material->GetDesc();
+	m_Name = desc && slot < desc->textures.size() ? desc->textures[slot].name : std::to_string(slot);
+	m_Material = material;
 	m_TextureBinding = textureBinding;
 	m_Index = slot;
 	m_PropertyView = CreatePropertyView();

@@ -16,6 +16,13 @@ protected:
 	std::string m_FinalSource;
 	std::string m_AnnotatedSource;
 	std::string m_Header;
+	struct LineSpan
+	{
+		size_t first, last, sourceFirst;
+		std::string file;
+	};
+	std::vector<LineSpan> m_LineMap;
+	size_t m_OutputLine = 1;
 	std::vector<std::string> m_IncludePath;
 	IOHookerPtr m_Hooker;
 
@@ -51,7 +58,7 @@ protected:
 
 	void AddIncludeFile(FileInfo* info, const std::string& file);
 
-	bool EarseComment(std::string& out, const std::string& in);
+	bool EraseComment(std::string& out, const std::string& in);
 	bool AddMacroDefine(std::string& out, const std::string& in);
 
 	IKDataStreamPtr PostProcessDataStream(IKDataStreamPtr input);
@@ -59,6 +66,7 @@ protected:
 	IKDataStreamPtr GetSourceData(const std::string& source);
 
 	bool Trim(std::string& input);
+	bool ParseFile(std::string& output, const std::string& dir, const std::string& file, FileInfo* pParent);
 	bool Parse(std::string& output, const std::string& dir, const std::string& file, FileInfo* pParent);
 public:
 	KSourceFile();
@@ -89,5 +97,6 @@ public:
 	virtual const char* GetFileName();
 	virtual const char* GetOriginalSource();
 	virtual const char* GetFinalSource();
+	bool ResolveLine(size_t outputLine, std::string& file, size_t& sourceLine) const override;
 	virtual const char* GetAnnotatedSource();
 };

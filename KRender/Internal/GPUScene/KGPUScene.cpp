@@ -93,6 +93,9 @@ uint32_t KGPUScene::CreateOrGetMaterialIndex(IKMaterialPtr material, bool create
 		MaterialItem newItem;
 		newItem.refCount = 1;
 		newItem.material = material;
+		newItem.paramRevision = material->GetParamRevision();
+		newItem.textureRevision = material->GetTextureRevision();
+		newItem.pipelineRevision = material->GetPipelineRevision();
 		index = (uint32_t)m_Materials.size();
 		m_Materials.push_back(newItem);
 		m_MaterialToIndex[material] = index;
@@ -105,8 +108,10 @@ uint64_t KGPUScene::ComputeHashByMaterialSubMesh(KSubMeshPtr subMesh, IKMaterial
 {
 	uint64_t hash = 0;
 
-	KHash::HashCombine(hash, material->GetVSInformation()->Hash());
-	KHash::HashCombine(hash, material->GetFSInformation()->Hash());
+	// The manager shares one template shader per variant. Identical reflection
+	// layouts alone do not imply identical material code.
+	KHash::HashCombine(hash, material->GetVSInformation());
+	KHash::HashCombine(hash, material->GetFSInformation());
 	KHash::HashCombine(hash, material->IsDoubleSide());
 
 	const KVertexData* vertexData = subMesh->GetVertexData();
@@ -116,23 +121,10 @@ uint64_t KGPUScene::ComputeHashByMaterialSubMesh(KSubMeshPtr subMesh, IKMaterial
 	}
 
 	const IKMaterialTextureBindingPtr textureBinding = material->GetTextureBinding();
-	for (uint32_t i = 0; i < MAX_MATERIAL_TEXTURE_BINDING; ++i)
-	{
-		if (textureBinding->GetTexture(i))
-		{
-			KHash::HashCombine(hash, 0xFF);
-			if (SRGB_TEXTURE_BINDING_MACRO_INDEX[i] != uint32_t(-1))
-			{
-				IKTexturePtr texture = textureBinding->GetTexture(i);
-				texture->WaitForMemory();
-				KHash::HashCombine(hash, !textureBinding->GetIsVirtualTexture(i) && KPixelFormatHelper::IsSRGBFormat(texture->GetTextureFormat()));
-			}
-		}
-		else
-		{
-			KHash::HashCombine(hash, 0xAF);
-		}
-	}
+	for (uint32_t i = 0; i < KMaterialLang::MaxTextures; ++i)
+		KHash::HashCombine(hash, textureBinding->GetIsVirtualTexture(i));
+	KHash::HashCombine(hash, material->GetShadingMode());
+	if (material->GetDesc()) KHash::HashCombine(hash, material->GetDesc()->castShadow);
 
 	return hash;
 }
@@ -210,22 +202,24 @@ uint32_t KGPUScene::CreateOrGetMegaShaderIndex(KSubMeshPtr subMesh, IKMaterialPt
 			pipeline->SetStorageBuffer(SHADER_BINDING_INSTANCE_DATA, ST_VERTEX, m_InstanceDataBuffer);
 			pipeline->SetStorageBuffer(SHADER_BINDING_DRAWING_GROUP, ST_VERTEX, m_GroupDataBuffer);
 
-			pipeline->SetStorageBuffer(SHADER_BINDING_MATERIAL_PARAMETER, ST_FRAGMENT, newItem.parametersBuffer);
+			pipeline->SetStorageBuffer(SHADER_BINDING_MATERIAL_PARAMETER, ST_VERTEX | ST_FRAGMENT, newItem.parametersBuffer);
 			pipeline->SetStorageBuffer(SHADER_BINDING_MATERIAL_INDEX, ST_FRAGMENT, newItem.materialIndicesBuffer);
 			pipeline->SetStorageBuffer(SHADER_BINDING_MATERIAL_TEXTURE_BINDING, ST_FRAGMENT, m_MaterialTextureBindingBuffer);
 			pipeline->SetStorageBuffer(SHADER_BINDING_MEGA_SHADER_STATE, ST_FRAGMENT, m_MegaShaderStateBuffer);
 
 			IKUniformBufferPtr cameraBuffer = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_CAMERA);
-			pipeline->SetConstantBuffer(SHADER_BINDING_CAMERA, ST_FRAGMENT, cameraBuffer);
+			pipeline->SetConstantBuffer(SHADER_BINDING_CAMERA, ST_VERTEX | ST_FRAGMENT, cameraBuffer);
 
 			IKUniformBufferPtr globalBuffer = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_GLOBAL);
 			pipeline->SetConstantBuffer(SHADER_BINDING_GLOBAL, ST_FRAGMENT, globalBuffer);
 
 			if (newItem.hasVirtualTexture)
 			{
+				pipeline->SetStorageBuffer(SHADER_BINDING_VIRTUAL_TEXTURE_DESCRIPTION, ST_FRAGMENT, KRenderGlobal::VirtualTextureManager.GetVirtualTextrueDescriptionBuffer());
+				pipeline->SetStorageBuffer(SHADER_BINDING_VIRTUAL_TEXTURE_FEEDBACK_RESULT, ST_FRAGMENT, KRenderGlobal::VirtualTextureManager.GetVirtualTextureFeedbackBuffer());
 				for (uint8_t i = 0; i < MAX_VIRTUAL_PHYSICAL_TEXTURE_BINDING; ++i)
 				{
-					uint32_t binding = SHADER_BINDING_TEXTURE0 + MAX_MATERIAL_TEXTURE_BINDING + i;
+					uint32_t binding = SHADER_BINDING_TEXTURE8 + i;
 					pipeline->SetSampler(binding, KRenderGlobal::VirtualTextureManager.GetPhysicalTextureFramebuffer(i), *KRenderGlobal::VirtualTextureManager.GetPhysicalTextureSampler(i), true);
 				}
 			}
@@ -314,9 +308,8 @@ void KGPUScene::RemoveMaterial(IKMaterialPtr material)
 	}
 }
 
-void KGPUScene::RemoveMegaShader(KSubMeshPtr subMesh, IKMaterialPtr material)
+void KGPUScene::RemoveMegaShader(uint64_t hash)
 {
-	uint64_t hash = ComputeHashByMaterialSubMesh(subMesh, material);
 
 	uint32_t removeIndex = -1;
 	auto it = m_MegaShaderToIndex.find(hash);
@@ -368,9 +361,11 @@ bool KGPUScene::AddEntity(IKEntity* entity, const KAABBBox& worldBound, const gl
 			const auto& binding = subMeshes[slot];
 			const auto base = binding->GetSubMesh();
 			const auto material = binding->GetMaterial();
-			const bool isOpaque = material && (material->GetShadingMode() == MSM_OPAQUE);
+			const bool isOpaque = material && (material->GetShadingMode() == MSM_OPAQUE) &&
+				(!material->GetDesc() || material->GetDesc()->domain == KMaterialDomain::Surface);
 			const bool isTransparent = material && (material->GetShadingMode() == MSM_TRANSRPANT);
-			if (!base || !material || (!isOpaque && !isTransparent) || !base->GetDrawElementCount())
+			const bool custom = material && material->GetDesc() && material->GetDesc()->domain == KMaterialDomain::Custom;
+			if (!base || !material || (!isOpaque && !isTransparent && !custom) || !base->GetDrawElementCount())
 			{
 				continue;
 			}
@@ -378,7 +373,8 @@ bool KGPUScene::AddEntity(IKEntity* entity, const KAABBBox& worldBound, const gl
 			esm.binding = binding;
 			esm.slot = slot;
 			esm.hasMegaShader = isOpaque;
-			esm.localBound = base->GetBound();
+			if (isOpaque) esm.shaderHash = ComputeHashByMaterialSubMesh(base, material.Get());
+			esm.localBound = binding->GetLocalBound();
 			esm.worldBound = esm.localBound.IsDefault() ? esm.localBound.Transform(transform) : worldBound;
 			sceneEntity->subMeshes.push_back(std::move(esm));
 			CreateOrGetSubMeshIndex(base, true);
@@ -453,7 +449,7 @@ bool KGPUScene::RemoveEntity(IKEntity* entity)
 			RemoveMaterial(material.Get());
 			if (subMesh.hasMegaShader)
 			{
-				RemoveMegaShader(base, material.Get());
+				RemoveMegaShader(subMesh.shaderHash);
 			}
 		}
 
@@ -745,47 +741,35 @@ void KGPUScene::RebuildTextureBindings()
 
 		IKMaterialPtr material = materialItem.material;
 		IKMaterialTextureBindingPtr textureBinding = material->GetTextureBinding();
-		const bool isAlphaBlend = (material->GetShadingMode() == MSM_TRANSRPANT);
-		if (material->IsDoubleSide())
+		KMaterialStandardPBRView view;
+		material->FillStandardPBRView(view);
+		record.featureFlags |= uint32_t(view.normalEncoding) << GPUSCENE_MAT_NORMAL_ENCODING_SHIFT;
+		if (view.isDoubleSided) record.featureFlags |= GPUSCENE_MAT_FLAG_DOUBLE_SIDED;
+		if (view.isAlphaBlend) record.featureFlags |= GPUSCENE_MAT_FLAG_ALPHA_BLEND;
+		if (view.IsAlphaMasked()) record.featureFlags |= GPUSCENE_MAT_FLAG_ALPHA_MASK;
+		if (view.isSpecGloss)
 		{
-			record.featureFlags |= GPUSCENE_MAT_FLAG_DOUBLE_SIDED;
-		}
-		if (isAlphaBlend)
-		{
-			record.featureFlags |= GPUSCENE_MAT_FLAG_ALPHA_BLEND;
-		}
-		const IKMaterialParameterPtr parameter = material->GetParameter();
-		if (parameter)
-		{
-			if (parameter->GetValue("diffuseFactor") && parameter->GetValue("specularFactor"))
-			{
-				record.materialType = GPUSCENE_MATERIAL_PBR_SPECULAR_GLOSSINESS;
-				record.featureFlags |= GPUSCENE_MAT_FLAG_SPECULAR_GLOSSINESS;
-			}
-			if (!isAlphaBlend)
-			{
-				if (const auto alphaMaskVal = parameter->GetValue("alphaMask"))
-				{
-					if (alphaMaskVal->GetType() == MaterialValueType::FLOAT && alphaMaskVal->GetData() &&
-						*static_cast<const float*>(alphaMaskVal->GetData()) > 0.0f)
-					{
-						record.featureFlags |= GPUSCENE_MAT_FLAG_ALPHA_MASK;
-					}
-				}
-			}
+			record.materialType = GPUSCENE_MATERIAL_PBR_SPECULAR_GLOSSINESS;
+			record.featureFlags |= GPUSCENE_MAT_FLAG_SPECULAR_GLOSSINESS;
 		}
 
-		for (uint32_t slotIndex = 0; slotIndex < MAX_MATERIAL_TEXTURE_BINDING; ++slotIndex)
+		// The existing 16-word ABI stores eight bindless indices followed by eight VT IDs.
+		static_assert(MAX_MATERIAL_TEXTURE_BINDING == 2 * KMaterialLang::MaxTextures, "GPUScene binding stride");
+		std::fill_n(materialTextureBinding.binding, MAX_MATERIAL_TEXTURE_BINDING, UINT32_MAX);
+		for (uint32_t slotIndex = 0; slotIndex < KMaterialLang::MaxTextures; ++slotIndex)
 		{
-			materialTextureBinding.binding[slotIndex] = UINT32_MAX;
 			IKTexturePtr texture;
 			IKSamplerPtr sampler;
-			if (textureBinding->GetTextureForBinding(slotIndex, texture, sampler))
+			auto assigned = textureBinding->GetTexture(slotIndex);
+			if (assigned && assigned->GetResourceState() == RS_DEVICE_LOADED &&
+				textureBinding->GetTextureForBinding(slotIndex, texture, sampler))
 			{
 				const bool isVirtual = textureBinding->GetIsVirtualTexture(slotIndex);
 				if (isVirtual)
 				{
 					record.featureFlags |= GPUSCENE_MAT_FLAG_VIRTUAL_TEXTURE;
+					auto* vt = static_cast<KVirtualTexture*>(textureBinding->GetVirtualTextureSoul(slotIndex));
+					materialTextureBinding.binding[KMaterialLang::MaxTextures + slotIndex] = vt->GetVirtualID();
 				}
 				if (slotIndex < 8)
 				{
@@ -803,6 +787,19 @@ void KGPUScene::RebuildTextureBindings()
 				}
 				materialTextureBinding.binding[slotIndex] = inserted.first->second;
 			}
+		}
+		// Preserve declaration order for raster shaders. RT consumes feature bits
+		// in PBR order and uses five packed nibbles to find the actual bindings.
+		const auto& slots = view.textureSlots;
+		const uint8_t pbr[] = { slots.diffuse, slots.normal, slots.metalRoughnessOrSpecGloss, slots.emissive, slots.ao };
+		const uint32_t flags = record.featureFlags;
+		record.featureFlags &= ~0x1f1fu;
+		for (uint32_t semantic = 0; semantic < ARRAY_SIZE(pbr); ++semantic)
+		{
+			const uint32_t slot = pbr[semantic];
+			record.reserved[0] |= (slot & 15u) << (4u * semantic);
+			if (slot < KMaterialLang::MaxTextures && !textureBinding->GetIsVirtualTexture(slot))
+				record.featureFlags |= ((flags >> slot) & 0x101u) << semantic;
 		}
 	}
 
@@ -1455,6 +1452,57 @@ void KGPUScene::ReleaseEmptyResources()
 	m_HasPrevHiZCam = false;
 }
 
+void KGPUScene::RefreshMaterials()
+{
+	std::unordered_set<IKMaterial*> changed;
+	for (auto& item : m_Materials)
+	{
+		auto& material = item.material;
+		const auto params = material->GetParamRevision();
+		const auto textures = material->GetTextureRevision();
+		const auto pipeline = material->GetPipelineRevision();
+		if (params != item.paramRevision) m_MaterialParamsDirty = true;
+		if (textures != item.textureRevision) m_DataDirtyBits |= TEXTURE_BINDINGS_DIRTY;
+		if (pipeline != item.pipelineRevision) changed.insert(material.get());
+		item.paramRevision = params;
+		item.textureRevision = textures;
+		item.pipelineRevision = pipeline;
+	}
+	if (changed.empty()) return;
+
+	FLUSH_PENDING_RENDER_JOB();
+	UnInitShadowDrawSets();
+	for (auto& entity : m_Entities)
+	{
+		for (auto& part : entity->subMeshes)
+		{
+			auto material = part.binding->GetMaterial().Get();
+			if (!changed.count(material.get())) continue;
+			auto base = part.binding->GetSubMesh();
+			part.localBound = part.binding->GetLocalBound();
+			const bool eligible = material->GetShadingMode() == MSM_OPAQUE &&
+				(!material->GetDesc() || material->GetDesc()->domain == KMaterialDomain::Surface);
+			if (part.hasMegaShader) RemoveMegaShader(part.shaderHash);
+			if (eligible != part.hasMegaShader)
+			{
+				for (const auto& lod : base->GetReducedLODs())
+				{
+					if (!lod) continue;
+					if (eligible) CreateOrGetSubMeshIndex(lod, true);
+					else RemoveSubMesh(lod);
+				}
+			}
+			part.hasMegaShader = eligible;
+			if (eligible)
+			{
+				part.shaderHash = ComputeHashByMaterialSubMesh(base, material);
+				CreateOrGetMegaShaderIndex(base, material, true);
+			}
+		}
+	}
+	m_DataDirtyBits |= INSTANCE_DIRTY | MEGA_SHADER_DIRTY | TEXTURE_BINDINGS_DIRTY;
+}
+
 bool KGPUScene::RebuildDirtyBuffer()
 {
 	bool flushed = false;
@@ -1587,6 +1635,18 @@ bool KGPUScene::Execute(KRHICommandList& commandList, IKRenderScene* scene, cons
 		return false;
 	}
 
+	// A custom VS consumes its own vertex stream. Keep the whole opaque pass on the
+	// regular draw path so a mixed scene cannot silently omit those meshes.
+	for (const auto& item : m_Materials)
+	{
+		const auto* desc = item.material->GetDesc();
+		if (desc && desc->domain == KMaterialDomain::Custom && item.material->GetShadingMode() == MSM_OPAQUE)
+		{
+			if (mainView) m_HasPrevHiZCam = false;
+			return false;
+		}
+	}
+	RefreshMaterials();
 	if ((m_DataDirtyBits & (TEXTURE_BINDINGS_DIRTY | MEGA_SHADER_DIRTY)) && !CanRebuildTextureBindings())
 	{
 		if (mainView) m_HasPrevHiZCam = false;
@@ -1800,7 +1860,7 @@ void KGPUScene::UpdateMaterialParameterBuffers(KRHICommandList& commandList, boo
 	// opacity. File-defined shaders and streaming virtual textures may vary over time.
 	++m_ShadowRevision;
 	m_CacheableShadowMaterials = std::all_of(m_Materials.begin(), m_Materials.end(),
-		[](const MaterialItem& item) { return item.material && item.material->GetPath().empty(); }) &&
+		[](const MaterialItem& item) { return item.material && item.material->IsShadowCacheable(); }) &&
 		std::none_of(m_MegaShaders.begin(), m_MegaShaders.end(),
 			[](const MegaShaderItem& shader) { return shader.hasVirtualTexture; });
 	m_MaterialParamsDirty = false;
@@ -1815,17 +1875,7 @@ void KGPUScene::UpdateMaterialParameterBuffers(KRHICommandList& commandList, boo
 		for (uint32_t materialIndex : megaShader.materialIndices)
 		{
 			const auto material = m_Materials[materialIndex].material;
-			const auto parameter = material->GetParameter();
-			const auto constant = material->GetShadingInfo();
-			if (parameter && constant && constant->size)
-			{
-				for (const auto& member : constant->members)
-				{
-					const auto value = parameter->GetValue(member.name);
-					ASSERT_RESULT(value);
-					memcpy(POINTER_OFFSET(destination, member.offset), value->GetData(), member.size);
-				}
-			}
+			if (!material->CopyParameterBlock(destination, megaShader.parameterDataSize)) return;
 			destination = POINTER_OFFSET(destination, megaShader.parameterDataSize);
 		}
 		commandList.UpdateStorageBuffer(megaShader.parametersBuffer, data.data(), 0, static_cast<uint32_t>(data.size()));
@@ -1833,55 +1883,26 @@ void KGPUScene::UpdateMaterialParameterBuffers(KRHICommandList& commandList, boo
 
 	if (!m_Materials.empty() && m_GlobalPBRMaterialParamBuffer)
 	{
-		auto readFloat = [](const IKMaterialParameterPtr& parameter, const char* name, float defaultValue) -> float
-		{
-			if (!parameter) return defaultValue;
-			const auto value = parameter->GetValue(name);
-			if (!value || value->GetType() != MaterialValueType::FLOAT || !value->GetData()) return defaultValue;
-			return *static_cast<const float*>(value->GetData());
-		};
-		auto readVec4 = [](const IKMaterialParameterPtr& parameter, const char* name, const glm::vec4& defaultValue) -> glm::vec4
-		{
-			if (!parameter) return defaultValue;
-			const auto value = parameter->GetValue(name);
-			if (!value || value->GetType() != MaterialValueType::FLOAT || !value->GetData()) return defaultValue;
-			glm::vec4 result = defaultValue;
-			const uint8_t count = std::min<uint8_t>(value->GetVecSize(), 4);
-			memcpy(&result[0], value->GetData(), sizeof(float) * count);
-			return result;
-		};
-
 		std::vector<KGPUScenePBRMaterialParams> globalParams(m_Materials.size());
 		bool alphaMaskFlagChanged = false;
 		for (size_t i = 0; i < m_Materials.size(); ++i)
 		{
 			const auto material = m_Materials[i].material;
-			const auto parameter = material->GetParameter();
+			KMaterialStandardPBRView view;
+			material->FillStandardPBRView(view);
 			KGPUScenePBRMaterialParams& dst = globalParams[i];
-			const bool isSpecGloss = (i < m_MaterialRecords.size()) &&
-				((m_MaterialRecords[i].featureFlags & GPUSCENE_MAT_FLAG_SPECULAR_GLOSSINESS) != 0);
-
-			if (isSpecGloss)
-			{
-				dst.baseColorFactor = readVec4(parameter, "diffuseFactor", glm::vec4(1.0f));
-				dst.specularFactor = readVec4(parameter, "specularFactor", glm::vec4(1.0f));
-			}
-			else
-			{
-				dst.baseColorFactor = readVec4(parameter, "baseColorFactor", glm::vec4(1.0f));
-				dst.specularFactor = glm::vec4(1.0f);
-			}
-			dst.emissiveFactor = readVec4(parameter, "emissiveFactor", glm::vec4(0.0f));
-			dst.metallicFactor = readFloat(parameter, "metallicFactor", 0.0f);
-			dst.roughnessFactor = readFloat(parameter, "roughnessFactor", 1.0f);
-			dst.alphaMask = readFloat(parameter, "alphaMask", 0.0f);
-			dst.alphaMaskCutoff = readFloat(parameter, "alphaMaskCutoff", 0.5f);
+			dst.baseColorFactor = view.ColorFactor();
+			dst.specularFactor = view.specularFactor;
+			dst.emissiveFactor = view.emissiveFactor;
+			dst.metallicFactor = view.metallicFactor;
+			dst.roughnessFactor = view.roughnessFactor;
+			dst.alphaMask = view.alphaMask;
+			dst.alphaMaskCutoff = view.alphaMaskCutoff;
 
 			if (i < m_MaterialRecords.size())
 			{
 				const uint32_t prevFlags = m_MaterialRecords[i].featureFlags;
-				const bool isAlphaBlend = (prevFlags & GPUSCENE_MAT_FLAG_ALPHA_BLEND) != 0;
-				if (!isAlphaBlend && dst.alphaMask > 0.0f)
+				if (view.IsAlphaMasked())
 				{
 					m_MaterialRecords[i].featureFlags |= GPUSCENE_MAT_FLAG_ALPHA_MASK;
 				}
@@ -2071,19 +2092,19 @@ bool KGPUScene::InitializeShadowDrawSet(ShadowDrawSet& drawSet, bool isStatic)
 		pipeline->SetStorageBuffer(SHADER_BINDING_INSTANCE_DATA, ST_VERTEX, m_InstanceDataBuffer);
 		pipeline->SetStorageBuffer(SHADER_BINDING_DRAWING_GROUP, ST_VERTEX, drawSet.groupData);
 		pipeline->SetStorageBuffer(SHADER_BINDING_MEGA_SHADER_STATE, ST_VERTEX, drawSet.megaShaderState);
-		pipeline->SetStorageBuffer(SHADER_BINDING_MATERIAL_PARAMETER, ST_FRAGMENT, shader.parametersBuffer);
+		pipeline->SetStorageBuffer(SHADER_BINDING_MATERIAL_PARAMETER, ST_VERTEX | ST_FRAGMENT, shader.parametersBuffer);
 		pipeline->SetStorageBuffer(SHADER_BINDING_MATERIAL_INDEX, ST_FRAGMENT, shader.materialIndicesBuffer);
 		pipeline->SetStorageBuffer(SHADER_BINDING_MATERIAL_TEXTURE_BINDING, ST_FRAGMENT, m_MaterialTextureBindingBuffer);
 		pipeline->SetSamplers(SHADER_BINDING_TEXTURE0, m_MaterialTextureImages, m_MaterialTextureSamplers, true);
 		const auto shadowBuffer = isStatic ? CBT_STATIC_CASCADED_SHADOW : CBT_DYNAMIC_CASCADED_SHADOW;
 		pipeline->SetConstantBuffer(shadowBuffer, ST_VERTEX, KRenderGlobal::FrameResourceManager.GetConstantBuffer(shadowBuffer));
-		pipeline->SetConstantBuffer(SHADER_BINDING_CAMERA, ST_FRAGMENT, KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_CAMERA));
+		pipeline->SetConstantBuffer(SHADER_BINDING_CAMERA, ST_VERTEX | ST_FRAGMENT, KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_CAMERA));
 		pipeline->SetConstantBuffer(SHADER_BINDING_GLOBAL, ST_FRAGMENT, KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_GLOBAL));
 		if (shader.hasVirtualTexture)
 		{
 			for (uint8_t binding = 0; binding < MAX_VIRTUAL_PHYSICAL_TEXTURE_BINDING; ++binding)
 			{
-				pipeline->SetSampler(SHADER_BINDING_TEXTURE0 + MAX_MATERIAL_TEXTURE_BINDING + binding,
+				pipeline->SetSampler(SHADER_BINDING_TEXTURE8 + binding,
 					KRenderGlobal::VirtualTextureManager.GetPhysicalTextureFramebuffer(binding),
 					*KRenderGlobal::VirtualTextureManager.GetPhysicalTextureSampler(binding), true);
 			}

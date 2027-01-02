@@ -35,15 +35,21 @@ uniform Object_DYN_UNIFORM
 #endif
 #endif
 
+#include "material_vertex_code.h"
+
 void main()
 {
+	vec3 shadowPosition = position;
+#ifdef KMAT_DISPLACEMENT
+	shadowPosition = KMatDisplace(position, normal, texcoord0, camera.temporalParameters.z);
+#endif
 #ifdef GPU_SCENE
 	out_darwIndex = darwIndex;
-	gl_Position = dynamic_cascaded.light_view_proj[gpuscene.cascadeIndex] * worldMatrix * vec4(position, 1.0);
+	gl_Position = dynamic_cascaded.light_view_proj[gpuscene.cascadeIndex] * worldMatrix * vec4(shadowPosition, 1.0);
 #elif !INSTANCE_INPUT
-	gl_Position = dynamic_cascaded.light_view_proj[object.index] * object.model * vec4(position, 1.0);
+	gl_Position = dynamic_cascaded.light_view_proj[object.index] * object.model * vec4(shadowPosition, 1.0);
 #else
-	gl_Position = dynamic_cascaded.light_view_proj[object.index] * transpose(mat4(world_row0, world_row1, world_row2, vec4(0, 0, 0, 1))) * vec4(position, 1.0);
+	gl_Position = dynamic_cascaded.light_view_proj[object.index] * transpose(mat4(world_row0, world_row1, world_row2, vec4(0, 0, 0, 1))) * vec4(shadowPosition, 1.0);
 #endif
 	out_texCoord = texcoord0;
 }

@@ -45,7 +45,6 @@ protected:
 	KShaderRef m_DeferredLightingHistoryFS;
 	KShaderRef m_SceneColorDrawFS;
 
-	uint32_t m_CurrentVirtualFeedbackTargetBinding = 0;
 	uint32_t m_Width = 1;
 	uint32_t m_Height = 1;
 	bool m_UseTiledDeferred = true;

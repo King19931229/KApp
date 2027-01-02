@@ -1,0 +1,6 @@
+material "WarmGrade" {
+	domain = post_process;
+	post_process {
+		out.color = vec4(in.color.rgb * vec3(1.04, 1.0, 0.92), in.color.a);
+	}
+}

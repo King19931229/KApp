@@ -32,7 +32,7 @@ layout(std430, binding = BINDING_INDEX) readonly buffer IndexPackBuffer { uint I
 layout(std430, binding = BINDING_MESH_STATE) readonly buffer MeshStateBuffer { MeshStateStruct MeshState[]; };
 layout(std430, binding = BINDING_INSTANCE_DATA) readonly buffer InstanceDataPackBuffer { InstanceStruct InstanceData[]; };
 
-layout(std430, binding = BINDING_MATERIAL_PARAMETER) readonly buffer MaterialParameterPackBuffer { float MaterialParameterData[]; };
+layout(std430, binding = BINDING_MATERIAL_PARAMETER) readonly buffer MaterialParameterPackBuffer { uint MaterialVertexWords[]; };
 layout(std430, binding = BINDING_MATERIAL_TEXTURE_BINDING) readonly buffer MaterialTextureBindingPackBuffer { MaterialTextureBindingStruct MaterialTextureBinding[]; };
 
 layout(std430, binding = BINDING_DRAWING_GROUP) readonly buffer DrawingGruopPackBuffer { uvec2 DrawingGruop[]; };
@@ -207,5 +207,14 @@ mat4 prevWorldMatrix = object.prev_model;
 #endif // INSTANCE_INPUT
 
 #endif // GPU_SCENE
+
+#if TANGENT_BINORMAL_INPUT
+vec3 TransformTangentDirection(vec3 direction)
+{
+	vec3 transformed = mat3(worldMatrix) * direction;
+	float lenSq = dot(transformed, transformed);
+	return lenSq > 1e-12 ? transformed * inversesqrt(lenSq) : vec3(0.0);
+}
+#endif
 
 #endif // VERTEX_INPUT_H

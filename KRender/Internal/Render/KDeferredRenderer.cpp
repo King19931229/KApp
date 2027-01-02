@@ -669,18 +669,6 @@ void KDeferredRenderer::PopulateRenderCommand(DeferredRenderStage deferredRender
 				continue;
 			}
 
-			if (deferredRenderStage == DRS_STAGE_MAIN_BASE_PASS || deferredRenderStage == DRS_STAGE_POST_BASE_PASS)
-			{
-				KVirtualTexture* virtualTexture = nullptr;
-				if (command.textureBinding->GetIsVirtualTexture(m_CurrentVirtualFeedbackTargetBinding))
-				{
-					virtualTexture = (KVirtualTexture*)command.textureBinding->GetVirtualTextureSoul(m_CurrentVirtualFeedbackTargetBinding);
-				}
-				if (virtualTexture && !KRenderUtil::AssignVirtualFeedbackParameter(command, m_CurrentVirtualFeedbackTargetBinding, virtualTexture))
-				{
-					continue;
-				}
-			}
 
 			std::vector<KInstanceBufferManager::AllocResultBlock> allocRes;
 			ASSERT_RESULT(KRenderGlobal::InstanceBufferManager.GetVertexSize() == sizeof(instances[0]));
@@ -720,19 +708,6 @@ void KDeferredRenderer::PopulateRenderCommand(DeferredRenderStage deferredRender
 				continue;
 			}
 
-			if (deferredRenderStage == DRS_STAGE_MAIN_BASE_PASS || deferredRenderStage == DRS_STAGE_POST_BASE_PASS)
-			{
-				KVirtualTexture* virtualTexture = nullptr;
-				if (baseCommand.textureBinding->GetIsVirtualTexture(m_CurrentVirtualFeedbackTargetBinding))
-				{
-					virtualTexture = (KVirtualTexture*)baseCommand.textureBinding->GetVirtualTextureSoul(m_CurrentVirtualFeedbackTargetBinding);
-				}
-				if (virtualTexture && !KRenderUtil::AssignVirtualFeedbackParameter(baseCommand, m_CurrentVirtualFeedbackTargetBinding, virtualTexture))
-				{
-					KG_LOGE(LM_RENDER, "Has virtualTexture but can't AssignVirtualFeedbackParameter");
-					continue;
-				}
-			}
 
 			for (size_t idx = 0; idx < instances.size(); ++idx)
 			{

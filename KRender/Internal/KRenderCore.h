@@ -105,7 +105,6 @@ protected:
 	void DrainPendingFrameFences();
 
 	// 为了敏捷开发插入的测试代码
-	void DebugCode();
 public:
 	KRenderCore();
 	virtual ~KRenderCore();

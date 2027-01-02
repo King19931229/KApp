@@ -1,0 +1,26 @@
+material "PBRSpecGloss" {
+	domain = surface;
+	shading_model = lit;
+	blend = opaque;
+	two_sided = false;
+	cast_shadow = true;
+	imports = ["material/pbr_material.glsl"];
+	textures {
+		diffuse : tex2d(srgb = true,  default = white);
+		normal : tex2d(srgb = false, default = flat_normal);
+		spec_gloss : tex2d(srgb = true, default = white);
+		emissive : tex2d(srgb = true,  default = white);
+		ao : tex2d(srgb = false, default = white);
+	}
+	params {
+		baseColorFactor : vec4  = vec4(1.0, 1.0, 1.0, 1.0);
+		diffuseFactor : vec4 = vec4(1,1,1,1);
+		specularFactor : vec4 = vec4(1,1,1,1);
+		emissiveFactor : vec4  = vec4(0.0, 0.0, 0.0, 1.0);
+		metallicFactor : float = 1.0 [0.0..1.0];
+		roughnessFactor : float = 1.0 [0.0..1.0];
+		alphaMask : float = 0.0 [0.0..1.0];
+		alphaMaskCutoff : float = 0.5 [0.0..1.0];
+	}
+	surface = "material/pbr_spec_gloss_surface.glsl";
+}

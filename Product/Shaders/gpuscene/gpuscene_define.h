@@ -26,6 +26,7 @@
 #define GPUSCENE_MAT_FLAG_VIRTUAL_TEXTURE     (1u << 18u)
 #define GPUSCENE_MAT_FLAG_ALPHA_MASK          (1u << 19u)
 #define GPUSCENE_MAT_FLAG_ALPHA_BLEND         (1u << 20u)
+#define GPUSCENE_MAT_NORMAL_ENCODING_SHIFT    21u
 
 // Must match KGPUSceneInstance
 struct InstanceStruct

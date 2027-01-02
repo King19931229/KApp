@@ -110,6 +110,12 @@ bool KRenderComponent::GetLocalBound(KAABBBox& bound) const
 	if (m_Mesh)
 	{
 		bound = (*m_Mesh)->GetLocalBound();
+		for (const auto& part : m_MaterialSubMeshes)
+		{
+			if (part && part->GetMaterial() && part->GetMaterial()->GetDesc() &&
+				part->GetMaterial()->GetDesc()->vertexStage.kind != KMaterialShaderSrcKind::None)
+				bound = bound.Merge(part->GetLocalBound());
+		}
 		return true;
 	}
 	else if (m_VGResource)

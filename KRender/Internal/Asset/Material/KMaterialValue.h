@@ -71,6 +71,7 @@ public:
 		if (memcmp(m_Value, next, sizeof(m_Value)) != 0)
 		{
 			memcpy(m_Value, next, sizeof(m_Value));
+			if (m_OnWrite) m_OnWrite(*this);
 			KRenderGlobal::NotifyMaterialChanged();
 		}
 	}

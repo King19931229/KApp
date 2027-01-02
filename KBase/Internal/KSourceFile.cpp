@@ -27,44 +27,43 @@ bool KSourceFile::Trim(std::string& input)
 	return true;
 }
 
-bool KSourceFile::EarseComment(std::string& out, const std::string& in)
+bool KSourceFile::EraseComment(std::string& out, const std::string& in)
 {
-	std::string::size_type pos = 0;
-	std::string::size_type tmpPos = 0;
-	std::string result;
-	out.reserve(in.size());
-	while(pos != std::string::npos)
+	out = in;
+	bool quoted = false;
+	for (size_t i = 0; i < in.size(); ++i)
 	{
-		if(in[pos] == '/')
+		if (quoted && in[i] == '\\' && i + 1 < in.size())
 		{
-			if(in[pos + 1] == '/')
-			{
-				tmpPos = in.find("\n", pos + 2);
-				pos = tmpPos;
-				continue;
-			}
-			else if(in[pos + 1] == '*')
-			{
-				tmpPos = in.find("*/", pos + 2);
-				if(tmpPos == std::string::npos)
-					return false;
-				pos = tmpPos + 2;
-				continue;
-			}
-			else
-			{
-				result += in[pos++];
-				continue;
-			}
+			++i;
+			continue;
 		}
-		tmpPos = in.find("/", pos);
-		if(tmpPos != std::string::npos)
-			result += in.substr(pos, tmpPos - pos);
+		if (in[i] == '"') quoted = !quoted;
+		if (quoted || in[i] != '/' || i + 1 >= in.size()) continue;
+
+		size_t end;
+		if (in[i + 1] == '/')
+		{
+			end = in.find('\n', i + 2);
+			if (end == std::string::npos) end = in.size();
+		}
+		else if (in[i + 1] == '*')
+		{
+			end = in.find("*/", i + 2);
+			if (end == std::string::npos) return false;
+			end += 2;
+		}
 		else
-			result += in.substr(pos);
-		pos = tmpPos;
+		{
+			continue;
+		}
+		// Preserve token separation, columns and physical line numbers.
+		for (size_t j = i; j < end; ++j)
+		{
+			if (out[j] != '\n') out[j] = ' ';
+		}
+		i = end - 1;
 	}
-	out = result;
 	return true;
 }
 
@@ -119,7 +118,7 @@ IKDataStreamPtr KSourceFile::PostProcessDataStream(IKDataStreamPtr input)
 		if (!rawFileData.empty() && *rawFileData.rbegin() == '\n')
 			rawFileData.erase(rawFileData.end() - 1);
 
-		if (EarseComment(fileData, rawFileData))
+		if (EraseComment(fileData, rawFileData))
 		{
 			pData = GetDataStream(IT_MEMORY);
 			pData->Open(fileData.length() + 1, IM_READ_WRITE);
@@ -201,6 +200,17 @@ void KSourceFile::AddIncludeFile(FileInfo* info, const std::string& file)
 }
 
 bool KSourceFile::Parse(std::string& output, const std::string& dir, const std::string& file, FileInfo* pParent)
+{
+	// Failed relative includes may be retried against another search path.
+	const size_t spanCount = m_LineMap.size();
+	const size_t outputLine = m_OutputLine;
+	if (ParseFile(output, dir, file, pParent)) return true;
+	m_LineMap.resize(spanCount);
+	m_OutputLine = outputLine;
+	return false;
+}
+
+bool KSourceFile::ParseFile(std::string& output, const std::string& dir, const std::string& file, FileInfo* pParent)
 {
 	if(!file.empty())
 	{
@@ -309,7 +319,9 @@ bool KSourceFile::Parse(std::string& output, const std::string& dir, const std::
 					ReadLongLine(pData, szBuffer, sizeof(szBuffer), longLine);
 					szLine = &longLine[0];
 				}
-				if(strstr(szLine, "#include") == szLine)
+				++uLineCount;
+				const char* directive = szLine + strspn(szLine, " \t");
+				if (strncmp(directive, "#include", 8) == 0)
 				{
 					char* pszIncludeBeg = nullptr;
 					char* pszIncludeEnd = nullptr;
@@ -331,7 +343,7 @@ bool KSourceFile::Parse(std::string& output, const std::string& dir, const std::
 								// include的文件又include了自己
 								if(pIncludeFileInfo->includeFiles.find(file) != pIncludeFileInfo->includeFiles.end())
 								{
-									KG_LOGE(LM_IO, "Find a circular dependency by including file %s in %s", includeFile.c_str(), file.c_str());
+									if (KLog::Logger) KG_LOGE(LM_IO, "Find a circular dependency by including file %s in %s", includeFile.c_str(), file.c_str());
 									return false;
 								}
 							}
@@ -365,7 +377,7 @@ bool KSourceFile::Parse(std::string& output, const std::string& dir, const std::
 									if (includePath == dir) continue;
 									error += "\n\t\t[" + includePath + "]";
 								}
-								KG_LOGE(LM_IO, error.c_str());
+								if (KLog::Logger) KG_LOGE(LM_IO, "%s", error.c_str());
 								return false;
 							}
 						}
@@ -382,6 +394,16 @@ bool KSourceFile::Parse(std::string& output, const std::string& dir, const std::
 				}
 				else
 				{
+					if (!m_LineMap.empty() && m_LineMap.back().file == filePath &&
+						m_LineMap.back().sourceFirst + (m_OutputLine - m_LineMap.back().first) == uLineCount)
+					{
+						m_LineMap.back().last = m_OutputLine;
+					}
+					else
+					{
+						m_LineMap.push_back({ m_OutputLine, m_OutputLine, uLineCount, filePath });
+					}
+					++m_OutputLine;
 					curFileData += std::string(szLine) + "\n";
 				}
 
@@ -431,6 +453,7 @@ bool KSourceFile::Open(const char* pszFilePath)
 		Trim(m_FileName);
 		AddMacroDefine(m_FinalSource, "");
 		m_FinalSource = m_Header + m_FinalSource;
+		m_OutputLine = 1 + std::count(m_FinalSource.begin(), m_FinalSource.end(), '\n');
 
 		if (Parse(m_FinalSource, m_FileDirPath, m_FileName, nullptr))
 		{
@@ -460,6 +483,8 @@ bool KSourceFile::Clear()
 	m_FinalSource.clear();
 	m_AnnotatedSource.clear();
 	m_FileInfos.clear();
+	m_LineMap.clear();
+	m_OutputLine = 1;
 	return true;
 }
 
@@ -647,6 +672,16 @@ const char* KSourceFile::GetOriginalSource()
 const char* KSourceFile::GetFinalSource()
 {
 	return m_FinalSource.c_str();
+}
+
+bool KSourceFile::ResolveLine(size_t outputLine, std::string& file, size_t& sourceLine) const
+{
+	auto it = std::lower_bound(m_LineMap.begin(), m_LineMap.end(), outputLine,
+		[](const LineSpan& span, size_t line) { return span.last < line; });
+	if (it == m_LineMap.end() || outputLine < it->first) return false;
+	file = it->file;
+	sourceLine = it->sourceFirst + (outputLine - it->first);
+	return true;
 }
 
 const char* KSourceFile::GetAnnotatedSource()

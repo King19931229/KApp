@@ -56,7 +56,7 @@ void main()
 #endif
 
 	vec4 viewNormal;
-#if(TANGENT_BINORMAL_INPUT && HAS_MATERIAL_TEXTURE2)
+#if TANGENT_BINORMAL_INPUT
 	vec4 normalmap = 2.0 * texture(normalSampler, uv) - vec4(1.0);
 	viewNormal =
 	normalize(inViewTangent) * normalmap.r +
@@ -66,12 +66,7 @@ void main()
 	viewNormal = inViewNormal;
 #endif
 
-	vec4 diffuse;
-#if HAS_MATERIAL_TEXTURE0
-	diffuse = texture(diffuseSampler, uv);
-#else
-	diffuse = vec4(1,0,0,1);
-#endif
+	vec4 diffuse = texture(diffuseSampler, uv);
 
 	float NDotL = max(dot(viewNormal, -inViewLightDir), 0.0);
 	float ambient = 0.0;

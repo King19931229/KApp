@@ -1,4 +1,5 @@
 #include "KPostProcessManager.h"
+#include "Internal/Render/KRenderUtil.h"
 #include "KPostProcessPass.h"
 #include "KPostProcessTexture.h"
 #include "KPostProcessConnection.h"
@@ -415,12 +416,12 @@ bool KPostProcessManager::Construct()
 			}
 		}
 
-		IterPostProcessGraph([this](IKPostProcessNode* node)
+		bool valid = true;
+		IterPostProcessGraph([&valid](IKPostProcessNode* node)
 		{
-			node->Init();
+			if (valid) valid = node->Init();
 		});
-
-		return true;
+		return valid;
 	}
 	return false;
 }
@@ -448,12 +449,32 @@ bool KPostProcessManager::Execute(unsigned int chainImageIndex, IKSwapChain* swa
 			PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
 	}
 
+	bool readsDepth = false;
+	for (const auto& pair : m_AllNodes)
+	{
+		if (!pair.second->CastPass()) continue;
+		auto pass = static_cast<KPostProcessPass*>(pair.second.get());
+		if (!pass->m_Material) continue;
+		const auto domain = pass->m_Material->GetDesc()->domain;
+		readsDepth |= domain == KMaterialDomain::Volume || domain == KMaterialDomain::Decal;
+	}
+	if (readsDepth)
+		commandList.Transition(KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0)->GetFrameBuffer(),
+			PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER,
+			IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
+
 	IterPostProcessGraph([=, &endPass, &commandList](IKPostProcessNode* node)
 	{
 		PostProcessNodeType type = node->GetType();
 		if (type == PPNT_PASS)
 		{
 			KPostProcessPass* pass = (KPostProcessPass*)node;
+			if (!pass->IsInit()) return;
+			if (pass->m_Material && pass->m_PipelineRevision != pass->m_Material->GetPipelineRevision())
+			{
+				FLUSH_PENDING_RENDER_JOB();
+				if (!pass->InitPipeline()) return;
+			}
 			endPass = pass;
 
 			if (pass == m_StartPointPass.get())
@@ -469,7 +490,19 @@ bool KPostProcessManager::Execute(unsigned int chainImageIndex, IKSwapChain* swa
 				commandList.SetViewport(renderPass->GetViewPort());
 
 				KRenderCommand command;
-				if (PopulateRenderCommand(command, pass->GetPipeline(), renderPass))
+				if (pass->m_Material)
+				{
+					auto binding = pass->m_Material->GetTextureBinding();
+					for (const auto& slot : pass->m_Material->GetDesc()->textures)
+					{
+						IKTexturePtr image;
+						IKSamplerPtr sampler;
+						if (binding->GetTextureForBinding(slot.slotIndex, image, sampler))
+							pass->GetPipeline()->SetSampler(SHADER_BINDING_TEXTURE0 + slot.slotIndex, image->GetFrameBuffer(), sampler, true);
+					}
+				}
+				if (PopulateRenderCommand(command, pass->GetPipeline(), renderPass) &&
+					(!pass->m_Material || KRenderUtil::AssignShadingParameter(command, pass->m_Material)))
 				{
 					commandList.Render(command);
 				}
@@ -480,6 +513,11 @@ bool KPostProcessManager::Execute(unsigned int chainImageIndex, IKSwapChain* swa
 			commandList.Transition(pass->GetRenderTarget()->GetFrameBuffer(), PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT, PIPELINE_STAGE_FRAGMENT_SHADER, IMAGE_LAYOUT_COLOR_ATTACHMENT, IMAGE_LAYOUT_SHADER_READ_ONLY);
 		}
 	});
+
+	if (readsDepth)
+		commandList.Transition(KRenderGlobal::GBuffer.GetGBufferTarget(GBUFFER_TARGET0)->GetFrameBuffer(),
+			PIPELINE_STAGE_FRAGMENT_SHADER, PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT,
+			IMAGE_LAYOUT_SHADER_READ_ONLY, IMAGE_LAYOUT_COLOR_ATTACHMENT);
 
 	if (endPass)
 	{

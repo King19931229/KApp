@@ -17,6 +17,8 @@ struct KCodecResult
 	bool bCubemap;
 	bool b3DTexture;
 	bool bTextureArray;
+	// Encoded channel layout only. Keep raw RGBA available to non-normal samplers.
+	bool normalXYInRA = false;
 
 	KCodecResult()
 	{

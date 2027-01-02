@@ -17,9 +17,9 @@ layout(location = 0) in GeometryOut
 layout (location = 0) out vec4 fragColor;
 /*layout (pixel_center_integer)*/ in vec4 gl_FragCoord;
 
-layout(binding = BINDING_TEXTURE0) uniform sampler2D diffuseMap;
-layout(binding = BINDING_TEXTURE1) uniform sampler2D opacityMap;
-layout(binding = BINDING_TEXTURE2) uniform sampler2D emissiveMap;
+layout(binding = BINDING_TEXTURE12) uniform sampler2D diffuseMap;
+layout(binding = BINDING_TEXTURE13) uniform sampler2D opacityMap;
+layout(binding = BINDING_TEXTURE14) uniform sampler2D emissiveMap;
 
 layout(binding = BINDING_TEXTURE3, r32ui) uniform volatile uimage3D voxelAlbedo;
 layout(binding = BINDING_TEXTURE4, r32ui) uniform volatile uimage3D voxelNormal;

@@ -247,7 +247,8 @@ bool KVulkanAccelerationStructure::BuildTopDown(const std::vector<BottomASTransf
 			material.placeholder = -1;
 			if (textureBinding)
 			{
-				for (uint32_t i = 0; i < MTS_COUNT; ++i)
+				const auto& textureSlots = asTuple.textureSlots;
+				for (uint8_t i : { textureSlots.diffuse, textureSlots.normal, textureSlots.metalRoughnessOrSpecGloss })
 				{
 					int32_t idx = -1;
 
@@ -275,9 +276,9 @@ bool KVulkanAccelerationStructure::BuildTopDown(const std::vector<BottomASTransf
 						}
 					}
 
-					if (i == MTS_DIFFUSE) material.diffuseTex = idx;
-					if (i == MTS_SPECULAR_GLOSINESS) material.specularTex = idx;
-					if (i == MTS_NORMAL) material.normalTex = idx;
+					if (i == textureSlots.diffuse) material.diffuseTex = idx;
+					if (i == textureSlots.metalRoughnessOrSpecGloss) material.specularTex = idx;
+					if (i == textureSlots.normal) material.normalTex = idx;
 				}
 			}
 

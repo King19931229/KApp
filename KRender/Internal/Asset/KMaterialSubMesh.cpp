@@ -17,9 +17,17 @@ KMaterialSubMesh::~KMaterialSubMesh()
 
 bool KMaterialSubMesh::CreateShadowPipeline()
 {
+	if (m_Material && m_Material->GetDesc() && (!m_Material->GetDesc()->castShadow || m_Material->GetDesc()->domain == KMaterialDomain::Custom)) return true;
 	if (m_SubMesh && m_Material)
 	{
-		ASSERT_RESULT(KRenderGlobal::ShaderManager.Acquire(ST_VERTEX, "shadow/shadow.vert", m_ShadowVSShader, KRenderGlobal::EnableAsyncShaderCompile));
+		KShaderCompileEnvironment env;
+		if (!m_Material->GetVertexCode().empty())
+		{
+			env.macros.emplace_back("KMAT_RUNTIME", "1");
+			env.includeSources.emplace_back("material_vertex_code.h", m_Material->GetVertexCode());
+			if (!KRenderGlobal::ShaderManager.Acquire(ST_VERTEX, "shadow/local_shadow.vert", env, m_LocalDisplacedVS, false)) return false;
+		}
+		if (!KRenderGlobal::ShaderManager.Acquire(ST_VERTEX, "shadow/shadow.vert", env, m_ShadowVSShader, KRenderGlobal::EnableAsyncShaderCompile)) return false;
 		ASSERT_RESULT(KRenderGlobal::ShaderManager.Acquire(ST_FRAGMENT, "shadow/shadow.frag", m_ShadowFSShader, KRenderGlobal::EnableAsyncShaderCompile));
 
 		for (RenderStage stage : {RENDER_STAGE_SHADOW_GEN})
@@ -50,6 +58,8 @@ bool KMaterialSubMesh::Init(KSubMeshPtr subMesh, KMaterialRef material)
 	m_SubMesh = subMesh;
 	m_Material = material;
 
+	m_PipelineRevision = m_Material->GetPipelineRevision();
+	m_TextureRevision = m_Material->GetTextureRevision();
 	if (!CreateMaterialPipeline() || !CreateShadowPipeline() || !CreateGBufferPipeline() || !CreateVoxelPipeline() || !CreateVirtualFeedbackPipeline())
 	{
 		UnInit();
@@ -101,6 +111,7 @@ bool KMaterialSubMesh::UnInit()
 	m_DebugFSShader.Release();
 
 	m_ShadowVSShader.Release();
+	m_LocalDisplacedVS.Release();
 	m_ShadowFSShader.Release();
 
 	for (size_t i = 0; i < RENDER_STAGE_COUNT; ++i)
@@ -136,6 +147,7 @@ bool KMaterialSubMesh::CreateMaterialPipeline()
 		{
 			m_Pipelines[RENDER_STAGE_TRANSPRANT] = m_Material->CreatePipeline(vertexData->vertexFormats.data(), static_cast<uint32_t>(vertexData->vertexFormats.size()));
 
+			if (m_Material->GetDesc() && m_Material->GetDesc()->domain == KMaterialDomain::Custom) return !!m_Pipelines[RENDER_STAGE_TRANSPRANT];
 			m_Pipelines[RENDER_STAGE_TRANSPRANT_DEPTH_PEELING] = m_Material->CreateDepthPeelingPipeline(vertexData->vertexFormats.data(), static_cast<uint32_t>(vertexData->vertexFormats.size()));
 			m_Pipelines[RENDER_STAGE_TRANSPRANT_DEPTH_PEELING_INSTANCE] = m_Material->CreateDepthPeelingInstancePipeline(vertexData->vertexFormats.data(), static_cast<uint32_t>(vertexData->vertexFormats.size()));
 
@@ -147,23 +159,6 @@ bool KMaterialSubMesh::CreateMaterialPipeline()
 		}
 	}
 	return false;
-}
-
-bool KMaterialSubMesh::SetupMaterialGeneratedCode(std::string& code)
-{
-	IKSourceFilePtr materialSourceFile = GetSourceFile();
-	materialSourceFile->SetIOHooker(KRenderGlobal::ShaderManager.GetSourceFileIOHooker());
-	materialSourceFile->AddIncludeSource(KRenderGlobal::ShaderManager.GetBindingGenerateCode());
-	if (materialSourceFile->Open("material/diffuse.glsl"))
-	{
-		code = materialSourceFile->GetFinalSource();
-		return true;
-	}
-	else
-	{
-		code.clear();
-		return false;
-	}
 }
 
 bool KMaterialSubMesh::CreateGBufferPipeline()
@@ -209,7 +204,7 @@ bool KMaterialSubMesh::CreateGBufferPipeline()
 			pipeline->SetShader(ST_FRAGMENT, fsShader);
 
 			IKUniformBufferPtr cameraBuffer = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_CAMERA);
-			pipeline->SetConstantBuffer(SHADER_BINDING_CAMERA, ST_FRAGMENT, cameraBuffer);
+			pipeline->SetConstantBuffer(SHADER_BINDING_CAMERA, ST_VERTEX | ST_FRAGMENT, cameraBuffer);
 
 			IKUniformBufferPtr globalBuffer = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_GLOBAL);
 			pipeline->SetConstantBuffer(SHADER_BINDING_GLOBAL, ST_FRAGMENT, globalBuffer);
@@ -225,6 +220,8 @@ bool KMaterialSubMesh::CreateGBufferPipeline()
 
 bool KMaterialSubMesh::CreateVirtualFeedbackPipeline()
 {
+	const auto* desc = m_Material->GetDesc();
+	if (desc && (desc->domain == KMaterialDomain::Custom || desc->textures.empty())) return true;
 	SAFE_UNINIT(m_Pipelines[RENDER_STAGE_VIRTUAL_TEXTURE_FEEDBACK]);
 	SAFE_UNINIT(m_Pipelines[RENDER_STAGE_VIRTUAL_TEXTURE_FEEDBACK_INSTANCE]);
 
@@ -266,7 +263,7 @@ bool KMaterialSubMesh::CreateVirtualFeedbackPipeline()
 			pipeline->SetShader(ST_FRAGMENT, fsShader);
 
 			IKUniformBufferPtr cameraBuffer = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_CAMERA);
-			pipeline->SetConstantBuffer(SHADER_BINDING_CAMERA, ST_FRAGMENT, cameraBuffer);
+			pipeline->SetConstantBuffer(SHADER_BINDING_CAMERA, ST_VERTEX | ST_FRAGMENT, cameraBuffer);
 
 			IKUniformBufferPtr globalBuffer = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_GLOBAL);
 			pipeline->SetConstantBuffer(SHADER_BINDING_GLOBAL, ST_FRAGMENT, globalBuffer);
@@ -422,6 +419,8 @@ bool KMaterialSubMesh::CreateFixedPipeline(RenderStage stage, IKPipelinePtr& pip
 
 		IKUniformBufferPtr shadowBuffer = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_SHADOW);
 		pipeline->SetConstantBuffer(CBT_SHADOW, ST_VERTEX, shadowBuffer);
+		if (m_LocalDisplacedVS)
+			pipeline->SetConstantBuffer(CBT_CAMERA, ST_VERTEX, KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_CAMERA));
 
 		pipeline->CreateConstantBlock(ST_VERTEX, sizeof(KConstantDefinition::OBJECT));
 
@@ -489,6 +488,35 @@ bool KMaterialSubMesh::CreateFixedPipeline(RenderStage stage, IKPipelinePtr& pip
 	}
 }
 
+KAABBBox KMaterialSubMesh::GetLocalBound() const
+{
+	auto bound = m_SubMesh->GetBound();
+	const auto* desc = m_Material ? m_Material->GetDesc() : nullptr;
+	if (desc && desc->vertexStage.kind != KMaterialShaderSrcKind::None && bound.IsDefault())
+	{
+		const glm::vec3 pad(1.0f); // Same local-space clamp as KMatDisplace.
+		bound.InitFromMinMax(bound.GetMin() - pad, bound.GetMax() + pad);
+	}
+	return bound;
+}
+
+bool KMaterialSubMesh::RefreshMaterial()
+{
+	if (!m_Material) return true;
+	if (m_PipelineRevision != m_Material->GetPipelineRevision())
+	{
+		FLUSH_PENDING_RENDER_JOB();
+		return Init(m_SubMesh, m_Material);
+	}
+	uint64_t revision = m_Material->GetTextureRevision();
+	if (m_TextureRevision != revision)
+	{
+		m_TextureRevision = revision;
+		std::fill_n(m_PipelinesPreqReady, RENDER_STAGE_COUNT, false);
+	}
+	return true;
+}
+
 bool KMaterialSubMesh::GetRenderCommand(RenderStage stage, KRenderCommand& command, uint32_t lodLevel)
 {
 	if (stage >= RENDER_STAGE_COUNT)
@@ -497,6 +525,7 @@ bool KMaterialSubMesh::GetRenderCommand(RenderStage stage, KRenderCommand& comma
 		return false;
 	}
 
+	if (!RefreshMaterial()) return false;
 	IKPipelinePtr pipeline = m_Pipelines[stage];
 	if (!pipeline && (stage == RENDER_STAGE_VOXEL || stage == RENDER_STAGE_SPARSE_VOXEL || stage == RENDER_STAGE_CLIPMAP_VOXEL))
 	{
@@ -521,11 +550,12 @@ bool KMaterialSubMesh::GetRenderCommand(RenderStage stage, KRenderCommand& comma
 			bool voxelEmissiveBound = false;
 			if (textureBinding)
 			{
+				KMaterialStandardPBRView view;
+				if (voxelStage) m_Material->FillStandardPBRView(view);
 				bool hasVirtualTexture = false;
 				for (uint8_t i = 0; i < MAX_MATERIAL_TEXTURE_BINDING; ++i)
 				{
-					// TODO Voxel不应该碰撞
-					if (voxelStage && i != MTS_DIFFUSE && i != MTS_EMISSIVE)
+					if (voxelStage && i != view.textureSlots.diffuse && i != view.textureSlots.emissive)
 					{
 						continue;
 					}
@@ -534,12 +564,12 @@ bool KMaterialSubMesh::GetRenderCommand(RenderStage stage, KRenderCommand& comma
 					hasVirtualTexture |= textureBinding->GetIsVirtualTexture(i);
 					if (textureBinding->GetTextureForBinding(i, texture, sampler))
 					{
-						uint32_t binding = (voxelStage && i == MTS_EMISSIVE)
-							? SHADER_BINDING_TEXTURE2
+						uint32_t binding = voxelStage
+							? (i == view.textureSlots.emissive ? SHADER_BINDING_TEXTURE14 : SHADER_BINDING_TEXTURE12)
 							: (SHADER_BINDING_TEXTURE0 + i);
 						pipeline->SetSampler(binding, texture->GetFrameBuffer(), sampler, true);
-						if (voxelStage && i == MTS_DIFFUSE) voxelDiffuseBound = true;
-						if (voxelStage && i == MTS_EMISSIVE) voxelEmissiveBound = true;
+						if (voxelStage && i == view.textureSlots.diffuse) voxelDiffuseBound = true;
+						if (voxelStage && i == view.textureSlots.emissive) voxelEmissiveBound = true;
 					}
 				}
 
@@ -548,7 +578,7 @@ bool KMaterialSubMesh::GetRenderCommand(RenderStage stage, KRenderCommand& comma
 				{
 					for (uint8_t i = 0; i < MAX_VIRTUAL_PHYSICAL_TEXTURE_BINDING; ++i)
 					{
-						uint32_t binding = SHADER_BINDING_TEXTURE0 + MAX_MATERIAL_TEXTURE_BINDING + i;
+						uint32_t binding = SHADER_BINDING_TEXTURE8 + i;
 						pipeline->SetSampler(binding, KRenderGlobal::VirtualTextureManager.GetPhysicalTextureFramebuffer(i), *KRenderGlobal::VirtualTextureManager.GetPhysicalTextureSampler(i), true);
 					}
 					pipeline->SetConstantBuffer(SHADER_BINDING_VIRTUAL_TEXTURE_CONSTANT, ST_FRAGMENT, KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_VIRTUAL_TEXTURE_CONSTANT));
@@ -556,16 +586,17 @@ bool KMaterialSubMesh::GetRenderCommand(RenderStage stage, KRenderCommand& comma
 					pipeline->SetStorageBuffer(SHADER_BINDING_VIRTUAL_TEXTURE_FEEDBACK_RESULT, ST_FRAGMENT, KRenderGlobal::VirtualTextureManager.GetVirtualTextureFeedbackBuffer());
 				}
 			}
-			if (voxelStage && (!voxelDiffuseBound || !voxelEmissiveBound))
+			if (voxelStage)
 			{
 				KTextureRef white;
 				KSamplerRef sampler;
 				if (KRenderGlobal::TextureManager.GetWhiteTexture(white) && KRenderGlobal::SamplerManager.GetErrorSampler(sampler))
 				{
+					pipeline->SetSampler(SHADER_BINDING_TEXTURE13, white->GetFrameBuffer(), sampler.Get(), true);
 					if (!voxelDiffuseBound)
-						pipeline->SetSampler(SHADER_BINDING_TEXTURE0, white->GetFrameBuffer(), sampler.Get(), true);
+						pipeline->SetSampler(SHADER_BINDING_TEXTURE12, white->GetFrameBuffer(), sampler.Get(), true);
 					if (!voxelEmissiveBound)
-						pipeline->SetSampler(SHADER_BINDING_TEXTURE2, white->GetFrameBuffer(), sampler.Get(), true);
+						pipeline->SetSampler(SHADER_BINDING_TEXTURE14, white->GetFrameBuffer(), sampler.Get(), true);
 				}
 			}
 			m_PipelinesPreqReady[stage] = true;

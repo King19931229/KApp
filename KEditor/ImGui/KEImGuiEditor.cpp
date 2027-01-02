@@ -255,37 +255,36 @@ void KEImGuiEditor::RefreshSnapshot()
 						if (!param) continue;
 						MaterialSummary ms;
 						ms.index = mi;
-						auto readBaseColor = param->GetValue("baseColorFactor");
-						if (!readBaseColor) readBaseColor = param->GetValue("diffuseFactor");
-						if (readBaseColor && readBaseColor->GetType() == MaterialValueType::FLOAT && readBaseColor->GetVecSize() >= 4 && readBaseColor->GetData())
+						ms.path = mats[mi]->GetPath();
+						ms.material = mats[mi];
+						if (m_LastReloadedMaterial.lock() == mats[mi])
+							ms.reloadStatus = m_LastReloadSucceeded ? "Reload succeeded." :
+								"Reload failed. Previous material retained. Check the render log.";
+						const auto* desc = mats[mi]->GetDesc();
+						for (const auto& value : param->GetAllValues())
 						{
-							std::memcpy(&ms.baseColor, readBaseColor->GetData(), sizeof(glm::vec4));
-						}
-						ms.emissiveColor = glm::vec3(1.0f);
-						ms.emissiveIntensity = 0.0f;
-						if (auto v = param->GetValue("emissiveFactor"))
-						{
-							if (v->GetType() == MaterialValueType::FLOAT && v->GetVecSize() >= 3 && v->GetData())
+							if (!value || !value->GetData()) continue;
+							MaterialField field;
+							field.name = value->GetName();
+							field.type = value->GetType();
+							field.width = value->GetVecSize();
+							if (field.width < 1 || field.width > 4) continue;
+							if (desc)
 							{
-								glm::vec3 ef(0.0f);
-								std::memcpy(&ef, v->GetData(), sizeof(glm::vec3));
-								float maxC = (std::max)(ef.x, (std::max)(ef.y, ef.z));
-								if (maxC > 1e-5f)
+								for (const auto& def : desc->params)
 								{
-									ms.emissiveIntensity = maxC;
-									ms.emissiveColor = ef / maxC;
+									if (def.name != field.name) continue;
+									field.ranged = def.hasRange;
+									field.low = float(def.rangeMin);
+									field.high = float(def.rangeMax);
+									break;
 								}
 							}
-						}
-						if (auto v = param->GetValue("metallicFactor"))
-						{
-							if (v->GetType() == MaterialValueType::FLOAT && v->GetVecSize() >= 1 && v->GetData())
-								std::memcpy(&ms.metallic, v->GetData(), sizeof(float));
-						}
-						if (auto v = param->GetValue("roughnessFactor"))
-						{
-							if (v->GetType() == MaterialValueType::FLOAT && v->GetVecSize() >= 1 && v->GetData())
-								std::memcpy(&ms.roughness, v->GetData(), sizeof(float));
+							if (field.type == MaterialValueType::BOOL) field.flag = *static_cast<const bool*>(value->GetData());
+							else if (field.type == MaterialValueType::INT) std::memcpy(field.integers, value->GetData(), 4 * field.width);
+							else if (field.type == MaterialValueType::FLOAT) std::memcpy(field.values, value->GetData(), 4 * field.width);
+							else continue;
+							ms.fields.push_back(field);
 						}
 						snapshot->materials.push_back(ms);
 					}
@@ -583,7 +582,7 @@ void KEImGuiEditor::DrawProperties(const Snapshot& snapshot)
 	if (snapshot.selection.size() == 1 && !snapshot.materials.empty())
 	{
 		ImGui::Separator();
-		if (ImGui::CollapsingHeader("Materials (HDR Emissive)", ImGuiTreeNodeFlags_DefaultOpen))
+		if (ImGui::CollapsingHeader("Materials", ImGuiTreeNodeFlags_DefaultOpen))
 		{
 			const IKEntity::IDType entityId = snapshot.selection[0];
 			for (const MaterialSummary& ms : snapshot.materials)
@@ -593,38 +592,47 @@ void KEImGuiEditor::DrawProperties(const Snapshot& snapshot)
 				snprintf(header, sizeof(header), "Material #%u", ms.index);
 				if (ImGui::TreeNodeEx(header, ImGuiTreeNodeFlags_DefaultOpen))
 				{
-					MaterialSummary edited = ms;
-					bool matChanged = false;
-					matChanged |= ImGui::ColorEdit3("Base Color", &edited.baseColor.x);
-					matChanged |= ImGui::SliderFloat("Metallic", &edited.metallic, 0.0f, 1.0f);
-					matChanged |= ImGui::SliderFloat("Roughness", &edited.roughness, 0.02f, 1.0f);
-					const bool emissiveColorChanged = ImGui::ColorEdit3("Emissive Color", &edited.emissiveColor.x);
-					const bool emissiveIntensityChanged = ImGui::DragFloat("Emissive Intensity (HDR)", &edited.emissiveIntensity, 0.1f, 0.0f, 100.0f);
-					if (emissiveColorChanged && edited.emissiveIntensity <= 0.0f)
+					auto apply = [this, entityId, index = ms.index, material = ms.material](const MaterialField& field, bool reload)
 					{
-						edited.emissiveIntensity = 1.0f;
-					}
-					matChanged |= emissiveColorChanged || emissiveIntensityChanged;
-					if (matChanged)
-					{
-						PostGame([entityId, edited]()
+						PostGame([this, entityId, index, material, field, reload]()
 						{
-							KEEntityPtr entity = KEditorGlobal::EntityManipulator.GetEntity(entityId);
-							if (!entity) return;
+							auto entity = KEditorGlobal::EntityManipulator.GetEntity(entityId);
 							IKRenderComponent* render = nullptr;
-							if (!entity->soul->GetComponent(CT_RENDER, &render) || !render) return;
+							if (!entity || !entity->soul->GetComponent(CT_RENDER, &render) || !render) return;
 							std::vector<IKMaterialPtr> mats;
-							if (!render->GetAllMaterials(mats) || edited.index >= mats.size() || !mats[edited.index]) return;
-							IKMaterialParameterPtr param = mats[edited.index]->GetParameter();
-							if (!param) return;
-							const char* baseColorKey = param->GetValue("baseColorFactor") ? "baseColorFactor"
-								: (param->GetValue("diffuseFactor") ? "diffuseFactor" : "baseColorFactor");
-							param->SetValue(baseColorKey, MaterialValueType::FLOAT, 4, &edited.baseColor);
-							glm::vec4 ef(edited.emissiveColor * (std::max)(edited.emissiveIntensity, 0.0f), 1.0f);
-							param->SetValue("emissiveFactor", MaterialValueType::FLOAT, 4, &ef);
-							param->SetValue("metallicFactor", MaterialValueType::FLOAT, 1, &edited.metallic);
-							param->SetValue("roughnessFactor", MaterialValueType::FLOAT, 1, &edited.roughness);
+							if (!render->GetAllMaterials(mats) || index >= mats.size() || !mats[index] || mats[index] != material.lock()) return;
+							if (reload)
+							{
+								m_LastReloadSucceeded = mats[index]->Reload();
+								m_LastReloadedMaterial = mats[index];
+								return;
+							}
+							auto param = mats[index]->GetParameter();
+							const void* data = field.type == MaterialValueType::BOOL ? static_cast<const void*>(&field.flag) :
+								field.type == MaterialValueType::INT ? static_cast<const void*>(field.integers) : field.values;
+							if (param) param->SetValue(field.name, field.type, field.width, data);
 						});
+					};
+					if (!ms.path.empty())
+					{
+						ImGui::TextUnformatted(ms.path.c_str());
+						if (ImGui::Button("Reload Material")) apply({}, true);
+						if (!ms.reloadStatus.empty()) ImGui::TextWrapped("%s", ms.reloadStatus.c_str());
+					}
+					for (auto field : ms.fields)
+					{
+						const char* label = field.name.c_str();
+						int low = int(field.low), high = int(field.high);
+						bool changed = false;
+						if (field.type == MaterialValueType::BOOL) changed = ImGui::Checkbox(label, &field.flag);
+						else if (field.type == MaterialValueType::INT)
+							changed = field.ranged ? ImGui::SliderScalarN(label, ImGuiDataType_S32, field.integers, field.width, &low, &high) :
+								ImGui::DragScalarN(label, ImGuiDataType_S32, field.integers, field.width);
+						else if (field.ranged) changed = ImGui::SliderScalarN(label, ImGuiDataType_Float, field.values, field.width, &field.low, &field.high);
+						else if (field.width == 4 && (field.name == "baseColorFactor" || field.name == "emissiveFactor" || field.name == "diffuseFactor"))
+							changed = ImGui::ColorEdit4(label, field.values, ImGuiColorEditFlags_HDR | ImGuiColorEditFlags_Float);
+						else changed = ImGui::DragScalarN(label, ImGuiDataType_Float, field.values, field.width, 0.01f);
+						if (changed) apply(field, false);
 					}
 					ImGui::TreePop();
 				}

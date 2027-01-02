@@ -1,0 +1,11 @@
+material "anisotropy" {
+	domain = surface;
+	shading_model = anisotropy;
+	params {
+		model_strength : float = 0.75 [0..1];
+	}
+	surface {
+		out.base_color = vec3(0.66, 0.24, 0.12);
+		out.roughness = 0.38;
+	}
+}

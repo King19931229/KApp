@@ -5,9 +5,7 @@
 static uint32_t INDEX_NONE = -1;
 
 uint32_t VERTEX_FORMAT_MACRO_INDEX[VF_COUNT];
-uint32_t MATERIAL_TEXTURE_BINDING_MACRO_INDEX[MAX_MATERIAL_TEXTURE_BINDING];
 uint32_t VIRTUAL_TEXTURE_BINDING_MACRO_INDEX[MAX_MATERIAL_TEXTURE_BINDING];
-uint32_t SRGB_TEXTURE_BINDING_MACRO_INDEX[MAX_MATERIAL_TEXTURE_BINDING];
 
 static constexpr char* INSTANCE_INPUT_MACRO = "INSTANCE_INPUT";
 static constexpr char* GPUSCENE_INPUT_MACRO = "GPU_SCENE";
@@ -48,28 +46,9 @@ size_t KShaderMap::CalcHash(const VertexFormat* formats, uint32_t count, const K
 
 	if (textureBinding)
 	{
-		for (uint32_t i = 0; i < MAX_MATERIAL_TEXTURE_BINDING; ++i)
+		for (uint32_t i = 0; i < KMaterialLang::MaxTextures; ++i)
 		{
-			if (textureBinding->GetTexture(i))
-			{
-				uint32_t index = 0;
-
-				index = MATERIAL_TEXTURE_BINDING_MACRO_INDEX[i];
-				macrosToEnable[index] = true;
-
-				index = SRGB_TEXTURE_BINDING_MACRO_INDEX[i];
-				if (index != INDEX_NONE && !textureBinding->IsVirtual(i))
-				{
-					IKTexturePtr texture = textureBinding->GetTexture(i);
-					macrosToEnable[index] = KPixelFormatHelper::IsSRGBFormat(texture->GetTextureFormat());
-				}
-
-				if (textureBinding->IsVirtual(i))
-				{
-					index = VIRTUAL_TEXTURE_BINDING_MACRO_INDEX[i];
-					macrosToEnable[index] = true;
-				}
-			}
+			if (textureBinding->IsVirtual(i)) macrosToEnable[VIRTUAL_TEXTURE_BINDING_MACRO_INDEX[i]] = true;
 		}
 	}
 
@@ -91,9 +70,7 @@ void KShaderMap::InitializePermuationMap()
 	if (!PERMUTATING_ARRAY_INIT)
 	{
 		memset(VERTEX_FORMAT_MACRO_INDEX, -1, sizeof(VERTEX_FORMAT_MACRO_INDEX));
-		memset(MATERIAL_TEXTURE_BINDING_MACRO_INDEX, -1, sizeof(MATERIAL_TEXTURE_BINDING_MACRO_INDEX));
 		memset(VIRTUAL_TEXTURE_BINDING_MACRO_INDEX, -1, sizeof(VIRTUAL_TEXTURE_BINDING_MACRO_INDEX));
-		memset(SRGB_TEXTURE_BINDING_MACRO_INDEX, -1, sizeof(SRGB_TEXTURE_BINDING_MACRO_INDEX));
 
 		for (size_t i = 0; i < MACRO_SIZE; ++i)
 		{
@@ -101,18 +78,11 @@ void KShaderMap::InitializePermuationMap()
 			{
 				VERTEX_FORMAT_MACRO_INDEX[PERMUTATING_MACRO[i].vertexFormat] = (uint32_t)i;
 			}
-			if (PERMUTATING_MACRO[i].type == MT_HAS_TEXTURE)
-			{
-				MATERIAL_TEXTURE_BINDING_MACRO_INDEX[PERMUTATING_MACRO[i].textureIndex] = (uint32_t)i;
-			}
 			if (PERMUTATING_MACRO[i].type == MT_HAS_VIRTUAL_TEXTURE)
 			{
 				VIRTUAL_TEXTURE_BINDING_MACRO_INDEX[PERMUTATING_MACRO[i].textureIndex] = (uint32_t)i;
 			}
-			if (PERMUTATING_MACRO[i].type == MT_HAS_SRGB_TEXTURE)
-			{
-				SRGB_TEXTURE_BINDING_MACRO_INDEX[PERMUTATING_MACRO[i].textureIndex] = (uint32_t)i;
-			}
+
 		}
 
 		PERMUTATING_ARRAY_INIT = true;
@@ -173,9 +143,10 @@ void KShaderMap::EnsureMacroMap(const bool* macrosToEnable)
 				vsInstanceMacros.push_back({ PERMUTATING_MACRO[i].macro, pEnableOrDisable });
 				vsNoninstanceMacros.push_back({ PERMUTATING_MACRO[i].macro, pEnableOrDisable });
 				vsGPUSceneMacros.push_back({ PERMUTATING_MACRO[i].macro, pEnableOrDisable });
-				if (PERMUTATING_MACRO[i].vertexFormat == VF_BLEND_WEIGHTS_INDICES)
+				// Fragment shading consumes the tangent frame and deformation validity.
+				if (PERMUTATING_MACRO[i].vertexFormat == VF_BLEND_WEIGHTS_INDICES ||
+					PERMUTATING_MACRO[i].vertexFormat == VF_TANGENT_BINORMAL)
 				{
-					// Temporal motion validity also depends on the deformation stream.
 					fsMacros.push_back({ PERMUTATING_MACRO[i].macro, pEnableOrDisable });
 					fsGPUSceneMacros.push_back({ PERMUTATING_MACRO[i].macro, pEnableOrDisable });
 				}
@@ -361,14 +332,6 @@ bool KShaderMap::IsPermutationLoaded(const VertexFormat* formats, uint32_t count
 	auto instanceIt = m_VSInstanceShaderMap.find(vsHash);
 	if (instanceIt == m_VSInstanceShaderMap.end() || instanceIt->second->GetResourceState() != RS_DEVICE_LOADED) return false;
 
-	if (textureBinding)
-	{
-		for (uint32_t i = 0; i < MAX_MATERIAL_TEXTURE_BINDING; ++i)
-		{
-			IKTexturePtr texture = textureBinding->GetTexture(i);
-			if (SRGB_TEXTURE_BINDING_MACRO_INDEX[i] != INDEX_NONE && !textureBinding->IsVirtual(i) && texture && texture->GetResourceState() < RS_MEMORY_LOADED) return false;
-		}
-	}
 	size_t fsHash = CalcHash(formats, count, textureBinding);
 	auto fsIt = m_FSShaderMap.find(fsHash);
 	if (fsIt == m_FSShaderMap.end() || fsIt->second->GetResourceState() != RS_DEVICE_LOADED) return false;
@@ -394,18 +357,10 @@ const KShaderInformation* KShaderMap::GetFSInformation()
 	return nullptr;
 }
 
-IKShaderPtr KShaderMap::GetShaderImplement(ShaderType shaderType, ShaderMap& shaderMap, MacrosMap& marcoMap, const VertexFormat* formats, uint32_t count, const KTextureBinding* textureBinding)
+IKShaderPtr KShaderMap::GetShaderImplement(ShaderType shaderType, ShaderMap& shaderMap, MacrosMap& macroMap, const VertexFormat* formats, uint32_t count, const KTextureBinding* textureBinding)
 {
 	if (formats && count && (shaderType == ST_VERTEX || shaderType == ST_FRAGMENT))
 	{
-		if (shaderType == ST_FRAGMENT && textureBinding)
-		{
-			for (uint32_t i = 0; i < MAX_MATERIAL_TEXTURE_BINDING; ++i)
-			{
-				IKTexturePtr texture = textureBinding->GetTexture(i);
-				if (SRGB_TEXTURE_BINDING_MACRO_INDEX[i] != INDEX_NONE && !textureBinding->IsVirtual(i) && texture) texture->WaitForMemory();
-			}
-		}
 		size_t hash = CalcHash(formats, count, textureBinding);
 		auto it = shaderMap.find(hash);
 		if (it != shaderMap.end() && it->second->GetResourceState() == RS_UNLOADED)
@@ -419,20 +374,27 @@ IKShaderPtr KShaderMap::GetShaderImplement(ShaderType shaderType, ShaderMap& sha
 		}
 		else
 		{
-			auto itMacro = marcoMap.find(hash);
-			if (itMacro != marcoMap.end())
+			MacrosPtr macros;
 			{
-				const Macros& macros = *itMacro->second;
+				std::lock_guard<decltype(STATIC_RESOURCE_LOCK)> guard(STATIC_RESOURCE_LOCK);
+				auto itMacro = macroMap.find(hash);
+				if (itMacro != macroMap.end()) macros = itMacro->second;
+			}
+			if (macros)
+			{
 				KShaderRef shader;
 
 				KShaderCompileEnvironment env;
 				env.macros = m_Macros;
 				env.includeSources = m_IncludeSources;
 				env.includeFiles = m_IncludeFiles;
-				env.macros.insert(env.macros.end(), macros.begin(), macros.end());
+				env.macros.insert(env.macros.end(), macros->begin(), macros->end());
 
-				const std::string& shaderFile = (shaderType == ST_VERTEX) ? m_VSFile.c_str() : m_FSFile.c_str();
+				const std::string& shaderFile = (shaderType == ST_VERTEX) ? m_VSFile : m_FSFile;
 
+				if (shaderFile.empty()) return nullptr;
+				if (shaderType == ST_VERTEX && shaderFile == "material_generate_code.h")
+					env.macros.emplace_back("KMAT_VERTEX", "1");
 				if (KRenderGlobal::ShaderManager.Acquire(shaderType, shaderFile.c_str(), env, shader, m_Async))
 				{
 					shaderMap[hash] = shader;

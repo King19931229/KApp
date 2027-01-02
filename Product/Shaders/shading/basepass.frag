@@ -55,6 +55,11 @@ void EncodeGBuffer(vec3 pos, vec3 normal, vec2 motion, vec3 baseColor, vec3 emis
 	RT2.w = ao;
 	RT3.x = metal;
 	RT3.y = roughness;
+#ifdef KMAT_SHADING_MODEL
+	RT3.zw = vec2(float(KMAT_SHADING_MODEL) / 255.0, clamp(KMAT_STRENGTH, 0.0, 1.0));
+#else
+	RT3.zw = vec2(0.0);
+#endif
 	RT4.xyz = emissive;
 }
 #endif

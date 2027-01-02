@@ -690,7 +690,7 @@ void KVirtualTextureManager::ProcessPhysicalUpdate(KRHICommandList& commandList)
 		}
 	}
 
-	m_CurrentTargetBinding = (m_CurrentTargetBinding + 1) % MAX_MATERIAL_TEXTURE_BINDING;
+	m_CurrentTargetBinding = (m_CurrentTargetBinding + 1) % KMaterialLang::MaxTextures;
 
 	{
 		for (auto& pair : m_TextureMap)

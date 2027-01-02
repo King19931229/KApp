@@ -2,6 +2,7 @@
 #include "Internal/KConstantDefinition.h"
 #include "Publish/KCamera.h"
 #include <cmath>
+#include <chrono>
 #include <cstdint>
 
 // A snapshot belongs to a submitted scene frame, never a swapchain image.
@@ -85,7 +86,10 @@ public:
 		c.PREV_UNJITTERED_VIEW_PROJ = valid ? m_Submitted.camera.UNJITTERED_VIEW_PROJ : c.UNJITTERED_VIEW_PROJ;
 		c.PREV_PARAMETERS = valid ? m_Submitted.camera.PARAMETERS : c.PARAMETERS;
 		c.JITTER_UV = glm::vec4(jitter, valid ? glm::vec2(m_Submitted.camera.JITTER_UV) : jitter);
-		c.TEMPORAL_PARAMETERS = glm::vec4(frame.taaActive ? 1.0f : 0.0f, valid ? 1.0f : 0.0f, 0.0f, 0.0f);
+		using Clock = std::chrono::steady_clock;
+		static const auto start = Clock::now();
+		float seconds = std::chrono::duration<float>(Clock::now() - start).count();
+		c.TEMPORAL_PARAMETERS = glm::vec4(frame.taaActive ? 1.0f : 0.0f, valid ? 1.0f : 0.0f, seconds, valid ? m_Submitted.camera.TEMPORAL_PARAMETERS.z : seconds);
 		for (uint32_t i = 0; i < 6; ++i)
 			c.FRUSTUM_PLANES[i] = camera.GetPlane((KCamera::FrustumPlane)i).GetVec4();
 		return frame;

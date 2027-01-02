@@ -69,6 +69,7 @@ protected:
 	std::vector<IKFrameBufferPtr> m_OpacityTextureImages;
 	std::vector<IKSamplerPtr> m_OpacityTextureSamplers;
 	std::unordered_set<IKTexturePtr> m_PendingOpacityTextures;
+	uint64_t m_LastMaterialRevision = 0;
 	uint64_t m_GPUSceneRevision;
 	uint64_t m_MappingRevision;
 	uint64_t m_OpacityRevision;

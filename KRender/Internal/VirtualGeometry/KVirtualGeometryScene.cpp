@@ -460,6 +460,8 @@ bool KVirtualGeometryScene::UnInit()
 	m_Instances.clear();
 	m_LastInstanceData.clear();
 	m_BinningMaterials.clear();
+	m_BinningTextureRevisions.clear();
+	m_BinningPipelineRevisions.clear();
 
 	m_BasePassVertexShader.Release();
 	m_BasePassMeshShader.Release();
@@ -563,7 +565,30 @@ bool KVirtualGeometryScene::UpdateInstanceData(KRHICommandList& commandList)
 		m_Instances[i]->prevTransform = m_Instances[i]->transform;
 	}
 
-	const bool materialsChanged = binningMaterials != m_BinningMaterials;
+	auto bindTextures = [](const KMaterialRef& material, IKPipelinePtr pipeline)
+	{
+		const auto binding = material->GetTextureBinding();
+		for (const auto& slot : material->GetDesc()->textures)
+		{
+			IKTexturePtr texture;
+			IKSamplerPtr sampler;
+			if (binding->GetTextureForBinding(slot.slotIndex, texture, sampler))
+				pipeline->SetSampler(VG_BASEPASS_BINDING_OFFSET + BINDING_VIRTUAL_GEOMETRY_TEXTURE0 + slot.slotIndex,
+					texture->GetFrameBuffer(), sampler, true);
+		}
+	};
+	bool materialsChanged = binningMaterials != m_BinningMaterials;
+	for (size_t i = 0; !materialsChanged && i < binningMaterials.size(); ++i)
+	{
+		const auto& material = binningMaterials[i];
+		materialsChanged = m_BinningPipelineRevisions[i] != material->GetPipelineRevision();
+		const auto revision = material->GetTextureRevision();
+		if (!materialsChanged && m_BinningTextureRevisions[i] != revision)
+		{
+			for (auto& pipelines : m_BinningPipelines) bindTextures(material, pipelines[i]);
+			m_BinningTextureRevisions[i] = revision;
+		}
+	}
 
 	if (!materialsChanged && instanceData.size() == m_LastInstanceData.size())
 	{
@@ -576,8 +601,14 @@ bool KVirtualGeometryScene::UpdateInstanceData(KRHICommandList& commandList)
 	if (materialsChanged)
 	{
 		m_BinningMaterials = std::move(binningMaterials);
+		m_BinningPipelineRevisions.resize(m_BinningMaterials.size());
+		m_BinningTextureRevisions.resize(m_BinningMaterials.size());
+		for (size_t i = 0; i < m_BinningMaterials.size(); ++i)
+		{
+			m_BinningPipelineRevisions[i] = m_BinningMaterials[i]->GetPipelineRevision();
+			m_BinningTextureRevisions[i] = m_BinningMaterials[i]->GetTextureRevision();
+		}
 
-		// TODO
 		for (uint32_t i = 0; i < BINNIING_PIPELINE_COUNT; ++i)
 		{
 			SAFE_UNINIT_CONTAINER(m_BinningPipelines[i]);
@@ -596,22 +627,6 @@ bool KVirtualGeometryScene::UpdateInstanceData(KRHICommandList& commandList)
 				KShaderCompileEnvironment env;
 				env.parentEnv = &KRenderGlobal::VirtualGeometryManager.GetBasepassBindingEnv();
 				env.includeFiles.push_back({ "material_generate_code.h", m_BinningMaterials[i]->GetMaterialGeneratedCodeReader() });
-
-				const IKMaterialTextureBindingPtr materialTextureBinding = m_BinningMaterials[i]->GetTextureBinding();
-				const IKMaterialTextureBinding* textureBinding = materialTextureBinding.get();
-
-				uint8_t numSlot = textureBinding->GetNumSlot();
-				for (uint32_t i = 0; i < MAX_MATERIAL_TEXTURE_BINDING; ++i)
-				{
-					env.macros.push_back({ PERMUTATING_MACRO[MATERIAL_TEXTURE_BINDING_MACRO_INDEX[i]].macro, textureBinding->GetTexture(i) ? "1" : "0" });
-					uint32_t index = SRGB_TEXTURE_BINDING_MACRO_INDEX[i];
-					if (index != uint32_t(-1))
-					{
-						IKTexturePtr texture = textureBinding->GetTexture(i);
-						if (texture) texture->WaitForMemory();
-						env.macros.push_back({ PERMUTATING_MACRO[index].macro, texture && !textureBinding->GetIsVirtualTexture(i) && KPixelFormatHelper::IsSRGBFormat(texture->GetTextureFormat()) ? "1" : "0" });
-					}
-				}
 
 				if (k == BINNIING_PIPELINE_VERTEX)
 				{
@@ -658,16 +673,7 @@ bool KVirtualGeometryScene::UpdateInstanceData(KRHICommandList& commandList)
 				pipeline->SetConstantBuffer(VG_BASEPASS_BINDING_OFFSET + BINDING_STREAMING_DATA, ST_VERTEX, KRenderGlobal::VirtualGeometryManager.GetStreamingDataBuffer());
 				pipeline->SetStorageBuffer(VG_BASEPASS_BINDING_OFFSET + BINDING_PAGE_DATA, ST_VERTEX, KRenderGlobal::VirtualGeometryManager.GetPageDataBuffer());
 
-				for (uint8_t i = 0; i < numSlot; ++i)
-				{
-					IKTexturePtr texture = textureBinding->GetTexture(i);
-					IKSamplerPtr sampler = textureBinding->GetSampler(i);
-					if (texture && sampler)
-					{
-						pipeline->SetSampler(VG_BASEPASS_BINDING_OFFSET + BINDING_VIRTUAL_GEOMETRY_TEXTURE0 + i, texture->GetFrameBuffer(), sampler, true);
-					}
-				}
-
+				bindTextures(m_BinningMaterials[i], pipeline);
 				pipeline->Init();
 			}
 		}

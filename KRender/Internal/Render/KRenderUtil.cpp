@@ -157,7 +157,7 @@ namespace KRenderUtil
 					const auto mesh = materialSubMesh->GetSubMesh();
 					if (stage == RENDER_STAGE_TRANSPRANT && mesh && mesh->GetBound().IsDefault() &&
 						render->GetMesh()->GetType() == MRT_EXTERNAL_ASSET &&
-						!KRenderGlobal::Renderer.GetCullingCamera().CheckVisible(mesh->GetBound().Transform(finalTransform.MODEL)))
+						!KRenderGlobal::Renderer.GetCullingCamera().CheckVisible(materialSubMesh->GetLocalBound().Transform(finalTransform.MODEL)))
 					{
 						continue;
 					}
@@ -196,7 +196,7 @@ namespace KRenderUtil
 			{
 				IKRenderTargetPtr shadowRT = KRenderGlobal::CascadedShadowMap.GetShadowMapTarget(cascadedIndex, true);
 				if (!shadowRT) shadowRT = KRenderGlobal::CascadedShadowMap.GetShadowMapTarget(0, true);
-				pipeline->SetSampler(SHADER_BINDING_TEXTURE5 + cascadedIndex,
+				pipeline->SetSampler(SHADER_BINDING_TEXTURE16 + cascadedIndex,
 					shadowRT->GetFrameBuffer(),
 					KRenderGlobal::CascadedShadowMap.GetSampler(),
 					false);
@@ -205,23 +205,23 @@ namespace KRenderUtil
 			{
 				IKRenderTargetPtr shadowRT = KRenderGlobal::CascadedShadowMap.GetShadowMapTarget(cascadedIndex, false);
 				if (!shadowRT) shadowRT = KRenderGlobal::CascadedShadowMap.GetShadowMapTarget(0, false);
-				pipeline->SetSampler(SHADER_BINDING_TEXTURE9 + cascadedIndex,
+				pipeline->SetSampler(SHADER_BINDING_TEXTURE20 + cascadedIndex,
 					shadowRT->GetFrameBuffer(),
 					KRenderGlobal::CascadedShadowMap.GetSampler(),
 					false);
 			}
 
-			pipeline->SetSampler(SHADER_BINDING_TEXTURE13,
+			pipeline->SetSampler(SHADER_BINDING_TEXTURE24,
 				KRenderGlobal::CubeMap.GetDiffuseIrradiance()->GetFrameBuffer(),
 				KRenderGlobal::CubeMap.GetDiffuseIrradianceSampler(),
 				true);
 
-			pipeline->SetSampler(SHADER_BINDING_TEXTURE14,
+			pipeline->SetSampler(SHADER_BINDING_TEXTURE25,
 				KRenderGlobal::CubeMap.GetSpecularIrradiance()->GetFrameBuffer(),
 				KRenderGlobal::CubeMap.GetSpecularIrradianceSampler(),
 				true);
 
-			pipeline->SetSampler(SHADER_BINDING_TEXTURE15,
+			pipeline->SetSampler(SHADER_BINDING_TEXTURE26,
 				KRenderGlobal::CubeMap.GetIntegrateBRDF()->GetFrameBuffer(),
 				KRenderGlobal::CubeMap.GetIntegrateBRDFSampler(),
 				true);
@@ -232,17 +232,17 @@ namespace KRenderUtil
 				pipeline->SetStorageBuffer(SBT_SHADOW_ATLAS_DATA, ST_FRAGMENT, KRenderGlobal::LightManager.GetShadowAtlasDataBuffer());
 				pipeline->SetStorageBuffer(SBT_CLUSTER_LIGHT_GRID, ST_FRAGMENT, KRenderGlobal::LightManager.GetClusterLightGridBuffer());
 				pipeline->SetStorageBuffer(SBT_CLUSTER_LIGHT_INDICES, ST_FRAGMENT, KRenderGlobal::LightManager.GetClusterLightIndicesBuffer());
-				pipeline->SetSampler(SHADER_BINDING_TEXTURE20,
+				pipeline->SetSampler(SHADER_BINDING_TEXTURE27,
 					KRenderGlobal::LightManager.GetShadowAtlasTarget()->GetFrameBuffer(),
 					KRenderGlobal::LightManager.GetShadowAtlasSampler(),
 					true);
 				if (KRenderGlobal::LightManager.GetLTC1Texture() && KRenderGlobal::LightManager.GetLTC2Texture())
 				{
-					pipeline->SetSampler(SHADER_BINDING_TEXTURE21,
+					pipeline->SetSampler(SHADER_BINDING_TEXTURE28,
 						KRenderGlobal::LightManager.GetLTC1Texture()->GetFrameBuffer(),
 						KRenderGlobal::LightManager.GetLTCSampler(),
 						true);
-					pipeline->SetSampler(SHADER_BINDING_TEXTURE22,
+					pipeline->SetSampler(SHADER_BINDING_TEXTURE29,
 						KRenderGlobal::LightManager.GetLTC2Texture()->GetFrameBuffer(),
 						KRenderGlobal::LightManager.GetLTCSampler(),
 						true);
@@ -251,7 +251,7 @@ namespace KRenderUtil
 
 			if (renderStage == RENDER_STAGE_TRANSPRANT_DEPTH_PEELING || renderStage == RENDER_STAGE_TRANSPRANT_DEPTH_PEELING_INSTANCE)
 			{
-				pipeline->SetSampler(SHADER_BINDING_TEXTURE16,
+				pipeline->SetSampler(SHADER_BINDING_TEXTURE12,
 					KRenderGlobal::DepthPeeling.GetPrevPeelingDepthTarget()->GetFrameBuffer(),
 					KRenderGlobal::DepthPeeling.GetPeelingDepthSampler(),
 					true);
@@ -259,10 +259,10 @@ namespace KRenderUtil
 
 			if (renderStage == RENDER_STAGE_TRANSPRANT_ABUFFER_DEPTH_PEELING || renderStage == RENDER_STAGE_TRANSPRANT_ABUFFER_DEPTH_PEELING_INSTANCE)
 			{
-				pipeline->SetStorageImage(SHADER_BINDING_TEXTURE16, KRenderGlobal::ABufferDepthPeeling.GetLinkHeaderTarget()->GetFrameBuffer(), PF_R32_UINT);
-				pipeline->SetStorageBuffer(SHADER_BINDING_TEXTURE17, ST_FRAGMENT,KRenderGlobal::ABufferDepthPeeling.GetLinkNextBuffer());
-				pipeline->SetStorageBuffer(SHADER_BINDING_TEXTURE18, ST_FRAGMENT, KRenderGlobal::ABufferDepthPeeling.GetLinkResultBuffer());
-				pipeline->SetStorageBuffer(SHADER_BINDING_TEXTURE19, ST_FRAGMENT, KRenderGlobal::ABufferDepthPeeling.GetLinkDepthBuffer());
+				pipeline->SetStorageImage(SHADER_BINDING_TEXTURE12, KRenderGlobal::ABufferDepthPeeling.GetLinkHeaderTarget()->GetFrameBuffer(), PF_R32_UINT);
+				pipeline->SetStorageBuffer(SHADER_BINDING_TEXTURE13, ST_FRAGMENT,KRenderGlobal::ABufferDepthPeeling.GetLinkNextBuffer());
+				pipeline->SetStorageBuffer(SHADER_BINDING_TEXTURE14, ST_FRAGMENT, KRenderGlobal::ABufferDepthPeeling.GetLinkResultBuffer());
+				pipeline->SetStorageBuffer(SHADER_BINDING_TEXTURE15, ST_FRAGMENT, KRenderGlobal::ABufferDepthPeeling.GetLinkDepthBuffer());
 			}
 
 			struct Debug
@@ -310,13 +310,7 @@ namespace KRenderUtil
 				shadingUsage.binding = SHADER_BINDING_SHADING;
 				shadingUsage.range = constant->size;
 
-				for (const KShaderInformation::Constant::ConstantMember& member : constant->members)
-				{
-					IKMaterialValuePtr value = parameter->GetValue(member.name);
-					ASSERT_RESULT(value);
-					memcpy(POINTER_OFFSET(fsShadingBuffer.data(), member.offset), value->GetData(), member.size);
-				}
-
+				if (!material->CopyParameterBlock(fsShadingBuffer.data(), fsShadingBuffer.size())) return false;
 				KRenderGlobal::DynamicConstantBufferManager.Alloc(fsShadingBuffer.data(), shadingUsage);
 				command.dynamicConstantUsages.push_back(shadingUsage);
 			}

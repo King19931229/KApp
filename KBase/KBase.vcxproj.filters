@@ -1,6 +1,62 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
+    <ClInclude Include="Publish\Material\KMaterialDesc.h">
+      <Filter>Publish\Material</Filter>
+    </ClInclude>
+    <ClInclude Include="Publish\Material\KMaterialLang.h">
+      <Filter>Publish\Material</Filter>
+    </ClInclude>
+    <ClInclude Include="Publish\Material\KMaterialTypes.h">
+      <Filter>Publish\Material</Filter>
+    </ClInclude>
+    <ClInclude Include="Publish\Render\KShaderBinding.inl">
+      <Filter>Publish\Render</Filter>
+    </ClInclude>
+    <ClInclude Include="Publish\Render\KVirtualGeometryBinding.inl">
+      <Filter>Publish\Render</Filter>
+    </ClInclude>
+    <ClInclude Include="Publish\Render\KShaderBindingCodeGen.h">
+      <Filter>Publish\Render</Filter>
+    </ClInclude>
+    <ClInclude Include="Publish\Render\KSpirvBuiltInResource.h">
+      <Filter>Publish\Render</Filter>
+    </ClInclude>
+    <ClInclude Include="Publish\Render\KVertexFormat.inl">
+      <Filter>Publish\Render</Filter>
+    </ClInclude>
+    <ClInclude Include="Publish\Render\KVertexSemantic.inl">
+      <Filter>Publish\Render</Filter>
+    </ClInclude>
+    <ClCompile Include="Internal\Material\KMaterialCodeGen.cpp">
+      <Filter>Internal\Material</Filter>
+    </ClCompile>
+    <ClCompile Include="Internal\Material\KMaterialConverter.cpp">
+      <Filter>Internal\Material</Filter>
+    </ClCompile>
+    <ClCompile Include="Internal\Material\KMaterialFormatter.cpp">
+      <Filter>Internal\Material</Filter>
+    </ClCompile>
+    <ClCompile Include="Internal\Material\KMaterialLayout.cpp">
+      <Filter>Internal\Material</Filter>
+    </ClCompile>
+    <ClCompile Include="Internal\Material\KMaterialParser.cpp">
+      <Filter>Internal\Material</Filter>
+    </ClCompile>
+    <ClInclude Include="Internal\Material\KMaterialParser.h">
+      <Filter>Internal\Material</Filter>
+    </ClInclude>
+    <ClCompile Include="Internal\Material\KMaterialScanner.cpp">
+      <Filter>Internal\Material</Filter>
+    </ClCompile>
+    <ClInclude Include="Internal\Material\KMaterialScanner.h">
+      <Filter>Internal\Material</Filter>
+    </ClInclude>
+    <ClCompile Include="Internal\Material\KMaterialValidator.cpp">
+      <Filter>Internal\Material</Filter>
+    </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
     <ClInclude Include="Publish\KLockFreeQueue.h">
       <Filter>Publish</Filter>
     </ClInclude>
@@ -319,7 +375,9 @@
     <ClInclude Include="Internal\Task\KTaskNodeCache.h">
       <Filter>Internal\Task</Filter>
     </ClInclude>
-    <ClInclude Include="Interface\Task\IKRunable.h" />
+    <ClInclude Include="Interface\Task\IKRunable.h">
+      <Filter>Interface\Task</Filter>
+    </ClInclude>
     <ClInclude Include="Internal\Task\KTaskGraphManager.h">
       <Filter>Internal\Task</Filter>
     </ClInclude>
@@ -546,5 +604,21 @@
     <ClCompile Include="Internal\Task\KTaskGraphManager.cpp">
       <Filter>Internal\Task</Filter>
     </ClCompile>
+  </ItemGroup>
+  <ItemGroup>
+    <Filter Include="Internal\Material">
+      <UniqueIdentifier>{10AB01CA-110D-5C1E-B3F9-F3C7D874F6E2}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Publish\Material">
+      <UniqueIdentifier>{84EF4FC5-795A-5F80-82FA-A7C393A5250C}</UniqueIdentifier>
+    </Filter>
+    <Filter Include="Publish\Render">
+      <UniqueIdentifier>{6E4FA4BF-D85B-5251-B563-5A677B7D36AB}</UniqueIdentifier>
+    </Filter>
+  </ItemGroup>
+  <ItemGroup>
+    <ClInclude Include="Interface\Component\IKLightComponent.h">
+      <Filter>Interface\Component</Filter>
+    </ClInclude>
   </ItemGroup>
 </Project>

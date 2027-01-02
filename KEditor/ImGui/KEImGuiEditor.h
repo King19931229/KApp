@@ -4,6 +4,7 @@
 #include "KBase/Interface/IKFileSystem.h"
 #include "KBase/Interface/IKReflection.h"
 #include "imgui.h"
+#include "KRender/Interface/IKMaterial.h"
 #include <atomic>
 #include <mutex>
 #include <unordered_map>
@@ -31,14 +32,23 @@ class KEImGuiEditor
 		std::string name, path;
 		bool directory;
 	};
+	struct MaterialField
+	{
+		std::string name;
+		MaterialValueType type;
+		uint8_t width = 0;
+		bool flag = false, ranged = false;
+		float values[4] = {};
+		int integers[4] = {};
+		float low = 0, high = 1;
+	};
 	struct MaterialSummary
 	{
 		uint32_t index = 0;
-		glm::vec4 baseColor = glm::vec4(1.0f);
-		glm::vec3 emissiveColor = glm::vec3(0.0f);
-		float emissiveIntensity = 0.0f;
-		float metallic = 0.0f;
-		float roughness = 1.0f;
+		std::string path;
+		std::weak_ptr<IKMaterial> material;
+		std::string reloadStatus;
+		std::vector<MaterialField> fields;
 	};
 	struct Snapshot
 	{
@@ -71,6 +81,8 @@ class KEImGuiEditor
 	KFileSystemPtrList m_ResourceSystems;
 	std::vector<Resource> m_Resources;
 	std::string m_Folder;
+	std::weak_ptr<IKMaterial> m_LastReloadedMaterial;
+	bool m_LastReloadSucceeded = false;
 	int m_ResourceRoot = 0;
 	char m_SceneFilter[256] = {};
 	char m_ResourceFilter[256] = {};

@@ -4,7 +4,10 @@
 #include "KRender/Interface/IKSampler.h"
 #include "KRender/Interface/IKPipeline.h"
 #include "KBase/Interface/IKAssetLoader.h"
+#include "KBase/Publish/Material/KMaterialDesc.h"
 #include <cstdint>
+#include <functional>
+#include <cstring>
 #include <memory>
 #include <string>
 #include <vector>
@@ -26,12 +29,32 @@ typedef std::shared_ptr<IKMaterialValue> IKMaterialValuePtr;
 
 struct IKMaterialValue
 {
+protected:
+	std::function<void(const IKMaterialValue&)> m_OnWrite;
+public:
+	void OnWrite(std::function<void(const IKMaterialValue&)> callback) { m_OnWrite = std::move(callback); }
 	virtual ~IKMaterialValue() {}
 	virtual const std::string& GetName() const = 0;
 	virtual MaterialValueType GetType() const = 0;
 	virtual uint8_t GetVecSize() const = 0;
 	virtual const void* GetData() const = 0;
 	virtual void SetData(const void* data) = 0;
+
+	// Keep native bool for editor/XML callers. Uniform and storage blocks use 32-bit lanes.
+	bool WriteShaderData(void* destination, size_t size) const
+	{
+		if (!destination || !GetData() || size != sizeof(uint32_t) * GetVecSize()) return false;
+		if (GetType() == MaterialValueType::BOOL)
+		{
+			if (GetVecSize() != 1) return false;
+			const uint32_t bits = *static_cast<const bool*>(GetData()) ? 1u : 0u;
+			std::memcpy(destination, &bits, sizeof(bits));
+			return true;
+		}
+		if (GetType() != MaterialValueType::FLOAT && GetType() != MaterialValueType::INT) return false;
+		std::memcpy(destination, GetData(), size);
+		return true;
+	}
 };
 
 struct IKMaterialParameter;
@@ -58,6 +81,8 @@ typedef std::shared_ptr<IKMaterialTextureBinding> IKMaterialTextureBindingPtr;
 struct IKMaterialTextureBinding
 {
 	virtual ~IKMaterialTextureBinding() {}
+	virtual uint64_t GetRevision() const = 0;
+	virtual uint64_t GetVirtualRevision() const = 0;
 
 	static uint8_t GetNumSlot() { return MAX_MATERIAL_TEXTURE_BINDING;	}
 
@@ -86,6 +111,35 @@ enum MaterialShadingMode
 {
 	MSM_OPAQUE,
 	MSM_TRANSRPANT
+};
+
+struct KMaterialTextureSlots
+{
+	uint8_t diffuse = MTS_DIFFUSE;
+	uint8_t normal = MTS_NORMAL;
+	uint8_t metalRoughnessOrSpecGloss = MTS_METAL_ROUGHNESS;
+	uint8_t emissive = MTS_EMISSIVE;
+	uint8_t ao = MTS_AMBIENT_OCCLUSION;
+};
+
+struct KMaterialStandardPBRView
+{
+	glm::vec4 baseColorFactor = glm::vec4(1.0f);
+	glm::vec4 diffuseFactor = glm::vec4(1.0f);
+	glm::vec4 specularFactor = glm::vec4(1.0f);
+	glm::vec4 emissiveFactor = glm::vec4(0.0f);
+	float metallicFactor = 0.0f;
+	float roughnessFactor = 1.0f;
+	float alphaMask = 0.0f;
+	float alphaMaskCutoff = 0.5f;
+	bool isSpecGloss = false;
+	bool isDoubleSided = false;
+	bool isAlphaBlend = false;
+	KMaterialTextureSlots textureSlots;
+	KMaterialNormalEncoding normalEncoding = KMaterialNormalEncoding::XYZ;
+
+	const glm::vec4& ColorFactor() const { return isSpecGloss ? diffuseFactor : baseColorFactor; }
+	bool IsAlphaMasked() const { return !isAlphaBlend && alphaMask > 0.0f; }
 };
 
 struct IKMaterial;
@@ -135,6 +189,7 @@ struct IKMaterial
 	virtual bool InitFromImportAssetMaterial(const KMeshRawData::Material& input, bool async) = 0;
 	virtual bool UnInit() = 0;
 
+	virtual const std::string& GetVertexCode() const = 0;
 	virtual std::function<std::string()> GetMaterialGeneratedCodeReader() const = 0;
 
 	virtual const std::string& GetPath() const = 0;
@@ -143,7 +198,14 @@ struct IKMaterial
 	virtual bool IsDoubleSide() const = 0;
 	virtual void SetDoubleSide(bool doubleSide) = 0;
 
+	virtual const KMaterialDesc* GetDesc() const = 0;
+	virtual uint64_t GetParamRevision() const = 0;
+	virtual uint64_t GetTextureRevision() const = 0;
+	virtual uint64_t GetPipelineRevision() const = 0;
+	virtual bool CopyParameterBlock(void* dst, size_t capacity) const = 0;
 	virtual bool Reload() = 0;
+	virtual void FillStandardPBRView(KMaterialStandardPBRView& view) = 0;
+	virtual bool IsShadowCacheable() const = 0;
 };
 
 typedef KReferenceHolder<IKMaterialPtr> KMaterialRef;
