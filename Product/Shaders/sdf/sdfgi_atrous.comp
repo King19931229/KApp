@@ -63,22 +63,32 @@ void main()
 	float planeScale = max(centerViewZ * max(params.sigmas.y, 1e-4) * float(stepWidth), 0.05);
 	float negInvPlaneScaleLog2 = -1.44269504 / planeScale;
 
-	float normalSigma = max(params.sigmas.x, 1.0);
+	float baseNormalSigma = max(params.sigmas.x, 1.0);
+	// On pass 0 for newly disoccluded surfaces (histLen < 4) — e.g. camera swings over curved foliage —
+	// relax normal tightness toward Lambertian cosine-lobe smoothness while preserving strict depth/plane edge stopping!
+	float histConf = clamp((histLen - 1.0) / 4.0, 0.0, 1.0);
+	float normalSigma = isFirstPass ? mix(min(baseNormalSigma, 8.0), baseNormalSigma, histConf) : baseNormalSigma;
 	// Generous coplanar luminance sigma prevents noisy Monte Carlo pixels from self-locking as false "edges" on
 	// flat diffuse walls (Bay5 chaos, Bay6 concrete, Bay3 neon), while wN + view-space plane distance wZ enforce
 	// razor-sharp geometric corners, window sills, and thin walls!
-	float disoccBoost = isFirstPass ? mix(3.0, 1.0, clamp((histLen - 1.0) / 8.0, 0.0, 1.0)) : 1.0;
+	float disoccBoost = isFirstPass ? mix(3.5, 1.0, clamp((histLen - 1.0) / 8.0, 0.0, 1.0)) : 1.0;
 	float passLumaBoost = (stepWidth <= 2) ? 6.0 : ((stepWidth <= 4) ? 4.2 : 2.8);
 	float lumaSigma = max(params.sigmas.z, 0.1) * disoccBoost * passLumaBoost;
 	float negInvLumaSigmaLog2 = -1.44269504 / lumaSigma;
-	float centerLuma = SDFGI_Luminance(centerVal.rgb);
+	float centerMag = length(max(centerVal.rgb, vec3(0.0)));
 
-	// Broad smooth 3x3 Gaussian weights [0.30, 0.40, 0.30] eliminate step=4/8 grid ringing with 0 extra texture taps!
-	const float kernel[3] = float[3](0.30, 0.40, 0.30);
+	// Standard 3x3 B-spline wavelet kernel [0.25, 0.50, 0.25] (minimal sidelobe ringing).
+	// On Pass 0 (isFirstPass), filter in reversible Karis tone-mapped space (c / (1 + ||c||_2)):
+	// exact 0% energy loss on uniform/broad HDR lighting (white furnace = 1.000!), while preventing isolated
+	// disoccluded/foliage fireflies from smearing into glowing 16x16 explosion halos!
+	const float kernel[3] = float[3](0.25, 0.50, 0.25);
 
-	vec3 sumRGB = centerVal.rgb * 0.16;
-	float sumSky = centerSkyVis * 0.16;
-	float sumW = 0.16;
+	vec3 centerPos = max(centerVal.rgb, vec3(0.0));
+	bool useKaris = (stepWidth <= 2);
+	vec3 centerFiltered = useKaris ? (centerPos / (1.0 + centerMag)) : centerPos;
+	vec3 sumRGB = centerFiltered * 0.25;
+	float sumSky = centerSkyVis * 0.25;
+	float sumW = 0.25;
 
 	for (int dy = -1; dy <= 1; ++dy)
 	{
@@ -107,25 +117,41 @@ void main()
 			vec2 tapUV = (vec2(tapPx) + 0.5) * invHalf;
 			float tapViewZ = max(camNear + tapND.w * depthRange, 0.1);
 			vec3 tapViewPos = vec3(((2.0 * tapUV - 1.0) + projJitter) * projScale * tapViewZ, -tapViewZ);
-			float planeDist = abs(dot(tapViewPos - centerViewPos, centerViewN));
+			// Plane distance + loose depth-cliff guard (zero mat3*vec3!) blocks distant objects along a grazing wall's plane!
+			float planeDist = max(abs(dot(tapViewPos - centerViewPos, centerViewN)), 0.10 * abs(tapViewZ - centerViewZ));
 
 			vec4 tapVal = texelFetch(InputIrradiance, tapPx, 0);
 			float tapSky = isFirstPass
 				? clamp(texelFetch(CurrSkyVisInput, tapPx, 0).r, 0.0, 1.0)
 				: clamp(tapVal.a, 0.0, 1.0);
 
-			float tapLuma = SDFGI_Luminance(tapVal.rgb);
-			float pairLuma = max(max(centerLuma, tapLuma), 0.25);
-			// Fuse normal + plane-depth + luma edge weights into a SINGLE SFU exp2() (cuts SFU ops 3x!).
-			float wEdge = exp2(normalSigma * log2(nDot) + planeDist * negInvPlaneScaleLog2 + abs(tapLuma - centerLuma) * negInvLumaSigmaLog2 / pairLuma);
+			vec3 tapPos = max(tapVal.rgb, vec3(0.0));
+			float tapMag = length(tapPos);
+			float pairMag = max(max(centerMag, tapMag), 0.25);
+			// Fuse normal + plane-depth + L2-magnitude edge weights into a SINGLE SFU exp2() (cuts SFU ops 3x!).
+			float wEdge = exp2(normalSigma * log2(nDot) + planeDist * negInvPlaneScaleLog2 + abs(tapMag - centerMag) * negInvLumaSigmaLog2 / pairMag);
 			float w = kernel[dx + 1] * kernel[dy + 1] * wEdge;
-			sumRGB += tapVal.rgb * w;
+			vec3 tapFiltered = useKaris ? (tapPos / (1.0 + tapMag)) : tapPos;
+			sumRGB += tapFiltered * w;
 			sumSky += tapSky * w;
 			sumW += w;
 		}
 	}
 
-	vec3 outRGB = (sumW > 1e-5) ? (sumRGB / sumW) : centerVal.rgb;
+	vec3 outRGB = centerPos;
+	if (sumW > 1e-5)
+	{
+		vec3 avgVal = sumRGB / sumW;
+		if (useKaris)
+		{
+			float avgLen = length(avgVal);
+			outRGB = avgVal / max(1.0 - min(avgLen, 0.985), 0.015);
+		}
+		else
+		{
+			outRGB = avgVal;
+		}
+	}
 	float outSky = (sumW > 1e-5) ? (sumSky / sumW) : centerSkyVis;
 	imageStore(OutputIrradiance, px, vec4(max(outRGB, vec3(0.0)), clamp(outSky, 0.0, 1.0)));
 }

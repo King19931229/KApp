@@ -5,6 +5,8 @@
 #define SDF_UPDATE_GROUP_SIZE 8u
 
 #define SDF_INVALID_SEED 0xFFFFFFFFu
+#define SDF_SEED_UNKNOWN 0xFFFFFFFFu
+#define SDF_SEED_EMPTY   0xFFFFFFFEu
 
 #define SDF_BRICK_SIZE 8u
 #define SDF_BRICK_UNIQUE 7u
@@ -81,7 +83,17 @@ bool SDF_InsideBounds(ivec3 q, ivec3 bmin, ivec3 bmax)
 
 bool SDF_IsValidSeed(uint packedSeed)
 {
-	return packedSeed != SDF_INVALID_SEED;
+	return packedSeed < SDF_SEED_EMPTY;
+}
+
+bool SDF_IsUnknownSeed(uint packedSeed)
+{
+	return packedSeed == SDF_SEED_UNKNOWN;
+}
+
+bool SDF_IsEmptySeed(uint packedSeed)
+{
+	return packedSeed == SDF_SEED_EMPTY;
 }
 
 uint SDF_PackSeed(float d)

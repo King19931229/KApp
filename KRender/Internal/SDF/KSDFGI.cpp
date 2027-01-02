@@ -503,7 +503,7 @@ bool KSDFGI::RebuildSDFTracePipelines(uint32_t sdfSlot)
 		{
 			KShaderCompileEnvironment variant = env;
 			variant.defines.Set(KShaderDefine::SDFGIDefaultRays, m_TraceScale >= 4 ? 1u : 2u);
-			variant.defines.Set(KShaderDefine::SDFGIDefaultSteps, m_TraceScale >= 4 ? 28u : 36u);
+			variant.defines.Set(KShaderDefine::SDFGIDefaultSteps, m_TraceScale >= 4 ? 20u : 36u);
 			m_DefaultTraceScale[sdfSlot] = m_TraceScale;
 			initTrace(specialized, variant, "SDFGI_DefaultTrace_");
 		}
@@ -1052,7 +1052,7 @@ void KSDFGI::UpdateUniformBuffer(KRHICommandList& commandList, const glm::vec3& 
 			? std::max(1u, (m_RaysPerPixel + 1u) >> 1u)
 			: ((m_TraceScale == 3u && m_RaysPerPixel == 4u) ? 3u : std::max(1u, std::min(16u, m_RaysPerPixel))));
 	const uint32_t effectiveMaxSteps = (m_TraceScale >= 4u)
-		? std::min(std::max(8u, m_MaxTraceSteps), 28u)
+		? std::min(std::max(8u, m_MaxTraceSteps), 20u)
 		: std::max(8u, m_MaxTraceSteps);
 	ubo.gridAndFrame = glm::uvec4(m_RadDimension, m_LevelCount, m_FrameIndex, effectiveMaxSteps);
 	ubo.screenAndHalfSize = glm::uvec4(m_FullWidth, m_FullHeight, m_HalfWidth, m_HalfHeight);
@@ -1312,10 +1312,9 @@ void KSDFGI::Execute(KRHICommandList& commandList, const KCamera* camera, uint64
 	}
 	if (dynamicReaction && !isFullClearFrame)
 	{
-		// Keep global radiance EMA moderate so distant moving lights (e.g. wrapping cruisers) never
-		// pulse static dark buildings; voxels with genuine local light changes accelerate in Resolve.
-		frameRadAlpha = std::max(frameRadAlpha, 0.45f);
-		frameMipAlpha = std::max(frameMipAlpha, 0.50f);
+		// Keep global radiance EMA moderate so moving lights never strobe static buildings.
+		frameRadAlpha = std::max(frameRadAlpha, 0.35f);
+		frameMipAlpha = std::max(frameMipAlpha, 0.45f);
 		--m_DynamicReactionFrames;
 	}
 
@@ -1359,9 +1358,19 @@ void KSDFGI::Execute(KRHICommandList& commandList, const KCamera* camera, uint64
 			}
 			for (const KAABBBox& entityBox : m_SDFClipmap->GetLastFrameEntityDirtyBoxes())
 			{
+				const glm::vec3 ext = entityBox.GetMax() - entityBox.GetMin();
+				const float maxExt = std::max({ ext.x, ext.y, ext.z });
 				for (uint32_t level = 0; level < m_LevelCount; ++level)
 				{
-					const float margin = grid.GetLevel(level).voxelSize * 2.5f;
+					const float sdfVox = grid.GetLevel(level).voxelSize;
+					const float radVox = sdfVox * (static_cast<float>(m_Dimension) / static_cast<float>(std::max(1u, m_RadDimension)));
+					// Only invalidate clipmap levels that resolve this moving entity (prevents small vehicles from wiping
+					// hundreds of units of adjacent static skyscraper radiance in L2/L3 every frame).
+					if (level > 0u && maxExt < 0.75f * radVox)
+					{
+						continue;
+					}
+					const float margin = radVox * 0.5f;
 					KClipmapIntBox clipped;
 					if (grid.ClipWorldBoxToLevel(level, entityBox, margin, clipped))
 					{

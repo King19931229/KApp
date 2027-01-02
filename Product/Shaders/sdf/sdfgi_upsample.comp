@@ -112,6 +112,11 @@ void main()
 	vec3 sumSHDir = vec3(0.0);
 	vec3 sumMacroN = vec3(0.0);
 	float sumW = 0.0;
+	// Depth-proximity fallback accumulator for sub-trace-texel thin ledges/edges where no half-res tap shares fullN.
+	vec3 depthFbIrr = vec3(0.0);
+	float depthFbSky = 0.0;
+	float depthFbW = 0.0;
+	float invDepthTol = 1.0 / max(fullViewZ * 0.04, 0.15);
 
 	for (int dy = 0; dy <= 1; ++dy)
 	{
@@ -134,14 +139,25 @@ void main()
 			wN *= wN;
 
 			// Pure FP32 FMA rational quartic (zero SFU exp2 on 33.2M taps/frame, sharp cutoff at 4x planeScale!).
-			float planeDist = abs(dot(s_TapViewPos[lidx] - fullViewPos, fullViewN));
+			// Combine plane distance with loose linear-depth guard so background geometry along a grazing wall's tangent plane never bleeds!
+			float dz = abs(hND.w - fullDepth) * depthRange;
+			float planeDist = max(abs(dot(s_TapViewPos[lidx] - fullViewPos, fullViewN)), 0.10 * dz);
 			float t = max(1.0 - planeDist * invPlane4, 0.0);
 			float wZ = t * t;
 			wZ *= wZ;
 
 			float wB = wy * ((dx == 0) ? (1.0 - frac.x) : frac.x);
-			float w = max(wB, 0.01) * wN * wZ;
+			float w = max(wB, 0.001) * wN * wZ;
 			vec4 tapIrrSky = s_Denoised[lidx];
+			// Actual 3D linear-depth + front-hemisphere normal proximity weight:
+			// prevents opposite-facing back leaves (dN <= 0) or far floors from bleeding into thin ledges/foliage!
+			float td = max(1.0 - dz * invDepthTol, 0.0);
+			float wFront = nDot * nDot + 0.015;
+			float wd = max(wB, 0.05) * wFront * (td * td * td * td + 1e-4 / (1.0 + dz * invDepthTol));
+			depthFbIrr += tapIrrSky.rgb * wd;
+			depthFbSky += tapIrrSky.a * wd;
+			depthFbW += wd;
+
 			sumIrr += tapIrrSky.rgb * w;
 			sumSky += tapIrrSky.a * w;
 			if (useDirectionalSH)
@@ -162,16 +178,28 @@ void main()
 		denoisedSkyVis = clamp(sumSky * invW, 0.0, 1.0);
 		if (useDirectionalSH)
 		{
-			// Physically energy-conserving Ramamoorthi-Hanrahan L1 SH full-res normal-map shading:
-			// Exact 1.000 on flat surfaces (fullN == macroN); brings out crisp 3D relief on bricks, stone & carvings!
+			// White-furnace-exact L1 directional modulation: for uniform hemispherical radiance L=1,
+			// cosine-weighted average direction shDir = (2/3)*macroN, so aniso == 0 and dirMod == 1.000 for ALL normals!
+			// Gate by bilateral support so thin mismatched silhouette taps never amplify normal-map pops.
 			vec3 shDir = sumSHDir * invW;
 			float macroLenSq = dot(sumMacroN, sumMacroN);
 			vec3 macroN = (macroLenSq > 1e-8) ? (sumMacroN * inversesqrt(macroLenSq)) : fullN;
-			float eFull = 1.0 + 0.6666667 * dot(shDir, fullN);
-			float eMacro = 1.0 + 0.6666667 * dot(shDir, macroN);
-			float dirMod = clamp(eFull / max(eMacro, 0.35), 0.45, 1.65);
+			vec3 aniso = (shDir - 0.6666667 * macroN) * smoothstep(0.01, 0.15, sumW);
+			float dirMod = clamp(1.0 + 1.5 * dot(aniso, fullN - macroN), 0.35, 1.65);
 			denoisedIrr *= dirMod;
 		}
+		// Smooth C1 blend toward same-depth front-hemisphere neighborhood strictly when bilateral support collapses.
+		if (sumW < 0.012 && depthFbW > 1e-5)
+		{
+			float conf = smoothstep(0.0, 0.012, sumW);
+			denoisedIrr = mix(depthFbIrr / depthFbW, denoisedIrr, conf);
+			denoisedSkyVis = mix(clamp(depthFbSky / depthFbW, 0.0, 1.0), denoisedSkyVis, conf);
+		}
+	}
+	else if (depthFbW > 1e-5)
+	{
+		denoisedIrr = depthFbIrr / depthFbW;
+		denoisedSkyVis = clamp(depthFbSky / depthFbW, 0.0, 1.0);
 	}
 	else
 	{
@@ -181,10 +209,11 @@ void main()
 		denoisedIrr = fb.rgb;
 		denoisedSkyVis = fb.a;
 	}
-	// A nearly edge-on ledge can alternate between zero and one trace row
-	// with subpixel jitter. A lone HDR sample should not cover the whole pixel.
-	float facing = abs(dot(fullViewN, fullViewPos)) / fullViewZ;
-	if (sumW < 0.75 && facing < 0.16)
+	// Sub-trace-texel grazing ledge stability: a 1-pixel edge-on ledge can alternate between 0 and 1 matching
+	// trace row (sumW <= 0.50) under TAA subpixel jitter; smoothly blend with same-depth adjacent faces when support is thin.
+	float facing = abs(dot(fullViewN, fullViewPos)) / max(length(fullViewPos), 1e-4);
+	float thinSumWLimit = (facing < 0.16) ? 0.80 : 0.45;
+	if (sumW < thinSumWLimit && facing < 0.195)
 	{
 		vec4 adjacent = vec4(0.0);
 		float support = 0.0;
@@ -194,17 +223,16 @@ void main()
 			ivec2 lc = clamp(baseHalf + ivec2(dx, dy) - minTap, ivec2(0), tileExtent - 1);
 			int slot = lc.y * tileExtent.x + lc.x;
 			vec4 nd = s_HalfND[slot];
-			// Reject sky, distant taps and parallel or opposite faces.
+			if (nd.w >= 0.9999 || abs(dot(nd.xyz, fullN)) > 0.5) continue;
 			float dz = abs(nd.w - fullDepth) * depthRange;
 			float w = max(1.0 - dz * invPlane4 * 3.0, 0.0);
-			if (nd.w >= 0.9999 || abs(dot(nd.xyz, fullN)) > 0.5) continue;
 			adjacent += s_Denoised[slot] * w;
 			support += w;
 		}
 		if (support > 0.1)
 		{
-			float thin = 1.0 - smoothstep(0.10, 0.16, facing);
-			float blend = thin * (1.0 - smoothstep(0.15, 0.75, sumW));
+			float thin = 1.0 - smoothstep(0.13, 0.195, facing);
+			float blend = thin * (1.0 - smoothstep(thinSumWLimit * 0.44, thinSumWLimit, sumW));
 			vec4 filtered = mix(vec4(denoisedIrr, denoisedSkyVis), adjacent / support, blend);
 			denoisedIrr = filtered.rgb;
 			denoisedSkyVis = filtered.a;

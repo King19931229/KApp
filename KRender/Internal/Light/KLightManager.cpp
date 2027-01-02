@@ -1299,8 +1299,23 @@ void KLightManager::RebuildLightBuffers(const KCamera* mainCamera)
 	}
 	else
 	{
+		const float activeViewFar = mainCamera ? std::max(mainCamera->GetFar(), 1000.0f) : 10000.0f;
 		for (uint32_t i = 0; i < localCount; ++i)
 		{
+			// Only lights that influence the active camera neighborhood can trigger viewport dynamic reaction
+			// (prevents off-screen distant vehicle wraps kilometers away from pulsing static buildings).
+			if (m_LightCullUploadSnapshot && i < m_LightCullUploadSnapshot->size())
+			{
+				const glm::vec4 vs = (*m_LightCullUploadSnapshot)[i].viewSphere;
+				const float viewDist = glm::length(glm::vec3(vs));
+				const float reach = std::max(vs.w, 100.0f) * 2.5f + 600.0f;
+				const bool inFront = (-vs.z + vs.w * 2.0f) > -200.0f && (-vs.z - vs.w * 2.0f) < activeViewFar;
+				if (!inFront || viewDist > reach)
+				{
+					continue;
+				}
+			}
+
 			const KGPULight& prev = m_PreviousLocalLights[i];
 			const KGPULight& curr = localLights[i];
 			const float rangeScale = std::max(prev.positionAndRange.w, curr.positionAndRange.w);

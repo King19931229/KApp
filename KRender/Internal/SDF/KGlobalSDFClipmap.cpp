@@ -181,9 +181,11 @@ bool KGlobalSDFClipmap::Init(
 	m_UpdatePipeline->BindStorageBuffer(2, m_InstanceBuffer, COMPUTE_RESOURCE_IN, true);
 	m_UpdatePipeline->BindStorageBuffer(3, m_DirtyIndexBuffer, COMPUTE_RESOURCE_IN, true);
 	m_UpdatePipeline->BindSampler(4, sdfMgr.GetAtlasImage(), sdfMgr.GetAtlasSampler(), false);
-	m_UpdatePipeline->BindStorageImages(5, volumeImages, PF_R16_FLOAT, COMPUTE_RESOURCE_OUT, 0, false);
+	m_UpdatePipeline->BindStorageImages(5, volumeImages, PF_R16_FLOAT, COMPUTE_RESOURCE_OUT, 0, true);
 	m_UpdatePipeline->BindDynamicUniformBuffer(6);
 	m_BoundMeshSDFRevision = sdfMgr.GetResourceRevision();
+	m_UpdatePipelineBoundToHybrid = false;
+	m_MeshSDFValid = false;
 
 	KShaderCompileEnvironment env;
 	env.enableSourceDebug = false;
@@ -244,7 +246,7 @@ bool KGlobalSDFClipmap::Init(
 	m_FloodHistoryReady = false;
 	m_FloodResourcesReady = false;
 	m_FloodInitFailed = false;
-	if (m_BuildMode == KGlobalSDFBuildMode::GBufferFlood && !IsFloodSupported())
+	if (UsesFloodBackend() && !IsFloodSupported())
 	{
 		m_BuildMode = KGlobalSDFBuildMode::MeshSDF;
 	}
@@ -282,6 +284,7 @@ void KGlobalSDFClipmap::UnInit()
 	m_TrackedEntities.clear();
 	m_ComponentToEntity.clear();
 	m_PendingEntityDirtyBoxes.clear();
+	m_PendingMeshSDFDirtyBoxes.clear();
 	m_LastFrameScrollDirtyBoxes.clear();
 	m_LastFrameEntityDirtyBoxes.clear();
 	m_UpdateSequence = 0;
@@ -312,6 +315,7 @@ void KGlobalSDFClipmap::UnInit()
 
 	m_Scene = nullptr;
 	m_Camera = nullptr;
+	m_SceneWorldBounds.SetNull();
 	m_InstanceBufferCapacity = 0;
 	m_DirtyIndexBufferCapacity = 0;
 	m_BoundMeshSDFRevision = 0;
@@ -325,6 +329,8 @@ void KGlobalSDFClipmap::UnInit()
 	m_FloodHistoryReady = false;
 	m_FloodResourcesReady = false;
 	m_FloodInitFailed = false;
+	m_MeshSDFValid = false;
+	m_UpdatePipelineBoundToHybrid = false;
 	m_NeedFullRebuild = true;
 	m_Initialized = false;
 }
@@ -355,6 +361,17 @@ void KGlobalSDFClipmap::ReleaseFloodResources()
 	SAFE_UNINIT(m_TraceDebugPipeline[1]);
 	SAFE_UNINIT(m_FloodGridUniformBuffer);
 	SAFE_UNINIT(m_DirtyBoxUniformBuffer);
+	if (m_UpdatePipeline && m_UpdatePipelineBoundToHybrid && !m_SDFVolumes.empty())
+	{
+		std::vector<IKFrameBufferPtr> slotAImages;
+		slotAImages.reserve(m_SDFVolumes.size());
+		for (const IKRenderTargetPtr& target : m_SDFVolumes)
+		{
+			slotAImages.push_back(target ? target->GetFrameBuffer() : nullptr);
+		}
+		m_UpdatePipeline->BindStorageImages(5, slotAImages, PF_R16_FLOAT, COMPUTE_RESOURCE_OUT, 0, true);
+	}
+	m_UpdatePipelineBoundToHybrid = false;
 	for (IKRenderTargetPtr& target : m_SDFPongVolumes)
 	{
 		SAFE_UNINIT(target);
@@ -365,11 +382,17 @@ void KGlobalSDFClipmap::ReleaseFloodResources()
 		SAFE_UNINIT(target);
 	}
 	m_SeedVolumes.clear();
+	for (IKRenderTargetPtr& target : m_MeshSDFVolumes)
+	{
+		SAFE_UNINIT(target);
+	}
+	m_MeshSDFVolumes.clear();
 	m_BoundHiZMinBuffer = nullptr;
 	m_BoundHiZSampler = nullptr;
 	m_FloodResourcesReady = false;
 	m_FloodHistoryReady = false;
 	m_FloodHistoryValid.fill(false);
+	m_MeshSDFValid = false;
 	m_ReadSDFIndex = 0u;
 }
 
@@ -406,9 +429,11 @@ bool KGlobalSDFClipmap::EnsureFloodResources()
 
 	m_SDFPongVolumes.resize(levelCount);
 	m_SeedVolumes.resize(levelCount);
+	m_MeshSDFVolumes.resize(levelCount);
 	std::vector<IKFrameBufferPtr> slotAImages(levelCount);
 	std::vector<IKFrameBufferPtr> slotBImages(levelCount);
 	std::vector<IKFrameBufferPtr> seedImages(levelCount);
+	std::vector<IKFrameBufferPtr> meshSDFImages(levelCount);
 	std::vector<IKSamplerPtr> volumeSamplers(levelCount, *m_VolumeSampler);
 
 	for (uint32_t level = 0; level < levelCount; ++level)
@@ -417,7 +442,9 @@ bool KGlobalSDFClipmap::EnsureFloodResources()
 		if (!KRenderGlobal::RenderDevice->CreateRenderTarget(m_SDFPongVolumes[level]) ||
 			!m_SDFPongVolumes[level]->InitFromStorage3D(dim, dim, dim, 1, PF_R16_FLOAT) ||
 			!KRenderGlobal::RenderDevice->CreateRenderTarget(m_SeedVolumes[level]) ||
-			!m_SeedVolumes[level]->InitFromStorage3D(dim, dim, dim, 1, PF_R32_UINT))
+			!m_SeedVolumes[level]->InitFromStorage3D(dim, dim, dim, 1, PF_R32_UINT) ||
+			!KRenderGlobal::RenderDevice->CreateRenderTarget(m_MeshSDFVolumes[level]) ||
+			!m_MeshSDFVolumes[level]->InitFromStorage3D(dim, dim, dim, 1, PF_R16_FLOAT))
 		{
 			ReleaseFloodResources();
 			m_FloodInitFailed = true;
@@ -425,8 +452,10 @@ bool KGlobalSDFClipmap::EnsureFloodResources()
 		}
 		slotBImages[level] = m_SDFPongVolumes[level]->GetFrameBuffer();
 		seedImages[level] = m_SeedVolumes[level]->GetFrameBuffer();
+		meshSDFImages[level] = m_MeshSDFVolumes[level]->GetFrameBuffer();
 		slotBImages[level]->SetDebugName(("GlobalSDF_Pong_L" + std::to_string(level)).c_str());
 		seedImages[level]->SetDebugName(("GlobalSDF_Seed_L" + std::to_string(level)).c_str());
+		meshSDFImages[level]->SetDebugName(("GlobalSDF_MeshSDF_L" + std::to_string(level)).c_str());
 	}
 
 	SDFFloodGridGPU initGridUbo{};
@@ -480,6 +509,7 @@ bool KGlobalSDFClipmap::EnsureFloodResources()
 	m_SeedValidatePipeline->BindStorageImages(4, slotAImages, PF_R16_FLOAT, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, 0, false);
 	m_SeedValidatePipeline->BindStorageImages(5, slotBImages, PF_R16_FLOAT, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, 0, false);
 	m_SeedValidatePipeline->BindUniformBuffer(6, m_DirtyBoxUniformBuffer);
+	m_SeedValidatePipeline->BindSamplers(7, meshSDFImages, volumeSamplers, false);
 	if (!m_SeedValidatePipeline->Init("sdf/sdf_seed_validate.comp", env, false))
 	{
 		ReleaseFloodResources();
@@ -530,6 +560,7 @@ bool KGlobalSDFClipmap::EnsureFloodResources()
 		m_FloodPipeline[dir]->BindStorageImages(1, pingImages, PF_R16_FLOAT, COMPUTE_RESOURCE_IN, 0, false);
 		m_FloodPipeline[dir]->BindStorageImages(2, pongImages, PF_R16_FLOAT, COMPUTE_RESOURCE_OUT, 0, false);
 		m_FloodPipeline[dir]->BindUniformBuffer(3, m_FloodGridUniformBuffer);
+		m_FloodPipeline[dir]->BindSamplers(4, meshSDFImages, volumeSamplers, false);
 		if (!m_FloodPipeline[dir]->Init("sdf/sdf_propagate.comp", env, false))
 		{
 			ReleaseFloodResources();
@@ -581,10 +612,11 @@ bool KGlobalSDFClipmap::EnsureFloodResources()
 	m_BoundGBuffer0 = gb0FB;
 
 	const uint64_t voxelsPerLevel = uint64_t(dim) * dim * dim;
-	m_TotalGPUMemoryBytes = uint64_t(levelCount) * voxelsPerLevel * (sizeof(uint16_t) * 2u + sizeof(uint32_t));
+	m_TotalGPUMemoryBytes = uint64_t(levelCount) * voxelsPerLevel * (sizeof(uint16_t) * 3u + sizeof(uint32_t));
 	m_FloodResourcesReady = true;
 	m_FloodHistoryReady = false;
 	m_FloodHistoryValid.fill(false);
+	m_MeshSDFValid = false;
 	m_ReadSDFIndex = 0u;
 	++m_SDFResourceRevision;
 	return true;
@@ -596,19 +628,21 @@ bool KGlobalSDFClipmap::SetBuildMode(KGlobalSDFBuildMode mode)
 	{
 		return true;
 	}
-	if (mode == KGlobalSDFBuildMode::GBufferFlood)
+	if (mode == KGlobalSDFBuildMode::GBufferFlood || mode == KGlobalSDFBuildMode::Hybrid)
 	{
 		if (m_Initialized && !IsFloodSupported())
 		{
 			return false;
 		}
-		m_BuildMode = KGlobalSDFBuildMode::GBufferFlood;
+		m_BuildMode = mode;
 		InvalidateFloodHistory();
+		m_MeshSDFValid = false;
 		m_NeedFullRebuild = true;
 		return true;
 	}
 	m_BuildMode = KGlobalSDFBuildMode::MeshSDF;
 	m_ReadSDFIndex = 0u;
+	m_MeshSDFValid = false;
 	m_NeedFullRebuild = true;
 	return true;
 }
@@ -689,7 +723,8 @@ void KGlobalSDFClipmap::Resize(uint32_t width, uint32_t height)
 void KGlobalSDFClipmap::RequestFullRebuild()
 {
 	m_NeedFullRebuild = true;
-	if (m_BuildMode == KGlobalSDFBuildMode::GBufferFlood)
+	m_MeshSDFValid = false;
+	if (UsesFloodBackend())
 	{
 		InvalidateFloodHistory();
 	}
@@ -715,6 +750,7 @@ bool KGlobalSDFClipmap::SetBaseVoxelSize(float baseVoxelSize)
 	}
 	m_Config.baseVoxelSize = m_Grid.GetBaseVoxelSize();
 	m_NeedFullRebuild = true;
+	m_MeshSDFValid = false;
 	InvalidateFloodHistory();
 	KRenderGlobal::SDFGI.RequestFullRadianceClear();
 	KRenderGlobal::SDFGI.InvalidateTemporalHistory();
@@ -891,7 +927,7 @@ void KGlobalSDFClipmap::EstimateGPUMemoryBytes(
 	const KGlobalSDFClipmapConfig s = SanitizeConfig(cfg);
 	const uint64_t sdfVoxelsPerLevel = uint64_t(s.dimension) * s.dimension * s.dimension;
 	const uint64_t bytesPerSDFVoxel = isFloodMode
-		? (sizeof(uint16_t) * 2u + sizeof(uint32_t))
+		? (sizeof(uint16_t) * 3u + sizeof(uint32_t))
 		: sizeof(uint16_t);
 	outSDFBytes = uint64_t(s.levelCount) * sdfVoxelsPerLevel * bytesPerSDFVoxel;
 
@@ -1027,7 +1063,7 @@ bool KGlobalSDFClipmap::ApplyPendingConfig(bool& outRebuiltResources)
 	}
 
 	m_BuildMode = savedBuildMode;
-	if (m_BuildMode == KGlobalSDFBuildMode::GBufferFlood && !IsFloodSupported())
+	if (UsesFloodBackend() && !IsFloodSupported())
 	{
 		m_BuildMode = KGlobalSDFBuildMode::MeshSDF;
 	}
@@ -1165,6 +1201,10 @@ void KGlobalSDFClipmap::UntrackEntity(IKEntity* entity, bool unregisterCallback)
 	if (tracked.hasWorldBound && tracked.lastWorldBound.IsDefault())
 	{
 		m_PendingEntityDirtyBoxes.push_back(tracked.lastWorldBound);
+		if (tracked.hasValidSDF)
+		{
+			m_PendingMeshSDFDirtyBoxes.push_back(tracked.lastWorldBound);
+		}
 	}
 	if (unregisterCallback && entity)
 	{
@@ -1238,10 +1278,18 @@ void KGlobalSDFClipmap::RefreshTrackedEntity(TrackedEntity& tracked, bool emitDi
 		if (prevHasBound && prevBound.IsDefault())
 		{
 			m_PendingEntityDirtyBoxes.push_back(prevBound);
+			if (prevValid)
+			{
+				m_PendingMeshSDFDirtyBoxes.push_back(prevBound);
+			}
 		}
 		if (newHasBound && newBound.IsDefault())
 		{
 			m_PendingEntityDirtyBoxes.push_back(newBound);
+			if (newValid)
+			{
+				m_PendingMeshSDFDirtyBoxes.push_back(newBound);
+			}
 		}
 	}
 
@@ -1350,6 +1398,216 @@ bool KGlobalSDFClipmap::BindMeshSDFResources(KRHICommandList& commandList)
 	return true;
 }
 
+void KGlobalSDFClipmap::UpdateMeshSDFPass(
+	KRHICommandList& commandList,
+	const std::vector<ActiveInstanceCPU>& activeInstances,
+	bool forceFullRebuild,
+	bool useHybridTarget)
+{
+	const uint32_t levelCount = m_Grid.GetLevelCount();
+	const uint32_t dim = m_Grid.GetDimension();
+	if (levelCount == 0u || dim == 0u || !m_UpdatePipeline)
+	{
+		return;
+	}
+	if (useHybridTarget && m_MeshSDFVolumes.size() < levelCount)
+	{
+		return;
+	}
+
+	if (m_UpdatePipelineBoundToHybrid != useHybridTarget)
+	{
+		commandList.Flush(RHICommandFlush::FlushRHIThread);
+		const auto& targetVolumes = useHybridTarget ? m_MeshSDFVolumes : m_SDFVolumes;
+		std::vector<IKFrameBufferPtr> targetImages(levelCount);
+		for (uint32_t l = 0u; l < levelCount; ++l)
+		{
+			targetImages[l] = targetVolumes[l]->GetFrameBuffer();
+		}
+		m_UpdatePipeline->BindStorageImages(5, targetImages, PF_R16_FLOAT, COMPUTE_RESOURCE_OUT, 0, true);
+		m_UpdatePipelineBoundToHybrid = useHybridTarget;
+	}
+
+	std::vector<DirtyDispatchItem> dispatches;
+	std::vector<uint32_t> dirtyIndices;
+	uint64_t totalDirtyVoxels = 0;
+	const uint64_t fullLevelVoxels = uint64_t(dim) * dim * dim;
+
+	for (uint32_t levelIdx = 0; levelIdx < levelCount; ++levelIdx)
+	{
+		const KClipmapLevelState& level = m_Grid.GetLevel(levelIdx);
+		const float truncWorld = m_TruncationVoxels * level.voxelSize;
+
+		std::vector<KClipmapIntBox> levelBoxes;
+		if (level.fullRebuild || forceFullRebuild)
+		{
+			levelBoxes.push_back(level.logicalBounds);
+		}
+		else
+		{
+			levelBoxes = level.dirtyRegions;
+			for (const KAABBBox& entityBox : m_PendingMeshSDFDirtyBoxes)
+			{
+				if (!entityBox.IsDefault())
+				{
+					continue;
+				}
+				const glm::vec3 bext = entityBox.GetExtend();
+				const float maxExt = std::max(bext.x, std::max(bext.y, bext.z));
+				// Skip sub-voxel movers on coarse cascades (matches Flood Validate & SDFGI invalidation).
+				if (levelIdx > 0u && maxExt < 0.5f * level.voxelSize)
+				{
+					continue;
+				}
+				KClipmapIntBox clipped;
+				if (m_Grid.ClipWorldBoxToLevel(levelIdx, entityBox, truncWorld, clipped))
+				{
+					levelBoxes.push_back(clipped);
+				}
+			}
+
+			// Greedily coalesce overlapping/adjacent dirty boxes so dynamic scenes don't issue dozens of tiny dispatches.
+			for (size_t i = 0; i < levelBoxes.size(); ++i)
+			{
+				if (levelBoxes[i].IsEmpty())
+				{
+					continue;
+				}
+				bool mergedAny = true;
+				while (mergedAny)
+				{
+					mergedAny = false;
+					for (size_t j = i + 1; j < levelBoxes.size(); ++j)
+					{
+						if (levelBoxes[j].IsEmpty())
+						{
+							continue;
+						}
+						const KClipmapIntBox uni(
+							glm::min(levelBoxes[i].min, levelBoxes[j].min),
+							glm::max(levelBoxes[i].max, levelBoxes[j].max));
+						if (uni.VoxelCount() <= levelBoxes[i].VoxelCount() + levelBoxes[j].VoxelCount() + 4096u)
+						{
+							levelBoxes[i] = uni;
+							levelBoxes[j] = KClipmapIntBox();
+							mergedAny = true;
+						}
+					}
+				}
+			}
+
+			// Collapse excessive fragmented dirty boxes into a single full rebuild.
+			uint64_t sumVoxels = 0;
+			for (const KClipmapIntBox& b : levelBoxes)
+			{
+				sumVoxels += b.VoxelCount();
+			}
+			if (sumVoxels > (fullLevelVoxels / 2u))
+			{
+				levelBoxes.clear();
+				levelBoxes.push_back(level.logicalBounds);
+			}
+		}
+
+		for (const KClipmapIntBox& box : levelBoxes)
+		{
+			if (box.IsEmpty())
+			{
+				continue;
+			}
+			KAABBBox expandedWorldBox;
+			expandedWorldBox.InitFromMinMax(
+				glm::vec3(box.min) * level.voxelSize - glm::vec3(truncWorld),
+				glm::vec3(box.max) * level.voxelSize + glm::vec3(truncWorld));
+
+			const uint32_t firstIndex = static_cast<uint32_t>(dirtyIndices.size());
+			for (uint32_t instIdx = 0; instIdx < activeInstances.size(); ++instIdx)
+			{
+				if (expandedWorldBox.Intersect(activeInstances[instIdx].worldBound))
+				{
+					dirtyIndices.push_back(instIdx);
+				}
+			}
+			const uint32_t count = static_cast<uint32_t>(dirtyIndices.size()) - firstIndex;
+
+			DirtyDispatchItem item;
+			item.level = levelIdx;
+			item.logicalBox = box;
+			item.firstInstanceIdx = firstIndex;
+			item.instanceCount = count;
+			dispatches.push_back(item);
+			totalDirtyVoxels += box.VoxelCount();
+		}
+	}
+
+	m_LastFrameDirtyRegions += static_cast<uint32_t>(dispatches.size());
+	m_LastFrameDirtyVoxels += totalDirtyVoxels;
+
+	if (dispatches.empty())
+	{
+		return;
+	}
+
+	const size_t oldInstCap = m_InstanceBufferCapacity;
+	const size_t oldIdxCap = m_DirtyIndexBufferCapacity;
+	if (!EnsureStorageBuffer(m_InstanceBuffer, m_InstanceBufferCapacity, std::max<size_t>(1u, activeInstances.size()), sizeof(KSDFInstanceDescGPU), "GlobalSDF_Instances") ||
+		!EnsureStorageBuffer(m_DirtyIndexBuffer, m_DirtyIndexBufferCapacity, std::max<size_t>(1u, dirtyIndices.size()), sizeof(uint32_t), "GlobalSDF_DirtyIndices"))
+	{
+		return;
+	}
+	if ((oldInstCap != m_InstanceBufferCapacity) || (oldIdxCap != m_DirtyIndexBufferCapacity))
+	{
+		commandList.Flush(RHICommandFlush::FlushRHIThread);
+		m_UpdatePipeline->BindStorageBuffer(2, m_InstanceBuffer, COMPUTE_RESOURCE_IN, true);
+		m_UpdatePipeline->BindStorageBuffer(3, m_DirtyIndexBuffer, COMPUTE_RESOURCE_IN, true);
+	}
+
+	if (!activeInstances.empty())
+	{
+		std::vector<KSDFInstanceDescGPU> gpuInstances;
+		gpuInstances.reserve(activeInstances.size());
+		for (const ActiveInstanceCPU& item : activeInstances)
+		{
+			gpuInstances.push_back(item.gpu);
+		}
+		m_InstanceBuffer->Write(gpuInstances.data(), 0, gpuInstances.size() * sizeof(KSDFInstanceDescGPU));
+	}
+	if (!dirtyIndices.empty())
+	{
+		m_DirtyIndexBuffer->Write(dirtyIndices.data(), 0, dirtyIndices.size() * sizeof(uint32_t));
+	}
+
+	const uint32_t meshSDFCount = KRenderGlobal::MeshSDFManager.GetMeshDescCount();
+	commandList.BeginDebugMarker(useHybridTarget ? "GlobalSDF_HybridMeshUpdate" : "GlobalSDF_Update", glm::vec4(0.2f, 0.8f, 0.9f, 1.0f));
+	for (const DirtyDispatchItem& item : dispatches)
+	{
+		const KClipmapLevelState& level = m_Grid.GetLevel(item.level);
+		const glm::ivec3 extent = item.logicalBox.Extent();
+
+		SDFUpdateParamsGPU params;
+		params.dirtyMinAndLevel = glm::ivec4(item.logicalBox.min, static_cast<int32_t>(item.level));
+		params.dirtyExtentAndDim = glm::ivec4(extent, static_cast<int32_t>(level.dimension));
+		params.voxelSizeAndTrunc = glm::vec4(level.voxelSize, m_TruncationVoxels, m_TruncationVoxels * level.voxelSize, 0.0f);
+		params.instanceRange = glm::uvec4(item.firstInstanceIdx, item.instanceCount, meshSDFCount, 0u);
+
+		KDynamicConstantBufferUsage usage;
+		usage.binding = 6;
+		usage.range = sizeof(params);
+		if (KRenderGlobal::DynamicConstantBufferManager.Alloc(&params, usage))
+		{
+			const uint32_t gx = KMath::DivideAndRoundUp(static_cast<uint32_t>(extent.x), 8u);
+			const uint32_t gy = KMath::DivideAndRoundUp(static_cast<uint32_t>(extent.y), 8u);
+			const uint32_t gz = KMath::DivideAndRoundUp(static_cast<uint32_t>(extent.z), 8u);
+			commandList.Execute(m_UpdatePipeline, gx, gy, gz, &usage);
+		}
+	}
+	if (useHybridTarget)
+	{
+		commandList.PipelineMemoryBarrier(PIPELINE_STAGE_COMPUTE_SHADER, PIPELINE_STAGE_COMPUTE_SHADER);
+	}
+	commandList.EndDebugMarker();
+}
+
 void KGlobalSDFClipmap::Update(KRHICommandList& commandList, const KCamera* cameraOverride)
 {
 	const KCamera* activeCamera = cameraOverride ? cameraOverride : m_Camera;
@@ -1400,11 +1658,16 @@ void KGlobalSDFClipmap::Update(KRHICommandList& commandList, const KCamera* came
 
 	// Pack all active SDF instances (1 instance per entity; sparse bricks are addressed inside GlobalBrickAtlas).
 	KAABBBox activeBounds;
+	KAABBBox allSceneBounds;
 	std::vector<ActiveInstanceCPU> activeInstances;
 	activeInstances.reserve(m_TrackedEntities.size());
 	for (const auto& kv : m_TrackedEntities)
 	{
 		const TrackedEntity& tracked = kv.second;
+		if (tracked.hasWorldBound && tracked.lastWorldBound.IsDefault())
+		{
+			allSceneBounds = allSceneBounds.Merge(tracked.lastWorldBound);
+		}
 		if (!tracked.hasValidSDF || tracked.meshSDFIndex == KMeshSDFManager::INVALID_INDEX)
 		{
 			continue;
@@ -1419,6 +1682,7 @@ void KGlobalSDFClipmap::Update(KRHICommandList& commandList, const KCamera* came
 		item.gpu.worldBoundMaxAndMeshIdx = glm::vec4(tracked.lastWorldBound.GetMax(), meshIdxBits);
 		activeInstances.push_back(item);
 	}
+	m_SceneWorldBounds = allSceneBounds;
 	m_ActiveInstanceCount = static_cast<uint32_t>(activeInstances.size());
 
 	// Keep the finest distance and radiance grids on visible geometry when
@@ -1453,32 +1717,15 @@ void KGlobalSDFClipmap::Update(KRHICommandList& commandList, const KCamera* came
 		m_LastFrameFullRebuild = allLevelsFullRebuild;
 	}
 	m_LastFrameScrollDirtyBoxes.clear();
-	m_LastFrameEntityDirtyBoxes = m_PendingEntityDirtyBoxes;
-	++m_UpdateSequence;
-
-	// Build dirty dispatch items and per-dirty-box affected instance index lists.
-	std::vector<DirtyDispatchItem> dispatches;
-	std::vector<uint32_t> dirtyIndices;
-	uint64_t totalDirtyVoxels = 0;
-
-	const uint32_t levelCount = m_Grid.GetLevelCount();
-	const uint32_t dim = m_Grid.GetDimension();
-	const uint64_t fullLevelVoxels = uint64_t(dim) * dim * dim;
-
-	for (uint32_t levelIdx = 0; levelIdx < levelCount; ++levelIdx)
+	for (uint32_t levelIdx = 0; levelIdx < m_Grid.GetLevelCount(); ++levelIdx)
 	{
 		const KClipmapLevelState& level = m_Grid.GetLevel(levelIdx);
-		const float truncWorld = m_TruncationVoxels * level.voxelSize;
-
-		std::vector<KClipmapIntBox> levelBoxes;
 		if (level.fullRebuild)
 		{
-			levelBoxes.push_back(level.logicalBounds);
 			m_LastFrameScrollDirtyBoxes.push_back({ levelIdx, level.logicalBounds });
 		}
 		else
 		{
-			levelBoxes = level.dirtyRegions;
 			for (const KClipmapIntBox& scrollBox : level.dirtyRegions)
 			{
 				if (!scrollBox.IsEmpty())
@@ -1486,123 +1733,17 @@ void KGlobalSDFClipmap::Update(KRHICommandList& commandList, const KCamera* came
 					m_LastFrameScrollDirtyBoxes.push_back({ levelIdx, scrollBox });
 				}
 			}
-			for (const KAABBBox& entityBox : m_PendingEntityDirtyBoxes)
-			{
-				KClipmapIntBox clipped;
-				if (m_Grid.ClipWorldBoxToLevel(levelIdx, entityBox, truncWorld, clipped))
-				{
-					levelBoxes.push_back(clipped);
-				}
-			}
-
-			// Collapse excessive fragmented dirty boxes into a single full rebuild.
-			uint64_t sumVoxels = 0;
-			for (const KClipmapIntBox& b : levelBoxes)
-			{
-				sumVoxels += b.VoxelCount();
-			}
-			if (sumVoxels > (fullLevelVoxels / 2u))
-			{
-				levelBoxes.clear();
-				levelBoxes.push_back(level.logicalBounds);
-			}
-		}
-
-		for (const KClipmapIntBox& box : levelBoxes)
-		{
-			if (box.IsEmpty())
-			{
-				continue;
-			}
-			KAABBBox expandedWorldBox;
-			expandedWorldBox.InitFromMinMax(
-				glm::vec3(box.min) * level.voxelSize - glm::vec3(truncWorld),
-				glm::vec3(box.max) * level.voxelSize + glm::vec3(truncWorld));
-
-			const uint32_t firstIndex = static_cast<uint32_t>(dirtyIndices.size());
-			for (uint32_t instIdx = 0; instIdx < activeInstances.size(); ++instIdx)
-			{
-				if (expandedWorldBox.Intersect(activeInstances[instIdx].worldBound))
-				{
-					dirtyIndices.push_back(instIdx);
-				}
-			}
-			const uint32_t count = static_cast<uint32_t>(dirtyIndices.size()) - firstIndex;
-
-			DirtyDispatchItem item;
-			item.level = levelIdx;
-			item.logicalBox = box;
-			item.firstInstanceIdx = firstIndex;
-			item.instanceCount = count;
-			dispatches.push_back(item);
-			totalDirtyVoxels += box.VoxelCount();
 		}
 	}
+	m_LastFrameEntityDirtyBoxes = m_PendingEntityDirtyBoxes;
+	++m_UpdateSequence;
+
+	m_LastFrameDirtyRegions = 0;
+	m_LastFrameDirtyVoxels = 0;
+	UpdateMeshSDFPass(commandList, activeInstances, /*forceFullRebuild=*/false, /*useHybridTarget=*/false);
 
 	m_PendingEntityDirtyBoxes.clear();
-	m_LastFrameDirtyRegions = static_cast<uint32_t>(dispatches.size());
-	m_LastFrameDirtyVoxels = totalDirtyVoxels;
-
-	if (!dispatches.empty())
-	{
-		bool needRebindBuffers = false;
-		const size_t oldInstCap = m_InstanceBufferCapacity;
-		const size_t oldIdxCap = m_DirtyIndexBufferCapacity;
-		if (!EnsureStorageBuffer(m_InstanceBuffer, m_InstanceBufferCapacity, std::max<size_t>(1u, activeInstances.size()), sizeof(KSDFInstanceDescGPU), "GlobalSDF_Instances") ||
-			!EnsureStorageBuffer(m_DirtyIndexBuffer, m_DirtyIndexBufferCapacity, std::max<size_t>(1u, dirtyIndices.size()), sizeof(uint32_t), "GlobalSDF_DirtyIndices"))
-		{
-			return;
-		}
-		needRebindBuffers = (oldInstCap != m_InstanceBufferCapacity) || (oldIdxCap != m_DirtyIndexBufferCapacity);
-		if (needRebindBuffers)
-		{
-			commandList.Flush(RHICommandFlush::FlushRHIThread);
-			m_UpdatePipeline->BindStorageBuffer(2, m_InstanceBuffer, COMPUTE_RESOURCE_IN, true);
-			m_UpdatePipeline->BindStorageBuffer(3, m_DirtyIndexBuffer, COMPUTE_RESOURCE_IN, true);
-		}
-
-		if (!activeInstances.empty())
-		{
-			std::vector<KSDFInstanceDescGPU> gpuInstances;
-			gpuInstances.reserve(activeInstances.size());
-			for (const ActiveInstanceCPU& item : activeInstances)
-			{
-				gpuInstances.push_back(item.gpu);
-			}
-			m_InstanceBuffer->Write(gpuInstances.data(), 0, gpuInstances.size() * sizeof(KSDFInstanceDescGPU));
-		}
-		if (!dirtyIndices.empty())
-		{
-			m_DirtyIndexBuffer->Write(dirtyIndices.data(), 0, dirtyIndices.size() * sizeof(uint32_t));
-		}
-
-		const uint32_t meshSDFCount = KRenderGlobal::MeshSDFManager.GetMeshDescCount();
-		commandList.BeginDebugMarker("GlobalSDF_Update", glm::vec4(0.2f, 0.8f, 0.9f, 1.0f));
-		for (const DirtyDispatchItem& item : dispatches)
-		{
-			const KClipmapLevelState& level = m_Grid.GetLevel(item.level);
-			const glm::ivec3 extent = item.logicalBox.Extent();
-
-			SDFUpdateParamsGPU params;
-			params.dirtyMinAndLevel = glm::ivec4(item.logicalBox.min, static_cast<int32_t>(item.level));
-			params.dirtyExtentAndDim = glm::ivec4(extent, static_cast<int32_t>(level.dimension));
-			params.voxelSizeAndTrunc = glm::vec4(level.voxelSize, m_TruncationVoxels, m_TruncationVoxels * level.voxelSize, 0.0f);
-			params.instanceRange = glm::uvec4(item.firstInstanceIdx, item.instanceCount, meshSDFCount, 0u);
-
-			KDynamicConstantBufferUsage usage;
-			usage.binding = 6;
-			usage.range = sizeof(params);
-			if (KRenderGlobal::DynamicConstantBufferManager.Alloc(&params, usage))
-			{
-				const uint32_t gx = KMath::DivideAndRoundUp(static_cast<uint32_t>(extent.x), 8u);
-				const uint32_t gy = KMath::DivideAndRoundUp(static_cast<uint32_t>(extent.y), 8u);
-				const uint32_t gz = KMath::DivideAndRoundUp(static_cast<uint32_t>(extent.z), 8u);
-				commandList.Execute(m_UpdatePipeline, gx, gy, gz, &usage);
-			}
-		}
-		commandList.EndDebugMarker();
-	}
-
+	m_PendingMeshSDFDirtyBoxes.clear();
 	UpdateQueryUniformBuffer(commandList);
 }
 
@@ -1613,7 +1754,7 @@ void KGlobalSDFClipmap::UpdatePostGBuffer(KRHICommandList& commandList, const KC
 	{
 		return;
 	}
-	if (m_BuildMode != KGlobalSDFBuildMode::GBufferFlood)
+	if (!UsesFloodBackend())
 	{
 		return;
 	}
@@ -1627,7 +1768,9 @@ void KGlobalSDFClipmap::UpdateFlood(KRHICommandList& commandList, const KCamera*
 	{
 		m_BuildMode = KGlobalSDFBuildMode::MeshSDF;
 		m_ReadSDFIndex = 0u;
+		m_MeshSDFValid = false;
 		m_NeedFullRebuild = true;
+		Update(commandList, activeCamera);
 		return;
 	}
 
@@ -1665,33 +1808,90 @@ void KGlobalSDFClipmap::UpdateFlood(KRHICommandList& commandList, const KCamera*
 		}
 	}
 
-	// Outside the scene, following the eye scrolls empty space into the grid and
-	// replaces entire visible walls with coarser samples in a single frame.
+	// Single-owner entity tracking pass for both GBufferFlood and Hybrid modes.
 	// Include meshes without baked SDFs: Flood uses rasterized geometry.
 	KAABBBox sceneBounds;
 	for (auto& kv : m_TrackedEntities)
 	{
 		auto& tracked = kv.second;
 		RefreshTrackedEntity(tracked, true);
-		if (tracked.hasValidSDF)
+		if (tracked.hasWorldBound && tracked.lastWorldBound.IsDefault())
 		{
 			sceneBounds = sceneBounds.Merge(tracked.lastWorldBound);
 		}
-		else
-		{
-			KAABBBox local;
-			KTransformComponent* transform = nullptr;
-			if (tracked.renderComponent && tracked.renderComponent->GetLocalBound(local) && local.IsDefault() &&
-				tracked.entity && tracked.entity->GetComponent(CT_TRANSFORM, &transform) && transform)
-			{
-				sceneBounds = sceneBounds.Merge(local.Transform(transform->GetFinal_RenderThread()));
-			}
-		}
 	}
+	m_SceneWorldBounds = sceneBounds;
 	m_FloodCenter = m_Camera->GetPosition();
 	if (sceneBounds.IsDefault())
 	{
 		m_FloodCenter = glm::clamp(m_FloodCenter, sceneBounds.GetMin(), sceneBounds.GetMax());
+	}
+
+	const bool isHybridMode = (m_BuildMode == KGlobalSDFBuildMode::Hybrid);
+	std::vector<ActiveInstanceCPU> activeInstances;
+	if (isHybridMode)
+	{
+		auto& atlas = KRenderGlobal::MeshSDFManager;
+		if (atlas.HasAtlasPressure())
+		{
+			std::vector<bool> referenced(atlas.GetMeshDescCount(), false);
+			for (const auto& kv : m_TrackedEntities)
+			{
+				const uint32_t index = kv.second.meshSDFIndex;
+				if (index < referenced.size())
+				{
+					referenced[index] = true;
+				}
+			}
+			if (atlas.ReclaimUnused(referenced, commandList))
+			{
+				for (auto& kv : m_TrackedEntities)
+				{
+					RefreshTrackedEntity(kv.second, true);
+				}
+				m_NeedFullRebuild = true;
+				m_MeshSDFValid = false;
+				InvalidateFloodHistory();
+			}
+		}
+
+		atlas.FlushPendingUploads(commandList);
+		BindMeshSDFResources(commandList);
+
+		activeInstances.reserve(m_TrackedEntities.size());
+		for (const auto& kv : m_TrackedEntities)
+		{
+			const TrackedEntity& tracked = kv.second;
+			if (!tracked.hasValidSDF || tracked.meshSDFIndex == KMeshSDFManager::INVALID_INDEX)
+			{
+				continue;
+			}
+			ActiveInstanceCPU item;
+			item.worldBound = tracked.lastWorldBound;
+			item.gpu.worldToLocal = glm::inverse(tracked.lastTransform);
+			item.gpu.worldBoundMinAndMinScale = glm::vec4(tracked.lastWorldBound.GetMin(), ComputeMinAxisScale(tracked.lastTransform));
+			float meshIdxBits = 0.0f;
+			std::memcpy(&meshIdxBits, &tracked.meshSDFIndex, sizeof(meshIdxBits));
+			item.gpu.worldBoundMaxAndMeshIdx = glm::vec4(tracked.lastWorldBound.GetMax(), meshIdxBits);
+			activeInstances.push_back(item);
+		}
+		m_ActiveInstanceCount = static_cast<uint32_t>(activeInstances.size());
+
+		// Trigger a clean 1-frame Flood history reset whenever Hybrid switches between 0 and >0 MeshSDF instances.
+		if (activeInstances.empty() && m_MeshSDFValid)
+		{
+			m_MeshSDFValid = false;
+			m_NeedFullRebuild = true;
+		}
+		else if (!activeInstances.empty() && !m_MeshSDFValid)
+		{
+			m_NeedFullRebuild = true;
+		}
+	}
+	else
+	{
+		m_ActiveInstanceCount = 0u;
+		m_MeshSDFValid = false;
 	}
 
 	const uint32_t levelCount = m_Grid.GetLevelCount();
@@ -1707,6 +1907,24 @@ void KGlobalSDFClipmap::UpdateFlood(KRHICommandList& commandList, const KCamera*
 		m_ReadSDFIndex = 0u;
 		m_NeedFullRebuild = false;
 		m_LastFrameFullRebuild = true;
+	}
+	else if (isHybridMode && !activeInstances.empty())
+	{
+		// Keep Hybrid MeshSDF scroll work bounded to 1 slab per frame so sprinting stays flat.
+		const uint64_t dim64 = static_cast<uint64_t>(dim);
+		const uint64_t step64 = (levelCount > 0u) ? static_cast<uint64_t>(m_Grid.GetLevel(0).minUpdateChange) : 4u;
+		const uint64_t oneSlabVoxels = std::max<uint64_t>(1u, step64 * dim64 * dim64);
+		m_Grid.UpdateCameraBudgeted(m_FloodCenter, oneSlabVoxels);
+		bool allLevelsFullRebuild = (levelCount > 0u);
+		for (uint32_t l = 0u; l < levelCount; ++l)
+		{
+			if (!m_Grid.GetLevel(l).fullRebuild)
+			{
+				allLevelsFullRebuild = false;
+				break;
+			}
+		}
+		m_LastFrameFullRebuild = allLevelsFullRebuild;
 	}
 	else
 	{
@@ -1755,6 +1973,16 @@ void KGlobalSDFClipmap::UpdateFlood(KRHICommandList& commandList, const KCamera*
 	}
 	m_LastFrameDirtyRegions = scrollBoxCount;
 	m_LastFrameDirtyVoxels = scrollVoxels;
+
+	// In Hybrid mode, update the disjoint MeshSDF backing volumes before Flood SeedValidate/Propagate sample them.
+	if (isHybridMode && !activeInstances.empty())
+	{
+		UpdateMeshSDFPass(commandList, activeInstances, /*forceFullRebuild=*/!m_MeshSDFValid, /*useHybridTarget=*/true);
+		m_MeshSDFValid = true;
+	}
+	m_PendingMeshSDFDirtyBoxes.clear();
+
+	const bool hasHybridMesh = (isHybridMode && !activeInstances.empty() && m_MeshSDFValid);
 
 	const uint32_t renderW = std::max(1u, hiZMinFB->GetWidth());
 	const uint32_t renderH = std::max(1u, hiZMinFB->GetHeight());
@@ -1814,7 +2042,7 @@ void KGlobalSDFClipmap::UpdateFlood(KRHICommandList& commandList, const KCamera*
 	gridUbo.floodConfig = glm::uvec4(
 		baseHiZMip,
 		dirtyBoxCount,
-		m_ReadSDFIndex,
+		(m_ReadSDFIndex & 1u) | (m_FloodConfig.conservativeUnbuilt ? 2u : 0u) | (hasHybridMesh ? 4u : 0u),
 		m_FloodConfig.enableCoarseToFine ? 1u : 0u);
 	gridUbo.tolerances = glm::vec4(
 		std::max(0.0f, m_FloodConfig.depthToleranceVoxels),
@@ -1830,7 +2058,10 @@ void KGlobalSDFClipmap::UpdateFlood(KRHICommandList& commandList, const KCamera*
 	const uint32_t injH = std::max(1u, renderH >> baseHiZMip);
 	const uint32_t injGX = KMath::DivideAndRoundUp(injW, 8u);
 	const uint32_t injGY = KMath::DivideAndRoundUp(injH, 8u);
-	const uint32_t iterations = std::max(1u, std::min(16u, m_FloodConfig.iterations));
+	const uint32_t baseIterations = std::max(1u, std::min(16u, m_FloodConfig.iterations));
+	const uint32_t iterations = (m_LastFrameFullRebuild && (m_FloodConfig.conservativeUnbuilt || hasHybridMesh))
+		? std::min(16u, std::max(baseIterations, static_cast<uint32_t>(std::ceil(m_TruncationVoxels))))
+		: baseIterations;
 
 	commandList.BeginDebugMarker("GlobalSDF_Flood", glm::vec4(0.15f, 0.85f, 0.70f, 1.0f));
 
@@ -1892,10 +2123,30 @@ void KGlobalSDFClipmap::UpdateQueryUniformBuffer(KRHICommandList& commandList)
 		ubo.levelMinAndVoxelSize[i] = glm::vec4(level.GetWorldMin(), level.voxelSize);
 		ubo.levelMaxAndExtent[i] = glm::vec4(level.GetWorldMax(), level.GetWorldExtent());
 	}
-	// gridParams.w flags: bit 0 = Flood backend active (unsigned 26-neighbor Euclidean distance).
-	uint32_t queryFlags = (m_BuildMode == KGlobalSDFBuildMode::GBufferFlood) ? 1u : 0u;
+	// gridParams.w flags: bit 0 = Flood backend active, bit 1 = conservative unbuilt-as-occluded, bit 2 = Hybrid MeshSDF fallback active.
+	uint32_t queryFlags = 0u;
+	if (m_BuildMode == KGlobalSDFBuildMode::Hybrid && m_ActiveInstanceCount > 0u && m_MeshSDFValid)
+	{
+		queryFlags = 1u | 4u;
+	}
+	else if (UsesFloodBackend())
+	{
+		queryFlags = 1u | (m_FloodConfig.conservativeUnbuilt ? 2u : 0u);
+	}
 	ubo.gridParams = glm::uvec4(m_Grid.GetDimension(), levelCount, m_TraceMaxSteps, queryFlags);
 	ubo.traceParams = glm::vec4(m_TruncationVoxels, m_TraceHitEpsScale, m_TraceStepScale, m_TraceMinStepScale);
+	if (m_SceneWorldBounds.IsDefault() && levelCount > 0u)
+	{
+		const float outerVox = m_Grid.GetLevel(levelCount - 1u).voxelSize;
+		const glm::vec3 pad(std::max(outerVox, 2.0f * m_Grid.GetBaseVoxelSize()));
+		ubo.sceneBoundsMin = glm::vec4(m_SceneWorldBounds.GetMin() - pad, 1.0f);
+		ubo.sceneBoundsMax = glm::vec4(m_SceneWorldBounds.GetMax() + pad, 0.0f);
+	}
+	else
+	{
+		ubo.sceneBoundsMin = glm::vec4(0.0f);
+		ubo.sceneBoundsMax = glm::vec4(0.0f);
+	}
 	commandList.UpdateUniformBuffer(m_QueryUniformBuffer, &ubo, 0, sizeof(ubo));
 }
 

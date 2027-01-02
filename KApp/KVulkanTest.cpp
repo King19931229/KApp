@@ -2387,7 +2387,8 @@ int main(int argc, char** argv)
 	commandLine.AddBool("headless", false, false, "Render without a system window");
 	commandLine.AddBool("gpu-scene", false, false, "Force GPUScene raster even below the automatic batching threshold");
 	commandLine.AddBool("cpu-draws", false, false, "Disable automatic GPU raster batching for large scenes");
-	commandLine.AddBool("sdf-flood", true, false, "Build GlobalSDF from the GBuffer (default)");
+	commandLine.AddBool("sdf-flood", true, false, "Build GlobalSDF with Hybrid GBuffer+MeshSDF (default)");
+	commandLine.AddBool("sdf-flood-only", false, false, "Use pure GBufferFlood without MeshSDF fallback");
 	commandLine.AddBool("mesh-sdf", false, false, "Use legacy offline MeshSDF brick atlas for GlobalSDF");
 	commandLine.AddInt("width", 1280, "Output width");
 	commandLine.AddInt("height", 720, "Output height");
@@ -2480,6 +2481,10 @@ int main(int argc, char** argv)
 
 	if (commandLine.GetBool("gpu-scene")) KRenderApplication::SetStaticMeshOptions(-1, true);
 	KRenderApplication::ConfigureSceneRendering(!commandLine.GetBool("cpu-draws"), commandLine.GetBool("sdf-flood") && !commandLine.GetBool("mesh-sdf"));
+	if (commandLine.GetBool("sdf-flood-only"))
+	{
+		KRenderApplication::SetGlobalSDFBuildMode(1u);
+	}
 	KEngineGlobal::CreateEngine();
 	IKEnginePtr engine = KEngineGlobal::Engine;
 

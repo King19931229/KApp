@@ -152,11 +152,12 @@ void SDFGI_BuildONB(vec3 n, out vec3 tangent, out vec3 bitangent)
 
 vec3 SDFGI_SampleCosineHemisphere(vec2 u, vec3 N)
 {
-	float r = sqrt(clamp(u.x, 0.0, 1.0));
+	float ux = clamp(u.x, 0.0, 1.0 - 1e-6);
+	float r = sqrt(ux);
 	float phi = 2.0 * SDFGI_PI * u.y;
 	float x = r * cos(phi);
 	float y = r * sin(phi);
-	float z = sqrt(max(0.0, 1.0 - u.x));
+	float z = sqrt(max(1e-6, 1.0 - ux));
 	vec3 T, B;
 	SDFGI_BuildONB(N, T, B);
 	return normalize(T * x + B * y + N * z);
@@ -172,39 +173,54 @@ uint SDFGI_WangHash(uint x)
 	return x;
 }
 
-// Spatially-interleaved blue-noise-like scalar (Jimenez 2014 IGN + golden-ratio temporal rotation).
+// Laine-Karras / Burley 2020 JCGT hash-based Owen scrambling: exact O(1) radix-2 nested uniform scrambling.
+uint SDFGI_LaineKarrasPermutation(uint x, uint seed)
+{
+	x += seed;
+	x ^= x * 0x6c50b47cu;
+	x ^= x * 0xb82f1e52u;
+	x ^= x * 0xc7afe638u;
+	x ^= x * 0x8d22f6e6u;
+	return x;
+}
+
+uint SDFGI_OwenScramble(uint x, uint seed)
+{
+	return bitfieldReverse(SDFGI_LaineKarrasPermutation(bitfieldReverse(x), seed));
+}
+
+// Spatially-interleaved blue-noise-like scalar (Jimenez 2014 IGN + continuous golden-ratio phase, zero 256f wrap).
 float SDFGI_IGN(vec2 pixel, uint frameIndex)
 {
-	vec2 p = pixel + float(frameIndex & 255u) * vec2(5.588238, 5.588238);
+	float phase = fract(float(frameIndex & 65535u) * 0.61803398875) * 256.0;
+	vec2 p = pixel + vec2(phase * 5.588238);
 	return fract(52.9829189 * fract(dot(p, vec2(0.06711056, 0.00583715))));
 }
 
-// 4x4 spatially-stratified Bayer/R2 blue-noise QMC sequence:
-// Every 4x4 trace-pixel neighborhood tiles [0,1)^2 into 16 disjoint strata on every frame, pushing Monte Carlo
-// variance out of low-frequency 4..16px clouds into Nyquist 1..2px where spatial filters annihilate it!
+// Burley 2020 Owen-scrambled 2D Sobol (0,2)-net sequence:
+// - Period = 2^32 samples (zero periodic beating / waves at any frequency!).
+// - Exact dyadic 2D stratification across multi-ray samples & temporal windows (every 2, 4, 8, 16... samples).
+// - Independent per-pixel Owen permutation decorrelates spatial neighbors cleanly without Bayer lattice resonance.
 vec2 SDFGI_BlueNoiseish2D(uvec2 pixel, uint frameIndex, uint sampleIdx)
 {
-	// 4x4 Bayer permutation (0..15) separates adjacent pixels maximally across both axes.
-	uint bx = pixel.x & 3u;
-	uint by = pixel.y & 3u;
-	uint bayer =
-		(((bx ^ by) & 1u) << 3u) | ((by & 1u) << 2u) |
-		((((bx ^ by) >> 1u) & 1u) << 1u) | ((by >> 1u) & 1u);
-	vec2 strataBase = vec2(
-		(float(bayer & 3u) + 0.5) * 0.25,
-		(float(bayer >> 2u) + 0.5) * 0.25);
-	// Blue-noise IGN per 4x4 tile: 1-stratum (0.25) elevation jitter preserves 8x8 warp coherence,
-	// while full-circle [0,1) azimuth shift eliminates global screen-wide R2 azimuth beats.
-	float tileJitter = SDFGI_IGN(vec2(pixel >> 2u), 0u);
-	vec2 tileShift = vec2(tileJitter * 0.25, fract(tileJitter * 1.61803399));
-	// True step-1 R2 plastic-constant progression across frames (avoids 4*r2.x = 3.0195 51-frame wave
-	// and 4*r2.y = 2.2794 3.6-frame global beat), with split hi/lo precision for 65536-frame continuity.
-	const vec2 r2 = vec2(0.7548776662, 0.5698402910);
-	const vec2 r2_256 = vec2(0.24868256, 0.87911450); // fract(r2 * 256.0)
-	vec2 temporalR2 = fract(r2 * float(frameIndex & 255u) + r2_256 * float((frameIndex >> 8u) & 255u));
-	// Antithetic elevation (+0.5) & golden azimuth offset across multi-ray samples (never duplicates R2 frames).
-	vec2 sampleShift = vec2(0.5, 0.3819660113) * float(sampleIdx);
-	return fract(strataBase + tileShift + temporalR2 + sampleShift);
+	uint pixelSeed = SDFGI_WangHash(pixel.x * 73856093u ^ pixel.y * 19349663u ^ 0x2c1b3c6du);
+	// Combine frame & multi-ray sample via linear index (caller passes sampleIdx in [0, rayCount) or packed index).
+	uint idx = SDFGI_OwenScramble(frameIndex + sampleIdx, pixelSeed ^ 0x9e3779b9u);
+	// Exact Sobol dimension 0 (Van der Corput) and dimension 1 (primitive polynomial x + 1).
+	uint sx = bitfieldReverse(idx);
+	uint sy = 0u;
+	uint v = 0x80000000u;
+	for (uint i = idx; i != 0u; i >>= 1u)
+	{
+		if ((i & 1u) != 0u)
+		{
+			sy ^= v;
+		}
+		v ^= v >> 1u;
+	}
+	sx = SDFGI_OwenScramble(sx, pixelSeed ^ 0x68bc21ebu);
+	sy = SDFGI_OwenScramble(sy, pixelSeed ^ 0x02e5be93u);
+	return vec2(float(sx >> 8u), float(sy >> 8u)) * (1.0 / 16777216.0);
 }
 
 vec3 SDFGI_ToneMapDebug(vec3 hdr)

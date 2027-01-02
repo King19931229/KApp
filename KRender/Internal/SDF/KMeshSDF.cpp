@@ -8,7 +8,7 @@
 
 namespace
 {
-	constexpr uint32_t kBakeAlgoRevision = 2u; // v2: scale-aware meter/cm large-scene sparse sizing + fast 64-bit hash
+	constexpr uint32_t kBakeAlgoRevision = 3u; // v3: tight sparse narrow band, higher brick-budget utilization, non-bloating thin shell
 
 	struct FastHash64
 	{

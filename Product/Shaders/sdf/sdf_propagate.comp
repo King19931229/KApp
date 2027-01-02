@@ -15,6 +15,35 @@ layout(std140, binding = 3) uniform SDFFloodGridUBO
 	SDF_FLOOD_GRID_UBO_FIELDS
 } floodGrid;
 
+layout(binding = 4) uniform sampler3D MeshSDFVolumes[SDF_CLIPMAP_LEVEL_COUNT];
+
+float FetchMeshSDF(uint level, ivec3 phys)
+{
+	if (level == 0u) return texelFetch(MeshSDFVolumes[0], phys, 0).r;
+#if SDF_CLIPMAP_LEVEL_COUNT > 1
+	if (level == 1u) return texelFetch(MeshSDFVolumes[1], phys, 0).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 2
+	if (level == 2u) return texelFetch(MeshSDFVolumes[2], phys, 0).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 3
+	if (level == 3u) return texelFetch(MeshSDFVolumes[3], phys, 0).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 4
+	if (level == 4u) return texelFetch(MeshSDFVolumes[4], phys, 0).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 5
+	if (level == 5u) return texelFetch(MeshSDFVolumes[5], phys, 0).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 6
+	if (level == 6u) return texelFetch(MeshSDFVolumes[6], phys, 0).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 7
+	if (level == 7u) return texelFetch(MeshSDFVolumes[7], phys, 0).r;
+#endif
+	return 6.0;
+}
+
 // 10x10x6 shared tile (8x8x4 active voxels + 1-voxel halo) = 2400 bytes -> high SM occupancy.
 shared float s_Tile[600];
 shared uint s_TileHasNear;
@@ -125,12 +154,13 @@ void StorePong(uint level, ivec3 phys, float val)
 #endif
 }
 
-float TileAbs(int baseIdx, int dx, int dy, int dz)
+float TileDist(int baseIdx, int dx, int dy, int dz, bool conservativeUnbuilt)
 {
-	return abs(s_Tile[baseIdx + dz * 100 + dy * 10 + dx]);
+	float v = s_Tile[baseIdx + dz * 100 + dy * 10 + dx];
+	return conservativeUnbuilt ? max(v, 0.0) : abs(v);
 }
 
-float SampleCoarseUpperBound(uint level, uint levelCount, int dimMask, ivec3 q, vec3 C, float invH, float T)
+float SampleCoarseUpperBound(uint level, uint levelCount, int dimMask, ivec3 q, vec3 C, float invH, float T, bool conservativeUnbuilt)
 {
 	for (uint j = level + 1u; j < levelCount; ++j)
 	{
@@ -139,6 +169,12 @@ float SampleCoarseUpperBound(uint level, uint levelCount, int dimMask, ivec3 q, 
 		if (SDF_InsideBounds(qj, coarseLvl.currentMinAndDim.xyz, coarseLvl.currentMaxAndFullReset.xyz))
 		{
 			float dCoarse = LoadPing(j, SDF_PositiveModPow2(qj, dimMask));
+			if (conservativeUnbuilt && dCoarse < 0.0)
+			{
+				float hj = coarseLvl.voxelSizeAndTrunc.x;
+				vec3 coarseCenter = (vec3(qj) + vec3(0.5)) * hj;
+				return min(T, max(1.0, length(coarseCenter - C) * invH));
+			}
 			if (abs(dCoarse) < coarseLvl.voxelSizeAndTrunc.y - 0.1)
 			{
 				float hj = coarseLvl.voxelSizeAndTrunc.x;
@@ -171,6 +207,11 @@ void main()
 	float T = lvl.voxelSizeAndTrunc.y;
 	float invH = lvl.voxelSizeAndTrunc.w;
 	bool enableCoarseToFine = (floodGrid.floodConfig.w != 0u);
+	bool conservativeUnbuilt = (floodGrid.floodConfig.z & 2u) != 0u;
+	bool hasHybridMesh = (floodGrid.floodConfig.z & 4u) != 0u;
+	// Treat negative values as solid (0 distance for outward propagation) in both conservative Flood (-0.125)
+	// and Hybrid mode (signed MeshSDF interior < 0) so negative interiors never become false positive distances via abs()!
+	bool treatNegAsSolid = conservativeUnbuilt || hasHybridMesh;
 
 	ivec3 groupOrigin = ivec3(
 		int(gl_WorkGroupID.x * 8u),
@@ -195,7 +236,7 @@ void main()
 		if (SDF_InsideBounds(qLoad, currentMin, currentMax))
 		{
 			v = LoadPing(level, SDF_PositiveModPow2(qLoad, dimMask));
-			if (abs(v) < nearThresh)
+			if (abs(v) < nearThresh || (treatNegAsSolid && v < 0.0))
 			{
 				atomicOr(s_TileHasNear, 1u);
 			}
@@ -209,7 +250,7 @@ void main()
 				if (SDF_InsideBounds(parent, coarse.currentMinAndDim.xyz, coarse.currentMaxAndFullReset.xyz))
 				{
 					float d = LoadPing(j, SDF_PositiveModPow2(parent, dimMask));
-					if (abs(d) * coarse.voxelSizeAndTrunc.x * invH <= T)
+					if ((treatNegAsSolid && d < 0.0) || abs(d) * coarse.voxelSizeAndTrunc.x * invH <= T)
 					{
 						atomicOr(s_TileHasNear, 1u);
 					}
@@ -236,9 +277,24 @@ void main()
 		StorePong(level, phys, min(SDF_UnpackSeed(seed), T));
 		return;
 	}
+	if (SDF_IsUnknownSeed(seed))
+	{
+		if (hasHybridMesh)
+		{
+			StorePong(level, phys, FetchMeshSDF(level, phys));
+			return;
+		}
+		if (conservativeUnbuilt)
+		{
+			StorePong(level, phys, -0.125);
+			return;
+		}
+	}
 
 	// Race-free coarse-to-fine warm start on newly scrolled slices so moving the camera never opens SDF holes.
-	bool newlyScrolled = (lvl.previousMinAndHistoryValid.w != 0) &&
+	// In Hybrid mode, exact L0 MeshSDF already covers newly scrolled voxels without L1 coarse bloat.
+	bool newlyScrolled = !hasHybridMesh &&
+		(lvl.previousMinAndHistoryValid.w != 0) &&
 		(lvl.currentMaxAndFullReset.w == 0) &&
 		!SDF_InsideBounds(q, lvl.previousMinAndHistoryValid.xyz, lvl.previousMaxAndReserved.xyz);
 
@@ -255,33 +311,33 @@ void main()
 	if (isInterior)
 	{
 		float mFace = min(
-			min(min(TileAbs(baseIdx, -1, 0, 0), TileAbs(baseIdx, 1, 0, 0)),
-			    min(TileAbs(baseIdx, 0, -1, 0), TileAbs(baseIdx, 0, 1, 0))),
-			min(TileAbs(baseIdx, 0, 0, -1), TileAbs(baseIdx, 0, 0, 1)));
+			min(min(TileDist(baseIdx, -1, 0, 0, treatNegAsSolid), TileDist(baseIdx, 1, 0, 0, treatNegAsSolid)),
+			    min(TileDist(baseIdx, 0, -1, 0, treatNegAsSolid), TileDist(baseIdx, 0, 1, 0, treatNegAsSolid))),
+			min(TileDist(baseIdx, 0, 0, -1, treatNegAsSolid), TileDist(baseIdx, 0, 0, 1, treatNegAsSolid)));
 		float bestAbs = min(T, mFace + 1.0);
 
 		float mEdge0 = min(
-			min(min(TileAbs(baseIdx, -1, -1, 0), TileAbs(baseIdx, 1, -1, 0)),
-			    min(TileAbs(baseIdx, -1,  1, 0), TileAbs(baseIdx, 1,  1, 0))),
-			min(min(TileAbs(baseIdx, -1, 0, -1), TileAbs(baseIdx, 1, 0, -1)),
-			    min(TileAbs(baseIdx, -1, 0,  1), TileAbs(baseIdx, 1, 0,  1))));
+			min(min(TileDist(baseIdx, -1, -1, 0, treatNegAsSolid), TileDist(baseIdx, 1, -1, 0, treatNegAsSolid)),
+			    min(TileDist(baseIdx, -1,  1, 0, treatNegAsSolid), TileDist(baseIdx, 1,  1, 0, treatNegAsSolid))),
+			min(min(TileDist(baseIdx, -1, 0, -1, treatNegAsSolid), TileDist(baseIdx, 1, 0, -1, treatNegAsSolid)),
+			    min(TileDist(baseIdx, -1, 0,  1, treatNegAsSolid), TileDist(baseIdx, 1, 0,  1, treatNegAsSolid))));
 		float mEdge1 = min(
-			min(TileAbs(baseIdx, 0, -1, -1), TileAbs(baseIdx, 0, 1, -1)),
-			min(TileAbs(baseIdx, 0, -1,  1), TileAbs(baseIdx, 0, 1,  1)));
+			min(TileDist(baseIdx, 0, -1, -1, treatNegAsSolid), TileDist(baseIdx, 0, 1, -1, treatNegAsSolid)),
+			min(TileDist(baseIdx, 0, -1,  1, treatNegAsSolid), TileDist(baseIdx, 0, 1,  1, treatNegAsSolid)));
 		bestAbs = min(bestAbs, min(mEdge0, mEdge1) + SQRT2);
 
 		float mCorner0 = min(
-			min(TileAbs(baseIdx, -1, -1, -1), TileAbs(baseIdx, 1, -1, -1)),
-			min(TileAbs(baseIdx, -1,  1, -1), TileAbs(baseIdx, 1,  1, -1)));
+			min(TileDist(baseIdx, -1, -1, -1, treatNegAsSolid), TileDist(baseIdx, 1, -1, -1, treatNegAsSolid)),
+			min(TileDist(baseIdx, -1,  1, -1, treatNegAsSolid), TileDist(baseIdx, 1,  1, -1, treatNegAsSolid)));
 		float mCorner1 = min(
-			min(TileAbs(baseIdx, -1, -1,  1), TileAbs(baseIdx, 1, -1,  1)),
-			min(TileAbs(baseIdx, -1,  1,  1), TileAbs(baseIdx, 1,  1,  1)));
+			min(TileDist(baseIdx, -1, -1,  1, treatNegAsSolid), TileDist(baseIdx, 1, -1,  1, treatNegAsSolid)),
+			min(TileDist(baseIdx, -1,  1,  1, treatNegAsSolid), TileDist(baseIdx, 1,  1,  1, treatNegAsSolid)));
 		bestAbs = min(bestAbs, min(mCorner0, mCorner1) + SQRT3);
 
 		if (newlyScrolled && enableCoarseToFine && (level + 1u) < levelCount)
 		{
 			vec3 C = (vec3(q) + vec3(0.5)) * h;
-			bestAbs = min(bestAbs, SampleCoarseUpperBound(level, levelCount, dimMask, q, C, invH, T));
+			bestAbs = min(bestAbs, SampleCoarseUpperBound(level, levelCount, dimMask, q, C, invH, T, treatNegAsSolid));
 		}
 
 		StorePong(level, phys, bestAbs);
@@ -299,17 +355,18 @@ void main()
 		if (SDF_InsideBounds(qn, currentMin, currentMax))
 		{
 			ivec3 tCoord = tileBase + off;
-			candidate = abs(s_Tile[tCoord.z * 100 + tCoord.y * 10 + tCoord.x]) + kNeighborCost[k];
+			float tv = s_Tile[tCoord.z * 100 + tCoord.y * 10 + tCoord.x];
+			candidate = (treatNegAsSolid ? max(tv, 0.0) : abs(tv)) + kNeighborCost[k];
 		}
 		else if (enableCoarseToFine && (level + 1u) < levelCount)
 		{
-			candidate = SampleCoarseUpperBound(level, levelCount, dimMask, qn, C, invH, T);
+			candidate = SampleCoarseUpperBound(level, levelCount, dimMask, qn, C, invH, T, treatNegAsSolid);
 		}
 		bestAbs = min(bestAbs, candidate);
 	}
 	if (newlyScrolled && enableCoarseToFine && (level + 1u) < levelCount)
 	{
-		bestAbs = min(bestAbs, SampleCoarseUpperBound(level, levelCount, dimMask, q, C, invH, T));
+		bestAbs = min(bestAbs, SampleCoarseUpperBound(level, levelCount, dimMask, q, C, invH, T, treatNegAsSolid));
 	}
 
 	StorePong(level, phys, bestAbs);

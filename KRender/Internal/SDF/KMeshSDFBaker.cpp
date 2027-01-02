@@ -1124,8 +1124,8 @@ namespace KMeshSDFBaker
 			(config.targetVoxelSize > 0.0f && singleVoxelSize > config.targetVoxelSize * 1.15f) ||
 			(bvh.triangles.size() >= 32768u);
 		const float scaleAwareTarget = (config.targetVoxelSize > 0.0f)
-			? std::min(config.targetVoxelSize, maxExtent / 320.0f)
-			: (maxExtent / 320.0f);
+			? std::min(config.targetVoxelSize, maxExtent / 640.0f)
+			: (maxExtent / 640.0f);
 		float voxelSize = isLargeScene ? std::max(1e-3f, scaleAwareTarget) : singleVoxelSize;
 		const uint32_t maxBricksLimit = std::max(1u, std::min(65535u, config.maxSparseBricks));
 
@@ -1168,8 +1168,9 @@ namespace KMeshSDFBaker
 			}
 			else if (isLargeScene)
 			{
-				// Narrow band wide enough for Global SDF L0 while adapting cleanly to meter-scale and cm-scale meshes.
-				maxDist = std::max(4.5f * candidateVoxelSize, std::min(64.0f, 0.02f * maxExtent));
+				// Compact narrow band around actual geometry (sdf_update expands exact multi-brick distances past maxDist),
+				// avoiding wasted empty padding bricks so large cities retain fine voxel resolution for tunnels & overpasses.
+				maxDist = 3.5f * candidateVoxelSize;
 			}
 			else
 			{

@@ -151,16 +151,23 @@ void main()
 		}
 
 		vec4 nND = texelFetch(CurrNormalDepth, nPx, 0);
-		if (nND.w >= 0.9999 || dot(currN, nND.xyz) < 0.84)
+		float minNormalDot = (traceScale.x >= 4) ? 0.80 : 0.70;
+		if (nND.w >= 0.9999 || dot(currN, nND.xyz) < minNormalDot)
 		{
 			mCanonAccum += invK;
 			continue;
 		}
 
-		// Fast view-space plane check (3 FMAs, zero mat4*vec4!) rejects non-coplanar neighbors before world transform.
+		// Fast view-space plane + depth-cliff check (zero mat3*vec3!) rejects non-coplanar faces AND distant
+		// background surfaces that lie near a grazing vertical wall's tangent plane!
 		ivec2 nFullPx = min(nPx * traceScale + centerOff, fullSize - ivec2(1));
 		vec2 nUV = (vec2(nFullPx) + 0.5) * invFullSize;
 		float nViewZ = max(camNear + nND.w * depthRange, 0.1);
+		if (abs(nViewZ - currViewZ) > max(currViewZ * 0.20, 2.5 * localVox))
+		{
+			mCanonAccum += invK;
+			continue;
+		}
 		vec3 nViewPos = vec3(((2.0 * nUV - 1.0) + projJitter) * projScale * nViewZ, -nViewZ);
 		if (abs(dot(nViewPos - currViewPos, currViewN)) > planeLimit)
 		{
@@ -186,7 +193,12 @@ void main()
 
 		uint nIdx = uint(nPx.y * halfSize.x + nPx.x);
 		UnpackedGIReservoir nb = SDFGI_UnpackReservoir(TemporalRes[nIdx]);
-		float mN = max(nb.M, 1.0);
+		if (nb.M <= 0.0)
+		{
+			mCanonAccum += invK;
+			continue;
+		}
+		float mN = nb.M;
 
 		skyVisSum += nb.skyVis;
 		skyVisCount += 1.0;
@@ -230,7 +242,7 @@ void main()
 				accumNeighborLum += nbLum;
 				if (nbLum > brightestNbLum)
 				{
-					if (hasBrightestNb && (brightestNb.flags & SDFGI_RES_FLAG_SKY) != 0u && brightestNbLum > secondSkyNbLum)
+					if (hasBrightestNb && brightestNbLum > secondSkyNbLum)
 					{
 						secondSkyNbLum = brightestNbLum;
 						secondSkyNbIrr = brightestNbIrr;
@@ -244,7 +256,7 @@ void main()
 					brightestNb = nb;
 					hasBrightestNb = true;
 				}
-				else if ((nb.flags & SDFGI_RES_FLAG_SKY) != 0u && nbLum > secondSkyNbLum)
+				else if (nbLum > secondSkyNbLum)
 				{
 					secondSkyNbLum = nbLum;
 					secondSkyNbIrr = nbIrr;
@@ -263,16 +275,16 @@ void main()
 		? (canon.Lo * (canon.W * mCanonAccum))
 		: vec3(0.0);
 
-	// Contrast-gated SDF Visibility Validation on dominant neighbor (plus secondary sky neighbor inside dark interiors):
-	// Always traces inside dark rooms/shadows (blocking doorway & corner leaks) while skipping redundant marches on
-	// uniformly sunlit outdoor streets where canonical & neighbor already agree!
+	// Unbiased SDF Visibility Validation on the top-2 brightest neighbors (both surface and sky, no canonLum correlation):
+	// Tight 1.2*localVox near-hit threshold blocks bright lamps/neons behind nearby columns & walls.
 	bool brightestVisible = true;
 	float canonLum = SDFGI_Luminance(canonIrr);
+	float skyVisLumMin = (traceScale.x >= 4) ? 0.003 : 1e-4;
 	bool needVisCheck = hasBrightestNb && (
-		((brightestNb.flags & SDFGI_RES_FLAG_SKY) != 0u && canon.skyVis < 0.5 && brightestNbLum > 1e-4) ||
-		(brightestNbLum > max(canonLum * 1.25, 0.015)));
+		((brightestNb.flags & SDFGI_RES_FLAG_SKY) != 0u && canon.skyVis < 0.5 && brightestNbLum > skyVisLumMin) ||
+		(brightestNbLum > 0.005));
 	uint visSteps = (traceScale.x >= 4) ? 8u : 20u;
-	float skyVisDist = sdfgi.slicePosAndMaxDist.y * ((traceScale.x >= 4) ? 0.20 : 0.35);
+	float skyVisDist = sdfgi.slicePosAndMaxDist.y * ((traceScale.x >= 4) ? 0.25 : 0.35);
 	if (needVisCheck)
 	{
 		vec3 selDir;
@@ -283,9 +295,9 @@ void main()
 			{
 				brightestVisible = !SDF_TraceOcclusionFast(visOrigin, selDir, 0.5 * localVox, skyVisDist, visSteps, uint(minLevel));
 			}
-			else if (selDist > 2.2 * localVox)
+			else if (selDist > 1.2 * localVox)
 			{
-				float tMaxVis = min(max(selDist - 1.4 * localVox, 0.5 * localVox), skyVisDist);
+				float tMaxVis = min(max(selDist - 1.0 * localVox, 0.5 * localVox), skyVisDist);
 				brightestVisible = !SDF_TraceOcclusionFast(visOrigin, selDir, 0.5 * localVox, tMaxVis, visSteps, uint(minLevel));
 			}
 		}
@@ -296,13 +308,24 @@ void main()
 	}
 
 	bool secondSkyVisible = true;
-	if (hasSecondSkyNb && canon.skyVis < 0.5 && secondSkyNbLum > 1e-4)
+	bool needSecondVis = hasSecondSkyNb && (
+		((secondSkyNb.flags & SDFGI_RES_FLAG_SKY) != 0u && canon.skyVis < 0.5 && secondSkyNbLum > skyVisLumMin) ||
+		(traceScale.x < 4 && secondSkyNbLum > 0.02));
+	if (needSecondVis)
 	{
 		vec3 selDir2;
 		float selDist2;
 		if (SDFGI_ReSTIRSampleDir(currPos, secondSkyNb, selDir2, selDist2))
 		{
-			secondSkyVisible = !SDF_TraceOcclusionFast(visOrigin, selDir2, 0.5 * localVox, skyVisDist, visSteps, uint(minLevel));
+			if ((secondSkyNb.flags & SDFGI_RES_FLAG_SKY) != 0u)
+			{
+				secondSkyVisible = !SDF_TraceOcclusionFast(visOrigin, selDir2, 0.5 * localVox, skyVisDist, visSteps, uint(minLevel));
+			}
+			else if (selDist2 > 1.2 * localVox)
+			{
+				float tMaxVis2 = min(max(selDist2 - 1.0 * localVox, 0.5 * localVox), skyVisDist);
+				secondSkyVisible = !SDF_TraceOcclusionFast(visOrigin, selDir2, 0.5 * localVox, tMaxVis2, visSteps, uint(minLevel));
+			}
 		}
 		else
 		{

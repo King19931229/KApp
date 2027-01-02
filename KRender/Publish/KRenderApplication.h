@@ -14,6 +14,8 @@ namespace KRenderApplication
 	EXPORT_DLL void SetStaticMeshOptions(int lodOverride, bool gpuScene);
 	// Set before engine initialization. Automatic raster batching leaves RT opt-in.
 	EXPORT_DLL void ConfigureSceneRendering(bool autoGPUDrivenRaster, bool useGBufferFlood);
+	// Override GlobalSDF build backend (0 = MeshSDF, 1 = GBufferFlood, 2 = Hybrid).
+	EXPORT_DLL void SetGlobalSDFBuildMode(uint32_t mode);
 	// Configure lighting/GI globals for interior showcase presets (or restore defaults when false).
 	EXPORT_DLL void SetSceneLightingPreset(bool disableDefaultSunAndSkyIBL);
 	// Re-adapt clipmap voxel size and invalidate GI/shadow caches after switching or scaling a scene.

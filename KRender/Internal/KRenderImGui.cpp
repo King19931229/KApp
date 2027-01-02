@@ -1893,7 +1893,8 @@ void KRenderImGui::DrawPanelContents(PanelId id)
 		}
 
 		ImGui::BeginDisabled(!enabled);
-		const bool isFlood = (sdf.GetBuildMode() == KGlobalSDFBuildMode::GBufferFlood);
+		const bool usesFlood = sdf.UsesFloodBackend();
+		const bool isPureFlood = (sdf.GetBuildMode() == KGlobalSDFBuildMode::GBufferFlood);
 
 		ImGui::SeparatorText("Clipmap Quality & Range");
 		{
@@ -2026,7 +2027,7 @@ void KRenderImGui::DrawPanelContents(PanelId id)
 			const float previewMaxRange = previewL0Extent * static_cast<float>(1u << (std::max(1u, s_DraftCfg.levelCount) - 1u));
 			const uint32_t previewRadDim = std::max(8u, std::min(128u, s_DraftCfg.dimension / s_DraftCfg.radDivisor));
 			uint64_t estSDF = 0, estRad = 0, estScratch = 0;
-			KGlobalSDFClipmap::EstimateGPUMemoryBytes(s_DraftCfg, isFlood, estSDF, estRad, estScratch);
+			KGlobalSDFClipmap::EstimateGPUMemoryBytes(s_DraftCfg, usesFlood, estSDF, estRad, estScratch);
 			const double estTotalMiB = static_cast<double>(estSDF + estRad + estScratch) / (1024.0 * 1024.0);
 
 			if (structuralDirty)
@@ -2058,20 +2059,21 @@ void KRenderImGui::DrawPanelContents(PanelId id)
 		{
 			const char* buildModeNames[] = {
 				"MeshSDF (Sparse Brick)",
-				"GBuffer Flood (Dynamic)"
+				"GBuffer Flood (Dynamic)",
+				"Hybrid (GBuffer + MeshSDF)"
 			};
 			BeginPropertyRow("Build Backend");
 			int buildMode = static_cast<int>(sdf.GetBuildMode());
-			if (ImGui::Combo("##sdf_backend", &buildMode, buildModeNames, 2))
+			if (ImGui::Combo("##sdf_backend", &buildMode, buildModeNames, 3))
 			{
 				sdf.SetBuildMode(static_cast<KGlobalSDFBuildMode>(buildMode));
 			}
 			EndPropertyGrid();
 		}
 
-		if (isFlood)
+		if (usesFlood)
 		{
-			ImGui::SeparatorText("GBuffer Flood (Euclidean)");
+			ImGui::SeparatorText(isPureFlood ? "GBuffer Flood (Euclidean)" : "Hybrid Flood (GBuffer + MeshSDF)");
 			auto& cfg = sdf.GetFloodConfig();
 			if (BeginPropertyGrid("SDFFloodGrid"))
 			{
@@ -2088,9 +2090,22 @@ void KRenderImGui::DrawPanelContents(PanelId id)
 			}
 			PropertyCheckbox("Coarse-to-Fine Boundary", &cfg.enableCoarseToFine);
 			PropertyCheckbox("Allow Sky Empty Clear", &cfg.allowSkyEmpty);
+			if (PropertyCheckbox("Conservative Unbuilt Occlusion", &cfg.conservativeUnbuilt,
+				isPureFlood ? nullptr : "Used as fallback when no baked MeshSDF instances are active."))
+			{
+				sdf.InvalidateFloodHistory();
+			}
 			if (ImGui::Button("Invalidate Flood History"))
 			{
 				sdf.InvalidateFloodHistory();
+			}
+			if (!isPureFlood)
+			{
+				ImGui::SameLine();
+				if (ImGui::Button("Force Full Rebuild"))
+				{
+					sdf.RequestFullRebuild();
+				}
 			}
 			ImGui::Text("Active Slot: %s | Flood Supported: %s",
 				sdf.GetActiveSDFSlot() == 0u ? "A (0)" : "B (1)",
@@ -2171,7 +2186,7 @@ void KRenderImGui::DrawPanelContents(PanelId id)
 		}
 
 		ImGui::SeparatorText("Stats");
-		if (!isFlood)
+		if (!isPureFlood)
 		{
 			ImGui::Text("Mesh SDFs: %u | Bricks: %u / %u (%.2f MiB)",
 				KRenderGlobal::MeshSDFManager.GetResidentCount(),

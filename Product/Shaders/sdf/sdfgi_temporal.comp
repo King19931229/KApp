@@ -26,8 +26,24 @@ layout(binding = 11) uniform sampler2D PrevSHDirInput;
 layout(binding = 12, rgba8) uniform writeonly image2D CurrSHDirOutput;
 
 // 12x12 cooperative LDS tile cache supports full 5x5 (50-100 ray) coplanar moments in L1 shared memory!
+// Precomputing Karis-compressed (c/(1+||c||_2), ||c||_2) ONCE per LDS load cuts 25 sqrt+rcp SFU ops per thread!
 shared vec4 s_CurrND[12][12];
-shared vec4 s_RawTrace[12][12];
+shared vec4 s_RawKaris[12][12]; // xyz = c / (1 + ||c||_2), w = ||c||_2
+shared float s_RawSky[12][12];
+
+// Reversible Karis / Reinhard tone mapping (Karis, SIGGRAPH 2014):
+// Exact identity on uniform regions of ANY HDR brightness (0% bias on Cornell/Neon/Sunlit surfaces!),
+// while mathematically preventing a single 20.0 Monte Carlo firefly from contaminating 3x3/5x5 moments & disocclusion means!
+vec3 KarisCompress(vec3 c)
+{
+	return c / (1.0 + length(c));
+}
+
+vec3 KarisExpand(vec3 t)
+{
+	float lenT = length(t);
+	return t / max(1.0 - min(lenT, 0.985), 0.015);
+}
 
 void main()
 {
@@ -41,7 +57,11 @@ void main()
 		int lx = idx - ly * 12;
 		ivec2 sp = clamp(tileOrigin + ivec2(lx, ly), ivec2(0), halfSize - ivec2(1));
 		s_CurrND[ly][lx] = texelFetch(CurrNormalDepth, sp, 0);
-		s_RawTrace[ly][lx] = texelFetch(RawTraceInput, sp, 0);
+		vec4 rawTap = texelFetch(RawTraceInput, sp, 0);
+		vec3 c = max(rawTap.rgb, vec3(0.0));
+		float mag = length(c);
+		s_RawKaris[ly][lx] = vec4(c / (1.0 + mag), mag);
+		s_RawSky[ly][lx] = clamp(rawTap.a, 0.0, 1.0);
 	}
 	barrier();
 
@@ -65,24 +85,33 @@ void main()
 		return;
 	}
 
-	vec4 rawSample = s_RawTrace[localCenter.y][localCenter.x];
-	vec3 currColor = max(rawSample.rgb, vec3(0.0));
-	float currSkyVis = clamp(rawSample.a, 0.0, 1.0);
+	vec4 centerKaris = s_RawKaris[localCenter.y][localCenter.x];
+	vec3 currColor = centerKaris.xyz * (1.0 + centerKaris.w);
+	float currSkyVis = s_RawSky[localCenter.y][localCenter.x];
 
 	float temporalAlpha = clamp(sdfgi.denoiseConfig.x, 0.02, 1.0);
 	float historyMaxFrames = max(sdfgi.denoiseConfig.y, 1.0);
 	bool historyEnabled = ((sdfgi.debugAndSlice.w & 1u) != 0u) && (temporalAlpha < 0.999);
 	bool dynamicReaction = ((sdfgi.debugAndSlice.w & 16u) != 0u);
 
-	// Dual 3x3 (tight local pre-stabilizer) + full 25-tap 5x5 (50-100 ray flicker-immune variance clamp & reactivity) from LDS!
+	// Compact low-VGPR Dual 3x3 + 5x5 Karis moments with 1-sample upper-trimmed Tukey outlier rejection
+	// + Dual 3x3/5x5 NRD RELAX / Jimenez Rank-2 Anti-Firefly (RCRS).
 	vec3 m1_3 = vec3(0.0), m2_3 = vec3(0.0);
 	float wSum3 = 0.0;
+	vec3 maxTap3T = vec3(0.0);
+	float maxMag3 = -1.0, maxW3 = 0.0, nbCnt3 = 0.0;
+
 	vec3 m1_5 = vec3(0.0), m2_5 = vec3(0.0);
-	float skyM1 = 0.0, skyM2 = 0.0;
-	float wSum5 = 0.0;
-	float neighborLumaMax = 0.0;
-	float neighborLumaSum = 0.0;
-	float neighborCount = 0.0;
+	float skyM1 = 0.0, skyM2 = 0.0, wSum5 = 0.0;
+	vec3 maxTap5T = vec3(0.0);
+	float maxMag5 = -1.0, maxW5 = 0.0, nbCnt5 = 0.0;
+
+	float rcrsTop1 = 0.0, rcrsTop2 = 0.0, depthNbCount = 0.0;
+	float rcrs5Top1 = 0.0, rcrs5Top2 = 0.0, depthNbCount5 = 0.0;
+	vec3 hemiSum = vec3(0.0);
+	float hemiSkySum = 0.0, hemiWSum = 0.0;
+	vec3 maxTapHT = vec3(0.0);
+	float maxMagH = -1.0, maxWH = 0.0, nbCntH = 0.0;
 
 	for (int dy = -2; dy <= 2; ++dy)
 	{
@@ -90,63 +119,134 @@ void main()
 		{
 			ivec2 lp = localCenter + ivec2(dx, dy);
 			vec4 nND = s_CurrND[lp.y][lp.x];
-			float agreement = dot(nND.xyz, currN);
-			if (nND.w >= 0.9999 || agreement < 0.72)
+			if (nND.w >= 0.9999)
 			{
 				continue;
 			}
 			float dz = abs(nND.w - currDepth) / max(currDepth, 1e-4);
-			if (dz > 0.07)
+			if (dz > 0.14)
 			{
 				continue;
 			}
-			vec4 s = s_RawTrace[lp.y][lp.x];
-			vec3 c = max(s.rgb, vec3(0.0));
-			float sv = clamp(s.a, 0.0, 1.0);
+			float agreement = dot(nND.xyz, currN);
 			bool in3x3 = (abs(dx) <= 1 && abs(dy) <= 1);
-			float geomW = smoothstep(0.72, 0.92, agreement) * (1.0 - smoothstep(0.01, 0.07, dz));
-			float w = geomW * (in3x3 ? 1.0 : 0.45);
-			w = max(w, (dx == 0 && dy == 0) ? 1.0 : 0.0);
+			bool isCenter = (dx == 0 && dy == 0);
+			vec4 kTap = s_RawKaris[lp.y][lp.x];
+			vec3 cT = kTap.xyz;
+			float mag = kTap.w;
+			float sv = s_RawSky[lp.y][lp.x];
 
-			m1_5 += c * w;
-			m2_5 += c * c * w;
+			if (!isCenter && agreement > -0.35)
+			{
+				if (mag >= rcrs5Top1) { rcrs5Top2 = rcrs5Top1; rcrs5Top1 = mag; }
+				else if (mag > rcrs5Top2) { rcrs5Top2 = mag; }
+				depthNbCount5 += 1.0;
+				if (in3x3 && dz <= 0.08)
+				{
+					if (mag >= rcrsTop1) { rcrsTop2 = rcrsTop1; rcrsTop1 = mag; }
+					else if (mag > rcrsTop2) { rcrsTop2 = mag; }
+					depthNbCount += 1.0;
+				}
+			}
+
+			if (agreement > 0.05)
+			{
+				float hw = (agreement * agreement) * (1.0 - smoothstep(0.01, 0.14, dz)) * (in3x3 ? 1.0 : 0.28);
+				hemiSum += cT * hw;
+				hemiSkySum += sv * hw;
+				hemiWSum += hw;
+				if (!isCenter)
+				{
+					nbCntH += 1.0;
+					if (mag > maxMagH) { maxMagH = mag; maxTapHT = cT; maxWH = hw; }
+				}
+			}
+
+			if (agreement < 0.72 || dz > 0.07)
+			{
+				continue;
+			}
+			float geomW = smoothstep(0.72, 0.92, agreement) * (1.0 - smoothstep(0.01, 0.07, dz));
+			float w = max(geomW * (in3x3 ? 1.0 : 0.45), isCenter ? 1.0 : 0.0);
+
+			m1_5 += cT * w;
+			m2_5 += cT * cT * w;
 			skyM1 += sv * w;
 			skyM2 += sv * sv * w;
 			wSum5 += w;
+			if (!isCenter)
+			{
+				nbCnt5 += 1.0;
+				if (mag > maxMag5) { maxMag5 = mag; maxTap5T = cT; maxW5 = w; }
+			}
 
 			if (in3x3)
 			{
-				float w3 = max(geomW, (dx == 0 && dy == 0) ? 1.0 : 0.0);
-				m1_3 += c * w3;
-				m2_3 += c * c * w3;
+				float w3 = max(geomW, isCenter ? 1.0 : 0.0);
+				m1_3 += cT * w3;
+				m2_3 += cT * cT * w3;
 				wSum3 += w3;
-				if (!(dx == 0 && dy == 0))
+				if (!isCenter)
 				{
-					float nl = SDFGI_Luminance(c);
-					neighborLumaMax = max(neighborLumaMax, nl);
-					neighborLumaSum += nl;
-					neighborCount += 1.0;
+					nbCnt3 += 1.0;
+					if (mag > maxMag3) { maxMag3 = mag; maxTap3T = cT; maxW3 = w3; }
 				}
 			}
 		}
 	}
 
-	vec3 mean3 = (wSum3 > 1e-5) ? (m1_3 / wSum3) : currColor;
-	vec3 std3 = (wSum3 > 1e-5) ? sqrt(max(m2_3 / wSum3 - mean3 * mean3, vec3(0.0))) : vec3(0.0);
-	vec3 mean = (wSum5 > 1e-5) ? (m1_5 / wSum5) : currColor;
-	vec3 variance = (wSum5 > 1e-5) ? max(m2_5 / wSum5 - mean * mean, vec3(0.0)) : vec3(0.0);
-	vec3 stddev = sqrt(variance);
+	// 1-sample upper-trimmed Karis moments (Tukey robust estimator):
+	// 0.0% bias on uniform or smooth real lighting while preventing a single neighbor firefly from poisoning moments!
+	float effW3 = wSum3;
+	vec3 effM1_3 = m1_3, effM2_3 = m2_3;
+	if (nbCnt3 >= 3.0 && wSum3 > maxW3 + 1.0)
+	{
+		effM1_3 = max(m1_3 - maxTap3T * maxW3, vec3(0.0));
+		effM2_3 = max(m2_3 - maxTap3T * maxTap3T * maxW3, vec3(0.0));
+		effW3 = wSum3 - maxW3;
+	}
+	float effW5 = wSum5;
+	vec3 effM1_5 = m1_5, effM2_5 = m2_5;
+	if (nbCnt5 >= 3.0 && wSum5 > maxW5 + 1.0)
+	{
+		effM1_5 = max(m1_5 - maxTap5T * maxW5, vec3(0.0));
+		effM2_5 = max(m2_5 - maxTap5T * maxTap5T * maxW5, vec3(0.0));
+		effW5 = wSum5 - maxW5;
+	}
+	float effWH = hemiWSum;
+	vec3 effHemiSum = hemiSum;
+	if (nbCntH >= 3.0 && hemiWSum > maxWH + 0.5)
+	{
+		effHemiSum = max(hemiSum - maxTapHT * maxWH, vec3(0.0));
+		effWH = hemiWSum - maxWH;
+	}
+
+	vec3 mean3T = (effW3 > 1e-5) ? (effM1_3 / effW3) : KarisCompress(currColor);
+	vec3 mean3 = KarisExpand(mean3T);
+	vec3 std3 = (effW3 > 1e-5) ? sqrt(max(effM2_3 / effW3 - mean3T * mean3T, vec3(0.0))) * (1.0 + length(mean3)) : vec3(0.0);
+	vec3 meanT = (effW5 > 1e-5) ? (effM1_5 / effW5) : KarisCompress(currColor);
+	vec3 mean = KarisExpand(meanT);
+	// Robust variance in Karis-expanded scale so a single 20.0 neighbor firefly never blows up the variance clamp band!
+	vec3 varT = (effW5 > 1e-5) ? max(effM2_5 / effW5 - meanT * meanT, vec3(0.0)) : vec3(0.0);
+	float jacMean = 1.0 + length(mean);
+	vec3 stddev = min(sqrt(varT) * (jacMean * jacMean), mean * 2.5 + vec3(0.5));
 	float skyMean = (wSum5 > 1e-5) ? (skyM1 / wSum5) : currSkyVis;
 	float skyStd = (wSum5 > 1e-5) ? sqrt(max(skyM2 / wSum5 - skyMean * skyMean, 0.0)) : 0.0;
+	vec3 hemiMean = (effWH > 1e-5) ? KarisExpand(effHemiSum / effWH) : currColor;
+	float hemiSkyMean = (hemiWSum > 1e-5) ? (hemiSkySum / hemiWSum) : currSkyVis;
 
-	// HDR-preserving outlier guard: suppresses pathological grazing spikes without crushing real neon/emissive hits at night!
-	if (neighborCount >= 3.0)
+	// Dual 3x3 + 5x5 NRD RELAX / Jimenez Rank-2 (RCRS) Anti-Firefly Guard (using L2 norm):
+	if (depthNbCount >= 2.0 || depthNbCount5 >= 1.0)
 	{
-		float currLuma = SDFGI_Luminance(currColor);
-		float maxAllowed = max(neighborLumaMax * 5.0, (neighborLumaSum / neighborCount) * 10.0 + 3.0);
-		if (currLuma > maxAllowed && currLuma > 1e-4)
+		float currMag = length(currColor);
+		float hemiMag = length(hemiMean);
+		float rankRef = (depthNbCount >= 3.0) ? rcrsTop2
+			: ((depthNbCount >= 2.0) ? rcrsTop1
+			: ((depthNbCount5 >= 3.0) ? rcrs5Top2 : rcrs5Top1));
+		float maxAllowed = max(rankRef * 1.35, hemiMag * 1.85 + 0.08);
+		if (currMag > maxAllowed && currMag > 1e-4)
 		{
-			currColor *= (maxAllowed / currLuma);
+			currColor *= (maxAllowed / currMag);
 		}
 	}
 
@@ -249,7 +349,9 @@ void main()
 				}
 				float normalDot = dot(currN, prevND.xyz);
 				float depthRel = abs(prevND.w - expectedPrevDepth) / max(expectedPrevDepth, 1e-4);
-				if (normalDot < 0.85 || depthRel > 0.06)
+				// Strictly reject perpendicular/back-facing 90-deg corners (normalDot < 0.50) and depth silhouettes,
+				// while smoothly weighting curved foliage canopies (0.50..0.90) so TAA jitter never resets tree history!
+				if (normalDot < 0.50 || depthRel > 0.06)
 				{
 					continue;
 				}
@@ -259,14 +361,62 @@ void main()
 					continue;
 				}
 				float sv = clamp(texelFetch(PrevSkyVisInput, tapPx, 0).r, 0.0, 1.0);
-				float w = wy * ((dx == 0) ? (1.0 - frac.x) : frac.x);
+				float nW = smoothstep(0.50, 0.90, normalDot);
+				float w = wy * ((dx == 0) ? (1.0 - frac.x) : frac.x) * (nW * nW);
+				if (w <= 1e-5)
+				{
+					continue;
+				}
 				sumHist += h.rgb * w;
 				sumSky += sv * w;
 				if (restirActive)
 				{
 					sumSHDir += (texelFetch(PrevSHDirInput, tapPx, 0).xyz * 2.0 - 1.0) * w;
 				}
-				sumLen += h.a * w;
+				sumLen += (h.a * nW) * w;
+				sumW += w;
+			}
+		}
+
+		if (sumW <= 1e-4)
+		{
+			// Rare 4-tap axial fallback ONLY when 2x2 bilinear reprojection misses (e.g. TAA subpixel jitter on 1-pixel
+			// tree leaves or thin curbs): prevents warp-stall from 9-tap search while still catching 1-texel jitter shifts!
+			ivec2 centerPrev = ivec2(round(prevPos));
+			const ivec2 kCross[4] = ivec2[4](ivec2(-1, 0), ivec2(1, 0), ivec2(0, -1), ivec2(0, 1));
+			for (int k = 0; k < 4; ++k)
+			{
+				ivec2 tapPx = centerPrev + kCross[k];
+				if (any(lessThan(tapPx, ivec2(0))) || any(greaterThanEqual(tapPx, halfSize)))
+				{
+					continue;
+				}
+				vec4 prevND = texelFetch(PrevNormalDepth, tapPx, 0);
+				if (prevND.w >= 0.9999)
+				{
+					continue;
+				}
+				float normalDot = dot(currN, prevND.xyz);
+				float depthRel = abs(prevND.w - expectedPrevDepth) / max(expectedPrevDepth, 1e-4);
+				if (normalDot < 0.70 || depthRel > 0.04)
+				{
+					continue;
+				}
+				vec4 h = texelFetch(PrevHistoryInput, tapPx, 0);
+				if (h.a <= 0.0 || !SDFGI_IsFinite3(h.rgb))
+				{
+					continue;
+				}
+				float sv = clamp(texelFetch(PrevSkyVisInput, tapPx, 0).r, 0.0, 1.0);
+				float nW = smoothstep(0.70, 0.95, normalDot);
+				float w = nW * nW;
+				sumHist += h.rgb * w;
+				sumSky += sv * w;
+				if (restirActive)
+				{
+					sumSHDir += (texelFetch(PrevSHDirInput, tapPx, 0).xyz * 2.0 - 1.0) * w;
+				}
+				sumLen += (h.a * nW) * w;
 				sumW += w;
 			}
 		}
@@ -278,7 +428,10 @@ void main()
 				histSHDir = sumSHDir / sumW;
 			}
 			vec3 rawHist = sumHist / sumW;
-			vec3 rawHistStdFloor = max(effStd, rawHist * ((1.25 / sqrt(rayCountF)) * (1.0 - sampleSupport)));
+			// Bound history uncertainty floor relative to current neighborhood so real moderate lighting on thin ledges
+			// stays rock-solid while an extreme stale firefly in history cannot exempt itself from clamping!
+			vec3 boundedHistRef = min(rawHist, max(mean * 2.5, vec3(0.35)));
+			vec3 rawHistStdFloor = max(effStd, boundedHistRef * ((1.25 / sqrt(rayCountF)) * (1.0 - sampleSupport)));
 			vec3 dynClampMin = max(mean - rawHistStdFloor * sigmaScale - mean * 0.10, vec3(0.0));
 			vec3 dynClampMax = mean + rawHistStdFloor * sigmaScale + mean * 0.14 + vec3(0.008);
 			vec3 clampedHist = clamp(rawHist, dynClampMin, dynClampMax);
@@ -294,32 +447,41 @@ void main()
 			float clampDelta = length(rawHist - clampedHist) / normScale;
 			float chromaDelta = max(length(rawHist - mean) - stdLen * chromaTol - 0.08, 0.0) / normScale;
 			float reactSignal = max(clampDelta, chromaDelta) * sampleSupport;
-			isSuddenBlackout = (sampleSupport > 0.45 && meanLen < 0.005 && stdLen < 0.005 && length(rawHist) > 0.20);
+			bool isZombieFirefly = (length(rawHist) > length(dynClampMax) * 1.5 + 0.5);
+			isSuddenBlackout = (sampleSupport > 0.65 && meanLen < 0.002 && stdLen < 0.002 && length(rawHist) > 0.25);
 			if (isSuddenBlackout)
 			{
 				histColor = clampedHist;
 				lightingReactivity = 0.95;
 			}
+			else if (isZombieFirefly)
+			{
+				histColor = mix(rawHist, clampedHist, 0.85);
+				lightingReactivity = 0.45;
+			}
 			else if (reactSignal > 0.45)
 			{
-				histColor = mix(rawHist, clampedHist, sampleSupport);
-				lightingReactivity = clamp((reactSignal - 0.45) * 0.85, 0.0, 0.55);
+				// Smoothly blend toward clamped history without collapsing history length (prevents moving-light color flicker).
+				float softClampW = clamp((reactSignal - 0.45) * 0.75, 0.0, 0.50) * sampleSupport;
+				histColor = mix(rawHist, clampedHist, softClampW);
+				lightingReactivity = clamp((reactSignal - 0.45) * 0.65, 0.0, 0.45);
 			}
 			else
 			{
 				// Inside static lighting band: keep converged history unclamped for zero flicker!
 				histColor = rawHist;
 			}
-			// Gate global dynamicReaction by statistically significant local irradiance change (above 5x5 MC stddev)
-			// so distant moving lights never tear down converged 64-frame history on static dark walls!
+			// Compare history with the uncertainty of the neighborhood mean.
+			// Sparse support still suppresses reactivity along thin silhouettes.
 			if (dynamicReaction)
 			{
-				float excessChange = max(length(rawHist - mean) - stdLen * 1.65, 0.0);
+				float meanError = stdLen * inversesqrt(max(wSum5, 1.0));
+				float excessChange = max(length(rawHist - mean) - meanError * 1.65, 0.0);
 				float localChange = excessChange / max(meanLen + length(rawHist), 0.12);
-				float dynGate = smoothstep(0.15, 0.45, localChange) * sampleSupport;
+				float dynGate = smoothstep(0.20, 0.55, localChange) * sampleSupport;
 				if (dynGate > 0.0)
 				{
-					lightingReactivity = max(lightingReactivity, 0.45 * dynGate);
+					lightingReactivity = max(lightingReactivity, 0.35 * dynGate);
 				}
 			}
 		}
@@ -327,7 +489,8 @@ void main()
 
 	// On converged static lighting (lightingReactivity == 0), smoothly ramp ALL static surfaces to 64-frame EMA
 	// (steadyAlpha = 0.015) so flat shadowed concrete, dark stone, and neon walls become silk-smooth to the naked eye!
-	// Any light movement, toggle, or blackout immediately sets lightingReactivity > 0 and wakes blend up to 0.55..0.95.
+	// Non-blackout dynamic light changes smoothly track with >= 4-frame integration (no color-flicker collapse);
+	// true blackout immediately snaps at blend = 0.95.
 	float calmFactor = 0.0;
 	if (lightingReactivity <= 0.0 && histLen >= 5.0)
 	{
@@ -339,17 +502,27 @@ void main()
 	float blend = max(steadyAlpha, 1.0 / max(newHistLen, 1.0));
 	if (lightingReactivity > 0.0)
 	{
-		float maxReactBlend = isSuddenBlackout ? 0.95 : 0.55;
+		float maxReactBlend = isSuddenBlackout ? 0.95 : 0.24;
 		blend = mix(blend, maxReactBlend, lightingReactivity);
-		newHistLen = min(newHistLen, 1.0 / max(blend, 1e-3));
+		newHistLen = isSuddenBlackout ? 1.0 : max(4.0, min(newHistLen, 1.0 / max(blend, 1e-3)));
 	}
 
-	// Smooth newly disoccluded & fast-moving-light pixels strictly within coplanar 5x5 support (zero edge leak!).
+	// Smooth newly disoccluded & fast-moving-light pixels within coplanar 5x5 support (or cosine-weighted 3x3/5x5
+	// same-depth canopy support on curved foliage where coplanar support is sparse) — zero cross-depth edge leak!
 	if (newHistLen < 6.0 && !isSuddenBlackout)
 	{
 		float prefilterW = 1.0 - smoothstep(1.0, 6.0, newHistLen);
-		currColor = mix(currColor, mean, 0.72 * prefilterW * sampleSupport);
-		currSkyVis = mix(currSkyVis, skyMean, 0.65 * prefilterW * sampleSupport);
+		if (sampleSupport >= 0.25)
+		{
+			currColor = mix(currColor, mean, 0.75 * prefilterW * sampleSupport);
+			currSkyVis = mix(currSkyVis, skyMean, 0.65 * prefilterW * sampleSupport);
+		}
+		else if (hemiWSum > 1.0)
+		{
+			float hemiConf = smoothstep(1.0, 2.8, hemiWSum);
+			currColor = mix(currColor, hemiMean, 0.75 * prefilterW * hemiConf);
+			currSkyVis = mix(currSkyVis, hemiSkyMean, 0.65 * prefilterW * hemiConf);
+		}
 	}
 
 	vec3 outColor = mix(histColor, currColor, blend);

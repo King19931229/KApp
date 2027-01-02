@@ -29,6 +29,35 @@ layout(std140, binding = 6) uniform SDFFloodDirtyBoxesUBO
 	vec4 maxBoxes[128];
 } dirtyBoxes;
 
+layout(binding = 7) uniform sampler3D MeshSDFVolumes[SDF_CLIPMAP_LEVEL_COUNT];
+
+float FetchMeshSDF(uint level, ivec3 phys)
+{
+	if (level == 0u) return texelFetch(MeshSDFVolumes[0], phys, 0).r;
+#if SDF_CLIPMAP_LEVEL_COUNT > 1
+	if (level == 1u) return texelFetch(MeshSDFVolumes[1], phys, 0).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 2
+	if (level == 2u) return texelFetch(MeshSDFVolumes[2], phys, 0).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 3
+	if (level == 3u) return texelFetch(MeshSDFVolumes[3], phys, 0).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 4
+	if (level == 4u) return texelFetch(MeshSDFVolumes[4], phys, 0).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 5
+	if (level == 5u) return texelFetch(MeshSDFVolumes[5], phys, 0).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 6
+	if (level == 6u) return texelFetch(MeshSDFVolumes[6], phys, 0).r;
+#endif
+#if SDF_CLIPMAP_LEVEL_COUNT > 7
+	if (level == 7u) return texelFetch(MeshSDFVolumes[7], phys, 0).r;
+#endif
+	return 6.0;
+}
+
 uint LoadSeed(uint level, ivec3 phys)
 {
 	if (level == 0u) return imageLoad(SeedVolumes[0], phys).r;
@@ -335,6 +364,58 @@ bool IsVoxelOffscreenOrOccluded(vec3 center, float h)
 	return sceneViewZ < (centerViewZ - 1.5 * h);
 }
 
+// Fast 1-tap frustum depth carving strictly for transitioning UNKNOWN -> CONFIRMED_EMPTY.
+// Never erases existing surface seeds (Pass 2 SeedInject immediately re-seeds all visible surfaces via atomicMin).
+bool IsVoxelCenterConfirmedEmpty(vec3 center, ivec3 q, float h, float invH)
+{
+	// Camera eye voxel is always open air.
+	vec3 camPos = camera.viewInv[3].xyz;
+	if (all(equal(q, ivec3(floor(camPos * invH)))))
+	{
+		return true;
+	}
+
+	float centerViewZ = -(camera.view * vec4(center, 1.0)).z;
+	if (!SDF_IsFinite1(centerViewZ) || centerViewZ <= 0.0)
+	{
+		return false;
+	}
+
+	vec4 clip = camera.viewProj * vec4(center, 1.0);
+	if (clip.w <= 1e-5)
+	{
+		return false;
+	}
+	vec3 ndc = clip.xyz / clip.w;
+	if (!SDF_IsFinite3(ndc) || ndc.x < -1.0 || ndc.x > 1.0 || ndc.y < -1.0 || ndc.y > 1.0 || ndc.z > 1.0)
+	{
+		return false;
+	}
+
+	vec2 uv = ndc.xy * 0.5 + vec2(0.5);
+	// Exact mip-0 ray depth check to the voxel center (never uses coarse HiZMin dilation which would
+	// let a foreground object 32-64px away block carving open air; Pass 2 SeedInject immediately re-seeds
+	// any real visible surface voxel via atomicMin!).
+	ivec2 mip0Size = textureSize(HiZMinBuffer, 0);
+	ivec2 pix = clamp(ivec2(floor(uv * vec2(mip0Size))), ivec2(0), mip0Size - ivec2(1));
+	float minDepth = texelFetch(HiZMinBuffer, pix, 0).r;
+	if (!SDF_IsFinite1(minDepth))
+	{
+		return false;
+	}
+	if (minDepth >= 1.0 - 1e-6)
+	{
+		return floodGrid.tolerances.w > 0.5;
+	}
+	float sceneViewZ = NonLinearDepthToViewZ(camera.proj, minDepth);
+	if (!SDF_IsFinite1(sceneViewZ))
+	{
+		return false;
+	}
+	float eps = floodGrid.tolerances.y + 0.05 * h;
+	return sceneViewZ > (centerViewZ + eps);
+}
+
 void main()
 {
 	uint dimU = floodGrid.gridAndRenderSize.x;
@@ -360,21 +441,25 @@ void main()
 	SDFFloodLevelDesc lvl = floodGrid.levels[level];
 	ivec3 q = lvl.currentMinAndDim.xyz + local;
 	ivec3 phys = SDF_PositiveModPow2(q, dimMask);
+	float h = lvl.voxelSizeAndTrunc.x;
+	float truncVoxels = lvl.voxelSizeAndTrunc.y;
+	float invH = lvl.voxelSizeAndTrunc.w;
+	vec3 center = (vec3(q) + vec3(0.5)) * h;
+	bool conservativeUnbuilt = (floodGrid.floodConfig.z & 2u) != 0u;
+	bool hasHybridMesh = (floodGrid.floodConfig.z & 4u) != 0u;
+	bool threeState = conservativeUnbuilt || hasHybridMesh;
 
 	bool fullReset = (lvl.currentMaxAndFullReset.w != 0) || (lvl.previousMinAndHistoryValid.w == 0);
 	bool newlyScrolled = !fullReset && !SDF_InsideBounds(q, lvl.previousMinAndHistoryValid.xyz, lvl.previousMaxAndReserved.xyz);
 	if (fullReset || newlyScrolled)
 	{
-		float h = lvl.voxelSizeAndTrunc.x;
-		float truncVoxels = lvl.voxelSizeAndTrunc.y;
-		uint promotedSeed = SDF_INVALID_SEED;
-		float initDist = truncVoxels;
+		uint promotedSeed = threeState ? SDF_SEED_UNKNOWN : SDF_INVALID_SEED;
+		float meshDist = hasHybridMesh ? FetchMeshSDF(level, phys) : truncVoxels;
+		float initDist = hasHybridMesh ? meshDist : (conservativeUnbuilt ? -0.125 : truncVoxels);
 
-		// Race-free coarse-to-fine off-screen geometry promotion on clipmap scroll:
-		// If a coarser level j already holds a converged surface at qj inside j's previous bounds
-		// (meaning thread (j, qj) will NOT write SDFVolumesA/B[j] in this dispatch), promote it into
-		// a real seed so off-screen walls/lights never evaporate 2 frames after walking into a room!
-		if (newlyScrolled && (floodGrid.floodConfig.w != 0u) && (level + 1u) < levelCount)
+		// Race-free coarse-to-fine off-screen geometry & carved-air promotion on clipmap scroll or fine-level reset.
+		// In Hybrid mode with active MeshSDF, skip coarse-to-fine so razor-sharp L0 MeshSDF is never overwritten by coarse L1 seeds!
+		if (!hasHybridMesh && (fullReset || newlyScrolled) && (floodGrid.floodConfig.w != 0u) && (level + 1u) < levelCount)
 		{
 			uint readSlot = floodGrid.floodConfig.z & 1u;
 			for (uint j = level + 1u; j < levelCount; ++j)
@@ -389,20 +474,76 @@ void main()
 				{
 					continue;
 				}
-				float dCoarse = abs(LoadActiveSDF(j, SDF_PositiveModPow2(qj, dimMask), readSlot));
+				float rawCoarse = LoadActiveSDF(j, SDF_PositiveModPow2(qj, dimMask), readSlot);
+				if (conservativeUnbuilt && rawCoarse < 0.0)
+				{
+					promotedSeed = SDF_SEED_UNKNOWN;
+					initDist = -0.125;
+					break;
+				}
+				float dCoarse = abs(rawCoarse);
 				float scaleToFine = float(1u << (j - level));
 				if (dCoarse <= 0.60)
 				{
-					vec3 center = (vec3(q) + vec3(0.5)) * h;
+					// Octant-aware prolongation: check the 3 face-adjacent coarse neighbors in the child's octant (+oct)
+					// and opposite octant (-oct). On the air-facing half of a wall (open EMPTY on +oct, solid/UNKNOWN on -oct),
+					// keep the fine child EMPTY while the back half stays a watertight 1-voxel SEED wall (zero corridor shrinkage!).
+					vec3 coarseCenter = (vec3(qj) + vec3(0.5)) * coarse.voxelSizeAndTrunc.x;
+					ivec3 oct = ivec3(
+						(center.x >= coarseCenter.x) ? 1 : -1,
+						(center.y >= coarseCenter.y) ? 1 : -1,
+						(center.z >= coarseCenter.z) ? 1 : -1);
+					bool airFacingWallSide = false;
+					bool hasUnknownOnAirSide = false;
+					ivec3 axes[3] = ivec3[3](ivec3(oct.x, 0, 0), ivec3(0, oct.y, 0), ivec3(0, 0, oct.z));
+					for (int ni = 0; ni < 3; ++ni)
+					{
+						ivec3 nbFwd = qj + axes[ni];
+						ivec3 nbBack = qj - axes[ni];
+						if (SDF_InsideBounds(nbFwd, coarse.previousMinAndHistoryValid.xyz, coarse.previousMaxAndReserved.xyz))
+						{
+							float fwdRaw = LoadActiveSDF(j, SDF_PositiveModPow2(nbFwd, dimMask), readSlot);
+							if (fwdRaw < 0.0)
+							{
+								hasUnknownOnAirSide = true;
+							}
+							else if (fwdRaw >= 1.0)
+							{
+								float backRaw = -1.0;
+								if (SDF_InsideBounds(nbBack, coarse.previousMinAndHistoryValid.xyz, coarse.previousMaxAndReserved.xyz))
+								{
+									backRaw = LoadActiveSDF(j, SDF_PositiveModPow2(nbBack, dimMask), readSlot);
+								}
+								if (backRaw < 1.0)
+								{
+									airFacingWallSide = true;
+								}
+							}
+						}
+					}
+					if (conservativeUnbuilt && airFacingWallSide && !hasUnknownOnAirSide)
+					{
+						promotedSeed = SDF_SEED_EMPTY;
+						initDist = clamp(max(dCoarse * scaleToFine, 1.0), 1.0, truncVoxels);
+						break;
+					}
+
 					bool inDirtyBox = false;
 					uint dirtyBoxCount = min(floodGrid.floodConfig.y, 128u);
 					if (dirtyBoxCount > 0u)
 					{
-						vec3 margin = vec3(0.85 * h);
+						vec3 margin = vec3(0.35 * h);
 						for (uint bi = 0u; bi < dirtyBoxCount; ++bi)
 						{
-							if (all(greaterThanEqual(center, dirtyBoxes.minBoxes[bi].xyz - margin)) &&
-								all(lessThanEqual(center, dirtyBoxes.maxBoxes[bi].xyz + margin)))
+							vec3 bmin = dirtyBoxes.minBoxes[bi].xyz;
+							vec3 bmax = dirtyBoxes.maxBoxes[bi].xyz;
+							vec3 bext = bmax - bmin;
+							if (level > 0u && max(bext.x, max(bext.y, bext.z)) < 0.5 * h)
+							{
+								continue;
+							}
+							if (all(greaterThanEqual(center, bmin - margin)) &&
+								all(lessThanEqual(center, bmax + margin)))
 							{
 								inDirtyBox = true;
 								break;
@@ -416,12 +557,24 @@ void main()
 						initDist = dPromoted;
 					}
 				}
-				else if (dCoarse < coarse.voxelSizeAndTrunc.y - 0.1)
+				else if (conservativeUnbuilt && rawCoarse > 0.60)
+				{
+					promotedSeed = SDF_SEED_EMPTY;
+					initDist = clamp(rawCoarse * scaleToFine + 0.866, 1.0, truncVoxels);
+				}
+				else if (!conservativeUnbuilt && dCoarse < coarse.voxelSizeAndTrunc.y - 0.1)
 				{
 					initDist = min(truncVoxels, dCoarse * scaleToFine + 0.866);
 				}
 				break;
 			}
+		}
+
+		// Immediately carve newly reset/scrolled voxels that are proven in front of visible GBuffer depth.
+		if (threeState && SDF_IsUnknownSeed(promotedSeed) && IsVoxelCenterConfirmedEmpty(center, q, h, invH))
+		{
+			promotedSeed = SDF_SEED_EMPTY;
+			initDist = hasHybridMesh ? clamp(meshDist, 1.0, truncVoxels) : 1.0;
 		}
 
 		StoreSeed(level, phys, promotedSeed);
@@ -430,26 +583,82 @@ void main()
 	}
 
 	uint oldSeed = LoadSeed(level, phys);
-	if (!SDF_IsValidSeed(oldSeed))
+	uint dirtyBoxCount = min(floodGrid.floodConfig.y, 128u);
+	if (SDF_IsEmptySeed(oldSeed))
 	{
+		// In Hybrid mode, if a moving dynamic blocker enters a previously-empty voxel while off-screen/occluded,
+		// revert EMPTY -> UNKNOWN so the updated MeshSDF blocker is immediately visible to rays!
+		if (hasHybridMesh && dirtyBoxCount > 0u)
+		{
+			vec3 margin = vec3(0.35 * h);
+			for (uint bi = 0u; bi < dirtyBoxCount; ++bi)
+			{
+				vec3 bmin = dirtyBoxes.minBoxes[bi].xyz;
+				vec3 bmax = dirtyBoxes.maxBoxes[bi].xyz;
+				vec3 bext = bmax - bmin;
+				if (level > 0u && max(bext.x, max(bext.y, bext.z)) < 0.5 * h)
+				{
+					continue;
+				}
+				if (all(greaterThanEqual(center, bmin - margin)) &&
+					all(lessThanEqual(center, bmax + margin)))
+				{
+					if (!IsVoxelCenterConfirmedEmpty(center, q, h, invH))
+					{
+						StoreSeed(level, phys, SDF_SEED_UNKNOWN);
+						StoreBothSDF(level, phys, FetchMeshSDF(level, phys));
+					}
+					return;
+				}
+			}
+		}
+		return;
+	}
+	if (SDF_IsUnknownSeed(oldSeed))
+	{
+		if (threeState && IsVoxelCenterConfirmedEmpty(center, q, h, invH))
+		{
+			StoreSeed(level, phys, SDF_SEED_EMPTY);
+			float emptyDist = hasHybridMesh ? clamp(FetchMeshSDF(level, phys), 1.0, truncVoxels) : 1.0;
+			StoreBothSDF(level, phys, emptyDist);
+		}
 		return;
 	}
 
-	float h = lvl.voxelSizeAndTrunc.x;
-	vec3 center = (vec3(q) + vec3(0.5)) * h;
-
-	// Immediately erase stale seeds left behind by moved dynamic entities (including fast emissive flyers/occluders
-	// near walls or behind blockers where depth-buffer carving alone cannot clear the old silhouette).
-	uint dirtyBoxCount = min(floodGrid.floodConfig.y, 128u);
+	// Immediately erase stale seeds left behind by moved dynamic entities strictly on levels that resolve them
+	// (prevents tiny moving vehicles from clearing adjacent static skyscraper walls at coarse L2/L3).
 	if (dirtyBoxCount > 0u)
 	{
-		vec3 margin = vec3(0.85 * h);
+		vec3 margin = vec3(0.35 * h);
 		for (uint bi = 0u; bi < dirtyBoxCount; ++bi)
 		{
-			if (all(greaterThanEqual(center, dirtyBoxes.minBoxes[bi].xyz - margin)) &&
-				all(lessThanEqual(center, dirtyBoxes.maxBoxes[bi].xyz + margin)))
+			vec3 bmin = dirtyBoxes.minBoxes[bi].xyz;
+			vec3 bmax = dirtyBoxes.maxBoxes[bi].xyz;
+			vec3 bext = bmax - bmin;
+			if (level > 0u && max(bext.x, max(bext.y, bext.z)) < 0.5 * h)
 			{
-				StoreSeed(level, phys, SDF_INVALID_SEED);
+				continue;
+			}
+			if (all(greaterThanEqual(center, bmin - margin)) &&
+				all(lessThanEqual(center, bmax + margin)))
+			{
+				if (threeState)
+				{
+					bool carved = IsVoxelCenterConfirmedEmpty(center, q, h, invH);
+					StoreSeed(level, phys, carved ? SDF_SEED_EMPTY : SDF_SEED_UNKNOWN);
+					if (carved)
+					{
+						if (hasHybridMesh) StoreBothSDF(level, phys, clamp(FetchMeshSDF(level, phys), 1.0, truncVoxels));
+					}
+					else
+					{
+						StoreBothSDF(level, phys, hasHybridMesh ? FetchMeshSDF(level, phys) : -0.125);
+					}
+				}
+				else
+				{
+					StoreSeed(level, phys, SDF_INVALID_SEED);
+				}
 				return;
 			}
 		}
@@ -457,6 +666,6 @@ void main()
 
 	if (IsVoxelConfirmedEmpty(center, h))
 	{
-		StoreSeed(level, phys, SDF_INVALID_SEED);
+		StoreSeed(level, phys, threeState ? SDF_SEED_EMPTY : SDF_INVALID_SEED);
 	}
 }

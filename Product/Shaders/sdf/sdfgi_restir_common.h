@@ -72,7 +72,7 @@ SDFGIReservoir SDFGI_PackReservoir(UnpackedGIReservoir r)
 	uint loB = packHalf2x16(vec2(lo.b, 0.0)) & 0xFFFFu;
 	uint mInt = uint(clamp(round(r.M), 0.0, 4095.0));
 	p.packedLoBFlg = loB | ((r.flags & 0xFu) << 16u) | ((mInt & 0xFFFu) << 20u);
-	p.W = (isnan(r.W) || isinf(r.W) || r.W < 0.0) ? 0.0 : min(r.W, 100.0);
+	p.W = (isnan(r.W) || isinf(r.W) || r.W < 0.0) ? 0.0 : min(r.W, 12.0);
 	p.skyVis = clamp(r.skyVis, 0.0, 1.0);
 	return p;
 }
@@ -103,9 +103,9 @@ UnpackedGIReservoir SDFGI_EmptyReservoir(float skyVis)
 	return r;
 }
 
-// Cosine-measure target scalar PDF: since initial candidates are drawn from p0(w) = cosTheta / pi,
-// working in cosine-hemisphere measure d_mu = (cosTheta / pi) dw cancels 1/cosTheta identically!
-// This guarantees W = 1.0 exactly in a white furnace (zero grazing 1/cosTheta fireflies or clamp energy loss).
+// Cosine-measure target scalar PDF using Euclidean L2 norm ||Lo||_2 (NVIDIA RTXDI / Wyman 2023):
+// Working in cosine-hemisphere measure d_mu = (cosTheta / pi) dw cancels 1/cosTheta identically (W = 1 in white furnace),
+// and ||Lo||_2 bounds Lo_c / p_hat <= 1.0 for every RGB channel (eliminates Rec.709 Luma's 13.85x blue / 4.7x red fireflies!).
 float SDFGI_ReSTIRTargetPdf(vec3 Lo, vec3 N, vec3 dirToSample)
 {
 	float cosTheta = dot(N, dirToSample);
@@ -113,7 +113,8 @@ float SDFGI_ReSTIRTargetPdf(vec3 Lo, vec3 N, vec3 dirToSample)
 	{
 		return 0.0;
 	}
-	return max(SDFGI_Luminance(Lo), 0.0);
+	vec3 posLo = max(Lo, vec3(0.0));
+	return length(posLo);
 }
 
 // Compute direction from shading point x to sample y (surface hit or sky direction).
@@ -172,7 +173,7 @@ bool SDFGI_ReSTIRJacobianCos(
 	if ((sampleRes.flags & SDFGI_RES_FLAG_SKY) != 0u)
 	{
 		float J = cosDst / cosSrc;
-		if (J < 0.4 || J > 2.5)
+		if (J < 0.45 || J > 2.2222222)
 		{
 			outJacobian = 0.0;
 			return false;
@@ -187,27 +188,14 @@ bool SDFGI_ReSTIRJacobianCos(
 	}
 	float cosPhiSrc = dot(sampleRes.hitNormal, -dirSrc);
 	float cosPhiDst = dot(sampleRes.hitNormal, -dirDst);
+	if (cosPhiSrc <= 0.12 || cosPhiDst <= 0.12)
+	{
+		outJacobian = 0.0;
+		return false;
+	}
 	float rRatio = distSrc / distDst;
-	float J;
-	if ((sampleRes.flags & SDFGI_RES_FLAG_CACHED) == 0u)
-	{
-		if (cosPhiSrc <= 0.05 || cosPhiDst <= 0.05)
-		{
-			outJacobian = 0.0;
-			return false;
-		}
-		J = (cosDst / cosSrc) * (cosPhiDst / cosPhiSrc) * (rRatio * rRatio);
-	}
-	else
-	{
-		if (cosPhiSrc < -0.15 || cosPhiDst < -0.15)
-		{
-			outJacobian = 0.0;
-			return false;
-		}
-		J = (cosDst / cosSrc) * (rRatio * rRatio);
-	}
-	if (J < 0.4 || J > 2.5)
+	float J = (cosDst / cosSrc) * (cosPhiDst / cosPhiSrc) * (rRatio * rRatio);
+	if (J < 0.45 || J > 2.2222222)
 	{
 		outJacobian = 0.0;
 		return false;

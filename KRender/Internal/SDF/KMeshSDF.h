@@ -28,8 +28,8 @@ struct KMeshSDFBakeConfig
 	float targetVoxelSize = 8.0f;
 	uint32_t maxSparseBricks = 24576;
 	// Half-thickness shell bias (in voxels) applied ONLY to thin / single-sided sheets lacking solid interior,
-	// producing watertight zero-crossings (even after L0 clipmap resampling) without bloating closed solid geometry.
-	float thinSurfaceBiasVoxels = 0.58f;
+	// producing watertight zero-crossings without sealing narrow clearances (e.g. highway overpasses).
+	float thinSurfaceBiasVoxels = 0.18f;
 };
 
 struct KMeshSDFHeader

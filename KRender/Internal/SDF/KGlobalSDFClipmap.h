@@ -16,7 +16,8 @@
 enum class KGlobalSDFBuildMode : uint32_t
 {
 	MeshSDF = 0,
-	GBufferFlood = 1
+	GBufferFlood = 1,
+	Hybrid = 2
 };
 
 enum class KGlobalSDFClipmapPreset : uint32_t
@@ -46,6 +47,7 @@ struct KSDFloodConfig
 	uint32_t iterations = 2u;
 	bool enableCoarseToFine = true;
 	bool allowSkyEmpty = true;
+	bool conservativeUnbuilt = true;
 	float depthToleranceVoxels = 0.15f;
 	float depthToleranceBase = 0.10f;
 };
@@ -62,10 +64,12 @@ struct KGlobalSDFQueryUniformGPU
 {
 	glm::vec4 levelMinAndVoxelSize[KClipmapGrid::MAX_LEVELS];
 	glm::vec4 levelMaxAndExtent[KClipmapGrid::MAX_LEVELS];
-	glm::uvec4 gridParams;  // x = dimension, y = levelCount, z = maxSteps, w = reserved
+	glm::uvec4 gridParams;  // x = dimension, y = levelCount, z = maxSteps, w = flags
 	glm::vec4 traceParams;  // x = truncVoxels, y = hitEpsScale, z = stepScale, w = minStepScale
+	glm::vec4 sceneBoundsMin; // xyz = padded scene world AABB min, w = 1 if valid
+	glm::vec4 sceneBoundsMax; // xyz = padded scene world AABB max, w = 0
 };
-static_assert(sizeof(KGlobalSDFQueryUniformGPU) == 288, "KGlobalSDFQueryUniformGPU must match GLSL SDF_GlobalQueryUBO");
+static_assert(sizeof(KGlobalSDFQueryUniformGPU) == 320, "KGlobalSDFQueryUniformGPU must match GLSL SDF_GlobalQueryUBO");
 
 class KRenderComponent;
 
@@ -99,7 +103,7 @@ public:
 
 	// Pre-GBuffer update (active in MeshSDF mode).
 	void Update(KRHICommandList& commandList, const KCamera* cameraOverride = nullptr);
-	// Post-GBuffer / Post-HiZ update (active in GBufferFlood mode).
+	// Post-GBuffer / Post-HiZ update (active in GBufferFlood and Hybrid modes).
 	void UpdatePostGBuffer(KRHICommandList& commandList, const KCamera* cameraOverride = nullptr);
 	// Dispatches active debug visualization (runs after GBuffer is transitioned to SHADER_READ_ONLY).
 	void UpdateDebug(KRHICommandList& commandList);
@@ -139,6 +143,7 @@ public:
 	float GetTruncationVoxels() const { return m_TruncationVoxels; }
 
 	KGlobalSDFBuildMode GetBuildMode() const { return m_BuildMode; }
+	bool UsesFloodBackend() const { return m_BuildMode != KGlobalSDFBuildMode::MeshSDF; }
 	bool SetBuildMode(KGlobalSDFBuildMode mode);
 	KSDFloodConfig& GetFloodConfig() { return m_FloodConfig; }
 	const glm::vec3& GetFloodCenter() const { return m_FloodCenter; }
@@ -219,6 +224,7 @@ private:
 	void ReleaseFloodResources();
 	bool RecreateTraceDebugTarget(uint32_t width, uint32_t height);
 	bool BindMeshSDFResources(KRHICommandList& commandList);
+	void UpdateMeshSDFPass(KRHICommandList& commandList, const std::vector<ActiveInstanceCPU>& activeInstances, bool forceFullRebuild, bool useHybridTarget);
 	void UpdateFlood(KRHICommandList& commandList, const KCamera* activeCamera);
 	void UpdateQueryUniformBuffer(KRHICommandList& commandList);
 	void DispatchSliceDebug(KRHICommandList& commandList);
@@ -233,8 +239,9 @@ private:
 	uint32_t m_ViewportHeight = 1;
 
 	std::vector<IKRenderTargetPtr> m_SDFVolumes;     // Slot 0 (A)
-	std::vector<IKRenderTargetPtr> m_SDFPongVolumes; // Slot 1 (B, lazily allocated for GBufferFlood)
+	std::vector<IKRenderTargetPtr> m_SDFPongVolumes; // Slot 1 (B, lazily allocated for GBufferFlood/Hybrid)
 	std::vector<IKRenderTargetPtr> m_SeedVolumes;    // PF_R32_UINT persistent Seed volumes (lazily allocated)
+	std::vector<IKRenderTargetPtr> m_MeshSDFVolumes; // PF_R16_FLOAT MeshSDF backing volumes for Hybrid mode (lazily allocated)
 	KSamplerRef m_VolumeSampler;
 	IKUniformBufferPtr m_QueryUniformBuffer;
 	IKUniformBufferPtr m_FloodGridUniformBuffer;
@@ -267,13 +274,15 @@ private:
 	std::unordered_map<IKEntity*, TrackedEntity> m_TrackedEntities;
 	std::unordered_map<IKRenderComponent*, IKEntity*> m_ComponentToEntity;
 	std::vector<KAABBBox> m_PendingEntityDirtyBoxes;
+	std::vector<KAABBBox> m_PendingMeshSDFDirtyBoxes;
 	std::vector<DirtyBoxRecord> m_LastFrameScrollDirtyBoxes;
 	std::vector<KAABBBox> m_LastFrameEntityDirtyBoxes;
 	uint64_t m_UpdateSequence = 0;
 	bool m_LastFrameFullRebuild = false;
 
-	KGlobalSDFBuildMode m_BuildMode = KGlobalSDFBuildMode::GBufferFlood;
+	KGlobalSDFBuildMode m_BuildMode = KGlobalSDFBuildMode::Hybrid;
 	glm::vec3 m_FloodCenter = glm::vec3(0.0f);
+	KAABBBox m_SceneWorldBounds;
 	KSDFloodConfig m_FloodConfig;
 	uint32_t m_ReadSDFIndex = 0u;
 	uint64_t m_SDFResourceRevision = 1u;
@@ -282,6 +291,8 @@ private:
 	bool m_FloodHistoryReady = false;
 	bool m_FloodResourcesReady = false;
 	bool m_FloodInitFailed = false;
+	bool m_MeshSDFValid = false;
+	bool m_UpdatePipelineBoundToHybrid = false;
 
 	uint64_t m_BoundMeshSDFRevision = 0;
 	uint64_t m_TotalGPUMemoryBytes = 0;

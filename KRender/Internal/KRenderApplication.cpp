@@ -39,7 +39,15 @@ namespace KRenderApplication
 	{
 		KRenderGlobal::AutoGPUDrivenRaster = autoGPUDrivenRaster;
 		KRenderGlobal::GlobalSDFClipmap.SetBuildMode(useGBufferFlood ?
-			KGlobalSDFBuildMode::GBufferFlood : KGlobalSDFBuildMode::MeshSDF);
+			KGlobalSDFBuildMode::Hybrid : KGlobalSDFBuildMode::MeshSDF);
+	}
+
+	void SetGlobalSDFBuildMode(uint32_t mode)
+	{
+		if (mode <= static_cast<uint32_t>(KGlobalSDFBuildMode::Hybrid))
+		{
+			KRenderGlobal::GlobalSDFClipmap.SetBuildMode(static_cast<KGlobalSDFBuildMode>(mode));
+		}
 	}
 
 	namespace
