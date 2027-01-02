@@ -9,10 +9,12 @@
 #include <sstream>
 #include <algorithm>
 #include <unordered_map>
+#include <map>
 
 namespace
 {
 	using namespace KMaterialLang;
+	using P = KMaterialPass;
 
 	class ShaderFiles final : public IKSourceFile::IOHooker
 	{
@@ -50,18 +52,46 @@ namespace
 
 	struct Pass
 	{
-		std::string name, host, macro;
+		std::string name, host;
+		P kind;
 		EShLanguage stage = EShLangFragment;
 		bool gpu = false;
-		unsigned virtualSlots = 0;
+		uint8_t virtualMask = 0;
 	};
 
-	bool Reflect(const std::vector<unsigned>& words, const KMaterialDesc& desc)
+	enum class Binding : unsigned
 	{
-		spirv_cross::Compiler compiler(words);
+#define CONSTANT_BUFFER_BINDING(NAME) NAME,
+#define STORAGE_BUFFER_BINDING(NAME) NAME,
+#define TEXTURE_BINDING(SLOT) TEXTURE##SLOT,
+#include "KBase/Publish/Render/KShaderBinding.inl"
+#undef TEXTURE_BINDING
+#undef STORAGE_BUFFER_BINDING
+#undef CONSTANT_BUFFER_BINDING
+	};
+
+	bool Reflect(spirv_cross::Compiler& compiler, const KMaterialDesc& desc, bool gpu)
+	{
+		if (gpu)
+		{
+			for (const auto& resource : compiler.get_shader_resources().storage_buffers)
+			{
+				if (compiler.get_decoration(resource.id, spv::DecorationBinding) != unsigned(Binding::MATERIAL_PARAMETER)) continue;
+				const auto& block = compiler.get_type(resource.base_type_id);
+				if (block.member_types.size() != 1) return false;
+				const auto& field = compiler.get_type(block.member_types.front());
+				return compiler.get_decoration(resource.id, spv::DecorationDescriptorSet) == 0 &&
+					field.basetype == spirv_cross::SPIRType::UInt && field.width == 32 && field.vecsize == 1 &&
+					field.array.size() == 1 && compiler.type_struct_member_array_stride(block, 0) == 4 &&
+					compiler.type_struct_member_offset(block, 0) == 0;
+			}
+			return false;
+		}
 		for (const auto& resource : compiler.get_shader_resources().uniform_buffers)
 		{
 			if (resource.name != "Shading_DYN_UNIFORM") continue;
+			if (compiler.get_decoration(resource.id, spv::DecorationBinding) != unsigned(Binding::SHADING) ||
+				compiler.get_decoration(resource.id, spv::DecorationDescriptorSet) != 0) return false;
 			const auto& block = compiler.get_type(resource.base_type_id);
 			if (block.member_types.size() != desc.params.size() + 1) return false;
 			for (uint32_t i = 0; i < block.member_types.size(); ++i)
@@ -74,6 +104,39 @@ namespace
 			return ((compiler.get_declared_struct_size(block) + 15) & ~size_t(15)) == desc.paramBlockSize;
 		}
 		return desc.domain == KMaterialDomain::Custom && desc.params.empty() && desc.textures.empty();
+	}
+
+	// Store only the small reflected interface. Never keep a glslang program
+	// per key or recompile the same FS for each vertex format.
+	using Interface = std::map<std::pair<unsigned, unsigned>, std::string>;
+
+	void AppendType(std::ostringstream& text, spirv_cross::Compiler& compiler, const spirv_cross::SPIRType& type)
+	{
+		text << unsigned(type.basetype) << ':' << type.width << 'x' << type.vecsize << 'x' << type.columns;
+		for (unsigned dim : type.array) text << '[' << dim << ']';
+		for (auto field : type.member_types)
+		{
+			text << '{';
+			AppendType(text, compiler, compiler.get_type(field));
+			text << '}';
+		}
+	}
+
+	bool ReadInterface(spirv_cross::Compiler& compiler, bool vertex, Interface& result)
+	{
+		auto resources = compiler.get_shader_resources();
+		for (const auto& io : vertex ? resources.stage_outputs : resources.stage_inputs)
+		{
+			if (!compiler.has_decoration(io.id, spv::DecorationLocation)) return false;
+			auto key = std::make_pair(compiler.get_decoration(io.id, spv::DecorationLocation),
+				compiler.get_decoration(io.id, spv::DecorationComponent));
+			std::ostringstream shape;
+			AppendType(shape, compiler, compiler.get_type(io.type_id));
+			for (auto qualifier : { spv::DecorationFlat, spv::DecorationNoPerspective, spv::DecorationCentroid, spv::DecorationSample })
+				if (compiler.has_decoration(io.id, qualifier)) shape << '/' << unsigned(qualifier);
+			if (!result.emplace(key, shape.str()).second) return false;
+		}
+		return true;
 	}
 
 	void CompileError(Report& report, const Pass& pass, const char* log, IKSourceFile& source,
@@ -117,8 +180,10 @@ namespace
 	}
 
 	bool Compile(Report& report, const Pass& pass, const Sources& sources, IKSourceFile& source,
-		const std::string& text, glslang::TShader& shader, glslang::TProgram& program, bool link, const KSpirvBuiltInResource& limits)
+		const std::string& text, glslang::TShader& shader, glslang::TProgram& program, bool link,
+		Interface* reflected = nullptr, bool hasVertexHook = true)
 	{
+		static KSpirvBuiltInResource limits;
 		const char* data = text.c_str();
 		shader.setStrings(&data, 1);
 		shader.setEnvClient(glslang::EShClientVulkan, glslang::EShTargetVulkan_1_0);
@@ -156,119 +221,54 @@ namespace
 				report.Error("E_SPIRV", errors, pass.name);
 				return false;
 			}
-			if (!pass.gpu && !Reflect(words, desc))
+			spirv_cross::Compiler compiler(words);
+			bool vertex = stage == EShLangVertex;
+			if (reflected && !ReadInterface(compiler, vertex, *reflected))
 			{
-				report.Error("E_LAYOUT", "Shading_DYN_UNIFORM differs from the CPU layout", pass.name);
+				report.Error("E_INTERFACE", "Missing or duplicate varying location/component", pass.name);
+				return false;
+			}
+			if ((!vertex || hasVertexHook || pass.kind == P::Custom) && !Reflect(compiler, desc, pass.gpu))
+			{
+				report.Error("E_LAYOUT", pass.gpu ? "Invalid GPUScene material word buffer" :
+					"Shading_DYN_UNIFORM differs from the CPU layout", pass.name);
 				return false;
 			}
 		}
 		return true;
 	}
-}
 
-void RunPasses(Report& report, const Sources& sources, const std::string& selected, bool emit, bool variants)
-{
-	static KSpirvBuiltInResource limits;
-	const auto& desc = report.instance.resolvedTemplate;
-	const auto artifact = EmitGLSL(desc);
-	auto files = std::make_shared<ShaderFiles>(sources.shader);
-	std::vector<Pass> passes;
-	bool custom = desc.domain == KMaterialDomain::Custom;
-	bool transparent = desc.blend >= KMaterialBlendMode::Translucent;
-	if (custom && (selected.empty() || selected == "custom"))
+	std::shared_ptr<IKSourceFile> Expand(Report& report, const Pass& pass, const KMaterialCompileArtifact& artifact,
+		const std::shared_ptr<ShaderFiles>& files, const KMaterialVSPermutation& vs, const KMaterialFSPermutation& fs)
 	{
-		passes.push_back({ "custom.vert", "material_generate_code.h", "KMAT_VERTEX", EShLangVertex });
-		passes.push_back({ "custom.frag", "material_generate_code.h", "KMAT_FRAGMENT" });
-	}
-	else if (desc.domain > KMaterialDomain::Custom)
-	{
-		if (selected.empty() || selected == "screen")
-			passes.push_back({ std::string(Domains[size_t(desc.domain)]) + ".frag", "material_generate_code.h", "KMAT_SCREEN" });
-	}
-	else if (!custom)
-	{
-		if (!artifact.vertexCode.empty() && (selected.empty() || selected == "vertex"))
-		{
-			passes.push_back({ "basepass.vert", "shading/basepass.vert", "BASE_PASS", EShLangVertex });
-			if (!emit && desc.castShadow)
-			{
-				passes.push_back({ "shadow.vert", "shadow/shadow.vert", "SHADOW_PASS", EShLangVertex });
-				passes.push_back({ "local_shadow.vert", "shadow/local_shadow.vert", "SHADOW_PASS", EShLangVertex });
-				passes.push_back({ "static_shadow.vert", "shadow/cascaded/static_shadow.vert", "SHADOW_PASS", EShLangVertex });
-				passes.push_back({ "dynamic_shadow.vert", "shadow/cascaded/dynamic_shadow.vert", "CASCADED_SHADOW_PASS", EShLangVertex });
-			}
-			if (variants)
-			{
-				passes.push_back({ "gpu_scene.vert", "shading/basepass.vert", "BASE_PASS", EShLangVertex, true });
-				if (desc.castShadow)
-				{
-					passes.push_back({ "gpu_static_shadow.vert", "shadow/cascaded/static_shadow.vert", "SHADOW_PASS", EShLangVertex, true });
-					passes.push_back({ "gpu_dynamic_shadow.vert", "shadow/cascaded/dynamic_shadow.vert", "CASCADED_SHADOW_PASS", EShLangVertex, true });
-				}
-				passes.push_back({ "feedback.vert", "virtualtexture/vt_basepass.vert", "VIRTUAL_TEXTURE_FEEDBACK_PASS", EShLangVertex });
-			}
-		}
-		auto add = [&](std::string name, std::string host, std::string macro, bool active)
-		{
-			if (selected.empty() ? active : selected == name)
-				passes.push_back({ name + ".frag", host, macro });
-		};
-		add("basepass", "shading/basepass.frag", "BASE_PASS", !transparent);
-		add("prepass", "shading/basepass.frag", "PRE_PASS", !transparent);
-		add("shadow", "shadow/cascaded/shadow.frag", "SHADOW_PASS", !transparent && desc.castShadow);
-		add("translucent", "shading/translucent.frag", "TRANSRPANT_PASS", transparent);
-		if (variants && transparent)
-		{
-			passes.push_back({ "peel.frag", "shading/translucent.frag", "DEPTH_PEELING_TRANSRPANT_PASS" });
-			passes.push_back({ "abuffer.frag", "shading/translucent.frag", "DEPTH_PEELING_OUTPUT_TO_ABUFFER" });
-		}
-		else if (variants)
-		{
-			if (desc.castShadow)
-				passes.push_back({ "dynamic_shadow.frag", "shadow/cascaded/shadow.frag", "CASCADED_SHADOW_PASS" });
-			passes.push_back({ "vg_basepass.frag", "virtualgeometry/vg_basepass.frag", "BASE_PASS" });
-			passes.push_back({ "gpu_scene.frag", "shading/basepass.frag", "BASE_PASS", EShLangFragment, true });
-			if (!desc.textures.empty())
-			{
-				// Compile both a mixed binding set and every declared slot as virtual.
-				auto addVirtual = [&](const std::string& suffix, unsigned slots)
-				{
-					passes.push_back({ "gpu_virtual" + suffix, "shading/basepass.frag", "BASE_PASS", EShLangFragment, true, slots });
-					passes.push_back({ "virtual" + suffix, "shading/basepass.frag", "BASE_PASS", EShLangFragment, false, slots });
-					passes.push_back({ "feedback" + suffix, "virtualtexture/vt_basepass.frag", "VIRTUAL_TEXTURE_FEEDBACK_PASS", EShLangFragment, false, slots });
-				};
-				addVirtual(".frag", 1);
-				if (desc.textures.size() > 1) addVirtual("_all.frag", unsigned(desc.textures.size()));
-			}
-		}
-	}
-	if (passes.empty()) report.Error("E_PASS", "Pass does not match material domain");
-	std::unique_ptr<glslang::TShader> vertex;
-	std::unique_ptr<glslang::TShader> fragment;
-	std::unique_ptr<glslang::TProgram> program;
-	for (const auto& pass : passes)
-	{
-		report.passes.push_back(pass.name);
 		auto source = GetSourceFile();
 		source->SetIOHooker(files);
 		source->SetHeaderText("#version 460 core\n");
-		source->AddMacro({ pass.macro, "1" });
 		unsigned textureBase = 0;
 		source->AddIncludeSource({ "binding_generate_code.h", BuildBindingGenerateCode(&textureBase) });
-		const bool vg = pass.name == "vg_basepass.frag";
-		if (vg)
+		bool vertex = pass.stage == EShLangVertex;
+		KShaderDefines defines;
+		GetMaterialPassDesc(pass.kind).BuildDefines(defines, vertex);
+		if (vertex) vs.BuildDefines(defines);
+		else fs.BuildDefines(defines);
+		if (pass.name == "vg_basepass.frag")
 		{
-#define VIRTUAL_GEOMETRY_BINDING(NAME) source->AddMacro({ "BINDING_" #NAME, std::to_string(textureBase++) });
+#define VIRTUAL_GEOMETRY_BINDING(NAME) defines.SetBinding("BINDING_" #NAME, textureBase++);
 #include "KBase/Publish/Render/KVirtualGeometryBinding.inl"
 #undef VIRTUAL_GEOMETRY_BINDING
 		}
-		source->AddMacro({ "TANGENT_BINORMAL_INPUT", vg || pass.gpu || pass.host == "shadow/cascaded/shadow.frag" ? "0" : "1" });
-		if (pass.gpu) source->AddMacro({ "GPU_SCENE", "1" });
-		if (pass.virtualSlots)
+		std::vector<std::tuple<std::string, std::string>> macros;
+		std::string error;
+		if (!defines.AppendTo(macros, &error))
 		{
-			source->AddMacro({ "VIRTUAL_TEXTURE_INPUT", "1" });
-			for (unsigned slot = 0; slot < pass.virtualSlots; ++slot)
-				source->AddMacro({ "HAS_VIRTUAL_MATERIAL_TEXTURE" + std::to_string(slot), "1" });
+			report.Error("E_DEFINE", error, pass.name);
+			return nullptr;
+		}
+		report.coverage.macros.clear();
+		for (const auto& macro : macros)
+		{
+			report.coverage.macros.emplace_back(std::get<0>(macro), std::get<1>(macro));
+			source->AddMacro({ std::get<0>(macro), std::get<1>(macro) });
 		}
 		source->AddIncludeSource({ "material_generate_code.h", artifact.code });
 		if (!artifact.vertexCode.empty()) source->AddIncludeSource({ "material_vertex_code.h", artifact.vertexCode });
@@ -280,8 +280,109 @@ void RunPasses(Report& report, const Sources& sources, const std::string& select
 		if (!source->Open(pass.host.c_str()))
 		{
 			report.Error("E_INCLUDE", "Failed to expand " + pass.host + " (last missing file: " + files->missing + ")", pass.name);
-			return;
+			return nullptr;
 		}
+		return source;
+	}
+}
+
+void RunPasses(Report& report, const Sources& sources, const std::string& selected, bool emit, bool variants)
+{
+	const auto& desc = report.instance.resolvedTemplate;
+	const auto artifact = EmitGLSL(desc);
+	auto files = std::make_shared<ShaderFiles>(sources.shader);
+	std::vector<Pass> passes;
+	const bool custom = desc.domain == KMaterialDomain::Custom;
+	const bool transparent = desc.blend >= KMaterialBlendMode::Translucent;
+	// Keep the established sample names and order used by --variants. Only
+	// additional, non-router validation hosts use an explicit path here.
+	auto vertexPass = [&](P kind, const char* name, bool gpu = false, const char* extraHost = nullptr)
+	{
+		const char* host = extraHost ? extraHost : GetMaterialPassDesc(kind).vsFile;
+		passes.push_back({ name, host, kind, EShLangVertex, gpu });
+	};
+	auto fragmentPass = [&](P kind, const std::string& name, bool gpu = false, uint8_t mask = 0)
+	{
+		passes.push_back({ name, GetMaterialPassDesc(kind).fsFile, kind, EShLangFragment, gpu, mask });
+	};
+	if (custom && (selected.empty() || selected == "custom"))
+	{
+		vertexPass(P::Custom, "custom.vert");
+		fragmentPass(P::Custom, "custom.frag");
+	}
+	else if (desc.domain > KMaterialDomain::Custom)
+	{
+		if (selected.empty() || selected == "screen")
+			fragmentPass(P::Screen, std::string(Domains[size_t(desc.domain)]) + ".frag");
+	}
+	else if (!custom)
+	{
+		if (!artifact.vertexCode.empty() && (selected.empty() || selected == "vertex"))
+		{
+			vertexPass(P::Base, "basepass.vert");
+			if (!emit && desc.castShadow)
+			{
+				vertexPass(P::StaticShadow, "shadow.vert", false, "shadow/shadow.vert");
+				vertexPass(P::StaticShadow, "local_shadow.vert", false, "shadow/local_shadow.vert");
+				vertexPass(P::StaticShadow, "static_shadow.vert");
+				vertexPass(P::DynamicShadow, "dynamic_shadow.vert");
+			}
+			if (variants)
+			{
+				vertexPass(P::Base, "gpu_scene.vert", true);
+				if (desc.castShadow)
+				{
+					vertexPass(P::StaticShadow, "gpu_static_shadow.vert", true);
+					vertexPass(P::DynamicShadow, "gpu_dynamic_shadow.vert", true);
+				}
+				vertexPass(P::Feedback, "feedback.vert");
+			}
+		}
+		auto add = [&](P kind, bool active)
+		{
+			std::string name = GetMaterialPassDesc(kind).name;
+			if (selected.empty() ? active : selected == name) fragmentPass(kind, name + ".frag");
+		};
+		add(P::Base, !transparent);
+		add(P::Pre, !transparent);
+		add(P::StaticShadow, !transparent && desc.castShadow);
+		add(P::Translucent, transparent);
+		if (variants && transparent)
+		{
+			fragmentPass(P::Peel, "peel.frag");
+			fragmentPass(P::ABuffer, "abuffer.frag");
+		}
+		else if (variants)
+		{
+			if (desc.castShadow) fragmentPass(P::DynamicShadow, "dynamic_shadow.frag");
+			passes.push_back({ "vg_basepass.frag", "virtualgeometry/vg_basepass.frag", P::Base });
+			fragmentPass(P::Base, "gpu_scene.frag", true);
+			if (!desc.textures.empty())
+			{
+				auto addVirtual = [&](const std::string& suffix, uint8_t mask)
+				{
+					fragmentPass(P::Base, "gpu_virtual" + suffix, true, mask);
+					fragmentPass(P::Base, "virtual" + suffix, false, mask);
+					fragmentPass(P::Feedback, "feedback" + suffix, false, mask);
+				};
+				addVirtual(".frag", uint8_t(1u << desc.textures.front().slotIndex));
+				if (desc.textures.size() > 1) addVirtual("_all.frag", GetMaterialTextureMask(desc));
+			}
+		}
+	}
+	if (passes.empty()) report.Error("E_PASS", "Pass does not match material domain");
+	std::unique_ptr<glslang::TShader> vertex;
+	std::unique_ptr<glslang::TShader> fragment;
+	std::unique_ptr<glslang::TProgram> program;
+	for (const auto& pass : passes)
+	{
+		report.passes.push_back(pass.name);
+		KMaterialVSPermutation vs;
+		vs.drawMode = pass.gpu ? KDrawMode::GPUScene : KDrawMode::Direct;
+		vs.tangent = !pass.gpu && pass.name != "vg_basepass.frag" && pass.host != GetMaterialPassDesc(P::StaticShadow).fsFile;
+		auto fs = MakeMaterialFS(vs, pass.virtualMask);
+		auto source = Expand(report, pass, artifact, files, vs, fs);
+		if (!source) return;
 		if (emit)
 		{
 			if (custom) std::cout << "// " << pass.name << "\n";
@@ -291,6 +392,197 @@ void RunPasses(Report& report, const Sources& sources, const std::string& select
 		if (!custom || pass.stage == EShLangVertex) program = std::make_unique<glslang::TProgram>();
 		auto& shader = pass.stage == EShLangVertex ? vertex : fragment;
 		shader = std::make_unique<glslang::TShader>(pass.stage);
-		if (!Compile(report, pass, sources, *source, FinalizeGLSL(*source, desc.sourcePath), *shader, *program, !custom || pass.stage == EShLangFragment, limits)) return;
+		if (!Compile(report, pass, sources, *source, FinalizeGLSL(*source, desc.sourcePath), *shader, *program, !custom || pass.stage == EShLangFragment)) return;
+	}
+}
+
+namespace
+{
+	class PassCheck
+	{
+		Report& report;
+		const Sources& sources;
+		const KMaterialCompileArtifact& artifact;
+		const std::shared_ptr<ShaderFiles>& files;
+		const KMaterialPassDesc& pass;
+		std::unordered_map<uint32_t, Interface> vertexOutputs, fragmentInputs;
+
+		const Interface* Stage(bool vertex, const KMaterialVSPermutation& vs, const KMaterialFSPermutation& fs)
+		{
+			auto& cache = vertex ? vertexOutputs : fragmentInputs;
+			uint32_t key = vertex ? vs.GetKey() : fs.GetKey();
+			auto& stats = report.coverage;
+			auto it = cache.find(key);
+			if (it != cache.end())
+			{
+				++stats.reused;
+				return &it->second;
+			}
+			Pass stage{ std::string(pass.name) + (vertex ? ".vert" : ".frag"), vertex ? pass.vsFile : pass.fsFile,
+				pass.pass, vertex ? EShLangVertex : EShLangFragment, fs.gpuScene };
+			stats.stage = vertex ? "vs" : "fs";
+			stats.host = stage.host;
+			auto source = Expand(report, stage, artifact, files, vs, fs);
+			if (!source) return nullptr;
+			glslang::TShader shader(stage.stage);
+			glslang::TProgram program;
+			const auto& desc = report.instance.resolvedTemplate;
+			Interface io;
+			if (!Compile(report, stage, sources, *source, FinalizeGLSL(*source, desc.sourcePath), shader, program,
+				true, &io, !artifact.vertexCode.empty())) return nullptr;
+			if (cache.empty()) report.passes.push_back(stage.name);
+			++stats.compiled;
+			return &cache.emplace(key, std::move(io)).first->second;
+		}
+
+	public:
+		PassCheck(Report& r, const Sources& s, const KMaterialCompileArtifact& a,
+			const std::shared_ptr<ShaderFiles>& f, const KMaterialPassDesc& p)
+			: report(r), sources(s), artifact(a), files(f), pass(p) {}
+
+		bool Check(const KMaterialVSPermutation& vs, const KMaterialFSPermutation& fs)
+		{
+			auto& stats = report.coverage;
+			stats.failure = { "", pass.name, vs.GetKey(), fs.GetKey() };
+			auto outputs = Stage(true, vs, fs);
+			if (!outputs) return false;
+			auto inputs = Stage(false, vs, fs);
+			if (!inputs) return false;
+			for (const auto& input : *inputs)
+			{
+				auto out = outputs->find(input.first);
+				if (out == outputs->end() || out->second != input.second)
+				{
+					stats.stage = "link";
+					stats.host = std::string(pass.vsFile) + " + " + pass.fsFile;
+					// Both stages may be cached; regenerate the correct failed FS macros.
+					Pass stage{ std::string(pass.name) + ".frag", pass.fsFile, pass.pass, EShLangFragment, fs.gpuScene };
+					Expand(report, stage, artifact, files, vs, fs);
+					report.Error("E_INTERFACE", "VS/FS mismatch at location " + std::to_string(input.first.first) +
+						", component " + std::to_string(input.first.second), pass.name);
+					return false;
+				}
+			}
+			++stats.checkedPairs;
+			return true;
+		}
+	};
+
+	uint8_t InstanceMask(const KMaterialInstanceDesc& instance)
+	{
+		uint8_t mask = 0;
+		for (const auto& texture : instance.textureOverrides)
+			if (texture.virtualTileNum)
+				for (const auto& slot : instance.resolvedTemplate.textures)
+					if (texture.slotName == slot.name) mask |= uint8_t(1u << slot.slotIndex);
+		return mask;
+	}
+
+	bool Enumerate(Report& report, KMaterialPass pass, PassCheck& check)
+	{
+		const auto& desc = report.instance.resolvedTemplate;
+		auto& stats = report.coverage;
+		const bool all = stats.mode == "all";
+		const uint8_t slots = GetMaterialTextureMask(desc);
+		// Reachable profiles cover plain, tangent, and fully attributed input
+		// with the actual VT overrides. Full sweeps use every declared subset.
+		std::vector<uint8_t> masks;
+		if (all && desc.domain == KMaterialDomain::Surface)
+		{
+			for (unsigned mask = 0; mask <= slots; ++mask)
+				if ((mask & ~slots) == 0) masks.push_back(uint8_t(mask));
+		}
+		else masks.push_back(InstanceMask(report.instance));
+
+		auto visit = [&](const KMaterialVSPermutation& vs)
+		{
+			stats.candidates += masks.size();
+			if (!IsMaterialDrawSupported(desc, pass, vs.drawMode))
+			{
+				stats.filtered += masks.size();
+				return true;
+			}
+			for (auto mask : masks)
+				if (!check.Check(vs, MakeMaterialFS(vs, mask))) return false;
+			return true;
+		};
+		if (pass == P::Screen) return visit({});
+		if (all)
+		{
+			for (uint32_t key = 0; key < (1u << KMaterialVSPermutation::KeyBits); ++key)
+			{
+				KMaterialVSPermutation vs;
+				if (KMaterialVSPermutation::TryFromKey(key, vs) && !visit(vs)) return false;
+			}
+		}
+		else
+		{
+			for (auto mode : { KDrawMode::Direct, KDrawMode::Instanced, KDrawMode::GPUScene })
+			{
+				KMaterialVSPermutation vs;
+				vs.drawMode = mode;
+				if (!visit(vs)) return false;
+				vs.tangent = true;
+				if (!visit(vs)) return false;
+				vs.uv2 = vs.skinning = true;
+				vs.vertexColorMask = 63;
+				if (!visit(vs)) return false;
+			}
+		}
+		return true;
+	}
+
+	bool Replay(Report& report, const KMaterialPassDesc& pass, PassCheck& check, std::vector<DrawRequest>& manifest)
+	{
+		const auto& desc = report.instance.resolvedTemplate;
+		auto hash = TemplateHash(desc);
+		for (auto& request : manifest)
+		{
+			if (request.templateHash != hash || request.pass != pass.name) continue;
+			request.matched = true;
+			++report.coverage.candidates;
+			KMaterialVSPermutation vs;
+			KMaterialFSPermutation fs;
+			if (!KMaterialVSPermutation::TryFromKey(request.vsKey, vs) ||
+				!KMaterialFSPermutation::TryFromKey(request.fsKey, fs) ||
+				!IsMaterialDrawSupported(desc, pass.pass, vs.drawMode) ||
+				(fs.virtualTextureMask & ~GetMaterialTextureMask(desc)) ||
+				request.fsKey != MakeMaterialFS(vs, fs.virtualTextureMask).GetKey())
+			{
+				report.coverage.failure = request;
+				report.coverage.stage = "request";
+				report.coverage.host.clear();
+				report.coverage.macros.clear();
+				report.Error("E_PERMUTATION", "Invalid draw path, VT mask, or VS/FS projection", request.pass);
+				return false;
+			}
+			if (!check.Check(vs, fs)) return false;
+		}
+		return true;
+	}
+}
+
+void CheckDraws(Report& report, const Sources& sources, const std::string& selected, std::vector<DrawRequest>& manifest)
+{
+	const auto& desc = report.instance.resolvedTemplate;
+	const auto artifact = EmitGLSL(desc);
+	auto files = std::make_shared<ShaderFiles>(sources.shader);
+	for (auto kind : GetMaterialPasses(desc))
+	{
+		const auto& pass = GetMaterialPassDesc(kind);
+		if (!selected.empty() && selected != pass.name) continue;
+		PassCheck check(report, sources, artifact, files, pass);
+		if (report.coverage.mode == "observed")
+		{
+			if (!Replay(report, pass, check, manifest)) break;
+		}
+		else if (!Enumerate(report, kind, check)) break;
+	}
+	if (!report.diagnostics.empty())
+		report.coverage.failure.templateHash = TemplateHash(desc);
+	else
+	{
+		report.coverage.failure = {};
+		report.coverage.macros.clear();
 	}
 }

@@ -108,7 +108,7 @@ void KDeferredRenderer::Init(const KCamera* camera, uint32_t width, uint32_t hei
 	KRenderGlobal::ShaderManager.Acquire(ST_VERTEX, "shading/quad.vert", m_QuadVS, KRenderGlobal::EnableAsyncShaderCompile);
 	KRenderGlobal::ShaderManager.Acquire(ST_FRAGMENT, "shading/deferred.frag", m_DeferredLightingFS, KRenderGlobal::EnableAsyncShaderCompile);
 	KShaderCompileEnvironment historyEnv;
-	historyEnv.macros.push_back({ "DEFERRED_WRITE_REFLECTION_HISTORY", "1" });
+	historyEnv.defines.Enable(KShaderDefine::DeferredWriteReflectionHistory);
 	KRenderGlobal::ShaderManager.Acquire(ST_FRAGMENT, "shading/deferred.frag", historyEnv, m_DeferredLightingHistoryFS, KRenderGlobal::EnableAsyncShaderCompile);
 	KRenderGlobal::ShaderManager.Acquire(ST_FRAGMENT, "shading/draw.frag", m_SceneColorDrawFS, KRenderGlobal::EnableAsyncShaderCompile);
 	
@@ -515,16 +515,16 @@ void KDeferredRenderer::RecreatePipeline()
 		}
 
 		KShaderCompileEnvironment env;
-		env.macros.push_back({ "TILED_GROUP_X", std::to_string(TILED_TILE_SIZE_X) });
-		env.macros.push_back({ "TILED_GROUP_Y", std::to_string(TILED_TILE_SIZE_Y) });
+		env.defines.Set(KShaderDefine::TiledGroupX, uint32_t(TILED_TILE_SIZE_X));
+		env.defines.Set(KShaderDefine::TiledGroupY, uint32_t(TILED_TILE_SIZE_Y));
 		if (writeHistory)
 		{
-			env.macros.push_back({ "DEFERRED_WRITE_REFLECTION_HISTORY", "1" });
+			env.defines.Enable(KShaderDefine::DeferredWriteReflectionHistory);
 		}
 		KRenderDeviceProperties* devProps = nullptr;
 		if (KRenderGlobal::RenderDevice->QueryProperty(&devProps) && devProps && devProps->computeSubgroupReduction)
 		{
-			env.macros.push_back({ "TILED_ENABLE_SUBGROUPS", "1" });
+			env.defines.Enable(KShaderDefine::TiledEnableSubgroups);
 		}
 		pipeline->SetDebugName(name);
 		// Compile synchronously so IsTiledDeferredReady() guarantees a valid compiled pipeline with clean fragment fallback on error.

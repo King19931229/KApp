@@ -1,4 +1,5 @@
 #include "KShaderManager.h"
+#include "KBase/Interface/IKLog.h"
 #include "KBase/Publish/KHash.h"
 #include "Internal/KRenderGlobal.h"
 
@@ -25,33 +26,39 @@ bool KShaderManager::Init()
 
 bool KShaderManager::UnInit()
 {
-	for (auto it = m_Shaders.begin(), itEnd = m_Shaders.end(); it != itEnd; ++it)
+	// Called after render command and shader task shutdown. Release outside table lock.
+	ShaderMap old;
 	{
-		ShaderVariantionMap& variantionMap = it->second;
-		for (auto it = variantionMap.begin(), itEnd = variantionMap.end(); it != itEnd; ++it)
-		{
-			KShaderRef& ref = it->second;
-			ASSERT_RESULT(ref.GetRefCount() == 1);
-		}
-		variantionMap.clear();
+		std::lock_guard<std::mutex> lock(m_TableLock);
+		old.swap(m_Shaders);
 	}
-	m_Shaders.clear();
+	for (const auto& path : old)
+		for (const auto& item : path.second)
+			ASSERT_RESULT(item.second->shader.GetRefCount() <= 1);
+	old.clear();
 	m_SourceFileIOHooker = nullptr;
 	return true;
 }
 
 bool KShaderManager::Reload()
 {
-	bool success = true;
 	ClearSourceCache();
-	for (auto it = m_Shaders.begin(), itEnd = m_Shaders.end(); it != itEnd; ++it)
+	std::vector<std::shared_ptr<Variant>> variants;
 	{
-		ShaderVariantionMap& variantionMap = it->second;
-		for (auto it = variantionMap.begin(), itEnd = variantionMap.end(); it != itEnd; ++it)
+		std::lock_guard<std::mutex> lock(m_TableLock);
+		for (const auto& path : m_Shaders)
+			for (const auto& item : path.second)
+				variants.push_back(item.second);
+	}
+	bool success = true;
+	for (const auto& variant : variants)
+	{
+		KShaderRef ref;
 		{
-			KShaderRef& ref = it->second;
-			success = (*ref)->Reload() && success;
+			std::lock_guard<std::mutex> lock(variant->init);
+			ref = variant->shader;
 		}
+		if (ref) success = ref->Reload() && success;
 	}
 	return success;
 }
@@ -65,78 +72,53 @@ bool KShaderManager::ClearSourceCache()
 	return true;
 }
 
-void KShaderManager::ApplyEnvironment(IKShaderPtr soul, const KShaderCompileEnvironment& env)
-{
-	if (soul)
-	{
-		if (env.parentEnv)
-		{
-			ApplyEnvironment(soul, *env.parentEnv);
-		}
-		for (const IKShader::MacroPair& macroPair : env.macros)
-		{
-			soul->AddMacro(macroPair);
-		}
-		for (const IKShader::IncludeSource& includePair : env.includeSources)
-		{
-			soul->AddIncludeSource(includePair);
-		}
-		for (const IKShader::IncludeFile& includePair : env.includeFiles)
-		{
-			soul->AddIncludeFile(includePair);
-		}
-		soul->SetSourceDebugEnable(env.enableSourceDebug);
-	}
-}
-
 bool KShaderManager::AcquireByEnvironment(ShaderType type, const char* path, const KShaderCompileEnvironment& env, KShaderRef& shader, bool async)
 {
-	auto it = m_Shaders.find(path);
-	if (it == m_Shaders.end())
+	KShaderCompileInput input;
+	std::string error;
+	if (!env.Resolve(type, input, error))
 	{
-		it = m_Shaders.insert({ path, ShaderVariantionMap() }).first;
+		KG_LOGE(LM_RENDER, "Invalid shader environment for %s: %s", path, error.c_str());
+		return false;
 	}
 
-	ShaderVariantionMap& variantionMap = it->second;
-	size_t hash = env.VariantHash();
-	KHash::HashCombine(hash, static_cast<uint32_t>(type));
+	// unordered_map references remain stable across rehash. Entries live until shutdown.
+	std::shared_ptr<Variant> variant;
+	const KShaderCompileInput* resolved = nullptr;
+	{
+		std::lock_guard<std::mutex> lock(m_TableLock);
+		auto& variants = m_Shaders[path];
+		auto it = variants.find(input);
+		if (it == variants.end())
+			it = variants.emplace(std::move(input), std::make_shared<Variant>()).first;
+		variant = it->second;
+		resolved = &it->first;
+	}
 
-	auto itVar = variantionMap.find(hash);
-	if (itVar != variantionMap.end() && itVar->second->GetResourceState() == RS_UNLOADED)
+	KShaderRef ref, retired;
 	{
-		variantionMap.erase(itVar);
-		ClearSourceCache();
-		itVar = variantionMap.end();
-	}
-	if (itVar == variantionMap.end())
-	{
-		IKShaderPtr soul;
-		KRenderGlobal::RenderDevice->CreateShader(soul);
-		ApplyEnvironment(soul, env);
-		bool initialized = soul->InitFromFile(type, path, async);
-		KShaderRef ref(soul, [this](IKShaderPtr soul)
+		std::lock_guard<std::mutex> lock(variant->init);
+		if (variant->shader && variant->shader->GetResourceState() == RS_UNLOADED)
 		{
-			Release(soul);
-		});
-		variantionMap[hash] = ref;
-		if (initialized)
-		{
-			shader = ref;
-			return true;
+			retired = std::move(variant->shader);
+			ClearSourceCache();
 		}
-	}
-	else
-	{
-		assert(itVar->second->GetType() == type);
-		assert(strcmp(itVar->second->GetPath(), path) == 0);
-		if (!async && !itVar->second->WaitForShaderModule())
+		if (!variant->shader)
 		{
-			return false;
+			IKShaderPtr soul;
+			if (!KRenderGlobal::RenderDevice->CreateShader(soul) || !soul) return false;
+			for (const auto& macro : resolved->macros) soul->AddMacro(macro);
+			for (const auto& source : resolved->sources) soul->AddIncludeSource(source);
+			soul->SetSourceDebugEnable(resolved->debug);
+			ref = KShaderRef(soul, [this](IKShaderPtr shader) { Release(shader); });
+			if (!soul->InitFromFile(type, path, async)) return false;
+			variant->shader = ref;
 		}
-		shader = itVar->second;
-		return true;
+		else ref = variant->shader;
 	}
-	return false;
+	if (!async && !ref->WaitForShaderModule()) return false;
+	shader = std::move(ref);
+	return true;
 }
 
 bool KShaderManager::Acquire(ShaderType type, const char* path, const KShaderCompileEnvironment& env, KShaderRef& shader, bool async)

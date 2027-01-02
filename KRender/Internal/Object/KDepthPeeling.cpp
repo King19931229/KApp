@@ -25,7 +25,7 @@ bool KDepthPeeling::Init(uint32_t width, uint32_t height, uint32_t layers)
 	KRenderGlobal::ShaderManager.Acquire(ST_VERTEX, "shading/quad.vert", m_QuadVS, KRenderGlobal::EnableAsyncShaderCompile);
 	KRenderGlobal::ShaderManager.Acquire(ST_FRAGMENT, "shading/underblend.frag", m_UnderBlendFS, KRenderGlobal::EnableAsyncShaderCompile);
 	KShaderCompileEnvironment opaqueEnv;
-	opaqueEnv.macros.push_back({ "UNDERBLEND_OPAQUE", "1" });
+	opaqueEnv.defines.Enable(KShaderDefine::UnderblendOpaque);
 	KRenderGlobal::ShaderManager.Acquire(ST_FRAGMENT, "shading/underblend.frag", opaqueEnv, m_UnderBlendOpaqueFS, KRenderGlobal::EnableAsyncShaderCompile);
 
 	Resize(width, height);

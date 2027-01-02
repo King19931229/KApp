@@ -98,3 +98,25 @@ msbuild KApp/Tests/KMaterialCoreTests.vcxproj /p:Configuration=Release /p:Platfo
 ```
 
 核心测试也支持 Debug。它会从仓库根目录读取两套真实 PBR 模板。
+
+## Shader 变体
+
+旧的 `--variants` 保留原有采样集，适合快速检查额外宿主。以下命令从仓库根目录运行，复用引擎的材质 Pass、位编码和宏输出。
+
+```powershell
+$c = ".\Tools\KMatC\bin\x64\Release\kmatc.exe"
+& $c permutations --schema --json
+& $c check Product/Materials --variants=reachable --json
+& $c check Product/Materials --variants=all --json
+& $c check Product/Materials/Templates/PBRMetalRough.kmat --variants=all --pass basepass --json
+```
+
+- `reachable` 使用实际实例的 VT 掩码、三组代表性顶点输入和合法绘制模式。它不扫描场景模型。
+- `all` 对每个 Surface 宿主枚举合法顶点输入与已声明纹理槽的 VT 子集。屏幕域使用全屏路径，Custom 使用实例掩码。每个阶段独立编译、验证 SPIR-V 和反射，再按配对检查接口。独立 Compute Pass 仍运行各模块的专项测试。
+- `observed` 校验运行时采集的请求。启动应用前给 `KAPP_SHADER_MANIFEST` 指定可写 JSON 路径，父目录需存在。每次启动重写文件，记录包含预热在内的去重请求。程序退出后运行下列命令。扫描整个 Materials 目录时可还原导入器对内建 PBR 模板做的透明度和双面特化。
+
+```powershell
+& $c check Product/Materials --variants=observed --manifest requests.json --json
+```
+
+版本 1 的清单是数组，每项含 `version`、`templateHash`、`pass`、`vsKey`、`fsKey`。模板身份或编码不匹配会使检查失败，需重新采集。汇总 `coverage.checkedPairs` 时排除 `reusedTemplate=true` 的重复模板。未被所选 Pass 或清单命中的文件标为 `applicable=false`。命令返回非零时检查 diagnostics 和对应的失败组合。

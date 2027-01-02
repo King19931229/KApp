@@ -248,8 +248,8 @@ bool KSDFGI::Init(KGlobalSDFClipmap* sdfClipmap, uint32_t width, uint32_t height
 
 	KShaderCompileEnvironment env;
 	env.enableSourceDebug = false;
-	env.macros.push_back({ "SDF_CLIPMAP_LEVEL_COUNT", std::to_string(m_LevelCount) });
-	env.macros.push_back({ "SDFGI_CLIPMAP_LEVEL_COUNT", std::to_string(m_LevelCount) });
+	env.defines.Set(KShaderDefine::SDFClipmapLevelCount, m_LevelCount);
+	env.defines.Set(KShaderDefine::SDFGIClipmapLevelCount, m_LevelCount);
 
 	IKUniformBufferPtr cameraUBO = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_CAMERA);
 
@@ -428,8 +428,8 @@ bool KSDFGI::RebuildSDFTracePipelines(uint32_t sdfSlot)
 
 	KShaderCompileEnvironment env;
 	env.enableSourceDebug = false;
-	env.macros.push_back({ "SDF_CLIPMAP_LEVEL_COUNT", std::to_string(m_LevelCount) });
-	env.macros.push_back({ "SDFGI_CLIPMAP_LEVEL_COUNT", std::to_string(m_LevelCount) });
+	env.defines.Set(KShaderDefine::SDFClipmapLevelCount, m_LevelCount);
+	env.defines.Set(KShaderDefine::SDFGIClipmapLevelCount, m_LevelCount);
 
 	IKFrameBufferPtr rawFB = m_RawTraceTarget->GetFrameBuffer();
 	IKSamplerPtr gbClosest = KRenderGlobal::GBuffer.GetClosestSampler();
@@ -502,8 +502,8 @@ bool KSDFGI::RebuildSDFTracePipelines(uint32_t sdfSlot)
 		if (KRenderOptimizations::Get().specializeGI)
 		{
 			KShaderCompileEnvironment variant = env;
-			variant.macros.push_back({ "SDFGI_DEFAULT_RAYS", m_TraceScale >= 4 ? "1u" : "2u" });
-			variant.macros.push_back({ "SDFGI_DEFAULT_STEPS", m_TraceScale >= 4 ? "28u" : "36u" });
+			variant.defines.Set(KShaderDefine::SDFGIDefaultRays, m_TraceScale >= 4 ? 1u : 2u);
+			variant.defines.Set(KShaderDefine::SDFGIDefaultSteps, m_TraceScale >= 4 ? 28u : 36u);
 			m_DefaultTraceScale[sdfSlot] = m_TraceScale;
 			initTrace(specialized, variant, "SDFGI_DefaultTrace_");
 		}
@@ -560,8 +560,8 @@ bool KSDFGI::EnsureDebugResources()
 
 	KShaderCompileEnvironment env;
 	env.enableSourceDebug = false;
-	env.macros.push_back({ "SDF_CLIPMAP_LEVEL_COUNT", std::to_string(m_LevelCount) });
-	env.macros.push_back({ "SDFGI_CLIPMAP_LEVEL_COUNT", std::to_string(m_LevelCount) });
+	env.defines.Set(KShaderDefine::SDFClipmapLevelCount, m_LevelCount);
+	env.defines.Set(KShaderDefine::SDFGIClipmapLevelCount, m_LevelCount);
 
 	std::vector<IKFrameBufferPtr> radImages(m_LevelCount);
 	std::vector<IKSamplerPtr> radSamplers(m_LevelCount, *m_RadianceSampler);

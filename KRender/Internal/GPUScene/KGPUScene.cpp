@@ -12,7 +12,7 @@ KGPUScene::KGPUScene()
 {
 #define GPUSCENE_BINDING_TO_STR(x) #x
 
-#define GPUSCENE_BINDING(SEMANTIC) m_ComputeBindingEnv.macros.push_back( {GPUSCENE_BINDING_TO_STR(GPUSCENE_BINDING_##SEMANTIC), std::to_string(GPUSCENE_BINDING_##SEMANTIC) });
+#define GPUSCENE_BINDING(SEMANTIC) m_ComputeBindingEnv.defines.SetBinding(GPUSCENE_BINDING_TO_STR(GPUSCENE_BINDING_##SEMANTIC), GPUSCENE_BINDING_##SEMANTIC);
 #include "KGPUSceneBinding.inl"
 #undef GPUSCENE_BINDING
 
@@ -104,49 +104,50 @@ uint32_t KGPUScene::CreateOrGetMaterialIndex(IKMaterialPtr material, bool create
 	return index;
 }
 
-uint64_t KGPUScene::ComputeHashByMaterialSubMesh(KSubMeshPtr subMesh, IKMaterialPtr material)
+bool KGPUScene::MegaShaderKey::operator==(const MegaShaderKey& rhs) const
 {
-	uint64_t hash = 0;
-
-	// The manager shares one template shader per variant. Identical reflection
-	// layouts alone do not imply identical material code.
-	KHash::HashCombine(hash, material->GetVSInformation());
-	KHash::HashCombine(hash, material->GetFSInformation());
-	KHash::HashCombine(hash, material->IsDoubleSide());
-
-	const KVertexData* vertexData = subMesh->GetVertexData();
-	for (VertexFormat format : vertexData->vertexFormats)
-	{
-		KHash::HashCombine(hash, format);
-	}
-
-	const IKMaterialTextureBindingPtr textureBinding = material->GetTextureBinding();
-	for (uint32_t i = 0; i < KMaterialLang::MaxTextures; ++i)
-		KHash::HashCombine(hash, textureBinding->GetIsVirtualTexture(i));
-	KHash::HashCombine(hash, material->GetShadingMode());
-	if (material->GetDesc()) KHash::HashCombine(hash, material->GetDesc()->castShadow);
-
-	return hash;
+	return formatCount == rhs.formatCount && vtMask == rhs.vtMask && doubleSided == rhs.doubleSided &&
+		shading == rhs.shading && castShadow == rhs.castShadow &&
+		std::equal(formats.begin(), formats.begin() + formatCount, rhs.formats.begin()) &&
+		(artifact == rhs.artifact || (artifact->code == rhs.artifact->code && artifact->vertexCode == rhs.artifact->vertexCode));
 }
 
-uint32_t KGPUScene::CreateOrGetMegaShaderIndex(KSubMeshPtr subMesh, IKMaterialPtr material, bool create)
+size_t KGPUScene::MegaShaderHash::operator()(const MegaShaderKey& key) const
 {
-	uint64_t hash = ComputeHashByMaterialSubMesh(subMesh, material);
+	uint64_t hash = key.artifact->contentHash;
+	KHash::HashCombine(hash, key.doubleSided);
+	for (uint32_t i = 0; i < key.formatCount; ++i)
+		KHash::HashCombine(hash, key.formats[i]);
+	KHash::HashCombine(hash, key.vtMask);
+	KHash::HashCombine(hash, key.shading);
+	KHash::HashCombine(hash, key.castShadow);
+	return static_cast<size_t>(hash);
+}
 
-	uint32_t index = -1;
-	auto it = m_MegaShaderToIndex.find(hash);
+const KGPUScene::MegaShaderMap::value_type* KGPUScene::AcquireMegaShader(KSubMeshPtr subMesh, IKMaterialPtr material)
+{
+	const auto& formats = subMesh->GetVertexData()->vertexFormats;
+	MegaShaderKey key;
+	key.artifact = material->GetShaderArtifact();
+	if (!key.artifact || formats.size() > key.formats.size()) return nullptr;
+	key.formatCount = static_cast<uint32_t>(formats.size());
+	std::copy(formats.begin(), formats.end(), key.formats.begin());
+	key.doubleSided = material->IsDoubleSide();
+	key.vtMask = material->GetTextureBinding()->GetVirtualTextureMask();
+	key.shading = material->GetShadingMode();
+	key.castShadow = material->GetDesc() && material->GetDesc()->castShadow;
+	auto it = m_MegaShaderToIndex.find(key);
 	if (it != m_MegaShaderToIndex.end())
 	{
-		index = it->second;
-		m_MegaShaders[index].refCount += create;
+		++m_MegaShaders[it->second].refCount;
+		return &*it;
 	}
-	else if (create)
+	else
 	{
 		m_DataDirtyBits |= MEGA_SHADER_DIRTY;
-		index = (uint32_t)m_MegaShaders.size();
+		const uint32_t index = (uint32_t)m_MegaShaders.size();
 
 		const KVertexData* vertexData = subMesh->GetVertexData();
-		if (!KInteger::FitsUInt32(vertexData->vertexFormats.size())) return UINT32_MAX;
 		const KShaderInformation::Constant* constantInfo = material->GetShadingInfo();
 
 		MegaShaderItem newItem;
@@ -159,10 +160,18 @@ uint32_t KGPUScene::CreateOrGetMegaShaderIndex(KSubMeshPtr subMesh, IKMaterialPt
 			newItem.shadowVS[shadowType] = material->GetVSGPUSceneCSMShader(vertexData->vertexFormats.data(), static_cast<uint32_t>(vertexData->vertexFormats.size()), shadowType != 0);
 			newItem.shadowFS[shadowType] = material->GetFSGPUSceneCSMShader(vertexData->vertexFormats.data(), static_cast<uint32_t>(vertexData->vertexFormats.size()), shadowType != 0);
 		}
-		for (uint8_t i = 0; i < MAX_MATERIAL_TEXTURE_BINDING; ++i)
+		if (!newItem.vsShader || !newItem.fsShader ||
+			!newItem.vsShader->WaitForShaderModule() || !newItem.fsShader->WaitForShaderModule()) return nullptr;
+		if (key.castShadow)
 		{
-			newItem.hasVirtualTexture |= material->GetTextureBinding()->GetIsVirtualTexture(i);
+			for (uint32_t shadowType = 0; shadowType < 2; ++shadowType)
+			{
+				if (!newItem.shadowVS[shadowType] || !newItem.shadowFS[shadowType] ||
+					!newItem.shadowVS[shadowType]->WaitForShaderModule() ||
+					!newItem.shadowFS[shadowType]->WaitForShaderModule()) return nullptr;
+			}
 		}
+		newItem.hasVirtualTexture = key.vtMask != 0;
 		newItem.parameterDataSize = constantInfo->size;
 		newItem.parameterDataCount = 0;
 
@@ -247,11 +256,8 @@ uint32_t KGPUScene::CreateOrGetMegaShaderIndex(KSubMeshPtr subMesh, IKMaterialPt
 		}
 
 		m_MegaShaders.push_back(newItem);
-		m_MegaShaderToIndex[hash] = index;
+		return &*m_MegaShaderToIndex.emplace(std::move(key), index).first;
 	}
-	assert(index != -1);
-
-	return index;
 }
 
 void KGPUScene::RemoveSubMesh(KSubMeshPtr subMesh)
@@ -308,11 +314,11 @@ void KGPUScene::RemoveMaterial(IKMaterialPtr material)
 	}
 }
 
-void KGPUScene::RemoveMegaShader(uint64_t hash)
+void KGPUScene::RemoveMegaShader(const MegaShaderKey& key)
 {
 
 	uint32_t removeIndex = -1;
-	auto it = m_MegaShaderToIndex.find(hash);
+	auto it = m_MegaShaderToIndex.find(key);
 	if (it != m_MegaShaderToIndex.end())
 	{
 		uint32_t index = it->second;
@@ -372,13 +378,13 @@ bool KGPUScene::AddEntity(IKEntity* entity, const KAABBBox& worldBound, const gl
 			EntitySubMesh esm{};
 			esm.binding = binding;
 			esm.slot = slot;
-			esm.hasMegaShader = isOpaque;
-			if (isOpaque) esm.shaderHash = ComputeHashByMaterialSubMesh(base, material.Get());
+			esm.shaderGroup = isOpaque ? AcquireMegaShader(base, material.Get()) : nullptr;
+			esm.hasMegaShader = esm.shaderGroup != nullptr;
 			esm.localBound = binding->GetLocalBound();
 			esm.worldBound = esm.localBound.IsDefault() ? esm.localBound.Transform(transform) : worldBound;
 			sceneEntity->subMeshes.push_back(std::move(esm));
 			CreateOrGetSubMeshIndex(base, true);
-			if (isOpaque)
+			if (sceneEntity->subMeshes.back().hasMegaShader)
 			{
 				for (const auto& lod : base->GetReducedLODs())
 				{
@@ -389,10 +395,6 @@ bool KGPUScene::AddEntity(IKEntity* entity, const KAABBBox& worldBound, const gl
 				}
 			}
 			CreateOrGetMaterialIndex(material.Get(), true);
-			if (isOpaque)
-			{
-				CreateOrGetMegaShaderIndex(base, material.Get(), true);
-			}
 		}
 		sceneEntity->worldBound = worldBound;
 		m_DataDirtyBits |= INSTANCE_DIRTY;
@@ -449,7 +451,7 @@ bool KGPUScene::RemoveEntity(IKEntity* entity)
 			RemoveMaterial(material.Get());
 			if (subMesh.hasMegaShader)
 			{
-				RemoveMegaShader(subMesh.shaderHash);
+				RemoveMegaShader(subMesh.shaderGroup->first);
 			}
 		}
 
@@ -486,7 +488,7 @@ void KGPUScene::RebuildEntityDataIndex()
 			subMesh.materialIndex = CreateOrGetMaterialIndex(material.Get(), false);
 			if (subMesh.hasMegaShader)
 			{
-				subMesh.megaShaderIndex = CreateOrGetMegaShaderIndex(base, material.Get(), false);
+				subMesh.megaShaderIndex = subMesh.shaderGroup->second;
 				MegaShaderItem& megaShader = m_MegaShaders[subMesh.megaShaderIndex];
 				subMesh.shaderDrawIndex = static_cast<uint32_t>(megaShader.materialIndices.size());
 				megaShader.materialIndices.push_back(subMesh.materialIndex);
@@ -1482,22 +1484,19 @@ void KGPUScene::RefreshMaterials()
 			part.localBound = part.binding->GetLocalBound();
 			const bool eligible = material->GetShadingMode() == MSM_OPAQUE &&
 				(!material->GetDesc() || material->GetDesc()->domain == KMaterialDomain::Surface);
-			if (part.hasMegaShader) RemoveMegaShader(part.shaderHash);
-			if (eligible != part.hasMegaShader)
+			if (part.hasMegaShader) RemoveMegaShader(part.shaderGroup->first);
+			part.shaderGroup = eligible ? AcquireMegaShader(base, material) : nullptr;
+			const bool acquired = part.shaderGroup != nullptr;
+			if (acquired != part.hasMegaShader)
 			{
 				for (const auto& lod : base->GetReducedLODs())
 				{
 					if (!lod) continue;
-					if (eligible) CreateOrGetSubMeshIndex(lod, true);
+					if (acquired) CreateOrGetSubMeshIndex(lod, true);
 					else RemoveSubMesh(lod);
 				}
 			}
-			part.hasMegaShader = eligible;
-			if (eligible)
-			{
-				part.shaderHash = ComputeHashByMaterialSubMesh(base, material);
-				CreateOrGetMegaShaderIndex(base, material, true);
-			}
+			part.hasMegaShader = acquired;
 		}
 	}
 	m_DataDirtyBits |= INSTANCE_DIRTY | MEGA_SHADER_DIRTY | TEXTURE_BINDINGS_DIRTY;

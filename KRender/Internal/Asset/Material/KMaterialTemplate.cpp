@@ -38,47 +38,41 @@ KMaterialLang::Sources MaterialSources()
 	return sources;
 }
 
-KMaterialPassRouter::~KMaterialPassRouter()
+void KMaterialPassRouter::Init(const KMaterialDesc& desc, const KMaterialCompileArtifact& artifact, bool async)
 {
-	for (auto map : { &main, &prePass, &peel, &aBuffer, &feedback, &staticCSM, &dynamicCSM }) map->UnInit();
+	for (KMaterialPass pass : GetMaterialPasses(desc))
+	{
+		KShaderMap* map = &main;
+		switch (pass)
+		{
+		case KMaterialPass::Pre:           map = &prePass; break;
+		case KMaterialPass::StaticShadow:  map = &staticCSM; break;
+		case KMaterialPass::DynamicShadow: map = &dynamicCSM; break;
+		case KMaterialPass::Feedback:      map = &feedback; break;
+		case KMaterialPass::Peel:          map = &peel; break;
+		case KMaterialPass::ABuffer:       map = &aBuffer; break;
+		default: break;
+		}
+		map->Init(pass, desc, artifact, async);
+	}
 }
 
-bool KMaterialPassRouter::Init(const KMaterialDesc& desc, const KMaterialCompileArtifact& artifact, bool async)
+bool KMaterialPassRouter::ValidateReplacement(const KMaterialPassRouter& previous, uint8_t vtMask)
 {
-	auto init = [&](KShaderMap& map, const char* vs, const char* fs, const char* macro)
-	{
-		KShaderMapInitContext context;
-		context.vsFile = vs;
-		context.fsFile = fs;
-		context.includeSources.emplace_back("material_generate_code.h", artifact.code);
-		if (!artifact.vertexCode.empty())
-			context.includeSources.emplace_back("material_vertex_code.h", artifact.vertexCode);
-		context.macros.emplace_back("KMAT_RUNTIME", "1");
-		if (macro) context.macros.emplace_back(macro, "1");
-		if (!map.Init(context, async)) return false;
-		return async || (map.GetVSInformation() && map.GetFSInformation());
-	};
-	if (desc.domain > KMaterialDomain::Custom)
-		return init(main, "postprocess/screenquad.vert", "material_generate_code.h", "KMAT_SCREEN");
-	if (desc.domain == KMaterialDomain::Custom)
-		return init(main, "material_generate_code.h", "material_generate_code.h", nullptr);
+	return main.ValidateReplacement(previous.main, vtMask) &&
+		prePass.ValidateReplacement(previous.prePass, vtMask) &&
+		staticCSM.ValidateReplacement(previous.staticCSM, vtMask) &&
+		dynamicCSM.ValidateReplacement(previous.dynamicCSM, vtMask) &&
+		feedback.ValidateReplacement(previous.feedback, vtMask) &&
+		peel.ValidateReplacement(previous.peel, vtMask) &&
+		aBuffer.ValidateReplacement(previous.aBuffer, vtMask);
+}
 
-	const char* vertex = "shading/basepass.vert";
-	const char* surface = "shading/basepass.frag";
-	const char* translucent = "shading/translucent.frag";
-	const char* shadow = "shadow/cascaded/shadow.frag";
-	if (desc.blend >= KMaterialBlendMode::Translucent)
-	{
-		return init(main, vertex, translucent, "TRANSRPANT_PASS") &&
-			init(peel, vertex, translucent, "DEPTH_PEELING_TRANSRPANT_PASS") &&
-			init(aBuffer, vertex, translucent, "DEPTH_PEELING_OUTPUT_TO_ABUFFER");
-	}
-	if (!init(main, vertex, surface, "BASE_PASS") || !init(prePass, vertex, surface, "PRE_PASS")) return false;
-	if (desc.castShadow &&
-		(!init(staticCSM, "shadow/cascaded/static_shadow.vert", shadow, "SHADOW_PASS") ||
-		 !init(dynamicCSM, "shadow/cascaded/dynamic_shadow.vert", shadow, "CASCADED_SHADOW_PASS"))) return false;
-	return desc.textures.empty() || init(feedback, "virtualtexture/vt_basepass.vert",
-		"virtualtexture/vt_basepass.frag", "VIRTUAL_TEXTURE_FEEDBACK_PASS");
+bool KMaterialPassRouter::HasFailures() const
+{
+	for (auto map : { &main, &prePass, &peel, &aBuffer, &feedback, &staticCSM, &dynamicCSM })
+		if (map->HasFailures()) return true;
+	return false;
 }
 
 std::shared_ptr<KMaterialTemplate> KMaterialManager::AcquireTemplate(const KMaterialDesc& desc, bool async, bool refresh)
@@ -108,12 +102,27 @@ std::shared_ptr<KMaterialTemplate> KMaterialManager::AcquireTemplate(const KMate
 		if (!source->Open("material_vertex_code.h")) return nullptr;
 		result->artifact.vertexCode = source->GetFinalSource();
 	}
-	// Re-expand transitive GLSL includes before deciding an explicit reload is a no-op.
-	if (existing && existing->artifact.code == result->artifact.code && existing->artifact.vertexCode == result->artifact.vertexCode &&
-		existing->passes.main.GetVSInformation() && existing->passes.main.GetFSInformation()) return existing;
-	if (!result->passes.Init(desc, result->artifact, async)) return nullptr;
-	cached = result;
+	// Code identity includes expanded dependencies, not instance values or reflection addresses.
+	// Preserve the emitted template hash for tooling, and fingerprint the actual generated pair.
+	uint64_t fingerprint = 14695981039346656037ull;
+	for (const auto* code : { &result->artifact.code, &result->artifact.vertexCode })
+	{
+		for (unsigned char byte : *code) fingerprint = (fingerprint ^ byte) * 1099511628211ull;
+		fingerprint *= 1099511628211ull;
+	}
+	result->artifact.contentHash = fingerprint;
+	if (existing && existing->artifact.code == result->artifact.code &&
+		existing->artifact.vertexCode == result->artifact.vertexCode && !existing->passes.HasFailures())
+		return existing;
+	result->passes.Init(result->desc, result->artifact, async);
+	// Publish a refreshed candidate only once its actual requested keys have been validated.
+	if (!refresh) cached = result;
 	return result;
+}
+
+void KMaterialManager::PublishTemplate(const std::shared_ptr<KMaterialTemplate>& materialTemplate)
+{
+	m_Templates[materialTemplate->desc.templateContentHash] = materialTemplate;
 }
 
 bool KMaterialParameterBlock::Init(const KMaterialInstanceDesc& instance, const KMaterialParameterBlock* previous)

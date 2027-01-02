@@ -77,6 +77,8 @@ bool KMaterialTextureBinding::SetTextureVirtual(uint8_t slot, const std::string&
 			if (KRenderGlobal::TextureManager.Acquire(path.c_str(), tileNum, m_VirtualTextures[slot], KRenderGlobal::EnableAsyncLoad))
 			{
 				m_SamplerDescs[slot] = sampler;
+				static_assert(KMaterialLang::MaxTextures <= 8, "VT mask must fit the material permutation");
+				if (slot < KMaterialLang::MaxTextures) m_VirtualMask |= uint8_t(1u << slot);
 				++m_VirtualRevision;
 				++m_Revision;
 				KRenderGlobal::NotifyMaterialChanged();
@@ -160,7 +162,11 @@ bool KMaterialTextureBinding::UnsetTextrue(uint8_t slot)
 	if (slot < GetNumSlot())
 	{
 		const bool changed = m_Textures[slot] || m_VirtualTextures[slot] || m_Samplers[slot];
-		if (m_VirtualTextures[slot]) ++m_VirtualRevision;
+		if (m_VirtualTextures[slot])
+		{
+			if (slot < KMaterialLang::MaxTextures) m_VirtualMask &= uint8_t(~(1u << slot));
+			++m_VirtualRevision;
+		}
 		m_Textures[slot].Release();
 		m_VirtualTextures[slot].Release();
 		m_Samplers[slot].Release();

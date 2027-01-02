@@ -183,28 +183,28 @@ bool KVirtualGeometryScene::Init(IKRenderScene* scene, const KCamera* camera)
 				cullEnv.parentEnv = &KRenderGlobal::VirtualGeometryManager.GetDefaultBindingEnv();
 				if (i == INSTANCE_CULL_NONE)
 				{
-					cullEnv.macros.push_back({ "INSTANCE_CULL_MODE", "INSTANCE_CULL_NONE" });
+					cullEnv.defines.SetInstanceCull(KShaderInstanceCull::Disabled);
 				}
 				else if (i == INSTANCE_CULL_MAIN)
 				{
-					cullEnv.macros.push_back({ "INSTANCE_CULL_MODE", "INSTANCE_CULL_MAIN" });
+					cullEnv.defines.SetInstanceCull(KShaderInstanceCull::Main);
 				}
 				else
 				{
-					cullEnv.macros.push_back({ "INSTANCE_CULL_MODE", "INSTANCE_CULL_POST" });
+					cullEnv.defines.SetInstanceCull(KShaderInstanceCull::Post);
 				}
 
 				KShaderCompileEnvironment persistentCullEnv;
 				persistentCullEnv.parentEnv = &cullEnv;
-				persistentCullEnv.macros.push_back({ "PERSISTENT_CULL", "" });
+				persistentCullEnv.defines.Enable(KShaderDefine::PersistentCull);
 
 				KShaderCompileEnvironment nodeCullEnv;
 				nodeCullEnv.parentEnv = &cullEnv;
-				nodeCullEnv.macros.push_back({ "NODE_CULL", "" });
+				nodeCullEnv.defines.Enable(KShaderDefine::NodeCull);
 
 				KShaderCompileEnvironment clusterCullEnv;
 				clusterCullEnv.parentEnv = &cullEnv;
-				clusterCullEnv.macros.push_back({ "CLUSTER_CULL", "" });
+				clusterCullEnv.defines.Enable(KShaderDefine::ClusterCull);
 
 				KRenderGlobal::RenderDevice->CreateComputePipeline(m_InitQueueStatePipeline[i]);
 				m_InitQueueStatePipeline[i]->BindStorageBuffer(BINDING_QUEUE_STATE, m_QueueStateBuffer, COMPUTE_RESOURCE_OUT, true);

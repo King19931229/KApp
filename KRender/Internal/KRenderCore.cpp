@@ -314,7 +314,6 @@ bool KRenderCore::Init(IKRenderDevicePtr& device, IKRenderWindowPtr& window, KRe
 		{
 			m_PendingFrameFences.clear();
 			m_CompletedRenderFrame = UINT64_MAX;
-			KShaderMap::InitializePermuationMap();
 
 			m_Device = device.get();
 			m_MainWindow = window.get();

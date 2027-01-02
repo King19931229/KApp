@@ -1,432 +1,184 @@
 #include "KShaderMap.h"
 #include "Internal/KRenderGlobal.h"
-#include "Internal/Render/KRenderUtil.h"
+#include "KBase/Interface/IKLog.h"
+#include <cstdio>
+#include <cstdlib>
+#include <mutex>
+#include <set>
+#include <tuple>
 
-static uint32_t INDEX_NONE = -1;
-
-uint32_t VERTEX_FORMAT_MACRO_INDEX[VF_COUNT];
-uint32_t VIRTUAL_TEXTURE_BINDING_MACRO_INDEX[MAX_MATERIAL_TEXTURE_BINDING];
-
-static constexpr char* INSTANCE_INPUT_MACRO = "INSTANCE_INPUT";
-static constexpr char* GPUSCENE_INPUT_MACRO = "GPU_SCENE";
-static constexpr char* VIRTUAL_TEXTURE_INPUT_MACRO = "VIRTUAL_TEXTURE_INPUT";
-
-static bool PERMUTATING_ARRAY_INIT = false;
-
-size_t KShaderMap::GenHash(const bool* macrosToEnable)
+namespace
 {
-	size_t hash = 0;
-	for (size_t i = 0; i < MACRO_SIZE; ++i)
+	// Opt-in capture of real VS/FS pairs. Keep the file readable between draws.
+	class RequestManifest
 	{
-		if (macrosToEnable[i])
+		std::set<std::tuple<uint64_t, KMaterialPass, uint32_t, uint32_t>> m_Seen;
+		FILE* m_Stream = nullptr;
+		std::mutex m_Output;
+
+	public:
+		RequestManifest()
 		{
-			hash |= 0x01;
-		}
-		hash <<= 1;
-	}
-	return hash;
-}
-
-size_t KShaderMap::CalcHash(const VertexFormat* formats, uint32_t count, const KTextureBinding* textureBinding)
-{
-	ASSERT_RESULT(!count || formats);
-
-	bool macrosToEnable[MACRO_SIZE] = { false };
-	memset(macrosToEnable, 0, sizeof(macrosToEnable));
-
-	for (size_t i = 0; i < count; ++i)
-	{
-		VertexFormat format = formats[i];
-		uint32_t index = VERTEX_FORMAT_MACRO_INDEX[format];
-		if (index != INDEX_NONE)
-		{
-			macrosToEnable[index] = true;
-		}
-	}
-
-	if (textureBinding)
-	{
-		for (uint32_t i = 0; i < KMaterialLang::MaxTextures; ++i)
-		{
-			if (textureBinding->IsVirtual(i)) macrosToEnable[VIRTUAL_TEXTURE_BINDING_MACRO_INDEX[i]] = true;
-		}
-	}
-
-	EnsureMacroMap(macrosToEnable);
-	return GenHash(macrosToEnable);
-}
-
-std::mutex KShaderMap::STATIC_RESOURCE_LOCK;
-KShaderMap::MacrosMap KShaderMap::VS_MACROS_MAP;
-KShaderMap::MacrosMap KShaderMap::VS_INSTANCE_MACROS_MAP;
-KShaderMap::MacrosMap KShaderMap::VS_GPUSCENE_MACROS_MAP;
-KShaderMap::MacrosMap KShaderMap::FS_MACROS_MAP;
-KShaderMap::MacrosMap KShaderMap::FS_GPUSCENE_MACROS_MAP;
-KShaderMap::MacrosSet KShaderMap::MACROS_SET;
-
-void KShaderMap::InitializePermuationMap()
-{
-	std::lock_guard<decltype(STATIC_RESOURCE_LOCK)> guard(STATIC_RESOURCE_LOCK);
-	if (!PERMUTATING_ARRAY_INIT)
-	{
-		memset(VERTEX_FORMAT_MACRO_INDEX, -1, sizeof(VERTEX_FORMAT_MACRO_INDEX));
-		memset(VIRTUAL_TEXTURE_BINDING_MACRO_INDEX, -1, sizeof(VIRTUAL_TEXTURE_BINDING_MACRO_INDEX));
-
-		for (size_t i = 0; i < MACRO_SIZE; ++i)
-		{
-			if (PERMUTATING_MACRO[i].type == MT_HAS_VERTEX_INPUT)
+#ifdef _MSC_VER
+			char* path = nullptr;
+			size_t length = 0;
+			_dupenv_s(&path, &length, "KAPP_SHADER_MANIFEST");
+#else
+			const char* path = std::getenv("KAPP_SHADER_MANIFEST");
+#endif
+			if (path && *path)
 			{
-				VERTEX_FORMAT_MACRO_INDEX[PERMUTATING_MACRO[i].vertexFormat] = (uint32_t)i;
+#ifdef _MSC_VER
+				fopen_s(&m_Stream, path, "wb");
+#else
+				m_Stream = std::fopen(path, "wb");
+#endif
+				if (m_Stream) std::fputs("[]", m_Stream);
+				else KG_LOGE(LM_RENDER, "Cannot create shader manifest %s", path);
 			}
-			if (PERMUTATING_MACRO[i].type == MT_HAS_VIRTUAL_TEXTURE)
-			{
-				VIRTUAL_TEXTURE_BINDING_MACRO_INDEX[PERMUTATING_MACRO[i].textureIndex] = (uint32_t)i;
-			}
-
+#ifdef _MSC_VER
+			std::free(path);
+#endif
 		}
+		~RequestManifest() { if (m_Stream) std::fclose(m_Stream); }
+		bool Enabled() const { return m_Stream != nullptr; }
 
-		PERMUTATING_ARRAY_INIT = true;
-	}
-}
-
-KShaderMap::KShaderMap()
-	: m_Async(false)
-{
-}
-
-KShaderMap::~KShaderMap()
-{
-	ASSERT_RESULT(m_VSShaderMap.empty());
-	ASSERT_RESULT(m_VSInstanceShaderMap.empty());
-	ASSERT_RESULT(m_VSGPUSceneShaderMap.empty());
-	ASSERT_RESULT(m_FSShaderMap.empty());
-}
-
-void KShaderMap::EnsureMacroMap(const bool* macrosToEnable)
-{
-	std::lock_guard<decltype(STATIC_RESOURCE_LOCK)> guard(STATIC_RESOURCE_LOCK);
-
-	size_t hash = GenHash(macrosToEnable);
-	if (MACROS_SET.find(hash) == MACROS_SET.end())
-	{
-		MACROS_SET.insert(hash);
-
-		Macros vsNoninstanceMacros;
-		Macros vsInstanceMacros;
-		Macros vsGPUSceneMacros;
-		Macros fsMacros;
-		Macros fsGPUSceneMacros;
-
-		vsNoninstanceMacros.reserve(MACRO_SIZE);
-		vsInstanceMacros.reserve(MACRO_SIZE);
-		vsGPUSceneMacros.reserve(MACRO_SIZE);
-
-		bool hasVirtualTexture = false;
-
-		for (size_t i = 0; i < MACRO_SIZE; ++i)
+		void Record(uint64_t hash, const KMaterialPassDesc& pass, uint32_t vs, uint32_t fs)
 		{
-			static constexpr char* ENABLE = "1";
-			static constexpr char* DISBLAE = "0";
-
-			const char* pEnableOrDisable = nullptr;
-			if (macrosToEnable[i])
-			{
-				pEnableOrDisable = ENABLE;
-			}
-			else
-			{
-				pEnableOrDisable = DISBLAE;
-			}
-
-			if (PERMUTATING_MACRO[i].type == MT_HAS_VERTEX_INPUT)
-			{
-				vsInstanceMacros.push_back({ PERMUTATING_MACRO[i].macro, pEnableOrDisable });
-				vsNoninstanceMacros.push_back({ PERMUTATING_MACRO[i].macro, pEnableOrDisable });
-				vsGPUSceneMacros.push_back({ PERMUTATING_MACRO[i].macro, pEnableOrDisable });
-				// Fragment shading consumes the tangent frame and deformation validity.
-				if (PERMUTATING_MACRO[i].vertexFormat == VF_BLEND_WEIGHTS_INDICES ||
-					PERMUTATING_MACRO[i].vertexFormat == VF_TANGENT_BINORMAL)
-				{
-					fsMacros.push_back({ PERMUTATING_MACRO[i].macro, pEnableOrDisable });
-					fsGPUSceneMacros.push_back({ PERMUTATING_MACRO[i].macro, pEnableOrDisable });
-				}
-			}
-			else
-			{
-				fsMacros.push_back({ PERMUTATING_MACRO[i].macro, pEnableOrDisable });
-				fsGPUSceneMacros.push_back({ PERMUTATING_MACRO[i].macro, pEnableOrDisable });
-			}
-
-			hasVirtualTexture |= (PERMUTATING_MACRO[i].type == MT_HAS_VIRTUAL_TEXTURE && macrosToEnable[i]);
-		}
-
-		fsMacros.push_back({ VIRTUAL_TEXTURE_INPUT_MACRO, hasVirtualTexture ? "1" : "0" });
-		fsGPUSceneMacros.push_back({ VIRTUAL_TEXTURE_INPUT_MACRO, hasVirtualTexture ? "1" : "0" });
-
-		vsNoninstanceMacros.push_back({ INSTANCE_INPUT_MACRO, "0" });
-		vsInstanceMacros.push_back({ INSTANCE_INPUT_MACRO, "1" });
-
-		vsGPUSceneMacros.push_back({ GPUSCENE_INPUT_MACRO, "1" });
-		fsGPUSceneMacros.push_back({ GPUSCENE_INPUT_MACRO, "1" });
-
-		VS_MACROS_MAP[hash] = std::make_shared<Macros>(std::move(vsNoninstanceMacros));
-		VS_INSTANCE_MACROS_MAP[hash] = std::make_shared<Macros>(std::move(vsInstanceMacros));
-		VS_GPUSCENE_MACROS_MAP[hash] = std::make_shared<Macros>(std::move(vsGPUSceneMacros));
-		FS_MACROS_MAP[hash] = std::make_shared<Macros>(std::move(fsMacros));
-		FS_GPUSCENE_MACROS_MAP[hash] = std::make_shared<Macros>(std::move(fsGPUSceneMacros));
-	}
-}
-
-void KShaderMap::PermutateMacro(bool* macrosToEnable, uint32_t permutateIndex)
-{
-	ASSERT_RESULT(macrosToEnable);
-	ASSERT_RESULT(permutateIndex <= MACRO_SIZE);
-
-	if (permutateIndex == MACRO_SIZE)
-	{
-		EnsureMacroMap(macrosToEnable);
-		return;
-	}
-
-	for (bool value : {false, true})
-	{
-		macrosToEnable[permutateIndex] = value;
-		PermutateMacro(macrosToEnable, permutateIndex + 1);
-	}
-}
-
-bool KShaderMap::Init(const KShaderMapInitContext& context, bool async)
-{
-	UnInit();
-
-	m_VSFile = context.vsFile;
-	m_FSFile = context.fsFile;
-	m_IncludeSources = context.includeSources;
-	m_IncludeFiles = context.includeFiles;
-	m_Macros = context.macros;
-
-	m_Async = async;
-
-	VertexFormat templateFormat[] = { VF_POINT_NORMAL_UV };
-
-	m_VSTemplateShader = GetVSShader(templateFormat, ARRAY_SIZE(templateFormat));
-	m_FSTemplateShader = GetFSShader(templateFormat, ARRAY_SIZE(templateFormat), nullptr);
-
-	if (!m_VSTemplateShader || !m_FSTemplateShader)
-	{
-		UnInit();
-		return false;
-	}
-	return true;
-}
-
-bool KShaderMap::UnInit()
-{
-	m_VSTemplateShader = nullptr;
-	m_FSTemplateShader = nullptr;
-
-	m_VSFile.clear();
-	m_FSFile.clear();
-	m_IncludeSources.clear();
-	m_IncludeFiles.clear();
-	m_Macros.clear();
-
-	for (ShaderMap* shadermap : { &m_VSShaderMap, &m_VSInstanceShaderMap, &m_FSShaderMap, &m_VSGPUSceneShaderMap, &m_FSGPUSceneShaderMap })
-	{
-		for (auto& pair : *shadermap)
-		{
-			KShaderRef& shader = pair.second;
-			shader.Release();
-		}
-		shadermap->clear();
-	}
-
-	return true;
-}
-
-bool KShaderMap::Reload()
-{
-	for (ShaderMap* shadermap : { &m_VSShaderMap, &m_VSInstanceShaderMap, &m_FSShaderMap, &m_VSGPUSceneShaderMap, &m_FSGPUSceneShaderMap })
-	{
-		for (auto& pair : *shadermap)
-		{
-			KShaderRef& shader = pair.second;
-			(*shader)->Reload();
+			std::lock_guard<std::mutex> guard(m_Output);
+			if (!m_Seen.emplace(hash, pass.pass, vs, fs).second) return;
+			std::fseek(m_Stream, -1, SEEK_END);
+			std::fprintf(m_Stream, "%s{\"version\":1,\"templateHash\":\"0x%016llx\",\"pass\":\"%s\",\"vsKey\":%u,\"fsKey\":%u}]",
+				m_Seen.size() == 1 ? "" : ",\n", static_cast<unsigned long long>(hash), pass.name, vs, fs);
+			std::fflush(m_Stream);
 		}
 	};
-	return true;
+
+	RequestManifest& Manifest()
+	{
+		static RequestManifest manifest;
+		return manifest;
+	}
 }
 
-bool KShaderMap::IsInit()
+void KShaderMap::Init(KMaterialPass pass, const KMaterialDesc& desc, const KMaterialCompileArtifact& artifact, bool async)
 {
-	if (m_VSTemplateShader && m_FSTemplateShader)
+	ASSERT_RESULT(!IsInit());
+	m_Pass = &GetMaterialPassDesc(pass);
+	m_Desc = &desc;
+	m_Artifact = &artifact;
+	m_TextureMask = GetMaterialTextureMask(desc);
+	m_Async = async;
+	m_RecordRequests = Manifest().Enabled();
+}
+
+IKShaderPtr KShaderMap::GetVS(const KMaterialVSPermutation& vs, uint8_t vtMask)
+{
+	if (!m_Pass || !vs.IsValid() || !IsMaterialDrawSupported(*m_Desc, m_Pass->pass, vs.drawMode)) return nullptr;
+	if (m_RecordRequests)
+		Manifest().Record(m_Desc->templateContentHash, *m_Pass, vs.GetKey(), MakeMaterialFS(vs, vtMask & m_TextureMask).GetKey());
+	return FindOrAcquireVS(vs);
+}
+
+IKShaderPtr KShaderMap::FindOrAcquireVS(const KMaterialVSPermutation& vs)
+{
+	const uint32_t key = vs.GetKey();
+	auto it = m_VS.find(key);
+	if (it != m_VS.end()) return Usable(it->second);
+
+	KShaderCompileEnvironment env;
+	vs.BuildDefines(env.defines);
+	return Acquire(ST_VERTEX, key, env, m_VS);
+}
+
+IKShaderPtr KShaderMap::GetFS(const KMaterialFSPermutation& fs)
+{
+	const auto mode = fs.gpuScene ? KDrawMode::GPUScene : KDrawMode::Direct;
+	if (!m_Pass || !IsMaterialDrawSupported(*m_Desc, m_Pass->pass, mode)) return nullptr;
+	auto projected = fs;
+	projected.virtualTextureMask &= m_TextureMask;
+	const uint32_t key = projected.GetKey();
+	auto it = m_FS.find(key);
+	if (it != m_FS.end()) return Usable(it->second);
+
+	KShaderCompileEnvironment env;
+	projected.BuildDefines(env.defines);
+	return Acquire(ST_FRAGMENT, key, env, m_FS);
+}
+
+IKShaderPtr KShaderMap::Acquire(ShaderType stage, uint32_t key, KShaderCompileEnvironment& env, Cache& cache)
+{
+	const bool vertex = stage == ST_VERTEX;
+	const char* path = vertex ? m_Pass->vsFile : m_Pass->fsFile;
+	m_Pass->BuildDefines(env.defines, vertex);
+	env.includeSources.emplace_back("material_generate_code.h", m_Artifact->code);
+	if (!m_Artifact->vertexCode.empty())
+		env.includeSources.emplace_back("material_vertex_code.h", m_Artifact->vertexCode);
+
+	KShaderRef shader;
+	if (!KRenderGlobal::ShaderManager.Acquire(stage, path, env, shader, m_Async))
 	{
-		return true;
+		// A failed generation is retried on explicit refresh, never every frame.
+		KG_LOGE(LM_RENDER, "%s shader failure: %s %s key=%u", m_Desc->sourcePath.c_str(), m_Pass->name, path, key);
+		cache.emplace(key, KShaderRef{});
+		return nullptr;
 	}
+	return Usable(cache.emplace(key, std::move(shader)).first->second);
+}
+
+IKShaderPtr KShaderMap::Usable(const KShaderRef& ref)
+{
+	return ref && ref->GetResourceState() != RS_UNLOADED ? ref.Get() : nullptr;
+}
+
+bool KShaderMap::Ready(const Cache& cache, uint32_t key)
+{
+	auto it = cache.find(key);
+	return it != cache.end() && it->second && it->second->GetResourceState() == RS_DEVICE_LOADED;
+}
+
+bool KShaderMap::IsPermutationLoaded(const KMaterialVSPermutation& vs, uint8_t vtMask) const
+{
+	// Preserve the original direct + instanced readiness contract without issuing a request.
+	auto instance = vs;
+	instance.drawMode = KDrawMode::Instanced;
+	return Ready(m_VS, vs.GetKey()) && Ready(m_VS, instance.GetKey()) &&
+		Ready(m_FS, MakeMaterialFS(vs, vtMask & m_TextureMask).GetKey());
+}
+
+bool KShaderMap::HasFailures() const
+{
+	for (const Cache* cache : { &m_VS, &m_FS })
+		for (const auto& entry : *cache)
+			if (!entry.second || entry.second->GetResourceState() == RS_UNLOADED) return true;
 	return false;
 }
 
-bool KShaderMap::IsAllVSLoaded()
+bool KShaderMap::ValidateReplacement(const KShaderMap& previous, uint8_t vtMask)
 {
-	if (!(m_VSShaderMap.empty() || m_VSInstanceShaderMap.empty()))
+	if (!IsInit()) return true;
+
+	// Rebuild the actual vertex paths and pair them with the new binding mask.
+	// Newly introduced passes and never-drawn templates get one validation pair
+	// only on an explicit edit, not during ordinary template creation.
+	auto validate = [&](const KMaterialVSPermutation& vs)
 	{
-		for (ShaderMap* shadermap : { &m_VSShaderMap, &m_VSInstanceShaderMap })
-		{
-			for (auto& pair : *shadermap)
-			{
-				KShaderRef& shader = pair.second;
-				if ((*shader)->GetResourceState() != RS_DEVICE_LOADED)
-				{
-					return false;
-				}
-			}
-		}
-		return true;
-	}
-	return false;
-}
-
-bool KShaderMap::IsVSTemplateLoaded()
-{
-	if (m_VSTemplateShader && m_VSTemplateShader->GetResourceState() == RS_DEVICE_LOADED)
+		auto vertex = FindOrAcquireVS(vs);
+		auto fragment = GetFS(MakeMaterialFS(vs, vtMask));
+		return vertex && fragment && vertex->WaitForShaderModule() && fragment->WaitForShaderModule();
+	};
+	// A binding-only refresh may share the old map. Snapshot keys before any acquisition.
+	std::vector<uint32_t> keys;
+	keys.reserve(previous.m_VS.size());
+	for (const auto& entry : previous.m_VS) keys.push_back(entry.first);
+	bool checked = false;
+	for (const uint32_t key : keys)
 	{
-		return true;
+		KMaterialVSPermutation vs;
+		if (!KMaterialVSPermutation::TryFromKey(key, vs)) return false;
+		if (!IsMaterialDrawSupported(*m_Desc, m_Pass->pass, vs.drawMode)) continue;
+		if (!validate(vs)) return false;
+		checked = true;
 	}
-	return false;
-}
-
-bool KShaderMap::IsFSTemplateLoaded()
-{
-	if (m_FSTemplateShader && m_FSTemplateShader->GetResourceState() == RS_DEVICE_LOADED)
-	{
-		return true;
-	}
-	return false;
-}
-
-bool KShaderMap::IsAllFSLoaded()
-{
-	if (!(m_FSShaderMap.empty()))
-	{
-		for (ShaderMap* shadermap : { &m_FSShaderMap })
-		{
-			for (auto& pair : *shadermap)
-			{
-				KShaderRef& shader = pair.second;
-				if ((*shader)->GetResourceState() != RS_DEVICE_LOADED)
-				{
-					return false;
-				}
-			}
-		}
-		return true;
-	}
-	return false;
-}
-
-bool KShaderMap::IsPermutationLoaded(const VertexFormat* formats, uint32_t count, const KTextureBinding* textureBinding)
-{
-	size_t vsHash = CalcHash(formats, count, nullptr);
-	auto vsIt = m_VSShaderMap.find(vsHash);
-	if (vsIt == m_VSShaderMap.end() || vsIt->second->GetResourceState() != RS_DEVICE_LOADED) return false;
-	auto instanceIt = m_VSInstanceShaderMap.find(vsHash);
-	if (instanceIt == m_VSInstanceShaderMap.end() || instanceIt->second->GetResourceState() != RS_DEVICE_LOADED) return false;
-
-	size_t fsHash = CalcHash(formats, count, textureBinding);
-	auto fsIt = m_FSShaderMap.find(fsHash);
-	if (fsIt == m_FSShaderMap.end() || fsIt->second->GetResourceState() != RS_DEVICE_LOADED) return false;
-
-	return true;
-}
-
-const KShaderInformation* KShaderMap::GetVSInformation()
-{
-	if (m_VSTemplateShader && m_VSTemplateShader->WaitForShaderModule())
-	{
-		return &m_VSTemplateShader->GetInformation();
-	}
-	return nullptr;
-}
-
-const KShaderInformation* KShaderMap::GetFSInformation()
-{
-	if (m_FSTemplateShader && m_FSTemplateShader->WaitForShaderModule())
-	{
-		return &m_FSTemplateShader->GetInformation();
-	}
-	return nullptr;
-}
-
-IKShaderPtr KShaderMap::GetShaderImplement(ShaderType shaderType, ShaderMap& shaderMap, MacrosMap& macroMap, const VertexFormat* formats, uint32_t count, const KTextureBinding* textureBinding)
-{
-	if (formats && count && (shaderType == ST_VERTEX || shaderType == ST_FRAGMENT))
-	{
-		size_t hash = CalcHash(formats, count, textureBinding);
-		auto it = shaderMap.find(hash);
-		if (it != shaderMap.end() && it->second->GetResourceState() == RS_UNLOADED)
-		{
-			shaderMap.erase(it);
-			it = shaderMap.end();
-		}
-		if (it != shaderMap.end())
-		{
-			return *it->second;
-		}
-		else
-		{
-			MacrosPtr macros;
-			{
-				std::lock_guard<decltype(STATIC_RESOURCE_LOCK)> guard(STATIC_RESOURCE_LOCK);
-				auto itMacro = macroMap.find(hash);
-				if (itMacro != macroMap.end()) macros = itMacro->second;
-			}
-			if (macros)
-			{
-				KShaderRef shader;
-
-				KShaderCompileEnvironment env;
-				env.macros = m_Macros;
-				env.includeSources = m_IncludeSources;
-				env.includeFiles = m_IncludeFiles;
-				env.macros.insert(env.macros.end(), macros->begin(), macros->end());
-
-				const std::string& shaderFile = (shaderType == ST_VERTEX) ? m_VSFile : m_FSFile;
-
-				if (shaderFile.empty()) return nullptr;
-				if (shaderType == ST_VERTEX && shaderFile == "material_generate_code.h")
-					env.macros.emplace_back("KMAT_VERTEX", "1");
-				if (KRenderGlobal::ShaderManager.Acquire(shaderType, shaderFile.c_str(), env, shader, m_Async))
-				{
-					shaderMap[hash] = shader;
-					return *shader;
-				}
-			}
-		}
-	}
-	return nullptr;
-}
-
-IKShaderPtr KShaderMap::GetVSShader(const VertexFormat* formats, uint32_t count)
-{
-	return GetShaderImplement(ST_VERTEX, m_VSShaderMap, VS_MACROS_MAP, formats, count, nullptr);
-}
-
-IKShaderPtr KShaderMap::GetVSInstanceShader(const VertexFormat* formats, uint32_t count)
-{
-	return GetShaderImplement(ST_VERTEX, m_VSInstanceShaderMap, VS_INSTANCE_MACROS_MAP, formats, count, nullptr);
-}
-
-IKShaderPtr KShaderMap::GetVSGPUSceneShader(const VertexFormat* formats, uint32_t count)
-{
-	return GetShaderImplement(ST_VERTEX, m_VSGPUSceneShaderMap, VS_GPUSCENE_MACROS_MAP, formats, count, nullptr);
-}
-
-IKShaderPtr KShaderMap::GetFSShader(const VertexFormat* formats, uint32_t count, const KTextureBinding* textureBinding)
-{
-	return GetShaderImplement(ST_FRAGMENT, m_FSShaderMap, FS_MACROS_MAP, formats, count, textureBinding);
-}
-
-IKShaderPtr KShaderMap::GetFSGPUSceneShader(const VertexFormat* formats, uint32_t count, const KTextureBinding* textureBinding)
-{
-	return GetShaderImplement(ST_FRAGMENT, m_FSGPUSceneShaderMap, FS_GPUSCENE_MACROS_MAP, formats, count, textureBinding);
+	return checked || validate({});
 }

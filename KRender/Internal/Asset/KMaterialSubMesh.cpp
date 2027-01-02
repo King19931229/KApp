@@ -6,6 +6,7 @@
 #include "Interface/IKSampler.h"
 
 #include "Internal/KRenderGlobal.h"
+#include "KBase/Interface/IKLog.h"
 
 KMaterialSubMesh::KMaterialSubMesh()
 {
@@ -23,7 +24,7 @@ bool KMaterialSubMesh::CreateShadowPipeline()
 		KShaderCompileEnvironment env;
 		if (!m_Material->GetVertexCode().empty())
 		{
-			env.macros.emplace_back("KMAT_RUNTIME", "1");
+			env.defines.Enable(KShaderDefine::KMatRuntime);
 			env.includeSources.emplace_back("material_vertex_code.h", m_Material->GetVertexCode());
 			if (!KRenderGlobal::ShaderManager.Acquire(ST_VERTEX, "shadow/local_shadow.vert", env, m_LocalDisplacedVS, false)) return false;
 		}
@@ -47,7 +48,11 @@ bool KMaterialSubMesh::CreateShadowPipeline()
 		m_Pipelines[RENDER_STAGE_CASCADED_SHADOW_DYNAMIC_GEN] = m_Material->CreateCSMPipeline(vertexData->vertexFormats.data(), static_cast<uint32_t>(vertexData->vertexFormats.size()), false);
 		m_Pipelines[RENDER_STAGE_CASCADED_SHADOW_DYNAMIC_GEN_INSTANCE] = m_Material->CreateCSMInstancePipeline(vertexData->vertexFormats.data(), static_cast<uint32_t>(vertexData->vertexFormats.size()), false);
 
-		return true;
+		return m_Material->GetShadingMode() != MSM_OPAQUE ||
+			(m_Pipelines[RENDER_STAGE_CASCADED_SHADOW_STATIC_GEN] &&
+			 m_Pipelines[RENDER_STAGE_CASCADED_SHADOW_STATIC_GEN_INSTANCE] &&
+			 m_Pipelines[RENDER_STAGE_CASCADED_SHADOW_DYNAMIC_GEN] &&
+			 m_Pipelines[RENDER_STAGE_CASCADED_SHADOW_DYNAMIC_GEN_INSTANCE]);
 	}
 	return false;
 }
@@ -55,12 +60,27 @@ bool KMaterialSubMesh::CreateShadowPipeline()
 bool KMaterialSubMesh::Init(KSubMeshPtr subMesh, KMaterialRef material)
 {
 	UnInit();
+	if (!subMesh || !subMesh->m_pVertexData || !material) return false;
+	if (BuildPipelines(subMesh, material)) return true;
+
+	// Lazy compilation can first expose invalid material code at mesh attachment.
+	// Never recurse if the fallback itself is invalid.
+	KMaterialRef missing;
+	if (!KRenderGlobal::MaterialManager.GetMissingMaterial(missing) || missing == material) return false;
+	KG_LOGE(LM_RENDER, "Failed to build material %s, using Missing.kmat", material->GetPath().c_str());
+	return BuildPipelines(subMesh, missing);
+}
+
+bool KMaterialSubMesh::BuildPipelines(const KSubMeshPtr& subMesh, const KMaterialRef& material)
+{
 	m_SubMesh = subMesh;
 	m_Material = material;
 
 	m_PipelineRevision = m_Material->GetPipelineRevision();
 	m_TextureRevision = m_Material->GetTextureRevision();
-	if (!CreateMaterialPipeline() || !CreateShadowPipeline() || !CreateGBufferPipeline() || !CreateVoxelPipeline() || !CreateVirtualFeedbackPipeline())
+	const auto& formats = m_SubMesh->m_pVertexData->vertexFormats;
+	if (formats.size() > UINT32_MAX || !m_Material->PrewarmMeshShaders(formats.data(), static_cast<uint32_t>(formats.size())) ||
+		!CreateMaterialPipeline() || !CreateShadowPipeline() || !CreateGBufferPipeline() || !CreateVoxelPipeline() || !CreateVirtualFeedbackPipeline())
 	{
 		UnInit();
 		return false;
@@ -209,7 +229,11 @@ bool KMaterialSubMesh::CreateGBufferPipeline()
 			IKUniformBufferPtr globalBuffer = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_GLOBAL);
 			pipeline->SetConstantBuffer(SHADER_BINDING_GLOBAL, ST_FRAGMENT, globalBuffer);
 
-			ASSERT_RESULT(pipeline->Init());
+			if (!pipeline->Init())
+			{
+				pipeline->UnInit();
+				return false;
+			}
 
 			m_Pipelines[stage] = pipeline;
 		}
@@ -234,6 +258,8 @@ bool KMaterialSubMesh::CreateVirtualFeedbackPipeline()
 		IKShaderPtr vsInstanceShader = m_Material->GetVSInstanceVirtualFeedbackShader(vertexData->vertexFormats.data(), static_cast<uint32_t>(vertexData->vertexFormats.size()));
 		IKShaderPtr fsShader = m_Material->GetFSVirtualFeedbackShader(vertexData->vertexFormats.data(), static_cast<uint32_t>(vertexData->vertexFormats.size()));
 
+		if (!vsShader || !vsInstanceShader || !fsShader || !vsShader->WaitForShaderModule() ||
+			!vsInstanceShader->WaitForShaderModule() || !fsShader->WaitForShaderModule()) return false;
 		for (RenderStage stage : {RENDER_STAGE_VIRTUAL_TEXTURE_FEEDBACK, RENDER_STAGE_VIRTUAL_TEXTURE_FEEDBACK_INSTANCE})
 		{
 			IKPipelinePtr pipeline = nullptr;
@@ -268,7 +294,11 @@ bool KMaterialSubMesh::CreateVirtualFeedbackPipeline()
 			IKUniformBufferPtr globalBuffer = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_GLOBAL);
 			pipeline->SetConstantBuffer(SHADER_BINDING_GLOBAL, ST_FRAGMENT, globalBuffer);
 
-			ASSERT_RESULT(pipeline->Init());
+			if (!pipeline->Init())
+			{
+				pipeline->UnInit();
+				return false;
+			}
 
 			m_Pipelines[stage] = pipeline;
 		}

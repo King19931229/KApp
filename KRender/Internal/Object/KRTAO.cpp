@@ -20,7 +20,7 @@ KRTAO::KRTAO()
 {
 #define RTAO_BINDING_TO_STR(x) #x
 
-#define RTAO_BINDING(SEMANTIC) m_RTAOEnv.macros.push_back( {RTAO_BINDING_TO_STR(BINDING_##SEMANTIC), std::to_string(BINDING_##SEMANTIC) });
+#define RTAO_BINDING(SEMANTIC) m_RTAOEnv.defines.SetBinding(RTAO_BINDING_TO_STR(BINDING_##SEMANTIC), BINDING_##SEMANTIC);
 #include "KRTAOBinding.inl"
 #undef RTAO_BINDING
 
@@ -165,11 +165,11 @@ bool KRTAO::Init(IKRayTraceScene* scene)
 				env.enableSourceDebug = false;
 				if (KRenderOptimizations::Get().specializeAO)
 				{
-					env.macros.push_back({ "RTAO_SINGLE_SAMPLE", "1" });
+					env.defines.Enable(KShaderDefine::RTAOSingleSample);
 				}
 				const char* shader = "ao/rtao.comp";
-				const bool specialized = !env.macros.empty() && m_AOComputePipeline[i]->Init(shader, env, false);
-				env.macros.clear();
+				const bool specialized = !env.defines.Empty() && m_AOComputePipeline[i]->Init(shader, env, false);
+				env.defines.Clear();
 				if (!specialized && !m_AOComputePipeline[i]->Init(shader, env, KRenderGlobal::EnableAsyncShaderCompile))
 				{
 					UnInit();
@@ -183,7 +183,7 @@ bool KRTAO::Init(IKRayTraceScene* scene)
 			m_MeanHorizontalComputePipeline->BindStorageImage(1, m_MeanVarianceTarget[0]->GetFrameBuffer(), PF_UNKNOWN, COMPUTE_RESOURCE_OUT, 0, true);
 			KShaderCompileEnvironment horizontalEnv;
 			horizontalEnv.parentEnv = &m_RTAOEnv;
-			horizontalEnv.macros.push_back({"HORIZONTAL", ""});
+			horizontalEnv.defines.Enable(KShaderDefine::Horizontal);
 			m_MeanHorizontalComputePipeline->Init("ao/mean.comp", horizontalEnv, KRenderGlobal::EnableAsyncShaderCompile);
 
 			renderDevice->CreateComputePipeline(m_MeanVerticalComputePipeline);
@@ -192,7 +192,7 @@ bool KRTAO::Init(IKRayTraceScene* scene)
 			m_MeanVerticalComputePipeline->BindStorageImage(1, m_MeanVarianceTarget[1]->GetFrameBuffer(), PF_UNKNOWN, COMPUTE_RESOURCE_OUT, 0, true);
 			KShaderCompileEnvironment verticalEnv;
 			verticalEnv.parentEnv = &m_RTAOEnv;
-			verticalEnv.macros.push_back({"VERTICAL", ""});
+			verticalEnv.defines.Enable(KShaderDefine::Vertical);
 			m_MeanVerticalComputePipeline->Init("ao/mean.comp", verticalEnv, KRenderGlobal::EnableAsyncShaderCompile);
 
 			for (uint32_t i = 0; i < 2; ++i)
@@ -252,15 +252,15 @@ bool KRTAO::Init(IKRayTraceScene* scene)
 					env.parentEnv = &m_RTAOEnv;
 					if (j == 0)
 					{
-						env.macros.push_back({"GAUSSIAN_KERNEL_3X3", ""});
+						env.defines.Enable(KShaderDefine::GaussianKernel3x3);
 					}
 					else if (j == 1)
 					{
-						env.macros.push_back({ "GAUSSIAN_KERNEL_5X5", "" });
+						env.defines.Enable(KShaderDefine::GaussianKernel5x5);
 					}
 					else if (j == 2)
 					{
-						env.macros.push_back({ "GAUSSIAN_KERNEL_7X7", "" });
+						env.defines.Enable(KShaderDefine::GaussianKernel7x7);
 					}
 
 					m_BlurVerticalComputePipeline[i][j]->BindStorageImage(0, m_BlurTempTarget->GetFrameBuffer(), PF_UNKNOWN, COMPUTE_RESOURCE_IN, 0, true);
@@ -269,7 +269,7 @@ bool KRTAO::Init(IKRayTraceScene* scene)
 					m_BlurVerticalComputePipeline[i][j]->BindStorageImage(3, m_AtrousAOTarget->GetFrameBuffer(), PF_UNKNOWN, COMPUTE_RESOURCE_OUT, 0, true);
 					m_BlurVerticalComputePipeline[i][j]->Init("ao/disconnected.comp", env, KRenderGlobal::EnableAsyncShaderCompile);
 
-					env.macros.push_back({ "HORIZONTAL", "" });
+					env.defines.Enable(KShaderDefine::Horizontal);
 					m_BlurHorizontalComputePipeline[i][j]->BindStorageImage(0, m_AtrousAOTarget->GetFrameBuffer(), PF_UNKNOWN, COMPUTE_RESOURCE_IN, 0, true);
 					m_BlurHorizontalComputePipeline[i][j]->BindStorageImage(1, m_BlurStrengthTarget->GetFrameBuffer(), PF_UNKNOWN, COMPUTE_RESOURCE_IN, 0, true);
 					m_BlurHorizontalComputePipeline[i][j]->BindStorageImage(2, m_NormalDepthTarget[i]->GetFrameBuffer(), PF_UNKNOWN, COMPUTE_RESOURCE_IN, 0, true);

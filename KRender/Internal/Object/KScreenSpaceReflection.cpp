@@ -190,11 +190,11 @@ KShaderCompileEnvironment KScreenSpaceReflection::CreateHitInfoEnvironment() con
 	KShaderCompileEnvironment env;
 	if (m_ResolvedHitInfoFormat == PF_R32_UINT)
 	{
-		env.macros.push_back({ "REFLECTION_HIT_INFO_R32UI", "1" });
+		env.defines.Enable(KShaderDefine::ReflectionHitInfoR32UI);
 	}
 	else if (m_ResolvedHitInfoFormat == PF_R16G16B16A16_FLOAT)
 	{
-		env.macros.push_back({ "REFLECTION_HIT_INFO_RGBA16F", "1" });
+		env.defines.Enable(KShaderDefine::ReflectionHitInfoRGBA16F);
 	}
 	return env;
 }
@@ -245,12 +245,12 @@ bool KScreenSpaceReflection::InitializeComputePipelines(bool runSSR)
 		KShaderCompileEnvironment env;
 		if (KRenderOptimizations::Get().specializeSSR)
 		{
-			env.macros.push_back({ "SSR_THICKNESS", std::to_string(m_DepthThickness) });
-			env.macros.push_back({ "SSR_HYBRID_STEPS", std::to_string(HybridSteps) });
-			env.macros.push_back({ "SSR_SCREEN_STEPS", std::to_string(ScreenSteps) });
+			env.defines.Set(KShaderDefine::SSRThickness, m_DepthThickness);
+			env.defines.Set(KShaderDefine::SSRHybridSteps, HybridSteps);
+			env.defines.Set(KShaderDefine::SSRScreenSteps, ScreenSteps);
 		}
 		const char* shader = "reflection/reflection_ssr.comp";
-		const bool specialized = !env.macros.empty() && m_SSRTracePipeline->Init(shader, env, false);
+		const bool specialized = !env.defines.Empty() && m_SSRTracePipeline->Init(shader, env, false);
 		if (!specialized && !m_SSRTracePipeline->Init(shader, KShaderCompileEnvironment(), asyncCompile))
 		{
 			SAFE_UNINIT(m_SSRTracePipeline);
@@ -311,7 +311,7 @@ bool KScreenSpaceReflection::InitializeComputePipelines(bool runSSR)
 		pipe->BindDynamicUniformBuffer(12);
 		pipe->BindSampler(13, KRenderGlobal::HiZBuffer.GetMinBuffer()->GetFrameBuffer(), hiZSampler, true);
 		KShaderCompileEnvironment temporalEnv = hitInfoEnv;
-		temporalEnv.macros.push_back({ "WRITE_VARIANCE", m_WriteVariance ? "1" : "0" });
+		temporalEnv.defines.Set(KShaderDefine::WriteVariance, m_WriteVariance);
 		if (!pipe->Init("reflection/reflection_temporal.comp", temporalEnv, asyncCompile)) return false;
 		pipe->SetDebugName("Reflection_Temporal");
 		}
@@ -371,7 +371,7 @@ bool KScreenSpaceReflection::InitializeComputePipelines(bool runSSR)
 		m_SSRDiagnosticsPipeline->BindStorageBuffer(3, m_DiagnosticsBuffer, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, true);
 		m_SSRDiagnosticsPipeline->BindDynamicUniformBuffer(4);
 		KShaderCompileEnvironment env;
-		env.macros.push_back({ "REFLECTION_DIAGNOSTICS_ONLY", "1" });
+		env.defines.Enable(KShaderDefine::ReflectionDiagnosticsOnly);
 		if (!m_SSRDiagnosticsPipeline->Init("reflection/rt_compact_args.comp", env, asyncCompile)) return false;
 		m_SSRDiagnosticsPipeline->SetDebugName("Reflection_SSRDiagnostics");
 	}
@@ -578,7 +578,7 @@ bool KScreenSpaceReflection::EnsureRTPipelines(const KGPUSceneComputeView& view,
 		m_RTTracePipeline->SetDebugName("Reflection_RTTrace");
 
 		auto shadeEnv = rtEnv;
-		if (!hasWorldGI) shadeEnv.macros.push_back({ "REFLECTION_SCREEN_GI_ONLY", "1" });
+		if (!hasWorldGI) shadeEnv.defines.Enable(KShaderDefine::ReflectionScreenGIOnly);
 		if (!m_RTShadePipeline->Init("reflection/rt_shade.comp", shadeEnv, false)) return baseFailed();
 		m_RTShadePipeline->SetDebugName("Reflection_RTShade");
 		m_RTPipelinesInitialized = true;

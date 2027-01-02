@@ -83,6 +83,7 @@ struct IKMaterialTextureBinding
 	virtual ~IKMaterialTextureBinding() {}
 	virtual uint64_t GetRevision() const = 0;
 	virtual uint64_t GetVirtualRevision() const = 0;
+	virtual uint8_t GetVirtualTextureMask() const = 0;
 
 	static uint8_t GetNumSlot() { return MAX_MATERIAL_TEXTURE_BINDING;	}
 
@@ -167,8 +168,9 @@ struct IKMaterial
 	virtual const IKMaterialTextureBindingPtr GetTextureBinding() = 0;
 	virtual const KShaderInformation::Constant* GetShadingInfo() = 0;
 
-	virtual const KShaderInformation* GetVSInformation() = 0;
-	virtual const KShaderInformation* GetFSInformation() = 0;
+	// The generated sources are immutable and can be shared by GPUScene grouping keys.
+	virtual std::shared_ptr<const KMaterialCompileArtifact> GetShaderArtifact() const = 0;
+	virtual bool PrewarmMeshShaders(const VertexFormat* formats, uint32_t count) = 0;
 
 	virtual MaterialShadingMode GetShadingMode() const = 0;
 	virtual void SetShadingMode(MaterialShadingMode mode) = 0;

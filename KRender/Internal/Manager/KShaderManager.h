@@ -8,7 +8,14 @@
 class KShaderManager
 {
 protected:
-	typedef std::unordered_map<size_t, KShaderRef> ShaderVariantionMap;
+	// Only the first requester initializes a variant. Other keys can compile in parallel.
+	struct Variant
+	{
+		std::mutex init;
+		KShaderRef shader;
+	};
+	using ShaderVariantionMap = std::unordered_map<KShaderCompileInput, std::shared_ptr<Variant>, KShaderCompileInput::Hash>;
+	std::mutex m_TableLock;
 	typedef std::unordered_map<std::string, ShaderVariantionMap> ShaderMap;
 
 	ShaderMap m_Shaders;
@@ -16,7 +23,6 @@ protected:
 	IKShader::IncludeSource m_BindingInclude;
 	IKSourceFile::IOHookerPtr m_SourceFileIOHooker;
 
-	void ApplyEnvironment(IKShaderPtr soul, const KShaderCompileEnvironment& env);
 	bool AcquireByEnvironment(ShaderType type, const char* path, const KShaderCompileEnvironment& env, KShaderRef& shader, bool async);
 	bool Release(IKShaderPtr& shader);
 public:

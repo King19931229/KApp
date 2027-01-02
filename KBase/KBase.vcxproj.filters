@@ -1,6 +1,24 @@
 ﻿<?xml version="1.0" encoding="utf-8"?>
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
+    <ClInclude Include="Publish\Render\KShaderDefines.h">
+      <Filter>Publish\Render</Filter>
+    </ClInclude>
+    <ClInclude Include="Publish\Render\KShaderKeyBuilder.h">
+      <Filter>Publish\Render</Filter>
+    </ClInclude>
+    <ClInclude Include="Publish\Material\KMaterialPermutation.h">
+      <Filter>Publish\Material</Filter>
+    </ClInclude>
+    <ClCompile Include="Internal\Material\KMaterialPermutation.cpp">
+      <Filter>Internal\Material</Filter>
+    </ClCompile>
+    <ClCompile Include="Internal\Render\KShaderDefines.cpp">
+      <Filter>Internal\Render</Filter>
+    </ClCompile>
+    <Filter Include="Internal\Render">
+      <UniqueIdentifier>{35D47F59-D29D-43D1-AF41-85C90DAFE81B}</UniqueIdentifier>
+    </Filter>
     <ClInclude Include="Publish\Material\KMaterialDesc.h">
       <Filter>Publish\Material</Filter>
     </ClInclude>

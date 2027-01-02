@@ -19,6 +19,11 @@
     </ProjectConfiguration>
   </ItemGroup>
   <ItemGroup>
+    <ClInclude Include="Publish\Render\KShaderDefines.h" />
+    <ClInclude Include="Publish\Render\KShaderKeyBuilder.h" />
+    <ClInclude Include="Publish\Material\KMaterialPermutation.h" />
+    <ClCompile Include="Internal\Material\KMaterialPermutation.cpp" />
+    <ClCompile Include="Internal\Render\KShaderDefines.cpp" />
     <ClInclude Include="Publish\Material\KMaterialDesc.h" />
     <ClInclude Include="Publish\Material\KMaterialLang.h" />
     <ClInclude Include="Publish\Material\KMaterialTypes.h" />

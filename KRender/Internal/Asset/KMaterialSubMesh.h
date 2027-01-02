@@ -36,6 +36,7 @@ protected:
 
 	bool CreateFixedPipeline(RenderStage stage, IKPipelinePtr& pipeline);
 
+	bool BuildPipelines(const KSubMeshPtr& subMesh, const KMaterialRef& material);
 	bool CreateMaterialPipeline();
 	bool CreateGBufferPipeline();
 	bool CreateVirtualFeedbackPipeline();

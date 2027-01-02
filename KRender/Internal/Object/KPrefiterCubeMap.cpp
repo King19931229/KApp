@@ -72,18 +72,15 @@ bool KPrefilerCubeMap::ComputeIntegrateBRDF(IKRenderDevice* renderDevice)
 	}
 
 	VertexFormat formats[] = { VF_SCREENQUAD_POS };
-	KShaderMap brdfShaderMap;
-	KShaderMapInitContext initContext = { "postprocess/screenquad.vert", "pbr/integrate_brdf.frag" };
-	if (!brdfShaderMap.Init(initContext, false))
-	{
+	KShaderRef vertex, fragment;
+	if (!KRenderGlobal::ShaderManager.Acquire(ST_VERTEX, "postprocess/screenquad.vert", vertex, false) ||
+		!KRenderGlobal::ShaderManager.Acquire(ST_FRAGMENT, "pbr/integrate_brdf.frag", fragment, false))
 		return false;
-	}
 
 	IKPipelinePtr pipeline;
 	renderDevice->CreatePipeline(pipeline);
 	if (!pipeline)
 	{
-		brdfShaderMap.UnInit();
 		return false;
 	}
 	pipeline->SetVertexBinding(formats, ARRAY_SIZE(formats));
@@ -94,12 +91,11 @@ bool KPrefilerCubeMap::ComputeIntegrateBRDF(IKRenderDevice* renderDevice)
 	pipeline->SetPolygonMode(PM_FILL);
 	pipeline->SetColorWrite(true, true, true, true);
 	pipeline->SetDepthFunc(CF_LESS_OR_EQUAL, false, false);
-	pipeline->SetShader(ST_VERTEX, brdfShaderMap.GetVSShader(formats, ARRAY_SIZE(formats)));
-	pipeline->SetShader(ST_FRAGMENT, brdfShaderMap.GetFSShader(formats, ARRAY_SIZE(formats), nullptr));
+	pipeline->SetShader(ST_VERTEX, *vertex);
+	pipeline->SetShader(ST_FRAGMENT, *fragment);
 	pipeline->SetDebugName("IntegrateBRDFPipeline");
 	if (!pipeline->Init())
 	{
-		brdfShaderMap.UnInit();
 		return false;
 	}
 
@@ -110,7 +106,6 @@ bool KPrefilerCubeMap::ComputeIntegrateBRDF(IKRenderDevice* renderDevice)
 	if (!command.pipeline->GetHandle(m_IntegrateBRDFPass, command.pipelineHandle))
 	{
 		pipeline->UnInit();
-		brdfShaderMap.UnInit();
 		return false;
 	}
 	command.indexDraw = true;
@@ -129,7 +124,6 @@ bool KPrefilerCubeMap::ComputeIntegrateBRDF(IKRenderDevice* renderDevice)
 	immediateCommandList.EndRecord();
 
 	pipeline->UnInit();
-	brdfShaderMap.UnInit();
 	return true;
 }
 

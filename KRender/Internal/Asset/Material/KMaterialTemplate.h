@@ -7,8 +7,9 @@ struct KMaterialPassRouter
 {
 	KShaderMap main, prePass, peel, aBuffer, feedback, staticCSM, dynamicCSM;
 
-	~KMaterialPassRouter();
-	bool Init(const KMaterialDesc& desc, const KMaterialCompileArtifact& artifact, bool async);
+	void Init(const KMaterialDesc& desc, const KMaterialCompileArtifact& artifact, bool async);
+	bool ValidateReplacement(const KMaterialPassRouter& previous, uint8_t vtMask);
+	bool HasFailures() const;
 };
 
 struct KMaterialTemplate

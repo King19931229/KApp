@@ -26,6 +26,7 @@ public:
 	bool GetMissingMaterial(KMaterialRef& ref);
 
 	std::shared_ptr<KMaterialTemplate> AcquireTemplate(const KMaterialDesc& desc, bool async, bool refresh);
+	void PublishTemplate(const std::shared_ptr<KMaterialTemplate>& materialTemplate);
 	bool ConvertMesh(const KMeshRawData::Material& input, KMaterialInstanceDesc& instance, KMaterialLang::Diagnostics& errors);
 	bool Create(const KMeshRawData::Material& input, KMaterialRef& ref, bool async);
 };

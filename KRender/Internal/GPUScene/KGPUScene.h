@@ -229,7 +229,23 @@ protected:
 		uint32_t refCount = 0;
 	};
 	std::vector<MegaShaderItem> m_MegaShaders;
-	std::unordered_map<uint64_t, uint32_t> m_MegaShaderToIndex;
+	struct MegaShaderKey
+	{
+		std::shared_ptr<const KMaterialCompileArtifact> artifact;
+		std::array<VertexFormat, VF_COUNT> formats = {};
+		uint32_t formatCount = 0;
+		uint8_t vtMask = 0;
+		MaterialShadingMode shading = MSM_OPAQUE;
+		bool doubleSided = false;
+		bool castShadow = false;
+		bool operator==(const MegaShaderKey& rhs) const;
+	};
+	struct MegaShaderHash
+	{
+		size_t operator()(const MegaShaderKey& key) const;
+	};
+	using MegaShaderMap = std::unordered_map<MegaShaderKey, uint32_t, MegaShaderHash>;
+	MegaShaderMap m_MegaShaderToIndex;
 
 	std::vector<KGPUSceneInstance> m_Instances;
 	std::vector<KGPUSceneInstanceMetadata> m_InstanceMetadatas;
@@ -269,7 +285,8 @@ protected:
 		KMaterialSubMeshPtr binding;
 		size_t slot = 0;
 		bool hasMegaShader = false;
-		uint64_t shaderHash = 0;
+		// Map nodes survive rehash. RemoveMegaShader erases only after the last owner releases its node.
+		const MegaShaderMap::value_type* shaderGroup = nullptr;
 		KAABBBox localBound;
 		KAABBBox worldBound;
 		std::array<uint32_t, KSubMesh::LOD_COUNT> meshIndices{};
@@ -348,15 +365,13 @@ protected:
 	RenderComponentObserverFunc m_OnRenderComponentChangedFunc;
 	void OnRenderComponentChanged(IKRenderComponent* renderComponent, bool init);
 
-	uint64_t ComputeHashByMaterialSubMesh(KSubMeshPtr subMesh, IKMaterialPtr material);
-
 	uint32_t CreateOrGetSubMeshIndex(KSubMeshPtr subMesh, bool create);
 	uint32_t CreateOrGetMaterialIndex(IKMaterialPtr material, bool create);
-	uint32_t CreateOrGetMegaShaderIndex(KSubMeshPtr subMesh, IKMaterialPtr material, bool create);
+	const MegaShaderMap::value_type* AcquireMegaShader(KSubMeshPtr subMesh, IKMaterialPtr material);
 
 	void RemoveSubMesh(KSubMeshPtr subMesh);
 	void RemoveMaterial(IKMaterialPtr material);
-	void RemoveMegaShader(uint64_t hash);
+	void RemoveMegaShader(const MegaShaderKey& key);
 	void RefreshMaterials();
 
 	SceneEntityPtr CreateEntity(IKEntity* entity);

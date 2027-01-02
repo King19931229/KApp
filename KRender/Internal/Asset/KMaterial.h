@@ -22,8 +22,6 @@ protected:
 	bool ApplyInstance(const KMaterialInstanceDesc& instance, bool reload, bool async);
 	bool LoadMaterial(const std::string& path, bool reload, bool async);
 
-	static KTextureBinding ConvertToTextureBinding(const IKMaterialTextureBinding* mtlTextureBinding);
-
 	enum DepthPeelingMode
 	{
 		NONE,
@@ -67,8 +65,8 @@ public:
 
 	virtual const KShaderInformation::Constant* GetShadingInfo();
 
-	virtual const KShaderInformation* GetVSInformation();
-	virtual const KShaderInformation* GetFSInformation();
+	std::shared_ptr<const KMaterialCompileArtifact> GetShaderArtifact() const override;
+	bool PrewarmMeshShaders(const VertexFormat* formats, uint32_t count) override;
 
 	virtual MaterialShadingMode GetShadingMode() const { return m_ShadingMode; }
 	void SetShadingMode(MaterialShadingMode mode) override;

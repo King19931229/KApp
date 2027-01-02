@@ -23,12 +23,12 @@ KVirtualTextureManager::KVirtualTextureManager()
 	, m_EnableStandaloneFeedbackPass(false)
 {
 #define VIRTUAL_TEXTURE_BINDING_TO_STR(x) #x
-#define VIRTUAL_TEXTURE_BINDING(SEMANTIC) m_CompileEnv.macros.push_back( {VIRTUAL_TEXTURE_BINDING_TO_STR(VIRTUAL_TEXTURE_BINDING_##SEMANTIC), std::to_string(VIRTUAL_TEXTURE_BINDING_##SEMANTIC) });
+#define VIRTUAL_TEXTURE_BINDING(SEMANTIC) m_CompileEnv.defines.SetBinding(VIRTUAL_TEXTURE_BINDING_TO_STR(VIRTUAL_TEXTURE_BINDING_##SEMANTIC), VIRTUAL_TEXTURE_BINDING_##SEMANTIC);
 #include "KVirtualTextureBinding.inl"
 #undef VIRTUAL_TEXTURE_BINDING
 #undef VIRTUAL_TEXTURE_BINDING_TO_STR
-	m_CompileEnv.macros.push_back({ "GROUP_SIZE", std::to_string(GROUP_SIZE) });
-	m_CompileEnv.macros.push_back({ "SQRT_GROUP_SIZE", std::to_string(SQRT_GROUP_SIZE) });
+	m_CompileEnv.defines.Set(KShaderDefine::GroupSize, uint32_t(GROUP_SIZE));
+	m_CompileEnv.defines.Set(KShaderDefine::SqrtGroupSize, uint32_t(SQRT_GROUP_SIZE));
 }
 
 KVirtualTextureManager::~KVirtualTextureManager()
@@ -161,7 +161,7 @@ bool KVirtualTextureManager::Init(uint32_t tileSize, uint32_t tileDimension, uin
 	m_InitFeedbackResultPipeline->Init("virtualtexture/init_feedback_result.comp", m_CompileEnv, KRenderGlobal::EnableAsyncShaderCompile);
 
 	KShaderCompileEnvironment standaloneCountFeedbackEnv;
-	standaloneCountFeedbackEnv.macros.push_back({ "READ_FEEDBACK_FROM_FRAMEBUFFER","1" });
+	standaloneCountFeedbackEnv.defines.Enable(KShaderDefine::ReadFeedbackFromFramebuffer);
 	standaloneCountFeedbackEnv.parentEnv = &m_CompileEnv;
 
 	m_StandaloneCountFeedbackResultPipeline->BindStorageBuffer(VIRTUAL_TEXTURE_BINDING_FEEDBACK_RESULT, m_FeedbackResultBuffer, COMPUTE_RESOURCE_IN | COMPUTE_RESOURCE_OUT, true);

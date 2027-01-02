@@ -9,6 +9,7 @@ protected:
 	mutable uint64_t m_Revision = 0;
 	uint64_t m_VirtualRevision = 0;
 	uint8_t m_SlotCount = 0;
+	uint8_t m_VirtualMask = 0;
 	KMaterialDefaultTex m_Defaults[MAX_MATERIAL_TEXTURE_BINDING] = {};
 	mutable uint32_t m_ReadyMask = 0;
 	KTextureRef m_Textures[MAX_MATERIAL_TEXTURE_BINDING];
@@ -20,6 +21,7 @@ protected:
 public:
 	void SetDefaults(const KMaterialDesc& desc);
 	uint64_t GetRevision() const override;
+	uint8_t GetVirtualTextureMask() const override { return m_VirtualMask; }
 	uint64_t GetVirtualRevision() const override { return m_VirtualRevision; }
 	KMaterialTextureBinding();
 	virtual ~KMaterialTextureBinding();

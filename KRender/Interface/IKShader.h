@@ -5,6 +5,8 @@
 #include "KBase/Interface/IKFileSystem.h"
 #include "KBase/Interface/IKSourceFile.h"
 #include "KBase/Publish/KHash.h"
+#include "KBase/Publish/Render/KShaderDefines.h"
+#include <algorithm>
 #include "KBase/Publish/KReferenceHolder.h"
 
 #include <string>
@@ -216,47 +218,79 @@ struct IKShader : public IKResource
 	virtual bool Reload() = 0;
 };
 
-struct KShaderCompileEnvironment
+// Immutable snapshot used for both lookup and compilation. Readers are evaluated
+// once per request. Hash collisions are resolved by comparing the complete input.
+struct KShaderCompileInput
 {
-	const KShaderCompileEnvironment* parentEnv;
+	ShaderType stage{};
 	std::vector<IKShader::MacroPair> macros;
-	std::vector<IKShader::IncludeSource> includeSources;
-	std::vector<IKShader::IncludeFile> includeFiles;
-	bool enableSourceDebug;
+	std::vector<IKShader::IncludeSource> sources;
+	bool debug = true;
 
-	size_t VariantHash() const
+	bool operator==(const KShaderCompileInput& rhs) const
 	{
-		size_t hash = parentEnv ? parentEnv->VariantHash() : 0;
-		auto add = [&](const std::string& text)
-		{
-			KHash::HashCombine(hash, std::hash<std::string>{}(text));
-		};
-		KHash::HashCombine(hash, macros.size());
-		for (const auto& pair : macros)
-		{
-			add(std::get<0>(pair));
-			add(std::get<1>(pair));
-		}
-		KHash::HashCombine(hash, includeSources.size());
-		for (const auto& pair : includeSources)
-		{
-			add(std::get<0>(pair));
-			add(std::get<1>(pair));
-		}
-		KHash::HashCombine(hash, includeFiles.size());
-		for (const auto& pair : includeFiles)
-		{
-			add(std::get<0>(pair));
-			add(std::get<1>(pair)());
-		}
-		KHash::HashCombine(hash, enableSourceDebug);
-		return hash;
+		return stage == rhs.stage && debug == rhs.debug && macros == rhs.macros && sources == rhs.sources;
 	}
 
-	KShaderCompileEnvironment()
+	struct Hash
 	{
-		parentEnv = nullptr;
-		enableSourceDebug = true;
+		size_t operator()(const KShaderCompileInput& input) const
+		{
+			size_t hash = static_cast<size_t>(input.stage);
+			KHash::HashCombine(hash, input.debug);
+			for (auto list : { &input.macros, &input.sources })
+			{
+				KHash::HashCombine(hash, list->size());
+				for (const auto& item : *list)
+				{
+					KHash::HashCombine(hash, std::hash<std::string>{}(std::get<0>(item)));
+					KHash::HashCombine(hash, std::hash<std::string>{}(std::get<1>(item)));
+				}
+			}
+			return hash;
+		}
+	};
+};
+
+struct KShaderCompileEnvironment
+{
+	const KShaderCompileEnvironment* parentEnv = nullptr;
+	KShaderDefines defines;
+	std::vector<IKShader::IncludeSource> includeSources;
+	std::vector<IKShader::IncludeFile> includeFiles;
+	bool enableSourceDebug = true;
+
+	bool Resolve(ShaderType type, KShaderCompileInput& result, std::string& error) const
+	{
+		result = {};
+		result.stage = type;
+		result.debug = enableSourceDebug;
+		if (!Append(result, error, 0)) return false;
+		std::sort(result.macros.begin(), result.macros.end());
+		return true;
+	}
+
+private:
+	bool Append(KShaderCompileInput& result, std::string& error, unsigned depth) const
+	{
+		if (depth >= 32)
+		{
+			error = "Cyclic or excessively deep shader environment";
+			return false;
+		}
+		if (parentEnv && !parentEnv->Append(result, error, depth + 1)) return false;
+		if (!defines.AppendTo(result.macros, &error)) return false;
+		result.sources.insert(result.sources.end(), includeSources.begin(), includeSources.end());
+		for (const auto& file : includeFiles)
+		{
+			if (!std::get<1>(file))
+			{
+				error = "Missing shader source reader: " + std::get<0>(file);
+				return false;
+			}
+			result.sources.emplace_back(std::get<0>(file), std::get<1>(file)());
+		}
+		return true;
 	}
 };
 

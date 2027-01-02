@@ -110,11 +110,11 @@ bool KDepthOfField::EnsureBlurShaders(bool bracketed, bool nearTile)
 	KShaderCompileEnvironment env;
 	if (bracketed)
 	{
-		env.macros.push_back({ "DOF_BRACKETED", "1" });
+		env.defines.Enable(KShaderDefine::DOFBracketed);
 	}
 	if (nearTile)
 	{
-		env.macros.push_back({ "DOF_NEAR_TILE", "1" });
+		env.defines.Enable(KShaderDefine::DOFNearTile);
 		KShaderRef& hShader = bracketed ? m_NearTileBracketedHorizontalFS : m_NearTileHorizontalFS;
 		KShaderRef& vShader = bracketed ? m_NearTileBracketedVerticalFS : m_NearTileVerticalFS;
 		AcquireIfNeeded(env, "dof/horizontal.frag", hShader);
@@ -128,7 +128,7 @@ bool KDepthOfField::EnsureBlurShaders(bool bracketed, bool nearTile)
 	AcquireIfNeeded(env, "dof/vertical.frag", nearV);
 
 	KShaderCompileEnvironment farEnv = env;
-	farEnv.macros.push_back({ "DOF_FAR", "1" });
+	farEnv.defines.Enable(KShaderDefine::DOFFar);
 	KShaderRef& farH = bracketed ? m_FarBracketedHorizontalFS : m_FarHorizontalFS;
 	KShaderRef& farV = bracketed ? m_FarBracketedVerticalFS : m_FarVerticalFS;
 	AcquireIfNeeded(farEnv, "dof/horizontal.frag", farH);
@@ -1094,7 +1094,7 @@ bool KDepthOfField::EnsureComputePreprocessPipeline(bool withTile)
 	if (withTile)
 	{
 		// 关闭 Tile permutation 时不定义 DOF_NEAR_TILE，也不声明 Tile storage descriptor。
-		env.macros.push_back({ "DOF_NEAR_TILE", "1" });
+		env.defines.Enable(KShaderDefine::DOFNearTile);
 		newPipeline->BindStorageImage(SHADER_BINDING_TEXTURE4, m_NearTileCoC->GetFrameBuffer(), PF_R16_FLOAT, COMPUTE_RESOURCE_OUT, 0, true);
 	}
 	newPipeline->BindStorageBuffer(SHADER_BINDING_TEXTURE5, m_AutoFocusBuffer, COMPUTE_RESOURCE_IN, false);

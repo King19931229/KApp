@@ -187,7 +187,7 @@ bool KGlobalSDFClipmap::Init(
 
 	KShaderCompileEnvironment env;
 	env.enableSourceDebug = false;
-	env.macros.push_back({ "SDF_CLIPMAP_LEVEL_COUNT", std::to_string(levelCount) });
+	env.defines.Set(KShaderDefine::SDFClipmapLevelCount, levelCount);
 	if (!m_UpdatePipeline->Init("sdf/sdf_update.comp", env, false))
 	{
 		UnInit();
@@ -468,7 +468,7 @@ bool KGlobalSDFClipmap::EnsureFloodResources()
 
 	KShaderCompileEnvironment env;
 	env.enableSourceDebug = false;
-	env.macros.push_back({ "SDF_CLIPMAP_LEVEL_COUNT", std::to_string(levelCount) });
+	env.defines.Set(KShaderDefine::SDFClipmapLevelCount, levelCount);
 
 	IKUniformBufferPtr cameraUBO = KRenderGlobal::FrameResourceManager.GetConstantBuffer(CBT_CAMERA);
 
@@ -492,8 +492,8 @@ bool KGlobalSDFClipmap::EnsureFloodResources()
 	KRenderDeviceProperties* props = nullptr;
 	const bool subgroup = KRenderGlobal::RenderDevice->QueryProperty(&props) && props && props->computeSubgroupReduction;
 	KShaderCompileEnvironment resetEnv = env;
-	resetEnv.macros.push_back({ "SDF_SEED_SUBGROUP", subgroup ? "1" : "0" });
-	resetEnv.macros.push_back({ "SDF_INJECT_RESET_ONLY", "1" });
+	resetEnv.defines.Set(KShaderDefine::SDFSeedSubgroup, subgroup);
+	resetEnv.defines.Set(KShaderDefine::SDFInjectResetOnly, true);
 	m_SeedInjectResetPipeline->BindSampler(0, hiZMinFB, hiZSampler, true);
 	m_SeedInjectResetPipeline->BindUniformBuffer(1, cameraUBO);
 	m_SeedInjectResetPipeline->BindUniformBuffer(2, m_FloodGridUniformBuffer);
@@ -507,8 +507,8 @@ bool KGlobalSDFClipmap::EnsureFloodResources()
 	m_SeedInjectResetPipeline->SetDebugName("GlobalSDF_SeedInjectReset");
 
 	KShaderCompileEnvironment writeEnv = env;
-	writeEnv.macros.push_back({ "SDF_SEED_SUBGROUP", subgroup ? "1" : "0" });
-	writeEnv.macros.push_back({ "SDF_INJECT_RESET_ONLY", "0" });
+	writeEnv.defines.Set(KShaderDefine::SDFSeedSubgroup, subgroup);
+	writeEnv.defines.Set(KShaderDefine::SDFInjectResetOnly, false);
 	m_SeedInjectWritePipeline->BindSampler(0, hiZMinFB, hiZSampler, true);
 	m_SeedInjectWritePipeline->BindUniformBuffer(1, cameraUBO);
 	m_SeedInjectWritePipeline->BindUniformBuffer(2, m_FloodGridUniformBuffer);

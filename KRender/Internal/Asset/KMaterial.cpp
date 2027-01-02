@@ -19,77 +19,97 @@ KMaterial::~KMaterial()
 {
 }
 
-KTextureBinding KMaterial::ConvertToTextureBinding(const IKMaterialTextureBinding* mtlTextureBinding)
+namespace
 {
-	ASSERT_RESULT(mtlTextureBinding);
-	KTextureBinding textureBinding;
-	for (auto i = 0; i < mtlTextureBinding->GetNumSlot(); ++i)
+	KMaterialVSPermutation VertexPermutation(const VertexFormat* formats, uint32_t count, KDrawMode mode)
 	{
-		IKTexturePtr texture = mtlTextureBinding->GetTexture(i);
-		textureBinding.AssignTexture(i, texture);
-		textureBinding.SetIsVirtual(i, mtlTextureBinding->GetIsVirtualTexture(i));
+		KMaterialVSPermutation vs;
+		if (!formats || count == 0 || count > VF_COUNT)
+		{
+			vs.drawMode = KDrawMode::Count;
+			return vs;
+		}
+		vs.drawMode = mode;
+		for (uint32_t i = 0; i < count; ++i)
+		{
+			const auto format = formats[i];
+			if (format == VF_TANGENT_BINORMAL) vs.tangent = true;
+			else if (format == VF_BLEND_WEIGHTS_INDICES) vs.skinning = true;
+			else if (format == VF_UV2) vs.uv2 = true;
+			else if (format >= VF_COLOR0 && format <= VF_COLOR5)
+				vs.vertexColorMask |= uint8_t(1u << (format - VF_COLOR0));
+			else if (uint32_t(format) >= VF_COUNT)
+			{
+				vs.drawMode = KDrawMode::Count;
+				break;
+			}
+		}
+		return vs;
 	}
-	return textureBinding;
+
+	IKShaderPtr FragmentShader(KShaderMap& map, const VertexFormat* formats, uint32_t count, KDrawMode mode, uint8_t mask)
+	{
+		const auto vs = VertexPermutation(formats, count, mode);
+		return vs.IsValid() ? map.GetFS(MakeMaterialFS(vs, mask)) : nullptr;
+	}
 }
 
 IKShaderPtr KMaterial::GetVSShader(const VertexFormat* formats, uint32_t count)
 {
-	return m_Template->passes.main.GetVSShader(formats, count);
+	return m_Template->passes.main.GetVS(VertexPermutation(formats, count, KDrawMode::Direct), m_TextureBinding->GetVirtualTextureMask());
 }
 
 IKShaderPtr KMaterial::GetVSInstanceShader(const VertexFormat* formats, uint32_t count)
 {
-	return m_Template->passes.main.GetVSInstanceShader(formats, count);
+	return m_Template->passes.main.GetVS(VertexPermutation(formats, count, KDrawMode::Instanced), m_TextureBinding->GetVirtualTextureMask());
 }
 
 IKShaderPtr KMaterial::GetVSGPUSceneShader(const VertexFormat* formats, uint32_t count)
 {
-	return m_Template->passes.main.GetVSGPUSceneShader(formats, count);
+	return m_Template->passes.main.GetVS(VertexPermutation(formats, count, KDrawMode::GPUScene), m_TextureBinding->GetVirtualTextureMask());
 }
 
 IKShaderPtr KMaterial::GetVSGPUSceneCSMShader(const VertexFormat* formats, uint32_t count, bool staticCSM)
 {
-	return (staticCSM ? m_Template->passes.staticCSM : m_Template->passes.dynamicCSM).GetVSGPUSceneShader(formats, count);
+	auto& pass = staticCSM ? m_Template->passes.staticCSM : m_Template->passes.dynamicCSM;
+	return pass.GetVS(VertexPermutation(formats, count, KDrawMode::GPUScene), m_TextureBinding->GetVirtualTextureMask());
 }
 
 IKShaderPtr KMaterial::GetFSGPUSceneCSMShader(const VertexFormat* formats, uint32_t count, bool staticCSM)
 {
-	KTextureBinding textureBinding = ConvertToTextureBinding(m_TextureBinding.get());
-	return (staticCSM ? m_Template->passes.staticCSM : m_Template->passes.dynamicCSM).GetFSGPUSceneShader(formats, count, &textureBinding);
+	auto& pass = staticCSM ? m_Template->passes.staticCSM : m_Template->passes.dynamicCSM;
+	return FragmentShader(pass, formats, count, KDrawMode::GPUScene, m_TextureBinding->GetVirtualTextureMask());
 }
 
 IKShaderPtr KMaterial::GetVSVirtualFeedbackShader(const VertexFormat* formats, uint32_t count)
 {
-	return m_Template->passes.feedback.GetVSShader(formats, count);
+	return m_Template->passes.feedback.GetVS(VertexPermutation(formats, count, KDrawMode::Direct), m_TextureBinding->GetVirtualTextureMask());
 }
 
 IKShaderPtr KMaterial::GetVSInstanceVirtualFeedbackShader(const VertexFormat* formats, uint32_t count)
 {
-	return m_Template->passes.feedback.GetVSInstanceShader(formats, count);
+	return m_Template->passes.feedback.GetVS(VertexPermutation(formats, count, KDrawMode::Instanced), m_TextureBinding->GetVirtualTextureMask());
 }
 
 IKShaderPtr KMaterial::GetFSGPUSceneShader(const VertexFormat* formats, uint32_t count)
 {
-	KTextureBinding textureBinding = ConvertToTextureBinding(m_TextureBinding.get());
-	return m_Template->passes.main.GetFSGPUSceneShader(formats, count, &textureBinding);
+	return FragmentShader(m_Template->passes.main, formats, count, KDrawMode::GPUScene, m_TextureBinding->GetVirtualTextureMask());
 }
 
 IKShaderPtr KMaterial::GetFSShader(const VertexFormat* formats, uint32_t count)
 {
-	KTextureBinding textureBinding = ConvertToTextureBinding(m_TextureBinding.get());
-	return m_Template->passes.main.GetFSShader(formats, count, &textureBinding);
+	return FragmentShader(m_Template->passes.main, formats, count, KDrawMode::Direct, m_TextureBinding->GetVirtualTextureMask());
 }
 
 IKShaderPtr KMaterial::GetFSVirtualFeedbackShader(const VertexFormat* formats, uint32_t count)
 {
-	KTextureBinding textureBinding = ConvertToTextureBinding(m_TextureBinding.get());
-	return m_Template->passes.feedback.GetFSShader(formats, count, &textureBinding);
+	return FragmentShader(m_Template->passes.feedback, formats, count, KDrawMode::Direct, m_TextureBinding->GetVirtualTextureMask());
 }
 
 bool KMaterial::IsShaderLoaded(const VertexFormat* formats, uint32_t count)
 {
-	KTextureBinding textureBinding = ConvertToTextureBinding(m_TextureBinding.get());
-	return m_Template->passes.main.IsPermutationLoaded(formats, count, &textureBinding);
+	const auto vs = VertexPermutation(formats, count, KDrawMode::Direct);
+	return vs.IsValid() && m_Template->passes.main.IsPermutationLoaded(vs, m_TextureBinding->GetVirtualTextureMask());
 }
 
 const IKMaterialTextureBindingPtr KMaterial::GetTextureBinding()
@@ -107,14 +127,32 @@ const KShaderInformation::Constant* KMaterial::GetShadingInfo()
 	return m_Block ? &m_ConstantInfo : nullptr;
 }
 
-const KShaderInformation* KMaterial::GetVSInformation()
+std::shared_ptr<const KMaterialCompileArtifact> KMaterial::GetShaderArtifact() const
 {
-	return m_Template->passes.main.GetVSInformation();
+	return m_Template ? std::shared_ptr<const KMaterialCompileArtifact>(m_Template, &m_Template->artifact) : nullptr;
 }
 
-const KShaderInformation* KMaterial::GetFSInformation()
+bool KMaterial::PrewarmMeshShaders(const VertexFormat* formats, uint32_t count)
 {
-	return m_Template->passes.main.GetFSInformation();
+	// Queue the actual CPU mesh passes together before the first pipeline waits.
+	// GPUScene selects its own paths when registering an eligible submesh.
+	auto& passes = m_Template->passes;
+	if (!passes.main.IsAsync()) return true;
+	auto vs = VertexPermutation(formats, count, KDrawMode::Direct);
+	if (!vs.IsValid()) return false;
+	const uint8_t mask = m_TextureBinding->GetVirtualTextureMask();
+	auto warm = [&](KShaderMap& map, bool instanced)
+	{
+		if (!map.IsInit()) return true;
+		vs.drawMode = KDrawMode::Direct;
+		if (!map.GetVS(vs, mask) || !map.GetFS(MakeMaterialFS(vs, mask))) return false;
+		vs.drawMode = KDrawMode::Instanced;
+		return !instanced || !!map.GetVS(vs, mask);
+	};
+	if (!warm(passes.main, m_ShadingMode == MSM_OPAQUE)) return false;
+	if (m_ShadingMode == MSM_OPAQUE)
+		return warm(passes.staticCSM, true) && warm(passes.dynamicCSM, true) && warm(passes.feedback, true);
+	return warm(passes.peel, true) && warm(passes.aBuffer, true);
 }
 
 IKPipelinePtr KMaterial::CreatePipelineInternal(const PipelineCreateContext& context, const VertexFormat* formats, uint32_t count, IKShaderPtr vertexShader, IKShaderPtr fragmentShader)
@@ -250,9 +288,11 @@ IKPipelinePtr KMaterial::CreatePipelineInternal(const PipelineCreateContext& con
 
 IKPipelinePtr KMaterial::CreatePipelineImpl(KShaderMap& shaderMap, const PipelineCreateContext& context, const VertexFormat* formats, uint32_t count)
 {
-	KTextureBinding textureBinding = ConvertToTextureBinding(m_TextureBinding.get());
-	IKShaderPtr vsShader = shaderMap.GetVSShader(formats, count);
-	IKShaderPtr fsShader = shaderMap.GetFSShader(formats, count, &textureBinding);
+	const auto vs = VertexPermutation(formats, count, KDrawMode::Direct);
+	if (!vs.IsValid()) return nullptr;
+	const uint8_t mask = m_TextureBinding->GetVirtualTextureMask();
+	IKShaderPtr vsShader = shaderMap.GetVS(vs, mask);
+	IKShaderPtr fsShader = shaderMap.GetFS(MakeMaterialFS(vs, mask));
 	if (vsShader && fsShader)
 	{
 		return CreatePipelineInternal(context, formats, count, vsShader, fsShader);
@@ -262,8 +302,9 @@ IKPipelinePtr KMaterial::CreatePipelineImpl(KShaderMap& shaderMap, const Pipelin
 
 IKPipelinePtr KMaterial::CreateInstancePipelineImpl(KShaderMap& shaderMap, const PipelineCreateContext& context, const VertexFormat* formats, uint32_t count)
 {
-	if (count == UINT32_MAX) return nullptr;
-	KTextureBinding textureBinding = ConvertToTextureBinding(m_TextureBinding.get());
+	const auto vs = VertexPermutation(formats, count, KDrawMode::Instanced);
+	if (!vs.IsValid()) return nullptr;
+	const uint8_t mask = m_TextureBinding->GetVirtualTextureMask();
 	std::vector<VertexFormat> instanceFormats;
 	instanceFormats.reserve(count + 1);
 	for (size_t i = 0; i < count; ++i)
@@ -272,8 +313,8 @@ IKPipelinePtr KMaterial::CreateInstancePipelineImpl(KShaderMap& shaderMap, const
 	}
 	instanceFormats.push_back(VF_INSTANCE);
 
-	IKShaderPtr vsInstanceShader = shaderMap.GetVSInstanceShader(formats, count);
-	IKShaderPtr fsShader = shaderMap.GetFSShader(formats, count, &textureBinding);
+	IKShaderPtr vsInstanceShader = shaderMap.GetVS(vs, mask);
+	IKShaderPtr fsShader = shaderMap.GetFS(MakeMaterialFS(vs, mask));
 	if (vsInstanceShader && fsShader)
 	{
 		return CreatePipelineInternal(context, instanceFormats.data(), static_cast<uint32_t>(instanceFormats.size()), vsInstanceShader, fsShader);
@@ -422,7 +463,7 @@ bool KMaterial::ApplyInstance(const KMaterialInstanceDesc& instance, bool reload
 		KG_LOGE(LM_RENDER, "%s E_GLSL_COMPILE Could not build material template", desc.sourcePath.c_str());
 		return false;
 	}
-	const bool pipelineChanged = !m_Template || m_Template->desc.domain != desc.domain ||
+	const bool pipelineChanged = !m_Template || (reload && m_Template->passes.HasFailures()) || m_Template->desc.domain != desc.domain ||
 		m_Template->desc.blend != desc.blend || m_Template->desc.castShadow != desc.castShadow ||
 		m_Template->desc.twoSided != desc.twoSided || m_Template->artifact.code != next->artifact.code ||
 		m_Template->artifact.vertexCode != next->artifact.vertexCode;
@@ -470,7 +511,19 @@ bool KMaterial::ApplyInstance(const KMaterialInstanceDesc& instance, bool reload
 		}
 	}
 
-	if (reload && (pipelineChanged || texturesChanged)) FLUSH_PENDING_RENDER_JOB();
+	if (reload)
+	{
+		const bool vtChanged = binding->GetVirtualTextureMask() != m_TextureBinding->GetVirtualTextureMask();
+		if ((next != m_Template || vtChanged) &&
+			!next->passes.ValidateReplacement(m_Template->passes, binding->GetVirtualTextureMask()))
+		{
+			if (texturesChanged) binding->Clear();
+			KG_LOGE(LM_RENDER, "%s E_GLSL_COMPILE Rejected material edit, retaining previous shaders", m_Path.c_str());
+			return false;
+		}
+		if (pipelineChanged || texturesChanged) FLUSH_PENDING_RENDER_JOB();
+		KRenderGlobal::MaterialManager.PublishTemplate(next);
+	}
 	if (parametersChanged) m_ParamRevision = GetParamRevision() + 1;
 	if (texturesChanged) m_PipelineRevision = GetPipelineRevision();
 	if (pipelineChanged) ++m_PipelineRevision;

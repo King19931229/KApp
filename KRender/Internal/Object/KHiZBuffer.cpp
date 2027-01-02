@@ -103,7 +103,7 @@ bool KHiZBuffer::InitReduction(IKComputePipelinePtr& pipeline, IKFrameBufferPtr 
 	}
 	KShaderCompileEnvironment env;
 	env.enableSourceDebug = false;
-	env.macros.push_back({ "HIZ_MIN", minimum ? "1" : "0" });
+	env.defines.Set(KShaderDefine::HiZMin, minimum);
 	if (!pipeline->Init("shading/hiz_reduce.comp", env, false)) return false;
 	pipeline->SetDebugName(minimum ? "HiZMinReduce" : "HiZMaxReduce");
 	return true;
